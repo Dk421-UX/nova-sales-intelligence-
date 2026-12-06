@@ -22,10 +22,12 @@ export function authenticateToken(req: AuthRequest, res: Response, next: NextFun
     return res.status(401).json({ error: 'Authentication required. Please log in.' });
   }
 
-  jwt.verify(token, config.jwtSecret, (err, decoded) => {
+  if (!config.jwtSecret) return res.status(503).json({ error: 'Authentication is not configured.' });
+  jwt.verify(token, config.jwtSecret, { algorithms: ['HS256'] }, (err, decoded) => {
     if (err) {
       return res.status(403).json({ error: 'Invalid or expired session token.' });
     }
+    if (!decoded || typeof decoded !== 'object' || !(decoded as any).id || !(decoded as any).role) return res.status(403).json({ error: 'Invalid session token.' });
     req.user = decoded as AuthenticatedUser;
     next();
   });

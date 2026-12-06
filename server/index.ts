@@ -14,6 +14,7 @@ import { initAndSyncFromSupabase, waitForHydration, isDatabaseReady, getHydratio
 import { publicRouter } from './routes/publicApi.ts';
 import { crmRouter } from './routes/crmApi.ts';
 import { aiRouter } from './routes/aiApi.ts';
+import { rateLimit } from './middleware/security.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -24,11 +25,25 @@ const app = express();
 // Validate Environment on Startup
 const envValidation = validateEnvironment();
 printStartupStatus(envValidation);
+if (!envValidation.isValid) throw new Error('Invalid runtime security configuration. Review startup errors.');
 
 // Middleware
-app.use(cors());
-app.use(express.json({ limit: '50mb' }));
-app.use(express.urlencoded({ extended: true, limit: '50mb' }));
+app.set('trust proxy', config.trustProxy ? 1 : false);
+const developmentOrigins = ['http://localhost:5173', 'http://127.0.0.1:5173'];
+const allowedOrigins = config.nodeEnv === 'production' ? config.corsOrigins : [...developmentOrigins, ...config.corsOrigins];
+app.use(cors({
+  origin(origin, callback) {
+    if (!origin || allowedOrigins.includes(origin)) return callback(null, true);
+    const error: any = new Error('Origin is not allowed by CORS policy.');
+    error.status = 403;
+    return callback(error);
+  },
+  methods: ['GET', 'POST', 'PUT', 'DELETE', 'OPTIONS'],
+  allowedHeaders: ['Content-Type', 'Authorization'],
+  maxAge: 600
+}));
+app.use(express.json({ limit: '1mb' }));
+app.use(express.urlencoded({ extended: true, limit: '1mb' }));
 
 // Static uploads & layouts directory
 const persistentUploadsDir = config.uploadsDir;
@@ -146,8 +161,8 @@ app.use(['/api/public', '/public', '/api/crm', '/crm', '/api/ai', '/ai'], readin
 
 
 // API Routers (mounted with and without /api prefix to support all proxy/Vercel rewrites)
-app.use('/api/public', publicRouter);
-app.use('/public', publicRouter);
+app.use('/api/public', rateLimit('public', Number(process.env.PUBLIC_RATE_LIMIT || 120), 60_000), publicRouter);
+app.use('/public', rateLimit('public', Number(process.env.PUBLIC_RATE_LIMIT || 120), 60_000), publicRouter);
 
 app.use('/api/crm', crmRouter);
 app.use('/crm', crmRouter);
@@ -179,10 +194,9 @@ if (!process.env.VERCEL) {
 
 // Global Error Handler (guarantees clean JSON output on all errors)
 app.use((err: any, req: express.Request, res: express.Response, next: express.NextFunction) => {
-  console.error('[Server Error]:', err);
-  res.status(err.status || 500).json({ 
-    error: err.message || 'An unexpected internal error occurred. Please try again later.' 
-  });
+  const status = err?.code === 'LIMIT_FILE_SIZE' || err?.code === 'LIMIT_FILE_COUNT' ? 400 : (err?.status || 500);
+  console.error('[Server Error]', { method: req.method, path: req.path, status, code: err?.code, message: err?.message });
+  res.status(status).json({ error: status >= 500 ? 'An unexpected internal error occurred. Please try again later.' : (err?.message || 'Invalid request.') });
 });
 
 // Start Server (Binds to 0.0.0.0 for cloud/Render compatibility, skipped in Vercel Serverless)

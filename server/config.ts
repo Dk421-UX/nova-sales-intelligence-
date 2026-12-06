@@ -18,12 +18,15 @@ const defaultUploadsDir = isServerless
 
 export const config = {
   port: parseInt(process.env.PORT || '3001', 10),
-  jwtSecret: process.env.JWT_SECRET || 'nova-property-explorer-super-secure-jwt-key-2026',
+  // Test mode has an explicit non-production key so isolated tests do not weaken deploys.
+  jwtSecret: process.env.JWT_SECRET || (process.env.NODE_ENV === 'test' ? 'test-only-jwt-secret-not-for-production-0123456789' : ''),
   jwtExpiresIn: process.env.JWT_EXPIRES_IN || '7d',
   dbPath: process.env.DB_PATH || defaultDbPath,
   uploadsDir: defaultUploadsDir,
   nodeEnv: process.env.NODE_ENV || 'development',
   isServerless,
+  corsOrigins: (process.env.CORS_ALLOWED_ORIGINS || '').split(',').map(origin => origin.trim()).filter(Boolean),
+  trustProxy: process.env.TRUST_PROXY === 'true',
   
   // Supabase PostgreSQL & Cloud Configuration
   supabaseUrl: process.env.SUPABASE_URL || '',

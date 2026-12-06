@@ -5,12 +5,16 @@ import * as xlsx from 'xlsx';
 import { getDb } from './database.ts';
 import { runMigrations } from './migrations.ts';
 import { fileURLToPath } from 'url';
+import { config } from '../config.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 const rootDir = path.resolve(__dirname, '../..');
 
 export function seedDatabase() {
+  if (config.nodeEnv === 'production') {
+    throw new Error('Demo seed data and fixed development accounts are disabled in production. Use the documented one-time administrator bootstrap procedure.');
+  }
   const db = getDb();
   runMigrations(db);
 
@@ -18,7 +22,7 @@ export function seedDatabase() {
   console.log('[Seed] Starting database seed with verified Nova project data...');
 
   const transaction = db.transaction(() => {
-    // 1. Seed Users (Hashed with admin67@ for admin and staff123 for staff)
+    // 1. Development/test-only demonstration users. Production is blocked above.
     const passwordHashAdmin = bcrypt.hashSync('admin67@', 10);
     const passwordHashStaff = bcrypt.hashSync('staff123', 10);
 

@@ -38,6 +38,12 @@ export function validateEnvironment(): EnvValidationResult {
   if (isProduction && !isSupabaseFullyConfigured) {
     errors.push('SUPABASE_URL and service/anon keys are required in production mode. Set SUPABASE_URL, SUPABASE_ANON_KEY / SUPABASE_PUBLISHABLE_KEY, and SUPABASE_SERVICE_ROLE_KEY / SUPABASE_SECRET_KEY in environment.');
   }
+  if (isProduction && (!config.jwtSecret || config.jwtSecret.length < 32)) {
+    errors.push('JWT_SECRET must be set to a cryptographically random value of at least 32 characters in production.');
+  }
+  if (isProduction && config.corsOrigins.length === 0) {
+    errors.push('CORS_ALLOWED_ORIGINS must list one or more explicit HTTPS application origins in production.');
+  }
 
   const databaseProvider: 'supabase' | 'local-relational' = isSupabaseFullyConfigured ? 'supabase' : 'local-relational';
 

@@ -19,8 +19,16 @@ import { getAuditLogs } from '../services/auditService.ts';
 import { officialWebsiteService } from '../services/officialWebsiteService.ts';
 import { layoutAnalysisService } from '../services/layoutAnalysisService.ts';
 import { uploadLayoutToStorage } from '../services/storageService.ts';
+import { z } from 'zod';
+import { rateLimit, validateBody } from '../middleware/security.ts';
 
-const upload = multer({ storage: multer.memoryStorage() });
+const excelUpload = multer({ storage: multer.memoryStorage(), limits: { fileSize: 15 * 1024 * 1024, files: 1 }, fileFilter: (_req, file, cb) => cb(null, /\.(xlsx|xls)$/i.test(file.originalname) && ['application/vnd.openxmlformats-officedocument.spreadsheetml.sheet', 'application/vnd.ms-excel', 'application/octet-stream'].includes(file.mimetype)) });
+const layoutUpload = multer({ storage: multer.memoryStorage(), limits: { fileSize: 10 * 1024 * 1024, files: 1 }, fileFilter: (_req, file, cb) => cb(null, /\.(pdf|png|jpe?g|svg)$/i.test(file.originalname)) });
+const idSchema = z.string().trim().min(1).max(160);
+const loginSchema = z.object({ username: z.string().trim().min(1).max(254), password: z.string().min(1).max(256) }).strict();
+const projectSchema = z.object({ name: z.string().trim().min(1).max(255), project_type: z.enum(['PLOT', 'APARTMENT', 'COMMERCIAL']), location: z.string().trim().min(1).max(255), city: z.string().trim().max(100).optional(), description: z.string().max(10000).nullable().optional(), highlights: z.array(z.string().max(300)).max(50).optional(), amenities: z.array(z.string().max(300)).max(100).optional(), status: z.string().max(50).optional(), is_published: z.boolean().optional(), total_area_reference: z.string().max(100).nullable().optional(), total_units_reference: z.number().int().min(0).max(1000000).nullable().optional(), cover_image: z.string().max(2048).nullable().optional() }).strict();
+const propertySchema = z.object({ project_id: idSchema, property_type: z.enum(['PLOT', 'APARTMENT', 'COMMERCIAL_SHOP']), property_number: z.string().trim().min(1).max(100), status: z.enum(['AVAILABLE', 'BOOKED', 'REGISTERED', 'SOLD', 'RESERVED', 'BLOCKED']).optional(), section_or_phase: z.string().max(120).nullable().optional(), facing: z.string().max(80).nullable().optional(), area_sqft: z.number().finite().nonnegative().max(100000000).nullable().optional(), price: z.number().finite().nonnegative().max(100000000000).nullable().optional(), building_id: idSchema.nullable().optional(), floor_id: idSchema.nullable().optional(), unit_type: z.string().max(100).nullable().optional(), plinth_area_sqft: z.number().finite().nonnegative().max(100000000).nullable().optional(), common_area_sqft: z.number().finite().nonnegative().max(100000000).nullable().optional(), saleable_area_sqft: z.number().finite().nonnegative().max(100000000).nullable().optional(), carpet_area_sqft: z.number().finite().nonnegative().max(100000000).nullable().optional(), uds_sqft: z.number().finite().nonnegative().max(100000000).nullable().optional(), share_type: z.string().max(100).nullable().optional() }).strict();
+const propertyUpdateSchema = propertySchema.omit({ project_id: true, property_type: true, property_number: true }).partial().strict();
 
 export const crmRouter = Router();
 
@@ -28,7 +36,7 @@ export const crmRouter = Router();
 // AUTHENTICATION
 // ==========================================
 
-crmRouter.post('/auth/login', (req: Request, res: Response) => {
+crmRouter.post('/auth/login', rateLimit('login', Number(process.env.LOGIN_RATE_LIMIT || 10), 15 * 60_000), validateBody(loginSchema), (req: Request, res: Response) => {
   try {
     const { username, password } = req.body;
     if (!username || !password) {
@@ -68,7 +76,8 @@ crmRouter.post('/auth/login', (req: Request, res: Response) => {
       fullName: user.full_name
     };
 
-    const token = jwt.sign(payload, config.jwtSecret, { expiresIn: '8h' });
+    if (!config.jwtSecret) throw new Error('Authentication is not configured.');
+    const token = jwt.sign(payload, config.jwtSecret, { algorithm: 'HS256', expiresIn: config.jwtExpiresIn as jwt.SignOptions['expiresIn'] });
 
     res.json({
       success: true,
@@ -97,7 +106,7 @@ crmRouter.get('/projects', authenticateToken, (req: AuthRequest, res: Response) 
   }
 });
 
-crmRouter.post('/projects', authenticateToken, requireRole(['ADMIN', 'CRM_STAFF']), (req: AuthRequest, res: Response) => {
+crmRouter.post('/projects', authenticateToken, requireRole(['ADMIN', 'CRM_STAFF']), validateBody(projectSchema), (req: AuthRequest, res: Response) => {
   try {
     const newProject = createProject(req.body, req.user!.id, req.user!.role);
     res.status(201).json({ success: true, project: newProject, message: `Project '${newProject?.name}' created successfully.` });
@@ -116,7 +125,7 @@ crmRouter.get('/projects/:id', authenticateToken, (req: AuthRequest, res: Respon
   }
 });
 
-crmRouter.put('/projects/:id', authenticateToken, requireRole(['ADMIN', 'CRM_STAFF']), (req: AuthRequest, res: Response) => {
+crmRouter.put('/projects/:id', authenticateToken, requireRole(['ADMIN', 'CRM_STAFF']), validateBody(projectSchema.partial()), (req: AuthRequest, res: Response) => {
   try {
     const updated = updateProject(req.params.id as string, req.body, req.user!.id, req.user!.role);
     res.json({ success: true, project: updated });
@@ -212,7 +221,7 @@ crmRouter.get('/projects/:id/layouts', authenticateToken, (req: AuthRequest, res
 });
 
 // Layout Upload & Publishing Route
-crmRouter.post('/projects/:id/layout', authenticateToken, requireRole(['ADMIN', 'CRM_STAFF']), upload.single('file'), async (req: AuthRequest, res: Response) => {
+crmRouter.post('/projects/:id/layout', rateLimit('upload', Number(process.env.UPLOAD_RATE_LIMIT || 20), 60_000), authenticateToken, requireRole(['ADMIN', 'CRM_STAFF']), layoutUpload.single('file'), async (req: AuthRequest, res: Response) => {
   try {
     const projectId = req.params.id as string;
     const { name, layoutType, status, isDraft } = req.body;
@@ -363,7 +372,7 @@ crmRouter.get('/properties', authenticateToken, (req: AuthRequest, res: Response
   }
 });
 
-crmRouter.post('/properties', authenticateToken, (req: AuthRequest, res: Response) => {
+crmRouter.post('/properties', authenticateToken, requireRole(['ADMIN', 'CRM_STAFF']), validateBody(propertySchema), (req: AuthRequest, res: Response) => {
   try {
     const property = createProperty(req.body, req.user!.id, req.user!.role);
     res.json({ success: true, property });
@@ -372,7 +381,7 @@ crmRouter.post('/properties', authenticateToken, (req: AuthRequest, res: Respons
   }
 });
 
-crmRouter.put('/properties/:id', authenticateToken, (req: AuthRequest, res: Response) => {
+crmRouter.put('/properties/:id', authenticateToken, requireRole(['ADMIN', 'CRM_STAFF']), validateBody(propertyUpdateSchema), (req: AuthRequest, res: Response) => {
   try {
     const isDraft = req.query.draft === 'true';
     const property = updateProperty(req.params.id as string, req.body, req.user!.id, req.user!.role, isDraft);
@@ -456,7 +465,7 @@ crmRouter.post('/discard-drafts', authenticateToken, (req: AuthRequest, res: Res
 // EXCEL IMPORT PIPELINE
 // ==========================================
 
-crmRouter.post('/excel/sheets', authenticateToken, upload.single('file'), (req: AuthRequest, res: Response) => {
+crmRouter.post('/excel/sheets', rateLimit('upload', Number(process.env.UPLOAD_RATE_LIMIT || 20), 60_000), authenticateToken, excelUpload.single('file'), (req: AuthRequest, res: Response) => {
   try {
     if (!req.file) return res.status(400).json({ error: 'No Excel file uploaded.' });
     const sheets = parseExcelSheets(req.file.buffer);
@@ -466,7 +475,7 @@ crmRouter.post('/excel/sheets', authenticateToken, upload.single('file'), (req: 
   }
 });
 
-crmRouter.post('/excel/preview', authenticateToken, upload.single('file'), (req: AuthRequest, res: Response) => {
+crmRouter.post('/excel/preview', rateLimit('upload', Number(process.env.UPLOAD_RATE_LIMIT || 20), 60_000), authenticateToken, excelUpload.single('file'), (req: AuthRequest, res: Response) => {
   try {
     if (!req.file) return res.status(400).json({ error: 'No Excel file uploaded.' });
     const { projectId, sheetName, customMapping } = req.body;

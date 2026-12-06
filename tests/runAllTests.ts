@@ -15,6 +15,10 @@ import path from 'path';
 import fs from 'fs';
 
 import os from 'os';
+import jwt from 'jsonwebtoken';
+import { config } from '../server/config.ts';
+import { authenticateToken } from '../server/middleware/auth.ts';
+import { rateLimit, resetRateLimitsForTests } from '../server/middleware/security.ts';
 
 let passedTests = 0;
 let failedTests = 0;
@@ -41,6 +45,30 @@ async function runSuite() {
 
   const { closeDb, getDb } = await import('../server/db/database.ts');
   closeDb();
+
+  // -------------------------------------------------------------
+  // TEST GROUP 0: Stage 2 authentication and API hardening
+  // -------------------------------------------------------------
+  console.log('\n--- TEST GROUP 0: Security Hardening ---');
+  assert(config.jwtSecret.length >= 32, 'Test runtime uses an explicit non-production JWT secret');
+  const validToken = jwt.sign({ id: 'usr_test', role: 'ADMIN' }, config.jwtSecret, { algorithm: 'HS256', expiresIn: '1h' });
+  const expiredToken = jwt.sign({ id: 'usr_test', role: 'ADMIN' }, config.jwtSecret, { algorithm: 'HS256', expiresIn: -1 });
+  const invokeAuth = (token: string) => {
+    let status = 0; let called = false;
+    authenticateToken({ headers: { authorization: `Bearer ${token}` } } as any, { status: (s: number) => { status = s; return { json: () => undefined }; } } as any, () => { called = true; });
+    return { status, called };
+  };
+  assert(invokeAuth(validToken).called, 'Valid HS256 JWT is accepted');
+  assert(invokeAuth(expiredToken).status === 403, 'Expired JWT is rejected');
+  assert(invokeAuth('not-a-token').status === 403, 'Invalid JWT is rejected');
+  resetRateLimitsForTests();
+  const limited = rateLimit('test', 1, 60_000);
+  let firstNext = false; let secondStatus = 0;
+  const fakeReq = { ip: '127.0.0.1' } as any;
+  const fakeRes = () => ({ setHeader: () => undefined, status: (s: number) => { secondStatus = s; return { json: () => undefined }; } });
+  limited(fakeReq, fakeRes() as any, () => { firstNext = true; });
+  limited(fakeReq, fakeRes() as any, () => undefined);
+  assert(firstNext && secondStatus === 429, 'Rate limiter returns HTTP 429 after configured threshold');
 
   // Initialize DB & Seed with Clean Baseline Data State in isolated test DB
   seedDatabase();
