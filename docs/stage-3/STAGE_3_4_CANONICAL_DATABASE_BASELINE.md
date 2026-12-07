@@ -2,7 +2,7 @@
 
 ## Status
 
-Designed, not implemented. This is not a claim about the deployed Supabase schema and is deliberately not an executable baseline migration. Production discovery must precede any canonical migration.
+Designed, not implemented. Local PostgreSQL infrastructure migration `0001_postgres_infrastructure_only.sql` and the `app_schema_migrations` tracking table are verified against `nova-stage34-postgres-test`, while this canonical multi-tenant relational baseline remains an architectural specification rather than an executable migration. Read-only production schema discovery must precede any canonical production baseline migration.
 
 ## Identity and organization
 
