@@ -44,6 +44,9 @@ export function validateEnvironment(): EnvValidationResult {
   if (isProduction && config.corsOrigins.length === 0) {
     errors.push('CORS_ALLOWED_ORIGINS must list one or more explicit HTTPS application origins in production.');
   }
+  if (config.postgres.enabled && !config.postgres.databaseUrl) {
+    errors.push('DATABASE_URL is required when POSTGRES_ENABLED=true.');
+  }
 
   const databaseProvider: 'supabase' | 'local-relational' = isSupabaseFullyConfigured ? 'supabase' : 'local-relational';
 

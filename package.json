@@ -10,6 +10,10 @@
     "build": "tsc && vite build",
     "start": "tsx server/index.ts",
     "test": "cross-env NODE_ENV=test tsx tests/runAllTests.ts",
+    "postgres:migrate": "tsx scripts/postgres/migrate.ts",
+    "postgres:status": "tsx scripts/postgres/migration-status.ts",
+    "postgres:verify": "tsx scripts/postgres/verify.ts",
+    "test:postgres": "cross-env NODE_ENV=test tsx tests/postgres/run.ts",
     "seed": "tsx server/db/seed.ts",
     "preview": "vite preview"
   },

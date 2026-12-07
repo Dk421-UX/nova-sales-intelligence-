@@ -15,6 +15,12 @@ const defaultDbPath = isServerless
 const defaultUploadsDir = isServerless 
   ? path.join('/tmp', 'uploads') 
   : path.join(rootDir, 'uploads');
+const databaseUrl = process.env.DATABASE_URL || '';
+const postgresEnabled = process.env.POSTGRES_ENABLED === 'true';
+const positiveInt = (value: string | undefined, fallback: number) => {
+  const parsed = Number.parseInt(value || '', 10);
+  return Number.isInteger(parsed) && parsed > 0 ? parsed : fallback;
+};
 
 export const config = {
   port: parseInt(process.env.PORT || '3001', 10),
@@ -27,6 +33,15 @@ export const config = {
   isServerless,
   corsOrigins: (process.env.CORS_ALLOWED_ORIGINS || '').split(',').map(origin => origin.trim()).filter(Boolean),
   trustProxy: process.env.TRUST_PROXY === 'true',
+  postgres: {
+    enabled: postgresEnabled,
+    databaseUrl,
+    poolMax: positiveInt(process.env.DATABASE_POOL_MAX, 5),
+    connectionTimeoutMs: positiveInt(process.env.DATABASE_CONNECTION_TIMEOUT, 5000),
+    idleTimeoutMs: positiveInt(process.env.DATABASE_IDLE_TIMEOUT, 10000),
+    statementTimeoutMs: positiveInt(process.env.DATABASE_STATEMENT_TIMEOUT, 15000),
+    ssl: process.env.DATABASE_SSL === 'true'
+  },
   
   // Supabase PostgreSQL & Cloud Configuration
   supabaseUrl: process.env.SUPABASE_URL || '',

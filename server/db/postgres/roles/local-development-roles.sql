@@ -1,0 +1,4 @@
+-- MANUAL LOCAL-ONLY TEMPLATE. Do not execute against Supabase/production without reviewed role names and ownership.
+-- CREATE ROLE nova_app LOGIN PASSWORD '<local-secret>' NOSUPERUSER NOCREATEDB NOCREATEROLE NOBYPASSRLS;
+-- CREATE ROLE nova_worker LOGIN PASSWORD '<local-secret>' NOSUPERUSER NOCREATEDB NOCREATEROLE NOBYPASSRLS;
+-- Migration/operator credentials are deployment-controlled and must not be browser accessible.
