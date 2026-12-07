@@ -1,5 +1,6 @@
 import fs from 'fs/promises'; import os from 'os'; import path from 'path'; import { fileURLToPath } from 'url';
 import { closePostgresPool, getPostgresHealth, isPostgresEnabled, migrationStatus, postgresPoolStats, runMigrations, verifyMigrations, withPostgresTransaction } from '../../server/db/postgres/index.ts';
+import { runStage35Tests } from './stage35Tests.ts';
 
 async function run() {
   if (!isPostgresEnabled() || !process.env.POSTGRES_TEST_DATABASE_URL) {
@@ -19,7 +20,8 @@ async function run() {
   const failingDir = await fs.mkdtemp(path.join(os.tmpdir(), 'nova-pg-migration-failure-')); await fs.writeFile(path.join(failingDir, '9999_failure.sql'), 'SELECT invalid_sql_for_stage_3_4;'); let migrationFailed = false; try { await runMigrations(failingDir); } catch { migrationFailed = true; } const failedStatus = await migrationStatus(failingDir); await fs.rm(failingDir, { recursive: true, force: true }); if (!migrationFailed || failedStatus[0]?.applied) throw new Error('Failed migration was not rolled back without tracking.');
   const checksumDir = await fs.mkdtemp(path.join(os.tmpdir(), 'nova-pg-migration-checksum-')); const baselineMigration = path.join(path.dirname(fileURLToPath(import.meta.url)), '../../server/db/postgres/migrations/0001_postgres_infrastructure_only.sql'); const checksumMigration = path.join(checksumDir, '0001_postgres_infrastructure_only.sql'); await fs.copyFile(baselineMigration, checksumMigration); await verifyMigrations(checksumDir); await fs.writeFile(checksumMigration, 'SELECT 2;'); let checksumDetected = false; try { await verifyMigrations(checksumDir); } catch { checksumDetected = true; } await fs.rm(checksumDir, { recursive: true, force: true }); if (!checksumDetected) throw new Error('Historical migration checksum mismatch was not detected.');
   await Promise.all([runMigrations(), runMigrations()]);
+  await runStage35Tests();
   const status = await migrationStatus(); if (!status.every(item => item.checksumMatches)) throw new Error('Migration checksum verification failed.'); const poolStats = postgresPoolStats(); if (poolStats.total < 1 || poolStats.idle < 1) throw new Error('Connection cleanup verification failed.');
-  await closePostgresPool(); console.log('PASS: PostgreSQL connectivity, pool lifecycle, commit/rollback, read-only transactions, isolation, idempotent/concurrent migration execution, failure handling, tracking and checksum verification.');
+  await closePostgresPool(); console.log('PASS: PostgreSQL connectivity, pool lifecycle, commit/rollback, read-only transactions, isolation, idempotent/concurrent migration execution, failure handling, tracking, checksum verification, and Stage 3.5 organization/RBAC/TenantContext/HTTP suite.');
 }
 run().catch(async error => { console.error('PostgreSQL integration test failed:', error instanceof Error ? error.message : 'unknown error'); try { await closePostgresPool(); } finally { process.exitCode = 1; } });

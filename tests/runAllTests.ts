@@ -19,6 +19,7 @@ import jwt from 'jsonwebtoken';
 import { config } from '../server/config.ts';
 import { authenticateToken } from '../server/middleware/auth.ts';
 import { rateLimit, resetRateLimitsForTests } from '../server/middleware/security.ts';
+import { assertNoPrivilegeEscalation, buildImmutableTenantContext, PERMISSION_CATALOG, SYSTEM_ROLE_TEMPLATE_MAP, verifyPermissionGrant } from '../server/services/tenant/index.ts';
 
 let passedTests = 0;
 let failedTests = 0;
@@ -469,6 +470,39 @@ async function runSuite() {
   assert(layoutViewerCode.includes('No booked properties found.'), 'Empty state provides clear message when zero booked properties match');
   assert(layoutViewerCode.includes('No sold properties found.'), 'Empty state provides clear message when zero sold properties match');
   assert(layoutViewerCode.includes('No available properties found.'), 'Empty state provides clear message when zero available properties match');
+
+  // -------------------------------------------------------------
+  // TEST GROUP 15: Stage 3.5 RBAC Catalog & TenantContext Unit Contracts
+  // -------------------------------------------------------------
+  console.log('\n--- TEST GROUP 15: Stage 3.5 RBAC & TenantContext Unit Contracts ---');
+  assert(PERMISSION_CATALOG.length === 13, 'Permission catalog defines 13 canonical Stage 3.5 permissions');
+  assert(SYSTEM_ROLE_TEMPLATE_MAP.get('OWNER')?.permissions.length === 13, 'OWNER template includes all 13 permissions');
+  assert(!SYSTEM_ROLE_TEMPLATE_MAP.get('ADMIN')?.permissions.includes('roles:manage'), 'ADMIN template excludes roles:manage');
+  assert(!SYSTEM_ROLE_TEMPLATE_MAP.get('VIEWER')?.permissions.includes('properties:write'), 'VIEWER template excludes write permissions');
+
+  const unitCtx = buildImmutableTenantContext({
+    organizationId: '11111111-1111-4111-8111-111111111111',
+    membershipId: '22222222-2222-4222-8222-222222222222',
+    userId: '33333333-3333-4333-8333-333333333333',
+    roleKeys: ['VIEWER'],
+    permissions: ['org:read', 'projects:read'],
+    membershipVersion: 1,
+  });
+  assert(Object.isFrozen(unitCtx) && Object.isFrozen(unitCtx.permissions), 'TenantContext and permissions array are deeply frozen');
+  assert(verifyPermissionGrant(unitCtx, 'org:read') === true, 'Granted permission passes verifyPermissionGrant');
+  assert(verifyPermissionGrant(unitCtx, 'unknown:perm') === false, 'Unknown permission is denied');
+
+  let escalationBlocked = false;
+  try {
+    assertNoPrivilegeEscalation({
+      actorRoleKeys: ['ADMIN'],
+      actorPermissions: ['members:manage', 'org:read'],
+      targetRoleKeys: ['OWNER'],
+    });
+  } catch {
+    escalationBlocked = true;
+  }
+  assert(escalationBlocked, 'Non-OWNER privilege escalation to OWNER is rejected');
 
   // -------------------------------------------------------------
   // SUMMARY & CLEANUP

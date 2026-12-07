@@ -14,6 +14,7 @@ import { initAndSyncFromSupabase, waitForHydration, isDatabaseReady, getHydratio
 import { publicRouter } from './routes/publicApi.ts';
 import { crmRouter } from './routes/crmApi.ts';
 import { aiRouter } from './routes/aiApi.ts';
+import { organizationRouter } from './routes/organizationApi.ts';
 import { rateLimit } from './middleware/security.ts';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -38,8 +39,8 @@ app.use(cors({
     error.status = 403;
     return callback(error);
   },
-  methods: ['GET', 'POST', 'PUT', 'DELETE', 'OPTIONS'],
-  allowedHeaders: ['Content-Type', 'Authorization'],
+  methods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
+  allowedHeaders: ['Content-Type', 'Authorization', 'X-Organization-Id', 'X-Organization-Slug', 'X-Request-Id'],
   maxAge: 600
 }));
 app.use(express.json({ limit: '1mb' }));
@@ -169,6 +170,9 @@ app.use('/crm', crmRouter);
 
 app.use('/api/ai', aiRouter);
 app.use('/ai', aiRouter);
+
+app.use('/api/organizations', organizationRouter);
+app.use('/organizations', organizationRouter);
 
 // Strict 404 for unhandled API routes (prevents accidental HTML fallback for missing API endpoints)
 app.use(['/api', '/public', '/crm/api', '/ai'], (req, res) => {
