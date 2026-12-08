@@ -17,6 +17,7 @@ import fs from 'fs';
 import os from 'os';
 import jwt from 'jsonwebtoken';
 import { config } from '../server/config.ts';
+import { validateEnvironment } from '../server/utils/envValidator.ts';
 import { authenticateToken } from '../server/middleware/auth.ts';
 import { rateLimit, resetRateLimitsForTests } from '../server/middleware/security.ts';
 import { assertNoPrivilegeEscalation, buildImmutableTenantContext, PERMISSION_CATALOG, SYSTEM_ROLE_TEMPLATE_MAP, verifyPermissionGrant } from '../server/services/tenant/index.ts';
@@ -562,6 +563,64 @@ async function runSuite() {
   } finally {
     (globalThis as any).localStorage = prevStorage;
     globalThis.fetch = prevFetch;
+  }
+
+  // -------------------------------------------------------------
+  // TEST GROUP 17: Stage 3.8 Production Environment Validation
+  // -------------------------------------------------------------
+  console.log('\n[TEST GROUP 17] Stage 3.8 Production Environment Validation Contracts');
+
+  const savedNodeEnv = config.nodeEnv;
+  const savedJwtSecret = config.jwtSecret;
+  const savedCors = [...config.corsOrigins];
+  const savedSupaUrl = config.supabaseUrl;
+  const savedSupaAnon = config.supabaseAnonKey;
+  const savedSupaService = config.supabaseServiceRoleKey;
+  const savedPg = { ...config.postgres };
+
+  try {
+    (config as any).nodeEnv = 'production';
+    (config as any).jwtSecret = 'a-very-strong-test-secret-of-at-least-32-chars';
+    (config as any).corsOrigins = ['https://app.example.com'];
+    (config as any).supabaseUrl = '';
+    (config as any).supabaseAnonKey = '';
+    (config as any).supabaseServiceRoleKey = '';
+    config.postgres.enabled = true;
+    config.postgres.databaseUrl = '';
+    config.postgres.appDatabaseUrl = 'postgresql://nova_app:secret@db.example.com:5432/postgres?sslmode=require';
+    config.postgres.enforceRestrictedRole = true;
+    config.postgres.ssl = true;
+
+    const validPgProd = validateEnvironment();
+    assert(
+      validPgProd.isValid === true && validPgProd.databaseProvider === 'postgresql' && validPgProd.errors.length === 0,
+      'Production PostgreSQL mode with DATABASE_APP_URL, SSL, JWT_SECRET, and CORS validates without requiring Supabase REST keys'
+    );
+
+    config.postgres.ssl = false;
+    const missingSslProd = validateEnvironment();
+    assert(
+      !missingSslProd.isValid && missingSslProd.errors.some(e => e.includes('DATABASE_SSL=true')),
+      'Production PostgreSQL mode rejects DATABASE_SSL=false'
+    );
+
+    config.postgres.ssl = true;
+    config.postgres.appDatabaseUrl = '';
+    config.postgres.databaseUrl = 'postgresql://postgres:secret@db.example.com:5432/postgres';
+    config.postgres.enforceRestrictedRole = false;
+    const missingRestrictedRoleProd = validateEnvironment();
+    assert(
+      !missingRestrictedRoleProd.isValid && missingRestrictedRoleProd.errors.some(e => e.includes('POSTGRES_ENFORCE_RESTRICTED_ROLE')),
+      'Production PostgreSQL mode requires DATABASE_APP_URL or POSTGRES_ENFORCE_RESTRICTED_ROLE=true'
+    );
+  } finally {
+    (config as any).nodeEnv = savedNodeEnv;
+    (config as any).jwtSecret = savedJwtSecret;
+    (config as any).corsOrigins = savedCors;
+    (config as any).supabaseUrl = savedSupaUrl;
+    (config as any).supabaseAnonKey = savedSupaAnon;
+    (config as any).supabaseServiceRoleKey = savedSupaService;
+    Object.assign(config.postgres, savedPg);
   }
 
   // -------------------------------------------------------------

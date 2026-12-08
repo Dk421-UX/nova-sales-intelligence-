@@ -13,6 +13,7 @@
     "postgres:migrate": "tsx scripts/postgres/migrate.ts",
     "postgres:status": "tsx scripts/postgres/migration-status.ts",
     "postgres:verify": "tsx scripts/postgres/verify.ts",
+    "postgres:nova-migrate": "tsx scripts/postgres/nova-migrate.ts",
     "test:postgres": "cross-env NODE_ENV=test tsx tests/postgres/run.ts",
     "test:rls": "cross-env NODE_ENV=test tsx tests/postgres/runRls.ts",
     "seed": "tsx server/db/seed.ts",
