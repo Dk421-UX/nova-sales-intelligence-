@@ -1,4 +1,6 @@
 -- MANUAL LOCAL-ONLY TEMPLATE. Do not execute against Supabase/production without reviewed role names and ownership.
--- CREATE ROLE nova_app LOGIN PASSWORD '<local-secret>' NOSUPERUSER NOCREATEDB NOCREATEROLE NOBYPASSRLS;
--- CREATE ROLE nova_worker LOGIN PASSWORD '<local-secret>' NOSUPERUSER NOCREATEDB NOCREATEROLE NOBYPASSRLS;
--- Migration/operator credentials are deployment-controlled and must not be browser accessible.
+-- Migration 0004 creates NOLOGIN roles `nova_app` and `nova_worker` with NOSUPERUSER NOCREATEDB NOCREATEROLE NOBYPASSRLS.
+-- For local/test direct application pool connections (DATABASE_APP_URL), enable LOGIN with local-only passwords:
+-- ALTER ROLE nova_app WITH LOGIN PASSWORD '<local-app-secret>';
+-- ALTER ROLE nova_worker WITH LOGIN PASSWORD '<local-worker-secret>';
+-- Migration/operator credentials (DATABASE_URL) are deployment-controlled and must never be used by normal runtime API traffic.

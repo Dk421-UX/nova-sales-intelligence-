@@ -5,7 +5,7 @@ import fs from 'fs';
 import { fileURLToPath } from 'url';
 import { config } from './config.ts';
 import { getDb } from './db/database.ts';
-import { getPostgresHealth, isPostgresEnabled } from './db/postgres/index.ts';
+import { assertRestrictedApplicationRole, getPostgresHealth, isPostgresEnabled } from './db/postgres/index.ts';
 import { runMigrations } from './db/migrations.ts';
 import { seedDatabase } from './db/seed.ts';
 import { validateEnvironment, printStartupStatus } from './utils/envValidator.ts';
@@ -72,6 +72,9 @@ app.use('/layouts', express.static(publicLayoutsDir));
 try {
   if (isPostgresEnabled()) {
     console.log('[Startup] Direct PostgreSQL tenant persistence is enabled.');
+    if (process.env.POSTGRES_ENFORCE_RESTRICTED_ROLE === 'true' || process.env.DATABASE_APP_URL) {
+      await assertRestrictedApplicationRole();
+    }
   } else if (config.nodeEnv === 'production' || isSupabaseConfigured()) {
     if (config.nodeEnv === 'production' && !isSupabaseConfigured()) {
       const errMsg = '[Startup FATAL] Production mode requires Supabase PostgreSQL. SUPABASE_URL and Service/Anon keys are missing.';

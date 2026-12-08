@@ -36,6 +36,8 @@ export const config = {
   postgres: {
     enabled: postgresEnabled,
     databaseUrl,
+    appDatabaseUrl: process.env.DATABASE_APP_URL || '',
+    enforceRestrictedRole: process.env.POSTGRES_ENFORCE_RESTRICTED_ROLE === 'true',
     poolMax: positiveInt(process.env.DATABASE_POOL_MAX, 5),
     connectionTimeoutMs: positiveInt(process.env.DATABASE_CONNECTION_TIMEOUT, 5000),
     idleTimeoutMs: positiveInt(process.env.DATABASE_IDLE_TIMEOUT, 10000),

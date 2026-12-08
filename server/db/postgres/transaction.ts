@@ -35,8 +35,9 @@ function validateTenantContext(context: TenantTransactionContext, requireStaffId
   const requestId = context.requestId !== undefined
     ? normalizeValidatedUuid(context.requestId, 'requestId')
     : crypto.randomUUID();
+  const tenantMode = source || 'staff';
 
-  return { organizationId, userId, membershipId, requestId };
+  return { organizationId, userId, membershipId, requestId, tenantMode };
 }
 
 async function setLocalContext(executor: DbExecutor, context?: TenantTransactionContext, requireStaffIds = false) {
@@ -44,6 +45,7 @@ async function setLocalContext(executor: DbExecutor, context?: TenantTransaction
   const validated = validateTenantContext(context, requireStaffIds);
   const settings: Array<[string, string]> = [
     ['app.organization_id', validated.organizationId],
+    ['app.tenant_mode', validated.tenantMode],
     ['app.request_id', validated.requestId],
   ];
   if (validated.userId) settings.push(['app.user_id', validated.userId]);

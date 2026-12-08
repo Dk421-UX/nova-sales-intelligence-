@@ -1,37 +1,34 @@
-# Next Stage Handover (Stage 3.6 -> Stage 3.7)
+# Next Stage Handover (Stage 3.7 -> Stage 3.8)
 
-## 1. Current branch and commit state
+## 1. Current Branch and Checkpoint State
 
 - **Branch:** `stage-2-foundation-stabilization`
-- **Prior checkpoints:**
-  - `fd41fe1` (`stage-3.4: finalize PostgreSQL verification and stage-3.5 readiness`)
-  - `6edbbe3` (`stage-3.5: implement organization, membership, RBAC, and tenant context`)
-- **Stage 3.6 checkpoint:** Committed on `stage-2-foundation-stabilization` immediately following Stage 3.6 verification (`git log -1` for hash).
-- **Preserved untracked artifact:** `docs/stage-3.zip` (must remain untouched).
+- **Completed checkpoints:**
+  - `fd41fe1`: Stage 3.4 PostgreSQL verification & Stage 3.5 readiness
+  - `6edbbe3`: Stage 3.5 Organization, membership, RBAC, and TenantContext
+  - `95df32a`: Stage 3.6 Tenant-aware repositories and direct PostgreSQL persistence
+  - `508c389`: Stage 3.6 Closure (remediated legacy CRM endpoints, health/readiness, frontend workspace switcher)
+  - Stage 3.7 Checkpoint: Committed on `stage-2-foundation-stabilization` (`git log -1` for exact hash)
+- **Preserved untracked artifact:** `docs/stage-3.zip` (untouched).
 
-## 2. What Stage 3.6 implemented
+## 2. What Stage 3.6 Closure & Stage 3.7 Delivered
 
-- **Canonical PostgreSQL domain schema (`0003_tenant_domain_schema.sql`):** 16 organization-owned tables (`projects`, `project_versions`, `project_media`, `project_sources`, `layouts`, `buildings`, `floors`, `properties`, `property_geometry`, `data_conflicts`, `imports`, `import_rows`, `draft_changes`, `audit_logs`, `enquiries`, `official_content_cache`) with `organization_id NOT NULL`, composite `(organization_id, id)` parent keys, and composite tenant foreign keys.
-- **Tenant-aware repositories (`server/repositories/`):** `projectRepository`, `propertyRepository`, `publishRepository`, `importRepository`, `auditRepository`, `enquiryRepository`, `contentCacheRepository`, `publicWorkspaceRepository`, `types.ts`.
-- **Tenant domain service (`server/services/tenantDomainService.ts`):** Direct PostgreSQL persistence for projects, layouts, properties, drafts/publish, Excel import preview/apply, audit logs, enquiries, official content cache, and tenant-scoped property query caching.
-- **Backend API integration:** `crmApi.ts` (`resolveTenantContext` + `requirePermission` when `isPostgresEnabled()`), `publicApi.ts` (`PublicContext` workspace resolution), and `aiApi.ts` (workspace-scoped catalog responses).
-- **Frontend integration:** `src/types/models.ts`, `src/services/api.ts` (`X-Organization-Id`, `X-Organization-Slug`, workspace helpers), `src/App.tsx`, and `src/views/CrmDashboardView.tsx` (workspace switcher, stale-state clearing on switch, `401`/`403` handling).
+- **Stage 3.6 Closure:** Migrated `reconfigure-type` (plus `/reconfigure`), `layout-analysis`/`approve`, `sync-official`, `healthService.ts`, and `readinessMiddleware` to direct PostgreSQL `TenantContext`/`PublicContext` paths when `POSTGRES_ENABLED=true`.
+- **Stage 3.7 PostgreSQL RLS & Roles:**
+  - `0004_postgresql_rls_policies.sql`: provisioned `nova_app` and `nova_worker` (`NOSUPERUSER`, `NOBYPASSRLS`), created fail-closed `app_current_organization_id()` and `app_current_tenant_mode()`, granted minimal table privileges (append-only `audit_logs`), and enabled + forced RLS across all 16 domain tables with separate `staff`/`system` and `public` policies.
+  - Pool & transaction hardening (`pool.ts`, `health.ts`, `transaction.ts`, `config.ts`, `index.ts`): separated `DATABASE_URL` (migrations) from `DATABASE_APP_URL` (restricted runtime app pool), added `app.tenant_mode` transaction-local setting, and added `assertRestrictedApplicationRole()` enforcement.
+  - Direct RLS penetration test suite (`tests/postgres/stage37RlsTests.ts`, `npm run test:rls`) passing under actual `nova_app` and `nova_worker` connections.
 
-## 3. Verification results
+## 3. Exact Verification Results
 
-- `npm run build`: Passed (`tsc && vite build`, 1814 modules, 1.71s).
-- `npm test`: **98 passed, 0 failed** (Groups 0–16).
-- `npm run test:postgres`: Passed against `nova-stage34-postgres-test` (`127.0.0.1:5433/nova_stage34_test`), verifying Stage 3.4 + Stage 3.5 + Stage 3.6 two-organization repository, service, composite FK, HTTP CRM/public/AI, and Excel import isolation.
-- `npm run postgres:status` & `npm run postgres:verify`: Passed (`0001`, `0002`, `0003` applied with matching checksums).
+- `npm run build`: Passed (`tsc && vite build`, 1814 modules, 1.99s).
+- `npm test`: **102 passed, 0 failed** (Groups 0–16).
+- `npm run test:postgres`: Passed (Stage 3.4 + 3.5 + 3.6 + 3.7 RLS suites).
+- `npm run test:rls`: Passed (direct `nova_app` & `nova_worker` penetration tests A–J).
+- `npm run postgres:status` & `npm run postgres:verify`: Passed (`0001`–`0004` applied, checksums match).
 
-## 4. Known limitations & legacy paths
+## 4. Exact Next Objective: Stage 3.8 — Production Schema Discovery, NOVA Data Migration & Controlled Cutover
 
-- Legacy SQLite (`getDb()`) + `supabaseSync.ts` remains active only when `POSTGRES_ENABLED` is `false` (for local SQLite dev/test compatibility).
-- `reconfigure-type`, `layout-analysis/approve`, and `sync-official` in `crmApi.ts` still delegate to legacy helpers.
-- Production Supabase schema discovery remains an unresolved external dependency.
-
-## 5. Exact next objective: Stage 3.7 — PostgreSQL RLS, Tenant Isolation and Security Verification
-
-1. Provision non-bypass application (`nova_app`) and worker (`nova_worker`) PostgreSQL roles (`NOBYPASSRLS`) in local/test PostgreSQL.
-2. Author additive migration `0004_postgresql_rls_policies.sql` enabling and forcing `ROW LEVEL SECURITY` on all organization-owned domain tables using `NULLIF(current_setting('app.organization_id', true), '')::uuid` with `USING` and `WITH CHECK` policies (fail-closed when missing).
-3. Add direct non-bypass role RLS penetration tests proving SQL queries under Org A context cannot read/insert/update/delete Org B rows and missing context returns zero rows / rejects writes.
+1. Obtain least-privileged read-only catalog access (`pg_catalog`, `information_schema`, policies, roles, storage buckets) for the live production Supabase database.
+2. Reconcile live production tables/columns/constraints against migrations `0001`–`0004` (`STAGE_3_4_CANONICAL_DATABASE_BASELINE.md` + `NOVA_DATA_MIGRATION_PLAN.md`) and author additive reconciliation migrations if production differs.
+3. Take verified backups, provision NOVA as the initial organization + memberships, backfill `organization_id` across NOVA records with count/integrity reconciliation, enable production RLS with restricted app credentials, and decommission SQLite/async `supabaseSync.ts` writes.
