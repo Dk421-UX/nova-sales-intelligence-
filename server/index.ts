@@ -5,6 +5,7 @@ import fs from 'fs';
 import { fileURLToPath } from 'url';
 import { config } from './config.ts';
 import { getDb } from './db/database.ts';
+import { getPostgresHealth, isPostgresEnabled } from './db/postgres/index.ts';
 import { runMigrations } from './db/migrations.ts';
 import { seedDatabase } from './db/seed.ts';
 import { validateEnvironment, printStartupStatus } from './utils/envValidator.ts';
@@ -69,7 +70,9 @@ app.use('/layouts', express.static(publicLayoutsDir));
 
 // Initialize Database & Startup Safety Check
 try {
-  if (config.nodeEnv === 'production' || isSupabaseConfigured()) {
+  if (isPostgresEnabled()) {
+    console.log('[Startup] Direct PostgreSQL tenant persistence is enabled.');
+  } else if (config.nodeEnv === 'production' || isSupabaseConfigured()) {
     if (config.nodeEnv === 'production' && !isSupabaseConfigured()) {
       const errMsg = '[Startup FATAL] Production mode requires Supabase PostgreSQL. SUPABASE_URL and Service/Anon keys are missing.';
       console.error(errMsg);
@@ -134,6 +137,19 @@ app.get(['/api/ready', '/ready', '/api/readiness', '/readiness'], (req, res) => 
 
 // Startup Readiness Gate: Guarantees full data hydration before serving customer API requests
 const readinessMiddleware = async (req: express.Request, res: express.Response, next: express.NextFunction) => {
+  if (isPostgresEnabled()) {
+    const pgHealth = await getPostgresHealth();
+    if (!pgHealth.healthy) {
+      return res.status(503).json({
+        success: false,
+        error: {
+          code: 'DATABASE_NOT_READY',
+          message: 'PostgreSQL database is unavailable. Please retry shortly.'
+        }
+      });
+    }
+    return next();
+  }
   try {
     await waitForHydration();
     if (!isDatabaseReady()) {

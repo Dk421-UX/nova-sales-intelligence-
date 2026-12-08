@@ -508,4 +508,223 @@ export const projectRepository = {
       }));
     }, tx);
   },
+
+  async reconfigureProjectType(
+    ctx: ScopeContext,
+    projectId: string,
+    newType: 'PLOT' | 'APARTMENT' | 'COMMERCIAL',
+    reason: string,
+    tx?: DbExecutor
+  ): Promise<TenantProjectDto> {
+    assertStaffContext(ctx);
+    return runScopedWrite(ctx, async db => {
+      const existing = await this.getProjectById(ctx, projectId, true, db);
+      if (!existing) {
+        throw new TenantDomainError(404, 'PROJECT_NOT_FOUND', `Project '${projectId}' not found in organization.`);
+      }
+      if (existing.project_type === newType) {
+        return existing;
+      }
+
+      const nextVersion = (existing.current_version || 1) + 1;
+      const res = await db.query<any>(
+        `UPDATE projects
+         SET project_type = $3, current_version = $4, updated_at = now()
+         WHERE organization_id = $1 AND id = $2
+         RETURNING *`,
+        [ctx.organizationId, projectId, newType, nextVersion]
+      );
+
+      await db.query(
+        `INSERT INTO project_versions (id, organization_id, project_id, version_number, project_type, change_summary, performed_by)
+         VALUES ($1, $2, $3, $4, $5, $6, $7)`,
+        [`ver_${projectId}_${nextVersion}_${crypto.randomBytes(2).toString('hex')}`, ctx.organizationId, projectId, nextVersion, newType, reason.trim(), ctx.userId]
+      );
+
+      if (existing.project_type === 'PLOT' && newType === 'APARTMENT') {
+        await db.query(
+          `UPDATE properties
+           SET is_superseded = true, superseded_reason = $3, updated_at = now()
+           WHERE organization_id = $1 AND project_id = $2 AND property_type = 'PLOT' AND is_superseded = false`,
+          [ctx.organizationId, projectId, `Project reclassified from PLOT to APARTMENT: ${reason.trim()}`]
+        );
+      }
+
+      await auditRepository.recordAuditLog(ctx, {
+        entityType: 'CONFIG',
+        entityId: projectId,
+        projectId,
+        action: 'CONFIG_CHANGE',
+        oldValues: { project_type: existing.project_type, version: existing.current_version },
+        newValues: { project_type: newType, version: nextVersion, reason: reason.trim() },
+      }, db);
+
+      const statsMap = await fetchStatsMap(db, ctx.organizationId, projectId);
+      return mapProjectRow(res.rows[0], statsMap.get(projectId));
+    }, tx);
+  },
+
+  async getLayoutAnalysis(ctx: ScopeContext, projectId: string, tx?: DbExecutor) {
+    return runScopedRead(ctx, async db => {
+      const pubClause = isStaffTenantContext(ctx) ? '' : `AND status = 'PUBLISHED'`;
+      const res = await db.query<any>(
+        `SELECT * FROM layouts
+         WHERE organization_id = $1 AND project_id = $2 AND is_active = true ${pubClause}
+         ORDER BY updated_at DESC LIMIT 1`,
+        [ctx.organizationId, projectId]
+      );
+      const layout = res.rows[0];
+      if (!layout) return null;
+      const stats = layout.reference_stats && typeof layout.reference_stats === 'object' ? layout.reference_stats : {};
+      if (stats.roads || stats.entrances || stats.confidence) {
+        return {
+          projectId,
+          layoutId: layout.id,
+          projectName: layout.name,
+          layoutType: layout.layout_type,
+          ...stats,
+        };
+      }
+      return {
+        projectId,
+        layoutId: layout.id,
+        projectName: layout.name,
+        layoutType: layout.layout_type,
+        roads: ['Main Layout Access Road'],
+        entrances: ['Primary Layout Entrance'],
+        parks: [],
+        amenities: [],
+        sections: ['Main Sector'],
+        visiblePropertyLabels: [],
+        legend: {},
+        notes: ['Official architectural layout plan'],
+        confidence: { projectName: 0.9, plotLabels: 0.7, roadNetwork: 0.8, osrReserves: 0.75, overall: 0.78 },
+        isReviewedByCrm: Boolean(stats.isReviewedByCrm),
+      };
+    }, tx);
+  },
+
+  async approveLayoutAnalysis(ctx: ScopeContext, projectId: string, updates: Record<string, unknown>, tx?: DbExecutor) {
+    assertStaffContext(ctx);
+    return runScopedWrite(ctx, async db => {
+      const layoutRes = await db.query<any>(
+        `SELECT * FROM layouts
+         WHERE organization_id = $1 AND project_id = $2 AND is_active = true
+         ORDER BY updated_at DESC LIMIT 1`,
+        [ctx.organizationId, projectId]
+      );
+      const layout = layoutRes.rows[0];
+      if (!layout) {
+        throw new TenantDomainError(404, 'ACTIVE_LAYOUT_NOT_FOUND', 'No active layout found for this project.');
+      }
+
+      const current = await this.getLayoutAnalysis(ctx, projectId, db);
+      const updated = {
+        ...current,
+        ...updates,
+        projectId,
+        layoutId: layout.id,
+        isReviewedByCrm: true,
+        reviewedAt: new Date().toISOString(),
+        reviewedBy: ctx.userId,
+      };
+
+      await db.query(
+        `UPDATE layouts SET reference_stats = $3::jsonb, updated_at = now()
+         WHERE organization_id = $1 AND id = $2`,
+        [ctx.organizationId, layout.id, JSON.stringify(updated)]
+      );
+
+      await auditRepository.recordAuditLog(ctx, {
+        entityType: 'LAYOUT',
+        entityId: layout.id,
+        projectId,
+        action: 'APPROVE_LAYOUT_ANALYSIS',
+        newValues: { layoutId: layout.id, isReviewedByCrm: true },
+      }, db);
+
+      return updated;
+    }, tx);
+  },
+
+  async syncOfficialContent(
+    ctx: ScopeContext,
+    projectSlug: string,
+    profile: {
+      source_url?: string;
+      title?: string;
+      description?: string;
+      amenities?: string[];
+      media_urls?: string[];
+    },
+    tx?: DbExecutor
+  ) {
+    assertStaffContext(ctx);
+    return runScopedWrite(ctx, async db => {
+      const projRes = await db.query<any>(
+        `SELECT * FROM projects WHERE organization_id = $1 AND slug = $2`,
+        [ctx.organizationId, projectSlug]
+      );
+      const project = projRes.rows[0];
+      if (!project) {
+        throw new TenantDomainError(404, 'PROJECT_NOT_FOUND', `Project '${projectSlug}' not found in organization.`);
+      }
+
+      if (profile.description) {
+        await db.query(
+          `UPDATE projects SET description = $3, updated_at = now() WHERE organization_id = $1 AND id = $2`,
+          [ctx.organizationId, project.id, profile.description]
+        );
+      }
+      if (profile.amenities && profile.amenities.length > 0) {
+        await db.query(
+          `UPDATE projects SET amenities = $3::jsonb, updated_at = now() WHERE organization_id = $1 AND id = $2`,
+          [ctx.organizationId, project.id, JSON.stringify(profile.amenities)]
+        );
+      }
+
+      await db.query(
+        `DELETE FROM official_content_cache WHERE organization_id = $1 AND project_id = $2`,
+        [ctx.organizationId, project.id]
+      );
+      await db.query(
+        `INSERT INTO official_content_cache (
+           id, organization_id, project_id, source_url, title, description, amenities, media_urls
+         ) VALUES ($1, $2, $3, $4, $5, $6, $7::jsonb, $8::jsonb)`,
+        [
+          `occ_${Date.now()}_${crypto.randomBytes(2).toString('hex')}`,
+          ctx.organizationId,
+          project.id,
+          profile.source_url || '',
+          profile.title || project.name,
+          profile.description || project.description || '',
+          JSON.stringify(profile.amenities || []),
+          JSON.stringify(profile.media_urls || []),
+        ]
+      );
+
+      await db.query(
+        `INSERT INTO project_sources (
+           id, organization_id, project_id, source_url, source_type, content_version, metadata
+         ) VALUES ($1, $2, $3, $4, 'OFFICIAL_WEBSITE', '1.0', $5::jsonb)`,
+        [
+          `src_${Date.now()}_${crypto.randomBytes(2).toString('hex')}`,
+          ctx.organizationId,
+          project.id,
+          profile.source_url || '',
+          JSON.stringify({ synced_by: ctx.userId, isolation: 'MARKETING_ONLY_NO_INVENTORY' }),
+        ]
+      );
+
+      await auditRepository.recordAuditLog(ctx, {
+        entityType: 'PROJECT',
+        entityId: project.id,
+        projectId: project.id,
+        action: 'WEBSITE_CONTENT_SYNC',
+        newValues: { source_url: profile.source_url || '', synced_fields: ['description', 'amenities'] },
+      }, db);
+
+      return { success: true, message: `Successfully synchronized official project information for ${project.name}.` };
+    }, tx);
+  },
 };

@@ -316,11 +316,37 @@ export const CrmDashboardView: React.FC<CrmDashboardViewProps> = ({ onLogout }) 
     if (loadError) {
       return (
         <div className="max-w-7xl" style={{ padding: '4rem 1.5rem', textAlign: 'center' }}>
-          <div style={{ background: 'rgba(239, 68, 68, 0.1)', color: '#ef4444', padding: '2rem 1.5rem', borderRadius: 'var(--radius-lg)', maxWidth: '480px', margin: '0 auto', border: '1px solid rgba(239, 68, 68, 0.25)' }}>
+          <div style={{ background: 'rgba(239, 68, 68, 0.1)', color: '#ef4444', padding: '2rem 1.5rem', borderRadius: 'var(--radius-lg)', maxWidth: '520px', margin: '0 auto', border: '1px solid rgba(239, 68, 68, 0.25)' }}>
             <AlertTriangle size={36} style={{ margin: '0 auto 1rem', color: '#ef4444' }} />
-            <h3 style={{ fontSize: '1.2rem', marginBottom: '0.5rem', color: '#fff', fontWeight: 600 }}>CRM Connection Notice</h3>
-            <p style={{ fontSize: '0.88rem', color: 'var(--text-secondary)', marginBottom: '1.5rem', lineHeight: 1.5 }}>{loadError}</p>
-            <div style={{ display: 'flex', gap: '0.75rem', justifyContent: 'center' }}>
+            <h3 style={{ fontSize: '1.2rem', marginBottom: '0.5rem', color: '#fff', fontWeight: 600 }}>
+              {permissionError ? 'Workspace Permission Required' : 'CRM Workspace Notice'}
+            </h3>
+            <p style={{ fontSize: '0.88rem', color: 'var(--text-secondary)', marginBottom: '1.25rem', lineHeight: 1.5 }}>{loadError}</p>
+            {organizations.length > 0 && (
+              <div style={{ marginBottom: '1.25rem' }}>
+                <select
+                  aria-label="Workspace Organization"
+                  value={selectedOrganizationId}
+                  onChange={e => handleOrganizationChange(e.target.value)}
+                  style={{
+                    padding: '0.55rem 1rem',
+                    fontSize: '0.88rem',
+                    fontWeight: 600,
+                    background: 'var(--bg-surface-raised)',
+                    borderColor: 'var(--border-medium)',
+                    color: '#fff',
+                    width: '100%',
+                  }}
+                >
+                  {organizations.map(org => (
+                    <option key={org.organizationId} value={org.organizationId}>
+                      {org.displayName} ({org.roleKeys.join(', ') || 'MEMBER'})
+                    </option>
+                  ))}
+                </select>
+              </div>
+            )}
+            <div style={{ display: 'flex', gap: '0.75rem', justifyContent: 'center', flexWrap: 'wrap' }}>
               <button onClick={() => loadProjects()} className="btn btn-primary btn-sm" style={{ display: 'inline-flex', alignItems: 'center', gap: '0.4rem' }}>
                 <RefreshCw size={14} /> Retry Loading
               </button>

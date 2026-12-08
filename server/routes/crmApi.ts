@@ -192,22 +192,28 @@ crmRouter.delete('/projects/:id', authenticateToken, withCrmTenant('projects:wri
   }
 });
 
-crmRouter.post('/projects/:id/reconfigure-type', authenticateToken, withCrmTenant('projects:write', ['ADMIN']), (req: AuthRequest, res: Response) => {
+const handleReconfigureProject = async (req: AuthRequest, res: Response) => {
   try {
     const { newType, reason } = req.body;
     if (!newType || !['PLOT', 'APARTMENT', 'COMMERCIAL'].includes(newType)) {
       return res.status(400).json({ error: 'Invalid project type specified.' });
     }
-    if (!reason || reason.trim() === '') {
+    if (!reason || String(reason).trim() === '') {
       return res.status(400).json({ error: 'Business reason is required for project reconfiguration.' });
     }
 
-    const updated = reconfigureProjectType(req.params.id as string, newType, reason, req.user!.id, req.user!.role);
+    const projectId = req.params.id as string;
+    const updated = req.tenantContext
+      ? await tenantDomainService.reconfigureProjectType(req.tenantContext, projectId, newType, String(reason))
+      : reconfigureProjectType(projectId, newType, String(reason), req.user!.id, req.user!.role);
     res.json({ success: true, project: updated, message: `Project successfully reconfigured to ${newType}.` });
   } catch (err: any) {
     handleCrmError(res, err, 'Failed to reconfigure project type.');
   }
-});
+};
+
+crmRouter.post('/projects/:id/reconfigure-type', authenticateToken, withCrmTenant('projects:write', ['ADMIN']), handleReconfigureProject);
+crmRouter.post('/projects/:id/reconfigure', authenticateToken, withCrmTenant('projects:write', ['ADMIN']), handleReconfigureProject);
 
 crmRouter.get('/projects/:id/health', authenticateToken, withCrmTenant('projects:read'), async (req: AuthRequest, res: Response) => {
   try {
@@ -236,29 +242,33 @@ crmRouter.get('/projects/:id/versions', authenticateToken, withCrmTenant('projec
 crmRouter.get('/projects/:id/layout-analysis', authenticateToken, withCrmTenant('projects:read'), async (req: AuthRequest, res: Response) => {
   try {
     const projectId = req.params.id as string;
-    if (req.tenantContext) {
-      const project = await tenantDomainService.getProjectById(req.tenantContext, projectId, true);
-      if (!project) return res.status(404).json({ error: 'Project not found.' });
-    }
-    const analysis = layoutAnalysisService.getLayoutAnalysis(projectId);
+    const analysis = req.tenantContext
+      ? await tenantDomainService.getLayoutAnalysis(req.tenantContext, projectId)
+      : layoutAnalysisService.getLayoutAnalysis(projectId);
     res.json({ success: true, analysis });
   } catch (err: any) {
     handleCrmError(res, err, 'Failed to fetch layout analysis.');
   }
 });
 
-crmRouter.post('/projects/:id/layout-analysis/approve', authenticateToken, withCrmTenant('projects:write'), (req: AuthRequest, res: Response) => {
+crmRouter.post('/projects/:id/layout-analysis/approve', authenticateToken, withCrmTenant('projects:write'), async (req: AuthRequest, res: Response) => {
   try {
-    const updated = layoutAnalysisService.approveLayoutAnalysis(req.params.id as string, req.body, req.user!.id);
+    const projectId = req.params.id as string;
+    const updated = req.tenantContext
+      ? await tenantDomainService.approveLayoutAnalysis(req.tenantContext, projectId, req.body || {})
+      : layoutAnalysisService.approveLayoutAnalysis(projectId, req.body, req.user!.id);
     res.json({ success: true, analysis: updated, message: 'Layout analysis approved successfully.' });
   } catch (err: any) {
     handleCrmError(res, err, 'Failed to approve layout analysis.');
   }
 });
 
-crmRouter.post('/projects/:slug/sync-official', authenticateToken, withCrmTenant('projects:write'), (req: AuthRequest, res: Response) => {
+crmRouter.post('/projects/:slug/sync-official', authenticateToken, withCrmTenant('projects:write'), async (req: AuthRequest, res: Response) => {
   try {
-    const result = officialWebsiteService.syncProjectContent(req.params.slug as string, req.user!.id, req.user!.role);
+    const slug = req.params.slug as string;
+    const result = req.tenantContext
+      ? await tenantDomainService.syncOfficialProjectContent(req.tenantContext, slug)
+      : officialWebsiteService.syncProjectContent(slug, req.user!.id, req.user!.role);
     res.json(result);
   } catch (err: any) {
     handleCrmError(res, err, 'Failed to sync project content with official website.');
@@ -600,7 +610,11 @@ crmRouter.post('/excel/preview', rateLimit('upload', Number(process.env.UPLOAD_R
     let identifierCandidates: any[] = [];
     try {
       if (req.file && req.body.sheetName) {
-        const inspected = inspectSheetStructure(req.file.buffer, req.body.sheetName, req.body.projectId);
+        const inspected = inspectSheetStructure(
+          req.file.buffer,
+          req.body.sheetName,
+          req.tenantContext ? undefined : req.body.projectId
+        );
         availableHeaders = inspected.headers;
         identifierCandidates = inspected.candidates;
       }

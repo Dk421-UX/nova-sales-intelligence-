@@ -1,4 +1,5 @@
 import { getDb } from '../db/database.ts';
+import { getPostgresHealth, isPostgresEnabled } from '../db/postgres/index.ts';
 import { getSupabase, getSupabaseAdmin, isSupabaseConfigured } from '../db/supabaseClient.ts';
 import { checkStorageHealth } from './storageService.ts';
 import { config } from '../config.ts';
@@ -7,7 +8,7 @@ export interface HealthReport {
   status: 'healthy' | 'degraded' | 'error';
   timestamp: string;
   database: {
-    provider: 'SUPABASE' | 'SQLITE';
+    provider: 'POSTGRESQL' | 'SUPABASE' | 'SQLITE';
     connected: boolean;
     error?: string;
     supabaseConfigured: boolean;
@@ -41,6 +42,43 @@ export interface HealthReport {
 }
 
 export async function getSystemHealth(): Promise<HealthReport> {
+  if (isPostgresEnabled()) {
+    const pgHealth = await getPostgresHealth();
+    const storageHealth = await checkStorageHealth();
+    const aiConfigured = Boolean(config.aiApiKey);
+    return {
+      status: pgHealth.healthy ? 'healthy' : 'error',
+      timestamp: new Date().toISOString(),
+      database: {
+        provider: 'POSTGRESQL',
+        connected: pgHealth.healthy,
+        error: pgHealth.error,
+        supabaseConfigured: isSupabaseConfigured(),
+        supabaseReachable: false,
+        supabaseTablesReady: pgHealth.healthy,
+        schemaHealthy: pgHealth.healthy,
+        sqliteProductionFallback: false,
+      },
+      storage: storageHealth,
+      inventory: {
+        projectCount: 0,
+        publishedPropertyCount: 0,
+        totalPropertiesInDatabase: 0,
+      },
+      ai: {
+        provider: 'Groq',
+        model: config.aiModel,
+        configured: aiConfigured,
+        status: aiConfigured ? 'online' : 'fallback',
+      },
+      officialWebsite: {
+        url: config.officialWebsiteUrl,
+        configured: Boolean(config.officialWebsiteUrl),
+        brandingReady: true,
+      },
+    };
+  }
+
   const db = getDb();
   let dbConnected = true;
   let dbError: string | undefined;

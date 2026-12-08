@@ -106,9 +106,15 @@ publicRouter.get('/projects/:slug/layout', async (req: PublicRequest, res: Respo
 publicRouter.get('/projects/:slug/layout-analysis', async (req: PublicRequest, res: Response) => {
   try {
     const slug = req.params.slug as string;
-    const project = req.publicContext
-      ? await tenantDomainService.getProjectBySlug(req.publicContext, slug, false)
-      : getProjectBySlug(slug, false);
+    if (req.publicContext) {
+      const project = await tenantDomainService.getProjectBySlug(req.publicContext, slug, false);
+      if (!project) {
+        return res.status(404).json({ success: false, error: `Project '${slug}' not found.` });
+      }
+      const analysis = await tenantDomainService.getLayoutAnalysis(req.publicContext, project.id);
+      return res.json({ success: true, analysis });
+    }
+    const project = getProjectBySlug(slug, false);
     if (!project) {
       return res.status(404).json({ success: false, error: `Project '${slug}' not found.` });
     }

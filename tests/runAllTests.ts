@@ -515,6 +515,55 @@ async function runSuite() {
   assert(crmDashCode.includes('handleOrganizationChange') && crmDashCode.includes('setPermissionError'), 'CRM dashboard handles workspace switching and 403 permission state');
   assert(crmDashCode.includes('setProjects([])') && crmDashCode.includes('setProperties([])'), 'CRM dashboard clears stale organization data on workspace switch');
 
+  const memStorage = new Map<string, string>();
+  const prevStorage = (globalThis as any).localStorage;
+  const prevFetch = globalThis.fetch;
+  (globalThis as any).localStorage = {
+    getItem: (k: string) => memStorage.get(k) ?? null,
+    setItem: (k: string, v: string) => { memStorage.set(k, String(v)); },
+    removeItem: (k: string) => { memStorage.delete(k); },
+  };
+  const recordedRequests: Array<{ url: string; headers: Record<string, string> }> = [];
+  globalThis.fetch = (async (url: any, init?: any) => {
+    recordedRequests.push({ url: String(url), headers: (init?.headers || {}) as Record<string, string> });
+    if (String(url).includes('/crm/projects') && (init?.headers as any)?.['X-Organization-Id'] === 'org-forbidden') {
+      return new Response(JSON.stringify({ error: 'Forbidden', code: 'PERMISSION_DENIED' }), {
+        status: 403,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    }
+    return new Response(JSON.stringify({ success: true, projects: [] }), {
+      status: 200,
+      headers: { 'Content-Type': 'application/json' },
+    });
+  }) as any;
+
+  try {
+    const { api } = await import('../src/services/api.ts');
+    localStorage.setItem('nova_auth_token', 'tok-123');
+    api.setActiveOrganizationId('org-alpha');
+    api.setPublicWorkspaceSlug('alpha-slug');
+    await api.getCrmProjects();
+    await api.getPublicProjects();
+    assert(recordedRequests[0].headers['X-Organization-Id'] === 'org-alpha', 'Runtime api.getCrmProjects sends X-Organization-Id header');
+    assert(recordedRequests[1].headers['X-Organization-Slug'] === 'alpha-slug', 'Runtime api.getPublicProjects sends X-Organization-Slug header');
+
+    api.setActiveOrganizationId('org-forbidden');
+    let caught403 = false;
+    try {
+      await api.getCrmProjects();
+    } catch (err: any) {
+      caught403 = err?.status === 403 && err?.code === 'PERMISSION_DENIED';
+    }
+    assert(caught403, 'Runtime api client propagates HTTP 403 and error code');
+
+    api.clearWorkspaceState();
+    assert(api.getActiveOrganizationId() === null && localStorage.getItem('nova_auth_token') === null, 'clearWorkspaceState clears token and active organization ID');
+  } finally {
+    (globalThis as any).localStorage = prevStorage;
+    globalThis.fetch = prevFetch;
+  }
+
   // -------------------------------------------------------------
   // SUMMARY & CLEANUP
   // -------------------------------------------------------------

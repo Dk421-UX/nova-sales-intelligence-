@@ -306,6 +306,85 @@ export async function runStage36Tests() {
         404
       );
 
+      // Remediated legacy endpoints in PostgreSQL mode:
+      // 1. reconfigure-type / reconfigure
+      const reconfigCrossRes = await fetch(`${baseUrl}/crm/projects/${projB.id}/reconfigure`, {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${ownerTokenA}`,
+          'X-Organization-Id': orgA.organization.id,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({ newType: 'COMMERCIAL', reason: 'Cross-tenant test' }),
+      });
+      assert.equal(reconfigCrossRes.status, 404, 'Org A cannot reconfigure Org B project');
+
+      const reconfigOwnRes = await fetch(`${baseUrl}/crm/projects/${httpProjAId}/reconfigure-type`, {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${ownerTokenA}`,
+          'X-Organization-Id': orgA.organization.id,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({ newType: 'APARTMENT', reason: 'Stage 3.6 closure test' }),
+      });
+      assert.equal(reconfigOwnRes.status, 200);
+      const reconfigPayload = (await reconfigOwnRes.json()) as any;
+      assert.equal(reconfigPayload.project.project_type, 'APARTMENT');
+
+      // 2. layout-analysis/approve (cross-tenant blocked; org-scoped upload & approve succeeds)
+      assert.equal(
+        (await fetch(`${baseUrl}/crm/projects/${projB.id}/layout-analysis/approve`, {
+          method: 'POST',
+          headers: {
+            Authorization: `Bearer ${ownerTokenA}`,
+            'X-Organization-Id': orgA.organization.id,
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify({ notes: ['Cross-tenant tamper'] }),
+        })).status,
+        404
+      );
+      await tenantDomainService.uploadProjectLayout(ctxA, httpProjAId, {
+        name: 'Alpha Test Plan',
+        layoutType: 'MASTER_PLAN',
+        svgContent: '<svg></svg>',
+        status: 'PUBLISHED',
+      });
+      const approveRes = await fetch(`${baseUrl}/crm/projects/${httpProjAId}/layout-analysis/approve`, {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${ownerTokenA}`,
+          'X-Organization-Id': orgA.organization.id,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({ roads: ['12M Test Avenue'] }),
+      });
+      assert.equal(approveRes.status, 200);
+      const approvePayload = (await approveRes.json()) as any;
+      assert.equal(approvePayload.analysis.isReviewedByCrm, true);
+
+      // 3. sync-official (cross-tenant slug blocked; org-scoped sync succeeds)
+      const novaProjA = await projectRepository.createProject(ctxA, {
+        name: 'Nova Diya Mirror',
+        project_type: 'PLOT',
+        location: 'Chennai',
+      });
+      // Update slug deterministically in test for sync-official match inside Org A only
+      await withPostgresTransaction({}, async tx => {
+        await tx.query('UPDATE projects SET slug = $1 WHERE organization_id = $2 AND id = $3', ['nova-diya-gardens', orgA.organization.id, novaProjA.id]);
+      });
+      const syncCrossRes = await fetch(`${baseUrl}/crm/projects/nova-diya-gardens/sync-official`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${ownerTokenB}`, 'X-Organization-Id': orgB.organization.id },
+      });
+      assert.equal(syncCrossRes.status, 404, 'Org B cannot sync Org A project slug');
+      const syncOwnRes = await fetch(`${baseUrl}/crm/projects/nova-diya-gardens/sync-official`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${ownerTokenA}`, 'X-Organization-Id': orgA.organization.id },
+      });
+      assert.equal(syncOwnRes.status, 200);
+
       // Excel preview & apply via HTTP in Org A
       const wb = xlsx.utils.book_new();
       const ws = xlsx.utils.aoa_to_sheet([

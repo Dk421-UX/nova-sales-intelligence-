@@ -209,12 +209,47 @@ export const tenantDomainService = {
   async clearProjectInventory(ctx: ScopeContext, projectId: string, confirmation: string) {
     const project = await projectRepository.getProjectById(ctx, projectId, true);
     if (!project) throw new TenantDomainError(404, 'PROJECT_NOT_FOUND', 'Project not found.');
-    if (!confirmation || confirmation.trim() !== project.name) {
-      throw new TenantDomainError(400, 'CONFIRMATION_MISMATCH', `Confirmation must exactly match '${project.name}'.`);
+    const trimmed = (confirmation || '').trim();
+    const expectedPhrase = `CLEAR ${project.name.toUpperCase().trim()} INVENTORY`;
+    if (!trimmed || (trimmed !== project.name && trimmed.toUpperCase() !== expectedPhrase)) {
+      throw new TenantDomainError(400, 'CONFIRMATION_MISMATCH', `Confirmation must match '${expectedPhrase}'.`);
     }
     const deletedCount = await propertyRepository.clearProjectInventory(ctx, projectId);
     invalidateTenantPropertyCache(ctx.organizationId);
     return { success: true, deletedCount };
+  },
+
+  async reconfigureProjectType(
+    ctx: ScopeContext,
+    projectId: string,
+    newType: 'PLOT' | 'APARTMENT' | 'COMMERCIAL',
+    reason: string
+  ) {
+    const updated = await projectRepository.reconfigureProjectType(ctx, projectId, newType, reason);
+    invalidateTenantPropertyCache(ctx.organizationId);
+    return updated;
+  },
+
+  async getLayoutAnalysis(ctx: ScopeContext, projectId: string) {
+    const project = await projectRepository.getProjectById(ctx, projectId, true);
+    if (!project) throw new TenantDomainError(404, 'PROJECT_NOT_FOUND', `Project '${projectId}' not found.`);
+    return projectRepository.getLayoutAnalysis(ctx, projectId);
+  },
+
+  async approveLayoutAnalysis(ctx: ScopeContext, projectId: string, updates: Record<string, unknown>) {
+    const updated = await projectRepository.approveLayoutAnalysis(ctx, projectId, updates);
+    invalidateTenantPropertyCache(ctx.organizationId);
+    return updated;
+  },
+
+  async syncOfficialProjectContent(ctx: ScopeContext, projectSlug: string) {
+    const profile = OFFICIAL_PROJECT_PROFILES[projectSlug];
+    if (!profile) {
+      return { success: false, message: 'No official website feed available for this project.' };
+    }
+    const result = await projectRepository.syncOfficialContent(ctx, projectSlug, profile);
+    invalidateTenantPropertyCache(ctx.organizationId);
+    return result;
   },
 
   async getPendingDrafts(ctx: ScopeContext, projectId?: string) {
