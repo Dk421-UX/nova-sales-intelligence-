@@ -32,11 +32,12 @@ if (!envValidation.isValid) throw new Error('Invalid runtime security configurat
 
 // Middleware
 app.set('trust proxy', config.trustProxy ? 1 : false);
-const developmentOrigins = ['http://localhost:5173', 'http://127.0.0.1:5173'];
-const allowedOrigins = config.nodeEnv === 'production' ? config.corsOrigins : [...developmentOrigins, ...config.corsOrigins];
+const isLoopbackOrigin = (origin: string) => /^https?:\/\/(localhost|127\.0\.0\.1|\[::1\])(:\d+)?$/i.test(origin);
 app.use(cors({
   origin(origin, callback) {
-    if (!origin || allowedOrigins.includes(origin)) return callback(null, true);
+    if (!origin) return callback(null, true);
+    if (config.corsOrigins.includes(origin)) return callback(null, true);
+    if (config.nodeEnv !== 'production' && isLoopbackOrigin(origin)) return callback(null, true);
     const error: any = new Error('Origin is not allowed by CORS policy.');
     error.status = 403;
     return callback(error);
