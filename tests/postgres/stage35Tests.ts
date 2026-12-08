@@ -98,6 +98,9 @@ export async function runStage35Tests() {
         'floors',
         'import_rows',
         'imports',
+        'ingestion_duplicate_candidates',
+        'ingestion_mapping_templates',
+        'ingestion_records',
         'layouts',
         'membership_roles',
         'official_content_cache',
@@ -115,7 +118,7 @@ export async function runStage35Tests() {
         'property_geometry',
         'role_permissions',
       ];
-      assert.deepEqual(tableNames, expectedTables, 'Only expected Stage 3.4/3.5/3.6 infrastructure, identity, and domain tables may exist');
+      assert.deepEqual(tableNames, expectedTables, 'Only expected Stage 3.4/3.5/3.6/4.1 infrastructure, identity, domain, and ingestion tables may exist');
 
       const permsRes = await tx.query<{ key: string }>('SELECT key FROM permissions ORDER BY key');
       assert.deepEqual(

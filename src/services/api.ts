@@ -620,5 +620,160 @@ export const api = {
       },
       'Failed to clear project inventory'
     );
-  }
+  },
+
+  // -------------------------------------------------------------
+  // STAGE 4.1 UNIVERSAL REAL ESTATE DATA INGESTION ENGINE
+  // -------------------------------------------------------------
+  async getIngestionSchema() {
+    return request<{ success: boolean; categories: any[]; canonicalFields: any[] }>(
+      '/crm/ingestion/schema',
+      { headers: getCrmHeaders() },
+      'Failed to load ingestion schema'
+    );
+  },
+
+  async listIngestionTemplates(category?: string) {
+    const query = category ? `?category=${encodeURIComponent(category)}` : '';
+    return request<{ success: boolean; templates: any[] }>(
+      `/crm/ingestion/templates${query}`,
+      { headers: getCrmHeaders() },
+      'Failed to load mapping templates'
+    );
+  },
+
+  async saveIngestionTemplate(input: {
+    name: string;
+    datasetCategory: string;
+    columnMappings: Record<string, string>;
+  }) {
+    return request<{ success: boolean; template: any }>(
+      '/crm/ingestion/templates',
+      {
+        method: 'POST',
+        headers: getCrmHeaders({ 'Content-Type': 'application/json' }),
+        body: JSON.stringify(input),
+      },
+      'Failed to save mapping template'
+    );
+  },
+
+  async uploadAndAnalyzeIngestion(
+    file: File,
+    options?: {
+      projectId?: string | null;
+      sheetName?: string;
+      datasetCategory?: string;
+      templateId?: string | null;
+      manualMappings?: Record<string, string>;
+    }
+  ) {
+    const formData = new FormData();
+    formData.append('file', file);
+    if (options?.projectId) formData.append('projectId', options.projectId);
+    if (options?.sheetName) formData.append('sheetName', options.sheetName);
+    if (options?.datasetCategory) formData.append('datasetCategory', options.datasetCategory);
+    if (options?.templateId) formData.append('templateId', options.templateId);
+    if (options?.manualMappings) formData.append('manualMappings', JSON.stringify(options.manualMappings));
+
+    return request<{ success: boolean; analysis: any }>(
+      '/crm/ingestion/upload-analyze',
+      {
+        method: 'POST',
+        headers: getCrmHeaders(),
+        body: formData,
+      },
+      'Failed to analyze uploaded dataset'
+    );
+  },
+
+  async reanalyzeIngestion(
+    importId: string,
+    options: {
+      projectId?: string | null;
+      sheetName?: string;
+      explicitCategory?: string;
+      manualMappings?: Record<string, string>;
+      templateId?: string | null;
+    }
+  ) {
+    return request<{ success: boolean; analysis: any }>(
+      `/crm/ingestion/${encodeURIComponent(importId)}/reanalyze`,
+      {
+        method: 'POST',
+        headers: getCrmHeaders({ 'Content-Type': 'application/json' }),
+        body: JSON.stringify(options),
+      },
+      'Failed to reanalyze stored import'
+    );
+  },
+
+  async approveIngestion(importId: string, options?: { skipInvalid?: boolean; allowWarnings?: boolean }) {
+    return request<any>(
+      `/crm/ingestion/${encodeURIComponent(importId)}/approve`,
+      {
+        method: 'POST',
+        headers: getCrmHeaders({ 'Content-Type': 'application/json' }),
+        body: JSON.stringify(options || { skipInvalid: true, allowWarnings: true }),
+      },
+      'Failed to execute approved import'
+    );
+  },
+
+  async retryIngestion(importId: string) {
+    return request<any>(
+      `/crm/ingestion/${encodeURIComponent(importId)}/retry`,
+      {
+        method: 'POST',
+        headers: getCrmHeaders({ 'Content-Type': 'application/json' }),
+      },
+      'Failed to retry import'
+    );
+  },
+
+  async cancelIngestion(importId: string) {
+    return request<any>(
+      `/crm/ingestion/${encodeURIComponent(importId)}/cancel`,
+      {
+        method: 'POST',
+        headers: getCrmHeaders({ 'Content-Type': 'application/json' }),
+      },
+      'Failed to cancel import'
+    );
+  },
+
+  async listIngestionHistory(limit = 30, offset = 0) {
+    return request<{ success: boolean; imports: any[] }>(
+      `/crm/ingestion/history?limit=${limit}&offset=${offset}`,
+      { headers: getCrmHeaders() },
+      'Failed to load import history'
+    );
+  },
+
+  async getIngestionDetail(
+    importId: string,
+    filters?: { validationTier?: string; duplicateStatus?: string; limit?: number; offset?: number }
+  ) {
+    const params = new URLSearchParams();
+    if (filters?.validationTier) params.set('validationTier', filters.validationTier);
+    if (filters?.duplicateStatus) params.set('duplicateStatus', filters.duplicateStatus);
+    if (filters?.limit) params.set('limit', String(filters.limit));
+    if (filters?.offset) params.set('offset', String(filters.offset));
+    const qs = params.toString();
+    return request<{ success: boolean; importRecord: any; rows: any[]; duplicateCandidates: any[] }>(
+      `/crm/ingestion/${encodeURIComponent(importId)}${qs ? `?${qs}` : ''}`,
+      { headers: getCrmHeaders() },
+      'Failed to fetch import details'
+    );
+  },
+
+  async downloadIngestionReportCsv(importId: string): Promise<string> {
+    const res = await fetch(`${API_BASE}/crm/ingestion/${encodeURIComponent(importId)}/report?format=csv`, {
+      headers: getCrmHeaders(),
+    });
+    if (!res.ok) {
+      throw new Error(`Failed to download validation report (HTTP ${res.status}).`);
+    }
+    return res.text();
+  },
 };

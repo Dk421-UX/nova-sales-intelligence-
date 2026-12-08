@@ -4,6 +4,7 @@ import { api } from '../services/api.ts';
 import { InventoryTable } from '../components/CRM/InventoryTable.tsx';
 import { PropertyEditModal } from '../components/CRM/PropertyEditModal.tsx';
 import { ExcelImportWizard } from '../components/CRM/ExcelImportWizard.tsx';
+import { UniversalIngestionWorkspace } from '../components/CRM/UniversalIngestionWorkspace.tsx';
 import { LayoutMapperTool } from '../components/CRM/LayoutMapperTool.tsx';
 import { PublishBar } from '../components/CRM/PublishBar.tsx';
 import { AuditLogViewer } from '../components/CRM/AuditLogViewer.tsx';
@@ -24,7 +25,7 @@ export const CrmDashboardView: React.FC<CrmDashboardViewProps> = ({ onLogout }) 
   const [layout, setLayout] = useState<LayoutPlan | null>(null);
   const [buildings, setBuildings] = useState<Building[]>([]);
   const [draftCount, setDraftCount] = useState<number>(0);
-  const [activeTab, setActiveTab] = useState<'INVENTORY' | 'HEALTH' | 'AUDIT'>('INVENTORY');
+  const [activeTab, setActiveTab] = useState<'INVENTORY' | 'INGESTION' | 'HEALTH' | 'AUDIT'>('INVENTORY');
   const [projectHealth, setProjectHealth] = useState<any>(null);
   const [layoutAnalysis, setLayoutAnalysis] = useState<any>(null);
 
@@ -614,6 +615,12 @@ export const CrmDashboardView: React.FC<CrmDashboardViewProps> = ({ onLogout }) 
             <Layers size={15} /> Inventory Management ({properties.length})
           </button>
           <button
+            className={`btn btn-sm ${activeTab === 'INGESTION' ? 'btn-primary' : 'btn-secondary'}`}
+            onClick={() => setActiveTab('INGESTION')}
+          >
+            <FileSpreadsheet size={15} /> Data Ingestion
+          </button>
+          <button
             className={`btn btn-sm ${activeTab === 'HEALTH' ? 'btn-primary' : 'btn-secondary'}`}
             onClick={() => setActiveTab('HEALTH')}
           >
@@ -644,6 +651,18 @@ export const CrmDashboardView: React.FC<CrmDashboardViewProps> = ({ onLogout }) 
             onOpenMapper={p => {
               setMappingProperty(p);
               setIsMapperOpen(true);
+            }}
+          />
+        ) : activeTab === 'INGESTION' ? (
+          <UniversalIngestionWorkspace
+            organizationId={selectedOrganizationId}
+            projects={projects}
+            currentProjectId={currentProject.id}
+            onDataChanged={async () => {
+              await loadProjects();
+              if (selectedProjectId) {
+                await loadProjectInventory(selectedProjectId);
+              }
             }}
           />
         ) : activeTab === 'HEALTH' ? (

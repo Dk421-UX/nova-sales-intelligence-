@@ -14,6 +14,7 @@ import { isSupabaseConfigured } from './db/supabaseClient.ts';
 import { initAndSyncFromSupabase, waitForHydration, isDatabaseReady, getHydrationStats } from './db/supabaseSync.ts';
 import { publicRouter } from './routes/publicApi.ts';
 import { crmRouter } from './routes/crmApi.ts';
+import { ingestionRouter } from './routes/ingestionApi.ts';
 import { aiRouter } from './routes/aiApi.ts';
 import { organizationRouter } from './routes/organizationApi.ts';
 import { rateLimit } from './middleware/security.ts';
@@ -183,6 +184,9 @@ app.use(['/api/public', '/public', '/api/crm', '/crm', '/api/ai', '/ai'], readin
 // API Routers (mounted with and without /api prefix to support all proxy/Vercel rewrites)
 app.use('/api/public', rateLimit('public', Number(process.env.PUBLIC_RATE_LIMIT || 120), 60_000), publicRouter);
 app.use('/public', rateLimit('public', Number(process.env.PUBLIC_RATE_LIMIT || 120), 60_000), publicRouter);
+
+app.use('/api/crm/ingestion', ingestionRouter);
+app.use('/crm/ingestion', ingestionRouter);
 
 app.use('/api/crm', crmRouter);
 app.use('/crm', crmRouter);

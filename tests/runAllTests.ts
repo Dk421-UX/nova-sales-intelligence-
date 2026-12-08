@@ -18,6 +18,29 @@ import os from 'os';
 import jwt from 'jsonwebtoken';
 import { config } from '../server/config.ts';
 import { validateEnvironment } from '../server/utils/envValidator.ts';
+import {
+  assertStorageKeyBelongsToOrganization,
+  deleteTenantImportObject,
+  getTenantImportObject,
+  putTenantImportObject,
+} from '../server/services/storage/objectStorage.ts';
+import { detectFileFormatFromContent, parseTabularBuffer } from '../server/services/ingestion/fileParser.ts';
+import {
+  escapeCsvCell,
+  maskSensitiveValue,
+  normalizeCurrencyField,
+  normalizeDateField,
+  normalizeEmailField,
+  normalizePhoneField,
+} from '../server/services/ingestion/normalizer.ts';
+import { classifyDataset } from '../server/services/ingestion/classifier.ts';
+import {
+  analyzeAndStageIngestion,
+  approveAndExecuteIngestion,
+  buildSanitizedValidationReportCsv,
+  reanalyzeStoredIngestion,
+} from '../server/services/ingestion/orchestrator.ts';
+import { ingestionRepository } from '../server/repositories/ingestionRepository.ts';
 import { authenticateToken } from '../server/middleware/auth.ts';
 import { rateLimit, resetRateLimitsForTests } from '../server/middleware/security.ts';
 import { assertNoPrivilegeEscalation, buildImmutableTenantContext, PERMISSION_CATALOG, SYSTEM_ROLE_TEMPLATE_MAP, verifyPermissionGrant } from '../server/services/tenant/index.ts';
@@ -621,6 +644,189 @@ async function runSuite() {
     (config as any).supabaseAnonKey = savedSupaAnon;
     (config as any).supabaseServiceRoleKey = savedSupaService;
     Object.assign(config.postgres, savedPg);
+  }
+
+  // -------------------------------------------------------------
+  // TEST GROUP 18: Stage 4.1 Universal Data Ingestion Engine
+  // -------------------------------------------------------------
+  console.log('\n[TEST GROUP 18] Stage 4.1 Universal Real Estate Data Ingestion Engine');
+
+  const cleanupStorage: Array<{ orgId: string; key: string }> = [];
+  const testOrgA = '00000000-0000-4000-8000-000000000001';
+  const testOrgB = '00000000-0000-4000-8000-000000000099';
+  const testCtx = Object.freeze({
+    organizationId: testOrgA,
+    userId: '00000000-0000-4000-8000-000000000002',
+    membershipId: '00000000-0000-4000-8000-000000000003',
+    roleKeys: Object.freeze(['ADMIN']),
+    permissions: Object.freeze(['imports:apply', 'projects:read', 'properties:read'] as any[]),
+    membershipVersion: 1,
+    requestId: 'test-group-18',
+    source: 'staff' as const,
+  });
+
+  try {
+    // 1. Storage Security & Tenant Prefix Validation
+    let blockedTraversal = false;
+    try {
+      assertStorageKeyBelongsToOrganization(testOrgA, `org/${testOrgA}/imports/../../etc/passwd`);
+    } catch {
+      blockedTraversal = true;
+    }
+    assert(blockedTraversal, 'Storage key guard rejects directory traversal attempts');
+
+    let blockedCrossOrg = false;
+    try {
+      assertStorageKeyBelongsToOrganization(testOrgB, `org/${testOrgA}/imports/imp_1/source/secret.csv`);
+    } catch {
+      blockedCrossOrg = true;
+    }
+    assert(blockedCrossOrg, 'Storage key guard blocks cross-tenant object access');
+
+    // 2. Malicious, Empty, and Oversized File Safeguards
+    let emptyRejected = false;
+    try {
+      detectFileFormatFromContent(Buffer.alloc(0), 'empty.csv');
+    } catch {
+      emptyRejected = true;
+    }
+    assert(emptyRejected, 'Empty 0-byte upload is rejected');
+
+    let oversizedRejected = false;
+    try {
+      detectFileFormatFromContent(Buffer.alloc(16 * 1024 * 1024), 'huge.csv');
+    } catch {
+      oversizedRejected = true;
+    }
+    assert(oversizedRejected, 'Oversized >15MB file is rejected before parsing');
+
+    let fakeExeRejected = false;
+    try {
+      detectFileFormatFromContent(Buffer.from('MZ\x90\x00This program cannot be run'), 'payload.xlsx');
+    } catch {
+      fakeExeRejected = true;
+    }
+    assert(fakeExeRejected, 'Windows MZ executable disguised as .xlsx is rejected');
+
+    let htmlAsCsvRejected = false;
+    try {
+      detectFileFormatFromContent(Buffer.from('<!DOCTYPE html><html><script>alert(1)</script></html>'), 'bad.csv');
+    } catch {
+      htmlAsCsvRejected = true;
+    }
+    assert(htmlAsCsvRejected, 'HTML/script payload disguised as .csv is rejected');
+
+    // 3. Data Normalizers & CSV Formula Injection Neutralization
+    assert(normalizePhoneField('09876543210').normalized === '+919876543210', 'Phone normalizer formats 11-digit 0-prefixed Indian mobile cleanly');
+    assert(normalizeEmailField('  USER@Example.COM ').normalized === 'user@example.com', 'Email normalizer lowercases and trims cleanly');
+    assert(normalizeCurrencyField('₹45,00,000').normalized === 4500000, 'Currency normalizer parses INR formatting');
+    assert(normalizeCurrencyField('25L').normalized === 2500000, 'Currency normalizer parses Lakhs suffix');
+    assert(normalizeDateField('15/01/2026').normalized === '2026-01-15', 'Date normalizer parses DD/MM/YYYY');
+    assert(normalizeDateField('99/99/2026').status === 'INVALID', 'Date normalizer flags invalid calendar dates instead of silent coercion');
+    assert(escapeCsvCell('=CMD|calc!A0').startsWith("'=CMD") && escapeCsvCell('=CMD|"/C calc"!A0').includes("'=CMD"), 'CSV formula export neutralizes formula-injection prefixes');
+    assert(!maskSensitiveValue('alice@example.com', true).includes('alice@'), 'Sensitive masking hides raw customer email in operational views');
+
+    // 4. Multi-Dataset Classification + Semicolon BOM CSV + Duplicates + Execution + Idempotence + Reanalysis
+    const customerWb = xlsx.utils.book_new();
+    xlsx.utils.book_append_sheet(customerWb, xlsx.utils.aoa_to_sheet([['Overview Note']]), 'Cover');
+    xlsx.utils.book_append_sheet(
+      customerWb,
+      xlsx.utils.aoa_to_sheet([
+        ['Client Name', 'Mobile', 'Email', 'City'],
+        ['Meera Nair', '9840012345', 'meera@domain.com', 'Chennai'],
+        ['Meera N.', '+91 98400 12345', 'meera2@domain.com', 'Chennai'],
+        ['=CMD|calc', '123', 'not-email', 'Coimbatore'],
+      ]),
+      'Customers'
+    );
+    const customerXlsxBuf = xlsx.write(customerWb, { type: 'buffer', bookType: 'xlsx' }) as Buffer;
+
+    const analysis1 = await analyzeAndStageIngestion(testCtx, {
+      buffer: customerXlsxBuf,
+      filename: 'customers.xlsx',
+      mimeType: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+      sheetName: 'Customers',
+    });
+    cleanupStorage.push({ orgId: testOrgA, key: analysis1.storageKey });
+
+    assert(analysis1.classification.category === 'CUSTOMERS', 'Classifies customer roster workbook as CUSTOMERS');
+    assert(analysis1.profile.totalRows === 3 && analysis1.profile.invalidRows === 1, 'Profiles valid vs invalid rows cleanly');
+    assert(analysis1.profile.probableDuplicateRows >= 1, 'Detects probable duplicate phone candidate without auto-merging');
+
+    const storedBuf = await getTenantImportObject(testOrgA, analysis1.storageKey);
+    assert(storedBuf.equals(customerXlsxBuf), 'Durable private storage preserves exact binary file bytes');
+
+    const exec1 = await approveAndExecuteIngestion(testCtx, analysis1.importId, { skipInvalid: true, allowWarnings: true });
+    assert(exec1.lifecycleStatus === 'COMPLETED' && exec1.appliedCount === 2 && exec1.skippedCount === 1, 'Executes approved customer batch with invalid row safely skipped');
+
+    const execReplay = await approveAndExecuteIngestion(testCtx, analysis1.importId, { skipInvalid: true });
+    assert(execReplay.idempotentReplay === true, 'Re-approving completed import returns idempotentReplay without duplicate writes');
+
+    // Repeated upload of same SHA-256 surfaces warning
+    const repeatAnalysis = await analyzeAndStageIngestion(testCtx, {
+      buffer: customerXlsxBuf,
+      filename: 'customers-copy.xlsx',
+      mimeType: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+      sheetName: 'Customers',
+    });
+    cleanupStorage.push({ orgId: testOrgA, key: repeatAnalysis.storageKey });
+    assert(Boolean(repeatAnalysis.duplicateUploadWarning?.existingImportId), 'Repeated source file upload detects prior SHA-256 checksum');
+
+    // Report CSV generation + Organization mapping template save + Project dataset upload + Semicolon CSV
+    const csvReport = await buildSanitizedValidationReportCsv(testCtx, analysis1.importId);
+    assert(csvReport.includes('RowIndex,ValidationTier') && csvReport.includes('INVALID_'), 'Generates sanitized CSV validation report');
+
+    const savedTpl = await ingestionRepository.saveMappingTemplate(testCtx, {
+      name: 'Customer Export v1',
+      datasetCategory: 'CUSTOMERS',
+      columnMappings: { 'Buyer Handle': 'customer_name', 'Ph Number': 'phone' },
+    });
+    assert(Boolean(savedTpl.id), 'Saves reusable organization mapping template');
+
+    const unfamiliarCsv = Buffer.from('\uFEFFBuyer Handle;Ph Number\nVikram Rao;9888877777\n', 'utf-8');
+    const tplAnalysis = await analyzeAndStageIngestion(testCtx, {
+      buffer: unfamiliarCsv,
+      filename: 'unfamiliar-semicolon.csv',
+      mimeType: 'text/csv',
+      explicitCategory: 'CUSTOMERS',
+      templateId: savedTpl.id,
+    });
+    cleanupStorage.push({ orgId: testOrgA, key: tplAnalysis.storageKey });
+    assert(tplAnalysis.delimiter === ';', 'Auto-detects semicolon delimiter in UTF-8 BOM CSV');
+    assert(
+      tplAnalysis.mapping.mappings.some(m => m.sourceHeader === 'Buyer Handle' && m.canonicalField === 'customer_name' && m.matchMethod === 'TEMPLATE'),
+      'Applies saved organization mapping template to unfamiliar headers'
+    );
+
+    const projectCsv = Buffer.from('Project Name,Location,Project Type,City\nHorizon Greens,Tambaram,PLOT,Chennai\n', 'utf-8');
+    const projAnalysis = await analyzeAndStageIngestion(testCtx, {
+      buffer: projectCsv,
+      filename: 'projects.csv',
+      mimeType: 'text/csv',
+    });
+    cleanupStorage.push({ orgId: testOrgA, key: projAnalysis.storageKey });
+    assert(projAnalysis.classification.category === 'PROJECTS', 'Classifies project metadata CSV as PROJECTS');
+    const projExec = await approveAndExecuteIngestion(testCtx, projAnalysis.importId, { skipInvalid: true });
+    assert(projExec.lifecycleStatus === 'COMPLETED' && projExec.appliedCount === 1, 'Persists approved PROJECTS dataset');
+
+    // Reanalysis of stored file via private storage object
+    const reanalyzed = await reanalyzeStoredIngestion(testCtx, tplAnalysis.importId, {
+      explicitCategory: 'CUSTOMER_CONTACTS',
+      manualMappings: { 'Buyer Handle': 'customer_name', 'Ph Number': 'phone' },
+    });
+    assert(reanalyzed.classification.category === 'CUSTOMER_CONTACTS', 'Reanalyzes stored private source file with updated category & manual mappings');
+
+    // Frontend Workspace Component & API integration checks
+    const crmDashCode = fs.readFileSync(path.resolve(process.cwd(), 'src/views/CrmDashboardView.tsx'), 'utf-8');
+    const ingWorkspaceCode = fs.readFileSync(path.resolve(process.cwd(), 'src/components/CRM/UniversalIngestionWorkspace.tsx'), 'utf-8');
+    assert(crmDashCode.includes('UniversalIngestionWorkspace') && crmDashCode.includes('Data Ingestion'), 'CrmDashboardView integrates Data Ingestion workspace tab');
+    assert(ingWorkspaceCode.includes('uploadAndAnalyzeIngestion') && ingWorkspaceCode.includes('downloadIngestionReportCsv'), 'UniversalIngestionWorkspace connects upload, mapping, review, and report APIs');
+  } finally {
+    for (const item of cleanupStorage) {
+      try {
+        await deleteTenantImportObject(item.orgId, item.key);
+      } catch {}
+    }
   }
 
   // -------------------------------------------------------------

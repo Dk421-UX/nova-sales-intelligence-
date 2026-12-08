@@ -164,4 +164,97 @@ export function runMigrations(db: DatabaseType = getDb()) {
     insertMigration.run(9, '009_remove_duplicate_kng_pinnacle_project', new Date().toISOString());
     console.log('[Migration] Applied: 009_remove_duplicate_kng_pinnacle_project');
   }
+
+  // Migration 10: Universal Real Estate Data Ingestion Engine extensions (Stage 4.1)
+  if (!appliedVersions.has(10)) {
+    const addColIfMissing = (table: string, col: string, ddl: string) => {
+      const cols = db.prepare(`PRAGMA table_info("${table}")`).all() as Array<{ name: string }>;
+      if (!cols.some(c => c.name === col)) {
+        db.exec(`ALTER TABLE "${table}" ADD COLUMN ${ddl}`);
+      }
+    };
+
+    try {
+      addColIfMissing('imports', 'dataset_category', `dataset_category TEXT NOT NULL DEFAULT 'PROPERTIES'`);
+      addColIfMissing('imports', 'classification_confidence', `classification_confidence REAL NOT NULL DEFAULT 1.0`);
+      addColIfMissing('imports', 'lifecycle_status', `lifecycle_status TEXT NOT NULL DEFAULT 'READY_FOR_REVIEW'`);
+      addColIfMissing('imports', 'source_storage_key', `source_storage_key TEXT`);
+      addColIfMissing('imports', 'source_mime_type', `source_mime_type TEXT`);
+      addColIfMissing('imports', 'source_size_bytes', `source_size_bytes INTEGER`);
+      addColIfMissing('imports', 'source_sha256', `source_sha256 TEXT`);
+      addColIfMissing('imports', 'source_encoding', `source_encoding TEXT`);
+      addColIfMissing('imports', 'mapping_config', `mapping_config TEXT`);
+      addColIfMissing('imports', 'mapping_template_id', `mapping_template_id TEXT`);
+      addColIfMissing('imports', 'profile_summary', `profile_summary TEXT`);
+      addColIfMissing('imports', 'duplicate_summary', `duplicate_summary TEXT`);
+      addColIfMissing('imports', 'error_count', `error_count INTEGER NOT NULL DEFAULT 0`);
+      addColIfMissing('imports', 'warning_count', `warning_count INTEGER NOT NULL DEFAULT 0`);
+      addColIfMissing('imports', 'started_at', `started_at TEXT`);
+      addColIfMissing('imports', 'completed_at', `completed_at TEXT`);
+      addColIfMissing('imports', 'duration_ms', `duration_ms INTEGER`);
+      addColIfMissing('imports', 'failure_summary', `failure_summary TEXT`);
+      addColIfMissing('imports', 'idempotency_key', `idempotency_key TEXT`);
+
+      addColIfMissing('import_rows', 'validation_tier', `validation_tier TEXT NOT NULL DEFAULT 'VALID'`);
+      addColIfMissing('import_rows', 'issues', `issues TEXT NOT NULL DEFAULT '[]'`);
+      addColIfMissing('import_rows', 'duplicate_status', `duplicate_status TEXT NOT NULL DEFAULT 'NO_MATCH'`);
+      addColIfMissing('import_rows', 'duplicate_matches', `duplicate_matches TEXT NOT NULL DEFAULT '[]'`);
+      addColIfMissing('import_rows', 'target_entity_type', `target_entity_type TEXT`);
+      addColIfMissing('import_rows', 'target_entity_id', `target_entity_id TEXT`);
+      addColIfMissing('import_rows', 'outcome_status', `outcome_status TEXT NOT NULL DEFAULT 'PENDING'`);
+      addColIfMissing('import_rows', 'outcome_message', `outcome_message TEXT`);
+
+      db.exec(`
+        CREATE TABLE IF NOT EXISTS ingestion_mapping_templates (
+          id TEXT PRIMARY KEY,
+          organization_id TEXT NOT NULL DEFAULT 'default',
+          name TEXT NOT NULL,
+          dataset_category TEXT NOT NULL,
+          column_mappings TEXT NOT NULL DEFAULT '{}',
+          created_by TEXT NOT NULL,
+          created_at TEXT NOT NULL,
+          updated_at TEXT NOT NULL,
+          UNIQUE(organization_id, name, dataset_category)
+        );
+
+        CREATE TABLE IF NOT EXISTS ingestion_records (
+          id TEXT PRIMARY KEY,
+          organization_id TEXT NOT NULL DEFAULT 'default',
+          import_id TEXT NOT NULL REFERENCES imports(id) ON DELETE CASCADE,
+          import_row_id TEXT,
+          dataset_category TEXT NOT NULL,
+          entity_key TEXT NOT NULL,
+          raw_data TEXT NOT NULL DEFAULT '{}',
+          normalized_data TEXT NOT NULL DEFAULT '{}',
+          duplicate_status TEXT NOT NULL DEFAULT 'NO_MATCH',
+          source_checksum TEXT,
+          created_at TEXT NOT NULL,
+          updated_at TEXT NOT NULL,
+          UNIQUE(organization_id, dataset_category, entity_key)
+        );
+
+        CREATE TABLE IF NOT EXISTS ingestion_duplicate_candidates (
+          id TEXT PRIMARY KEY,
+          organization_id TEXT NOT NULL DEFAULT 'default',
+          import_id TEXT NOT NULL REFERENCES imports(id) ON DELETE CASCADE,
+          row_index INTEGER NOT NULL,
+          dataset_category TEXT NOT NULL,
+          match_tier TEXT NOT NULL,
+          signal_type TEXT NOT NULL,
+          match_key TEXT NOT NULL,
+          existing_entity_type TEXT,
+          existing_entity_id TEXT,
+          summary TEXT NOT NULL DEFAULT '{}',
+          resolution_status TEXT NOT NULL DEFAULT 'OPEN',
+          created_at TEXT NOT NULL
+        );
+      `);
+    } catch (e: any) {
+      console.warn('[Migration 10 Warning]:', e?.message || e);
+    }
+
+    const insertMigration = db.prepare('INSERT INTO schema_migrations (version, name, applied_at) VALUES (?, ?, ?)');
+    insertMigration.run(10, '010_universal_ingestion_engine', new Date().toISOString());
+    console.log('[Migration] Applied: 010_universal_ingestion_engine');
+  }
 }
