@@ -1,5 +1,5 @@
 import React, { useState, useEffect } from 'react';
-import { Project, Property, Building, LayoutPlan } from '../types/models.ts';
+import { Project, Property, Building, LayoutPlan, OrganizationSummary } from '../types/models.ts';
 import { api } from '../services/api.ts';
 import { InventoryTable } from '../components/CRM/InventoryTable.tsx';
 import { PropertyEditModal } from '../components/CRM/PropertyEditModal.tsx';
@@ -15,6 +15,9 @@ interface CrmDashboardViewProps {
 }
 
 export const CrmDashboardView: React.FC<CrmDashboardViewProps> = ({ onLogout }) => {
+  const [organizations, setOrganizations] = useState<OrganizationSummary[]>([]);
+  const [selectedOrganizationId, setSelectedOrganizationId] = useState<string>(api.getActiveOrganizationId() || '');
+  const [permissionError, setPermissionError] = useState<string | null>(null);
   const [projects, setProjects] = useState<Project[]>([]);
   const [selectedProjectId, setSelectedProjectId] = useState<string>('');
   const [properties, setProperties] = useState<Property[]>([]);
@@ -66,7 +69,7 @@ export const CrmDashboardView: React.FC<CrmDashboardViewProps> = ({ onLogout }) 
   const [loadError, setLoadError] = useState<string | null>(null);
 
   useEffect(() => {
-    loadProjects();
+    initializeWorkspace();
   }, []);
 
   useEffect(() => {
@@ -75,23 +78,60 @@ export const CrmDashboardView: React.FC<CrmDashboardViewProps> = ({ onLogout }) 
     }
   }, [selectedProjectId]);
 
+  const initializeWorkspace = async () => {
+    try {
+      const orgs = await api.getOrganizations();
+      setOrganizations(orgs);
+      if (orgs.length > 0) {
+        const stored = api.getActiveOrganizationId();
+        const activeOrg = orgs.find(o => o.organizationId === stored) || orgs[0];
+        api.setActiveOrganizationId(activeOrg.organizationId);
+        setSelectedOrganizationId(activeOrg.organizationId);
+      }
+    } catch {
+      // Legacy SQLite mode returns 503 for /api/organizations; continue with legacy CRM mode
+    }
+    await loadProjects();
+  };
+
+  const handleOrganizationChange = async (orgId: string) => {
+    setProjects([]);
+    setSelectedProjectId('');
+    setProperties([]);
+    setLayout(null);
+    setBuildings([]);
+    setDraftCount(0);
+    setProjectHealth(null);
+    setLayoutAnalysis(null);
+    setAllLayouts([]);
+    setLoadError(null);
+    setPermissionError(null);
+    setSelectedOrganizationId(orgId);
+    api.setActiveOrganizationId(orgId || null);
+    await loadProjects();
+  };
+
   const loadProjects = async () => {
     setLoadError(null);
+    setPermissionError(null);
     try {
       const projList = await api.getCrmProjects();
       setProjects(projList || []);
       if (projList && projList.length > 0) {
-        setSelectedProjectId(prev => prev || projList[0].id);
+        setSelectedProjectId(prev => (prev && projList.some(p => p.id === prev) ? prev : projList[0].id));
       } else {
         setLoadError('No projects found in CRM database.');
       }
     } catch (err: any) {
       console.error('Failed to load CRM projects:', err);
       const msg = err.message || 'Failed to load projects';
-      if (msg.includes('401') || msg.toLowerCase().includes('unauthorized') || msg.toLowerCase().includes('token')) {
-        localStorage.removeItem('nova_auth_token');
+      if (err?.status === 401 || msg.includes('401') || msg.toLowerCase().includes('unauthorized') || msg.toLowerCase().includes('token')) {
+        api.clearWorkspaceState();
         onLogout();
         return;
+      }
+      if (err?.status === 403) {
+        setPermissionError(msg);
       }
       setLoadError(msg);
     }
@@ -385,12 +425,40 @@ export const CrmDashboardView: React.FC<CrmDashboardViewProps> = ({ onLogout }) 
 
               <div>
                 <span style={{ fontSize: '0.72rem', color: 'var(--brand-gold)', fontWeight: 600, textTransform: 'uppercase', letterSpacing: '0.05em' }}>
-                  Nova CRM
+                  {organizations.find(o => o.organizationId === selectedOrganizationId)?.displayName || 'Nova CRM'}
                 </span>
                 <h1 style={{ fontSize: '1.6rem', color: '#fff', margin: 0 }}>
                   Manage Projects &amp; Inventory
                 </h1>
               </div>
+
+              {organizations.length > 0 && (
+                <select
+                  aria-label="Workspace Organization"
+                  value={selectedOrganizationId}
+                  onChange={e => handleOrganizationChange(e.target.value)}
+                  style={{
+                    padding: '0.65rem 1rem',
+                    fontSize: '0.88rem',
+                    fontWeight: 600,
+                    background: 'var(--bg-surface-raised)',
+                    borderColor: 'var(--border-medium)',
+                    color: '#fff'
+                  }}
+                >
+                  {organizations.map(org => (
+                    <option key={org.organizationId} value={org.organizationId}>
+                      {org.displayName} ({org.roleKeys.join(', ') || 'MEMBER'})
+                    </option>
+                  ))}
+                </select>
+              )}
+
+              {permissionError && (
+                <div style={{ color: '#f87171', fontSize: '0.85rem', fontWeight: 600 }}>
+                  {permissionError}
+                </div>
+              )}
 
               {/* Project Switcher Dropdown & Add Button */}
               <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem' }}>

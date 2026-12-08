@@ -90,16 +90,32 @@ export async function runStage35Tests() {
       const tableNames = tablesRes.rows.map(r => r.tablename);
       const expectedTables = [
         'app_schema_migrations',
+        'audit_logs',
+        'buildings',
+        'data_conflicts',
+        'draft_changes',
+        'enquiries',
+        'floors',
+        'import_rows',
+        'imports',
+        'layouts',
         'membership_roles',
+        'official_content_cache',
         'organization_memberships',
         'organization_roles',
         'organization_settings',
         'organizations',
         'permissions',
         'platform_users',
+        'project_media',
+        'project_sources',
+        'project_versions',
+        'projects',
+        'properties',
+        'property_geometry',
         'role_permissions',
       ];
-      assert.deepEqual(tableNames, expectedTables, 'Only expected Stage 3.4/3.5 infrastructure and tenant identity tables may exist');
+      assert.deepEqual(tableNames, expectedTables, 'Only expected Stage 3.4/3.5/3.6 infrastructure, identity, and domain tables may exist');
 
       const permsRes = await tx.query<{ key: string }>('SELECT key FROM permissions ORDER BY key');
       assert.deepEqual(

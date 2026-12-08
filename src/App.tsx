@@ -51,7 +51,7 @@ export const App: React.FC = () => {
   };
 
   const handleLogout = () => {
-    localStorage.removeItem('nova_auth_token');
+    api.clearWorkspaceState();
     setCurrentView('home');
   };
 

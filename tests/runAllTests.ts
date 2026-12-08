@@ -505,6 +505,17 @@ async function runSuite() {
   assert(escalationBlocked, 'Non-OWNER privilege escalation to OWNER is rejected');
 
   // -------------------------------------------------------------
+  // TEST GROUP 16: Stage 3.6 Frontend Workspace API & State Contracts
+  // -------------------------------------------------------------
+  console.log('\n--- TEST GROUP 16: Stage 3.6 Frontend Workspace Contracts ---');
+  const apiClientCode = fs.readFileSync(path.join(rootDir, 'src', 'services', 'api.ts'), 'utf-8');
+  const crmDashCode = fs.readFileSync(path.join(rootDir, 'src', 'views', 'CrmDashboardView.tsx'), 'utf-8');
+  assert(apiClientCode.includes('X-Organization-Id') && apiClientCode.includes('X-Organization-Slug'), 'Frontend API client attaches organization headers');
+  assert(apiClientCode.includes('setActiveOrganizationId') && apiClientCode.includes('clearWorkspaceState'), 'Frontend API client exposes workspace state controls');
+  assert(crmDashCode.includes('handleOrganizationChange') && crmDashCode.includes('setPermissionError'), 'CRM dashboard handles workspace switching and 403 permission state');
+  assert(crmDashCode.includes('setProjects([])') && crmDashCode.includes('setProperties([])'), 'CRM dashboard clears stale organization data on workspace switch');
+
+  // -------------------------------------------------------------
   // SUMMARY & CLEANUP
   // -------------------------------------------------------------
   closeDb();

@@ -1,24 +1,33 @@
-import { Router, Request, Response } from 'express';
+import { Router, Request, Response, NextFunction } from 'express';
 import bcrypt from 'bcryptjs';
 import jwt from 'jsonwebtoken';
 import multer from 'multer';
 import { config } from '../config.ts';
 import { getDb } from '../db/database.ts';
-import { authenticateToken, requireRole, AuthRequest } from '../middleware/auth.ts';
+import { isPostgresEnabled } from '../db/postgres/pool.ts';
+import {
+  authenticateToken,
+  AuthRequest,
+  requirePermission,
+  requireRole,
+  resolveTenantContext,
+} from '../middleware/auth.ts';
 import fs from 'fs';
 import path from 'path';
-import { 
-  getAllProjects, getProjectById, createProject, updateProject, deleteProject, reconfigureProjectType, 
+import {
+  getAllProjects, getProjectById, createProject, updateProject, deleteProject, reconfigureProjectType,
   getProjectVersions, getProjectHealth, getProjectLayout, getProjectLayouts, uploadProjectLayout, publishLayout, deleteLayout,
   clearProjectInventory
 } from '../services/projectService.ts';
-import { getProperties, getPropertyById, createProperty, updateProperty, stageStatusUpdate, archiveProperty, savePropertyGeometry } from '../services/propertyService.ts';
+import { getProperties, createProperty, updateProperty, stageStatusUpdate, archiveProperty, savePropertyGeometry } from '../services/propertyService.ts';
 import { getPendingDrafts, publishProjectDrafts, discardDraftChanges } from '../services/publishService.ts';
 import { parseExcelSheets, generateImportPreview, applyImport, inspectSheetStructure } from '../services/excelService.ts';
 import { getAuditLogs } from '../services/auditService.ts';
 import { officialWebsiteService } from '../services/officialWebsiteService.ts';
 import { layoutAnalysisService } from '../services/layoutAnalysisService.ts';
 import { uploadLayoutToStorage } from '../services/storageService.ts';
+import { tenantDomainService } from '../services/tenantDomainService.ts';
+import { listUserOrganizations, PermissionKey, TenantDomainError } from '../services/tenant/index.ts';
 import { z } from 'zod';
 import { rateLimit, validateBody } from '../middleware/security.ts';
 
@@ -29,6 +38,26 @@ const loginSchema = z.object({ username: z.string().trim().min(1).max(254), pass
 const projectSchema = z.object({ name: z.string().trim().min(1).max(255), project_type: z.enum(['PLOT', 'APARTMENT', 'COMMERCIAL']), location: z.string().trim().min(1).max(255), city: z.string().trim().max(100).optional(), description: z.string().max(10000).nullable().optional(), highlights: z.array(z.string().max(300)).max(50).optional(), amenities: z.array(z.string().max(300)).max(100).optional(), status: z.string().max(50).optional(), is_published: z.boolean().optional(), total_area_reference: z.string().max(100).nullable().optional(), total_units_reference: z.number().int().min(0).max(1000000).nullable().optional(), cover_image: z.string().max(2048).nullable().optional() }).strict();
 const propertySchema = z.object({ project_id: idSchema, property_type: z.enum(['PLOT', 'APARTMENT', 'COMMERCIAL_SHOP']), property_number: z.string().trim().min(1).max(100), status: z.enum(['AVAILABLE', 'BOOKED', 'REGISTERED', 'SOLD', 'RESERVED', 'BLOCKED']).optional(), section_or_phase: z.string().max(120).nullable().optional(), facing: z.string().max(80).nullable().optional(), area_sqft: z.number().finite().nonnegative().max(100000000).nullable().optional(), price: z.number().finite().nonnegative().max(100000000000).nullable().optional(), building_id: idSchema.nullable().optional(), floor_id: idSchema.nullable().optional(), unit_type: z.string().max(100).nullable().optional(), plinth_area_sqft: z.number().finite().nonnegative().max(100000000).nullable().optional(), common_area_sqft: z.number().finite().nonnegative().max(100000000).nullable().optional(), saleable_area_sqft: z.number().finite().nonnegative().max(100000000).nullable().optional(), carpet_area_sqft: z.number().finite().nonnegative().max(100000000).nullable().optional(), uds_sqft: z.number().finite().nonnegative().max(100000000).nullable().optional(), share_type: z.string().max(100).nullable().optional() }).strict();
 const propertyUpdateSchema = propertySchema.omit({ project_id: true, property_type: true, property_number: true }).partial().strict();
+
+function withCrmTenant(
+  permission: PermissionKey,
+  legacyRoles: ('ADMIN' | 'CRM_STAFF')[] = ['ADMIN', 'CRM_STAFF']
+) {
+  return (req: AuthRequest, res: Response, next: NextFunction) => {
+    if (isPostgresEnabled()) {
+      return resolveTenantContext(req, res, () => requirePermission(permission)(req, res, next));
+    }
+    return requireRole(legacyRoles)(req, res, next);
+  };
+}
+
+function handleCrmError(res: Response, err: any, fallbackMessage: string, defaultStatus = 500) {
+  if (err instanceof TenantDomainError) {
+    return res.status(err.statusCode).json({ error: err.message, code: err.code });
+  }
+  const status = typeof err?.statusCode === 'number' ? err.statusCode : defaultStatus;
+  return res.status(status).json({ error: err?.message || fallbackMessage });
+}
 
 export const crmRouter = Router();
 
@@ -56,7 +85,6 @@ crmRouter.post('/auth/login', rateLimit('login', Number(process.env.LOGIN_RATE_L
       return res.status(401).json({ error: 'Invalid username or password.' });
     }
 
-    // Verify bcrypt hash
     let isValid = false;
     try {
       isValid = bcrypt.compareSync(cleanPassword, user.password_hash);
@@ -89,7 +117,15 @@ crmRouter.post('/auth/login', rateLimit('login', Number(process.env.LOGIN_RATE_L
   }
 });
 
-crmRouter.get('/auth/me', authenticateToken, (req: AuthRequest, res: Response) => {
+crmRouter.get('/auth/me', authenticateToken, async (req: AuthRequest, res: Response) => {
+  if (isPostgresEnabled()) {
+    try {
+      const organizations = await listUserOrganizations(req.user!.id);
+      return res.json({ user: req.user, organizations });
+    } catch {
+      return res.json({ user: req.user, organizations: [] });
+    }
+  }
   res.json({ user: req.user });
 });
 
@@ -97,55 +133,66 @@ crmRouter.get('/auth/me', authenticateToken, (req: AuthRequest, res: Response) =
 // PROJECTS & CONFIGURATION
 // ==========================================
 
-crmRouter.get('/projects', authenticateToken, (req: AuthRequest, res: Response) => {
+crmRouter.get('/projects', authenticateToken, withCrmTenant('projects:read'), async (req: AuthRequest, res: Response) => {
   try {
-    const projects = getAllProjects();
+    const projects = req.tenantContext
+      ? await tenantDomainService.listProjects(req.tenantContext, true)
+      : getAllProjects();
     res.json({ success: true, projects });
   } catch (err: any) {
-    res.status(500).json({ error: err.message || 'Failed to fetch projects.' });
+    handleCrmError(res, err, 'Failed to fetch projects.');
   }
 });
 
-crmRouter.post('/projects', authenticateToken, requireRole(['ADMIN', 'CRM_STAFF']), validateBody(projectSchema), (req: AuthRequest, res: Response) => {
+crmRouter.post('/projects', authenticateToken, withCrmTenant('projects:write'), validateBody(projectSchema), async (req: AuthRequest, res: Response) => {
   try {
-    const newProject = createProject(req.body, req.user!.id, req.user!.role);
+    const newProject = req.tenantContext
+      ? await tenantDomainService.createProject(req.tenantContext, req.body)
+      : createProject(req.body, req.user!.id, req.user!.role);
     res.status(201).json({ success: true, project: newProject, message: `Project '${newProject?.name}' created successfully.` });
   } catch (err: any) {
-    res.status(400).json({ error: err.message || 'Failed to create project.' });
+    handleCrmError(res, err, 'Failed to create project.', 400);
   }
 });
 
-crmRouter.get('/projects/:id', authenticateToken, (req: AuthRequest, res: Response) => {
+crmRouter.get('/projects/:id', authenticateToken, withCrmTenant('projects:read'), async (req: AuthRequest, res: Response) => {
   try {
-    const project = getProjectById(req.params.id as string);
+    const projectId = req.params.id as string;
+    const project = req.tenantContext
+      ? await tenantDomainService.getProjectById(req.tenantContext, projectId, true)
+      : getProjectById(projectId);
     if (!project) return res.status(404).json({ error: 'Project not found.' });
     res.json({ success: true, project });
   } catch (err: any) {
-    res.status(500).json({ error: err.message || 'Failed to fetch project.' });
+    handleCrmError(res, err, 'Failed to fetch project.');
   }
 });
 
-crmRouter.put('/projects/:id', authenticateToken, requireRole(['ADMIN', 'CRM_STAFF']), validateBody(projectSchema.partial()), (req: AuthRequest, res: Response) => {
-  try {
-    const updated = updateProject(req.params.id as string, req.body, req.user!.id, req.user!.role);
-    res.json({ success: true, project: updated });
-  } catch (err: any) {
-    res.status(500).json({ error: err.message || 'Failed to update project.' });
-  }
-});
-
-// Secure Project Deletion Endpoint
-crmRouter.delete('/projects/:id', authenticateToken, requireRole(['ADMIN']), (req: AuthRequest, res: Response) => {
+crmRouter.put('/projects/:id', authenticateToken, withCrmTenant('projects:write'), validateBody(projectSchema.partial()), async (req: AuthRequest, res: Response) => {
   try {
     const projectId = req.params.id as string;
-    const result = deleteProject(projectId, req.user!.id, req.user!.role);
-    res.json({ ...result });
+    const updated = req.tenantContext
+      ? await tenantDomainService.updateProject(req.tenantContext, projectId, req.body)
+      : updateProject(projectId, req.body, req.user!.id, req.user!.role);
+    res.json({ success: true, project: updated });
   } catch (err: any) {
-    res.status(500).json({ error: err.message || 'Failed to delete project.' });
+    handleCrmError(res, err, 'Failed to update project.');
   }
 });
 
-crmRouter.post('/projects/:id/reconfigure-type', authenticateToken, requireRole(['ADMIN']), (req: AuthRequest, res: Response) => {
+crmRouter.delete('/projects/:id', authenticateToken, withCrmTenant('projects:write', ['ADMIN']), async (req: AuthRequest, res: Response) => {
+  try {
+    const projectId = req.params.id as string;
+    const result = req.tenantContext
+      ? await tenantDomainService.deleteProject(req.tenantContext, projectId)
+      : deleteProject(projectId, req.user!.id, req.user!.role);
+    res.json({ ...result });
+  } catch (err: any) {
+    handleCrmError(res, err, 'Failed to delete project.');
+  }
+});
+
+crmRouter.post('/projects/:id/reconfigure-type', authenticateToken, withCrmTenant('projects:write', ['ADMIN']), (req: AuthRequest, res: Response) => {
   try {
     const { newType, reason } = req.body;
     if (!newType || !['PLOT', 'APARTMENT', 'COMMERCIAL'].includes(newType)) {
@@ -158,52 +205,63 @@ crmRouter.post('/projects/:id/reconfigure-type', authenticateToken, requireRole(
     const updated = reconfigureProjectType(req.params.id as string, newType, reason, req.user!.id, req.user!.role);
     res.json({ success: true, project: updated, message: `Project successfully reconfigured to ${newType}.` });
   } catch (err: any) {
-    res.status(500).json({ error: err.message || 'Failed to reconfigure project type.' });
+    handleCrmError(res, err, 'Failed to reconfigure project type.');
   }
 });
 
-crmRouter.get('/projects/:id/health', authenticateToken, (req: AuthRequest, res: Response) => {
+crmRouter.get('/projects/:id/health', authenticateToken, withCrmTenant('projects:read'), async (req: AuthRequest, res: Response) => {
   try {
-    const health = getProjectHealth(req.params.id as string);
+    const projectId = req.params.id as string;
+    const health = req.tenantContext
+      ? await tenantDomainService.getProjectHealth(req.tenantContext, projectId)
+      : getProjectHealth(projectId);
     res.json({ success: true, health });
   } catch (err: any) {
-    res.status(500).json({ error: err.message || 'Failed to fetch project health metrics.' });
+    handleCrmError(res, err, 'Failed to fetch project health metrics.');
   }
 });
 
-crmRouter.get('/projects/:id/versions', authenticateToken, (req: AuthRequest, res: Response) => {
+crmRouter.get('/projects/:id/versions', authenticateToken, withCrmTenant('projects:read'), async (req: AuthRequest, res: Response) => {
   try {
-    const versions = getProjectVersions(req.params.id as string);
+    const projectId = req.params.id as string;
+    const versions = req.tenantContext
+      ? await tenantDomainService.getProjectVersions(req.tenantContext, projectId)
+      : getProjectVersions(projectId);
     res.json({ success: true, versions });
   } catch (err: any) {
-    res.status(500).json({ error: err.message || 'Failed to fetch versions.' });
+    handleCrmError(res, err, 'Failed to fetch versions.');
   }
 });
 
-crmRouter.get('/projects/:id/layout-analysis', authenticateToken, (req: AuthRequest, res: Response) => {
+crmRouter.get('/projects/:id/layout-analysis', authenticateToken, withCrmTenant('projects:read'), async (req: AuthRequest, res: Response) => {
   try {
-    const analysis = layoutAnalysisService.getLayoutAnalysis(req.params.id as string);
+    const projectId = req.params.id as string;
+    if (req.tenantContext) {
+      const project = await tenantDomainService.getProjectById(req.tenantContext, projectId, true);
+      if (!project) return res.status(404).json({ error: 'Project not found.' });
+    }
+    const analysis = layoutAnalysisService.getLayoutAnalysis(projectId);
     res.json({ success: true, analysis });
   } catch (err: any) {
-    res.status(500).json({ error: err.message || 'Failed to fetch layout analysis.' });
+    handleCrmError(res, err, 'Failed to fetch layout analysis.');
   }
 });
 
-crmRouter.post('/projects/:id/layout-analysis/approve', authenticateToken, requireRole(['ADMIN', 'CRM_STAFF']), (req: AuthRequest, res: Response) => {
+crmRouter.post('/projects/:id/layout-analysis/approve', authenticateToken, withCrmTenant('projects:write'), (req: AuthRequest, res: Response) => {
   try {
     const updated = layoutAnalysisService.approveLayoutAnalysis(req.params.id as string, req.body, req.user!.id);
     res.json({ success: true, analysis: updated, message: 'Layout analysis approved successfully.' });
   } catch (err: any) {
-    res.status(500).json({ error: err.message || 'Failed to approve layout analysis.' });
+    handleCrmError(res, err, 'Failed to approve layout analysis.');
   }
 });
 
-crmRouter.post('/projects/:slug/sync-official', authenticateToken, requireRole(['ADMIN', 'CRM_STAFF']), (req: AuthRequest, res: Response) => {
+crmRouter.post('/projects/:slug/sync-official', authenticateToken, withCrmTenant('projects:write'), (req: AuthRequest, res: Response) => {
   try {
     const result = officialWebsiteService.syncProjectContent(req.params.slug as string, req.user!.id, req.user!.role);
     res.json(result);
   } catch (err: any) {
-    res.status(500).json({ error: err.message || 'Failed to sync project content with official website.' });
+    handleCrmError(res, err, 'Failed to sync project content with official website.');
   }
 });
 
@@ -211,17 +269,19 @@ crmRouter.post('/projects/:slug/sync-official', authenticateToken, requireRole([
 // LAYOUT VERSION MANAGEMENT & DELETION
 // ==========================================
 
-crmRouter.get('/projects/:id/layouts', authenticateToken, (req: AuthRequest, res: Response) => {
+crmRouter.get('/projects/:id/layouts', authenticateToken, withCrmTenant('projects:read'), async (req: AuthRequest, res: Response) => {
   try {
-    const layouts = getProjectLayouts(req.params.id as string);
+    const projectId = req.params.id as string;
+    const layouts = req.tenantContext
+      ? await tenantDomainService.getProjectLayouts(req.tenantContext, projectId)
+      : getProjectLayouts(projectId);
     res.json({ success: true, layouts });
   } catch (err: any) {
-    res.status(500).json({ error: err.message || 'Failed to fetch project layouts.' });
+    handleCrmError(res, err, 'Failed to fetch project layouts.');
   }
 });
 
-// Layout Upload & Publishing Route
-crmRouter.post('/projects/:id/layout', rateLimit('upload', Number(process.env.UPLOAD_RATE_LIMIT || 20), 60_000), authenticateToken, requireRole(['ADMIN', 'CRM_STAFF']), layoutUpload.single('file'), async (req: AuthRequest, res: Response) => {
+crmRouter.post('/projects/:id/layout', rateLimit('upload', Number(process.env.UPLOAD_RATE_LIMIT || 20), 60_000), authenticateToken, withCrmTenant('projects:write'), layoutUpload.single('file'), async (req: AuthRequest, res: Response) => {
   try {
     const projectId = req.params.id as string;
     const { name, layoutType, status, isDraft } = req.body;
@@ -243,18 +303,17 @@ crmRouter.post('/projects/:id/layout', rateLimit('upload', Number(process.env.UP
         svgContent = req.file.buffer.toString('utf-8');
       }
 
-      // Upload layout directly to authoritative Supabase Storage
       const storageResult = await uploadLayoutToStorage(
         projectId,
         req.file.buffer,
         req.file.originalname,
-        req.file.mimetype
+        req.file.mimetype,
+        req.tenantContext?.organizationId
       );
 
       if (storageResult.success && storageResult.publicUrl) {
         imageUrl = storageResult.publicUrl;
       } else {
-        // Fallback to local copy only in local dev if Supabase is unavailable
         const persistentLayoutsDir = path.join(config.uploadsDir, 'layouts');
         const publicLayoutsDir = path.join(process.cwd(), 'public', 'layouts');
 
@@ -278,23 +337,22 @@ crmRouter.post('/projects/:id/layout', rateLimit('upload', Number(process.env.UP
 
     const targetStatus = (status === 'DRAFT' || isDraft === 'true' || isDraft === true) ? 'DRAFT' : 'PUBLISHED';
 
-    const layout = uploadProjectLayout(
-      projectId,
-      {
-        name: name || 'Official Project Layout',
-        layoutType: (layoutType as any) || 'MASTER_PLAN',
-        imageUrl,
-        svgContent,
-        status: targetStatus,
-        referenceStats: {
-          uploadedFilename: req.file?.originalname || 'vector_layout.svg',
-          uploadedAt: new Date().toISOString(),
-          isReviewedByCrm: true
-        }
-      },
-      req.user!.id,
-      req.user!.role
-    );
+    const layoutPayload = {
+      name: name || 'Official Project Layout',
+      layoutType: (layoutType as any) || 'MASTER_PLAN',
+      imageUrl,
+      svgContent,
+      status: targetStatus as 'DRAFT' | 'PUBLISHED',
+      referenceStats: {
+        uploadedFilename: req.file?.originalname || 'vector_layout.svg',
+        uploadedAt: new Date().toISOString(),
+        isReviewedByCrm: true
+      }
+    };
+
+    const layout = req.tenantContext
+      ? await tenantDomainService.uploadProjectLayout(req.tenantContext, projectId, layoutPayload)
+      : uploadProjectLayout(projectId, layoutPayload, req.user!.id, req.user!.role);
 
     const msg = targetStatus === 'DRAFT'
       ? 'Layout draft uploaded successfully. It is saved in CRM drafts and not yet visible to customers.'
@@ -302,50 +360,64 @@ crmRouter.post('/projects/:id/layout', rateLimit('upload', Number(process.env.UP
 
     res.json({ success: true, layout, message: msg });
   } catch (err: any) {
-    res.status(500).json({ error: err.message || 'Failed to upload project layout.' });
+    handleCrmError(res, err, 'Failed to upload project layout.');
   }
 });
 
-
-crmRouter.post('/projects/:id/layouts/:layoutId/publish', authenticateToken, requireRole(['ADMIN', 'CRM_STAFF']), (req: AuthRequest, res: Response) => {
-  try {
-    const layout = publishLayout(req.params.layoutId as string, req.user!.id, req.user!.role);
-    res.json({ success: true, layout, message: 'Layout version published successfully.' });
-  } catch (err: any) {
-    res.status(500).json({ error: err.message || 'Failed to publish layout.' });
-  }
-});
-
-crmRouter.delete('/projects/:id/layouts/:layoutId', authenticateToken, requireRole(['ADMIN', 'CRM_STAFF']), (req: AuthRequest, res: Response) => {
-  try {
-    const result = deleteLayout(req.params.layoutId as string, req.user!.id, req.user!.role);
-    res.json({ ...result });
-  } catch (err: any) {
-    res.status(500).json({ error: err.message || 'Failed to delete layout.' });
-  }
-});
-
-crmRouter.delete('/projects/:id/layout', authenticateToken, requireRole(['ADMIN', 'CRM_STAFF']), (req: AuthRequest, res: Response) => {
+crmRouter.post('/projects/:id/layouts/:layoutId/publish', authenticateToken, withCrmTenant('projects:write'), async (req: AuthRequest, res: Response) => {
   try {
     const projectId = req.params.id as string;
+    const layoutId = req.params.layoutId as string;
+    const layout = req.tenantContext
+      ? await tenantDomainService.publishLayout(req.tenantContext, projectId, layoutId)
+      : publishLayout(layoutId, req.user!.id, req.user!.role);
+    res.json({ success: true, layout, message: 'Layout version published successfully.' });
+  } catch (err: any) {
+    handleCrmError(res, err, 'Failed to publish layout.');
+  }
+});
+
+crmRouter.delete('/projects/:id/layouts/:layoutId', authenticateToken, withCrmTenant('projects:write'), async (req: AuthRequest, res: Response) => {
+  try {
+    const projectId = req.params.id as string;
+    const layoutId = req.params.layoutId as string;
+    const result = req.tenantContext
+      ? await tenantDomainService.deleteLayout(req.tenantContext, projectId, layoutId)
+      : deleteLayout(layoutId, req.user!.id, req.user!.role);
+    res.json({ ...result });
+  } catch (err: any) {
+    handleCrmError(res, err, 'Failed to delete layout.');
+  }
+});
+
+crmRouter.delete('/projects/:id/layout', authenticateToken, withCrmTenant('projects:write'), async (req: AuthRequest, res: Response) => {
+  try {
+    const projectId = req.params.id as string;
+    if (req.tenantContext) {
+      const current = await tenantDomainService.getActiveLayout(req.tenantContext, projectId);
+      if (current) {
+        await tenantDomainService.deleteLayout(req.tenantContext, projectId, current.id);
+        return res.json({ success: true, message: 'Official layout deleted successfully. Customers will now see layout unavailable.' });
+      }
+      return res.json({ success: true, message: 'No active layout was found to delete.' });
+    }
     const current = getProjectLayout(projectId);
     if (current) {
-      const result = deleteLayout(current.id, req.user!.id, req.user!.role);
+      deleteLayout(current.id, req.user!.id, req.user!.role);
       res.json({ success: true, message: 'Official layout deleted successfully. Customers will now see layout unavailable.' });
     } else {
       res.json({ success: true, message: 'No active layout was found to delete.' });
     }
   } catch (err: any) {
-    res.status(500).json({ error: err.message || 'Failed to delete layout.' });
+    handleCrmError(res, err, 'Failed to delete layout.');
   }
 });
-
 
 // ==========================================
 // INVENTORY & PROPERTY MANAGEMENT
 // ==========================================
 
-crmRouter.get('/properties', authenticateToken, (req: AuthRequest, res: Response) => {
+crmRouter.get('/properties', authenticateToken, withCrmTenant('properties:read'), async (req: AuthRequest, res: Response) => {
   try {
     const filter = {
       projectId: req.query.projectId ? String(req.query.projectId) : undefined,
@@ -360,68 +432,86 @@ crmRouter.get('/properties', authenticateToken, (req: AuthRequest, res: Response
       search: req.query.search ? String(req.query.search) : undefined,
       includeSuperseded: req.query.includeSuperseded === 'true',
       includeArchived: req.query.includeArchived === 'true',
-      includeDrafts: true, // CRM sees pending draft changes
+      includeDrafts: true,
       limit: req.query.limit ? parseInt(String(req.query.limit), 10) : 500,
       offset: req.query.offset ? parseInt(String(req.query.offset), 10) : 0,
     };
 
-    const result = getProperties(filter);
+    const result = req.tenantContext
+      ? await tenantDomainService.listProperties(req.tenantContext, filter)
+      : getProperties(filter);
     res.json({ success: true, total: result.total, properties: result.properties });
   } catch (err: any) {
-    res.status(500).json({ error: err.message || 'Failed to fetch properties.' });
+    handleCrmError(res, err, 'Failed to fetch properties.');
   }
 });
 
-crmRouter.post('/properties', authenticateToken, requireRole(['ADMIN', 'CRM_STAFF']), validateBody(propertySchema), (req: AuthRequest, res: Response) => {
+crmRouter.post('/properties', authenticateToken, withCrmTenant('properties:write'), validateBody(propertySchema), async (req: AuthRequest, res: Response) => {
   try {
-    const property = createProperty(req.body, req.user!.id, req.user!.role);
+    const property = req.tenantContext
+      ? await tenantDomainService.createProperty(req.tenantContext, req.body)
+      : createProperty(req.body, req.user!.id, req.user!.role);
     res.json({ success: true, property });
   } catch (err: any) {
-    res.status(400).json({ error: err.message || 'Failed to create property.' });
+    handleCrmError(res, err, 'Failed to create property.', 400);
   }
 });
 
-crmRouter.put('/properties/:id', authenticateToken, requireRole(['ADMIN', 'CRM_STAFF']), validateBody(propertyUpdateSchema), (req: AuthRequest, res: Response) => {
+crmRouter.put('/properties/:id', authenticateToken, withCrmTenant('properties:write'), validateBody(propertyUpdateSchema), async (req: AuthRequest, res: Response) => {
   try {
     const isDraft = req.query.draft === 'true';
-    const property = updateProperty(req.params.id as string, req.body, req.user!.id, req.user!.role, isDraft);
+    const propertyId = req.params.id as string;
+    const property = req.tenantContext
+      ? await tenantDomainService.updateProperty(req.tenantContext, propertyId, req.body, isDraft)
+      : updateProperty(propertyId, req.body, req.user!.id, req.user!.role, isDraft);
     res.json({ success: true, property });
   } catch (err: any) {
-    res.status(400).json({ error: err.message || 'Failed to update property.' });
+    handleCrmError(res, err, 'Failed to update property.', 400);
   }
 });
 
-crmRouter.post('/properties/:id/stage-status', authenticateToken, (req: AuthRequest, res: Response) => {
+crmRouter.post('/properties/:id/stage-status', authenticateToken, withCrmTenant('properties:write'), async (req: AuthRequest, res: Response) => {
   try {
     const { status } = req.body;
     if (!status) return res.status(400).json({ error: 'Status is required.' });
-    const property = stageStatusUpdate(req.params.id as string, status, req.user!.id, req.user!.role);
+    const propertyId = req.params.id as string;
+    const property = req.tenantContext
+      ? await tenantDomainService.stageStatusUpdate(req.tenantContext, propertyId, status)
+      : stageStatusUpdate(propertyId, status, req.user!.id, req.user!.role);
     res.json({ success: true, property, message: 'Status staged in draft mode. Click Publish when ready to update customer view.' });
   } catch (err: any) {
-    res.status(400).json({ error: err.message || 'Failed to stage status update.' });
+    handleCrmError(res, err, 'Failed to stage status update.', 400);
   }
 });
 
-crmRouter.post('/properties/:id/archive', authenticateToken, (req: AuthRequest, res: Response) => {
+crmRouter.post('/properties/:id/archive', authenticateToken, withCrmTenant('properties:write'), async (req: AuthRequest, res: Response) => {
   try {
     const { reason } = req.body;
-    archiveProperty(req.params.id as string, reason || 'Archived by CRM Staff', req.user!.id, req.user!.role);
+    const propertyId = req.params.id as string;
+    if (req.tenantContext) {
+      await tenantDomainService.archiveProperty(req.tenantContext, propertyId, reason || 'Archived by CRM Staff');
+    } else {
+      archiveProperty(propertyId, reason || 'Archived by CRM Staff', req.user!.id, req.user!.role);
+    }
     res.json({ success: true, message: 'Property archived safely.' });
   } catch (err: any) {
-    res.status(400).json({ error: err.message || 'Failed to archive property.' });
+    handleCrmError(res, err, 'Failed to archive property.', 400);
   }
 });
 
-crmRouter.post('/properties/:id/geometry', authenticateToken, (req: AuthRequest, res: Response) => {
+crmRouter.post('/properties/:id/geometry', authenticateToken, withCrmTenant('properties:write'), async (req: AuthRequest, res: Response) => {
   try {
     const { layoutId, geometryData } = req.body;
     if (!layoutId || !geometryData) {
       return res.status(400).json({ error: 'layoutId and geometryData are required.' });
     }
-    const result = savePropertyGeometry(req.params.id as string, layoutId, geometryData, req.user!.id, req.user!.role);
+    const propertyId = req.params.id as string;
+    const result = req.tenantContext
+      ? await tenantDomainService.savePropertyGeometry(req.tenantContext, propertyId, layoutId, geometryData)
+      : savePropertyGeometry(propertyId, layoutId, geometryData, req.user!.id, req.user!.role);
     res.json({ success: true, result });
   } catch (err: any) {
-    res.status(400).json({ error: err.message || 'Failed to map geometry.' });
+    handleCrmError(res, err, 'Failed to map geometry.', 400);
   }
 });
 
@@ -429,35 +519,41 @@ crmRouter.post('/properties/:id/geometry', authenticateToken, (req: AuthRequest,
 // DRAFT & PUBLISH MANAGEMENT
 // ==========================================
 
-crmRouter.get('/drafts', authenticateToken, (req: AuthRequest, res: Response) => {
+crmRouter.get('/drafts', authenticateToken, withCrmTenant('properties:read'), async (req: AuthRequest, res: Response) => {
   try {
     const projectId = req.query.projectId ? String(req.query.projectId) : undefined;
-    const drafts = getPendingDrafts(projectId);
+    const drafts = req.tenantContext
+      ? await tenantDomainService.getPendingDrafts(req.tenantContext, projectId)
+      : getPendingDrafts(projectId);
     res.json({ success: true, count: drafts.length, drafts });
   } catch (err: any) {
-    res.status(500).json({ error: err.message || 'Failed to fetch drafts.' });
+    handleCrmError(res, err, 'Failed to fetch drafts.');
   }
 });
 
-crmRouter.post('/publish', authenticateToken, (req: AuthRequest, res: Response) => {
+crmRouter.post('/publish', authenticateToken, withCrmTenant('drafts:publish'), async (req: AuthRequest, res: Response) => {
   try {
     const { projectId } = req.body;
     if (!projectId) return res.status(400).json({ error: 'projectId is required.' });
-    const result = publishProjectDrafts(projectId, req.user!.id, req.user!.role);
+    const result = req.tenantContext
+      ? await tenantDomainService.publishProjectDrafts(req.tenantContext, projectId)
+      : publishProjectDrafts(projectId, req.user!.id, req.user!.role);
     res.json({ success: true, ...result });
   } catch (err: any) {
-    res.status(500).json({ error: err.message || 'Failed to publish draft changes.' });
+    handleCrmError(res, err, 'Failed to publish draft changes.');
   }
 });
 
-crmRouter.post('/discard-drafts', authenticateToken, (req: AuthRequest, res: Response) => {
+crmRouter.post('/discard-drafts', authenticateToken, withCrmTenant('drafts:publish'), async (req: AuthRequest, res: Response) => {
   try {
     const { projectId } = req.body;
     if (!projectId) return res.status(400).json({ error: 'projectId is required.' });
-    const result = discardDraftChanges(projectId, req.user!.id, req.user!.role);
+    const result = req.tenantContext
+      ? await tenantDomainService.discardDraftChanges(req.tenantContext, projectId)
+      : discardDraftChanges(projectId, req.user!.id, req.user!.role);
     res.json({ success: true, ...result, message: 'All draft changes discarded.' });
   } catch (err: any) {
-    res.status(500).json({ error: err.message || 'Failed to discard drafts.' });
+    handleCrmError(res, err, 'Failed to discard drafts.');
   }
 });
 
@@ -465,17 +561,17 @@ crmRouter.post('/discard-drafts', authenticateToken, (req: AuthRequest, res: Res
 // EXCEL IMPORT PIPELINE
 // ==========================================
 
-crmRouter.post('/excel/sheets', rateLimit('upload', Number(process.env.UPLOAD_RATE_LIMIT || 20), 60_000), authenticateToken, excelUpload.single('file'), (req: AuthRequest, res: Response) => {
+crmRouter.post('/excel/sheets', rateLimit('upload', Number(process.env.UPLOAD_RATE_LIMIT || 20), 60_000), authenticateToken, withCrmTenant('imports:apply'), excelUpload.single('file'), (req: AuthRequest, res: Response) => {
   try {
     if (!req.file) return res.status(400).json({ error: 'No Excel file uploaded.' });
     const sheets = parseExcelSheets(req.file.buffer);
     res.json({ success: true, sheets, filename: req.file.originalname });
   } catch (err: any) {
-    res.status(400).json({ error: err.message || 'Failed to parse Excel workbook.' });
+    handleCrmError(res, err, 'Failed to parse Excel workbook.', 400);
   }
 });
 
-crmRouter.post('/excel/preview', rateLimit('upload', Number(process.env.UPLOAD_RATE_LIMIT || 20), 60_000), authenticateToken, excelUpload.single('file'), (req: AuthRequest, res: Response) => {
+crmRouter.post('/excel/preview', rateLimit('upload', Number(process.env.UPLOAD_RATE_LIMIT || 20), 60_000), authenticateToken, withCrmTenant('imports:apply'), excelUpload.single('file'), async (req: AuthRequest, res: Response) => {
   try {
     if (!req.file) return res.status(400).json({ error: 'No Excel file uploaded.' });
     const { projectId, sheetName, customMapping } = req.body;
@@ -492,9 +588,14 @@ crmRouter.post('/excel/preview', rateLimit('upload', Number(process.env.UPLOAD_R
       }
     }
 
-    const preview = generateImportPreview(req.file.buffer, req.file.originalname, projectId, sheetName, req.user!.id, parsedCustomMapping);
+    const preview = req.tenantContext
+      ? await tenantDomainService.generateImportPreview(req.tenantContext, req.file.buffer, req.file.originalname, projectId, sheetName, parsedCustomMapping)
+      : generateImportPreview(req.file.buffer, req.file.originalname, projectId, sheetName, req.user!.id, parsedCustomMapping);
     res.json({ success: true, preview });
   } catch (err: any) {
+    if (err instanceof TenantDomainError && err.statusCode === 404) {
+      return res.status(404).json({ error: err.message, code: err.code });
+    }
     let availableHeaders: any[] = [];
     let identifierCandidates: any[] = [];
     try {
@@ -509,7 +610,8 @@ crmRouter.post('/excel/preview', rateLimit('upload', Number(process.env.UPLOAD_R
       error: err.message || 'Failed to generate import preview.',
       requiresMapping: Boolean(
         err.message?.includes("couldn't confidently identify") ||
-        err.message?.includes('property identifier')
+        err.message?.includes('property identifier') ||
+        err.code === 'MAPPING_REQUIRED'
       ),
       availableHeaders,
       identifierCandidates
@@ -517,45 +619,52 @@ crmRouter.post('/excel/preview', rateLimit('upload', Number(process.env.UPLOAD_R
   }
 });
 
-crmRouter.post('/excel/apply', authenticateToken, async (req: AuthRequest, res: Response) => {
+crmRouter.post('/excel/apply', authenticateToken, withCrmTenant('imports:apply'), async (req: AuthRequest, res: Response) => {
   try {
     const { importId, skipInvalid, rowActions } = req.body;
     if (!importId) return res.status(400).json({ error: 'importId is required.' });
-    const result = await applyImport(importId, req.user!.id, req.user!.role, {
-      skipInvalid: Boolean(skipInvalid),
-      rowActions: rowActions || undefined
-    });
+    const result = req.tenantContext
+      ? await tenantDomainService.applyImport(req.tenantContext, importId, {
+          skipInvalid: Boolean(skipInvalid),
+          rowActions: rowActions || undefined,
+        })
+      : await applyImport(importId, req.user!.id, req.user!.role, {
+          skipInvalid: Boolean(skipInvalid),
+          rowActions: rowActions || undefined
+        });
     res.json(result);
   } catch (err: any) {
-    res.status(400).json({ error: err.message || 'Failed to apply import.' });
+    handleCrmError(res, err, 'Failed to apply import.', 400);
   }
 });
-
 
 // ==========================================
 // AUDIT LOGS
 // ==========================================
 
-crmRouter.get('/audit-logs', authenticateToken, (req: AuthRequest, res: Response) => {
+crmRouter.get('/audit-logs', authenticateToken, withCrmTenant('audit:read'), async (req: AuthRequest, res: Response) => {
   try {
     const projectId = req.query.projectId ? String(req.query.projectId) : undefined;
     const limit = req.query.limit ? parseInt(String(req.query.limit), 10) : 50;
     const offset = req.query.offset ? parseInt(String(req.query.offset), 10) : 0;
-    const logs = getAuditLogs(projectId, limit, offset);
+    const logs = req.tenantContext
+      ? await tenantDomainService.listAuditLogs(req.tenantContext, projectId, limit, offset)
+      : getAuditLogs(projectId, limit, offset);
     res.json({ success: true, logs });
   } catch (err: any) {
-    res.status(500).json({ error: err.message || 'Failed to fetch audit logs.' });
+    handleCrmError(res, err, 'Failed to fetch audit logs.');
   }
 });
 
-crmRouter.post('/projects/:id/clear-inventory', authenticateToken, requireRole(['ADMIN', 'CRM_STAFF']), async (req: AuthRequest, res: Response) => {
+crmRouter.post('/projects/:id/clear-inventory', authenticateToken, withCrmTenant('properties:write', ['ADMIN', 'CRM_STAFF']), async (req: AuthRequest, res: Response) => {
   try {
     const { confirmation } = req.body;
     const projectId = Array.isArray(req.params.id) ? req.params.id[0] : req.params.id;
-    const result = await clearProjectInventory(projectId, req.user!.id, req.user!.role, confirmation);
+    const result = req.tenantContext
+      ? await tenantDomainService.clearProjectInventory(req.tenantContext, projectId, confirmation)
+      : await clearProjectInventory(projectId, req.user!.id, req.user!.role, confirmation);
     res.json(result);
   } catch (err: any) {
-    res.status(400).json({ error: err.message || 'Failed to clear project inventory.' });
+    handleCrmError(res, err, 'Failed to clear project inventory.', 400);
   }
 });
-

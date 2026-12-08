@@ -117,12 +117,33 @@ export interface Floor {
   floor_plan_svg: string | null;
 }
 
+export interface OrganizationSummary {
+  organizationId: string;
+  slug: string;
+  displayName: string;
+  organizationStatus: 'ACTIVE' | 'SUSPENDED' | 'ARCHIVED';
+  membershipId: string;
+  membershipStatus: 'INVITED' | 'ACTIVE' | 'SUSPENDED' | 'REVOKED';
+  membershipVersion: number;
+  roleKeys: string[];
+}
+
+export interface TenantContextSummary {
+  organizationId: string;
+  membershipId: string;
+  userId: string;
+  roleKeys: string[];
+  permissions: string[];
+  membershipVersion: number;
+}
+
 export interface User {
   id: string;
   username: string;
   email: string;
   role: 'ADMIN' | 'CRM_STAFF';
   fullName: string;
+  organizations?: OrganizationSummary[];
 }
 
 export interface AuditLog {

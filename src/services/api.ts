@@ -1,10 +1,27 @@
-import { Project, Property, LayoutPlan, Building, User, AuditLog } from '../types/models.ts';
+import { Project, Property, LayoutPlan, Building, User, AuditLog, OrganizationSummary, TenantContextSummary } from '../types/models.ts';
 
 const API_BASE = '/api';
+const AUTH_TOKEN_KEY = 'nova_auth_token';
+const ACTIVE_ORG_KEY = 'nova_active_org_id';
+const PUBLIC_WORKSPACE_KEY = 'nova_public_workspace_slug';
 
 function getAuthHeader(): Record<string, string> {
-  const token = localStorage.getItem('nova_auth_token');
+  const token = localStorage.getItem(AUTH_TOKEN_KEY);
   return token ? { 'Authorization': `Bearer ${token}` } : {};
+}
+
+function getTenantHeader(): Record<string, string> {
+  const orgId = localStorage.getItem(ACTIVE_ORG_KEY);
+  return orgId ? { 'X-Organization-Id': orgId } : {};
+}
+
+function getCrmHeaders(extra: Record<string, string> = {}): Record<string, string> {
+  return { ...getAuthHeader(), ...getTenantHeader(), ...extra };
+}
+
+function getPublicWorkspaceHeaders(extra: Record<string, string> = {}): Record<string, string> {
+  const slug = localStorage.getItem(PUBLIC_WORKSPACE_KEY);
+  return slug ? { 'X-Organization-Slug': slug, ...extra } : extra;
 }
 
 // Safe central request handler that guarantees proper JSON parsing and graceful error messages
@@ -47,8 +64,9 @@ async function request<T = any>(
         ? data.error 
         : (data?.error?.message || data?.message || `${fallbackMessage} (HTTP ${res.status})`);
       const err: any = new Error(errorMsg);
+      err.status = res.status;
       err.data = data;
-      err.code = data?.error?.code;
+      err.code = data?.code || data?.error?.code;
       err.requiresMapping = data?.requiresMapping;
       err.availableHeaders = data?.availableHeaders;
       err.identifierCandidates = data?.identifierCandidates;
@@ -78,12 +96,69 @@ async function request<T = any>(
 
 export const api = {
   // -------------------------------------------------------------
+  // WORKSPACE / ORGANIZATION SELECTION
+  // -------------------------------------------------------------
+  getActiveOrganizationId(): string | null {
+    return localStorage.getItem(ACTIVE_ORG_KEY);
+  },
+
+  setActiveOrganizationId(organizationId: string | null): void {
+    if (organizationId) {
+      localStorage.setItem(ACTIVE_ORG_KEY, organizationId);
+    } else {
+      localStorage.removeItem(ACTIVE_ORG_KEY);
+    }
+  },
+
+  setPublicWorkspaceSlug(slug: string | null): void {
+    if (slug) {
+      localStorage.setItem(PUBLIC_WORKSPACE_KEY, slug);
+    } else {
+      localStorage.removeItem(PUBLIC_WORKSPACE_KEY);
+    }
+  },
+
+  clearWorkspaceState(): void {
+    localStorage.removeItem(AUTH_TOKEN_KEY);
+    localStorage.removeItem(ACTIVE_ORG_KEY);
+  },
+
+  async getOrganizations(): Promise<OrganizationSummary[]> {
+    const data = await request<{ organizations: OrganizationSummary[] }>(
+      '/organizations',
+      { headers: getCrmHeaders() },
+      'Failed to load organizations'
+    );
+    return data.organizations || [];
+  },
+
+  async createOrganization(payload: { slug: string; displayName: string; publicCatalogEnabled?: boolean }) {
+    return request(
+      '/organizations',
+      {
+        method: 'POST',
+        headers: getCrmHeaders({ 'Content-Type': 'application/json' }),
+        body: JSON.stringify(payload),
+      },
+      'Failed to create organization'
+    );
+  },
+
+  async getOrganizationContext(organizationId: string): Promise<{ organization: any; settings: any; tenantContext: TenantContextSummary }> {
+    return request(
+      `/organizations/${organizationId}`,
+      { headers: getCrmHeaders() },
+      'Failed to load organization workspace'
+    );
+  },
+
+  // -------------------------------------------------------------
   // PUBLIC CUSTOMER APIS
   // -------------------------------------------------------------
   async getPublicProjects(): Promise<Project[]> {
     const data = await request<{ success: boolean; projects: Project[] }>(
       '/public/projects',
-      {},
+      { headers: getPublicWorkspaceHeaders() },
       'Failed to load projects'
     );
     return data.projects || [];
@@ -92,7 +167,7 @@ export const api = {
   async getPublicProject(slug: string): Promise<Project> {
     const data = await request<{ success: boolean; project: Project }>(
       `/public/projects/${slug}`,
-      {},
+      { headers: getPublicWorkspaceHeaders() },
       'Failed to load project'
     );
     return data.project;
@@ -101,7 +176,7 @@ export const api = {
   async getProjectLayout(slug: string): Promise<LayoutPlan | null> {
     const data = await request<{ success: boolean; layout: LayoutPlan | null }>(
       `/public/projects/${slug}/layout`,
-      {},
+      { headers: getPublicWorkspaceHeaders() },
       'Failed to load layout'
     );
     return data.layout ?? null;
@@ -110,7 +185,7 @@ export const api = {
   async getProjectBuildings(slug: string): Promise<Building[]> {
     const data = await request<{ success: boolean; buildings: Building[] }>(
       `/public/projects/${slug}/buildings`,
-      {},
+      { headers: getPublicWorkspaceHeaders() },
       'Failed to load buildings'
     );
     return data.buildings || [];
@@ -123,7 +198,7 @@ export const api = {
     });
     const data = await request<{ success: boolean; properties: Property[]; total: number }>(
       `/public/properties?${query.toString()}`,
-      {},
+      { headers: getPublicWorkspaceHeaders() },
       'Failed to search properties'
     );
     return { properties: data.properties || [], total: data.total || 0 };
@@ -132,7 +207,7 @@ export const api = {
   async getPropertyById(id: string): Promise<Property> {
     const data = await request<{ success: boolean; property: Property }>(
       `/public/properties/${id}`,
-      {},
+      { headers: getPublicWorkspaceHeaders() },
       'Failed to load property'
     );
     return data.property;
@@ -143,7 +218,7 @@ export const api = {
       '/public/properties/compare',
       {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: getPublicWorkspaceHeaders({ 'Content-Type': 'application/json' }),
         body: JSON.stringify({ propertyIds })
       },
       'Failed to compare properties'
@@ -154,7 +229,7 @@ export const api = {
   async getProjectLayoutAnalysis(slug: string) {
     const data = await request<{ success: boolean; analysis: any }>(
       `/public/projects/${slug}/layout-analysis`,
-      {},
+      { headers: getPublicWorkspaceHeaders() },
       'Failed to load layout analysis'
     );
     return data.analysis;
@@ -165,7 +240,7 @@ export const api = {
       '/public/enquiries',
       {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: getPublicWorkspaceHeaders({ 'Content-Type': 'application/json' }),
         body: JSON.stringify(payload)
       },
       'Failed to submit enquiry'
@@ -180,7 +255,7 @@ export const api = {
       '/ai/ask',
       {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: getPublicWorkspaceHeaders({ 'Content-Type': 'application/json' }),
         body: JSON.stringify({ messages, projectSlug })
       },
       'AI Assistant unavailable'
@@ -207,18 +282,18 @@ export const api = {
   },
 
   async getMe(): Promise<User> {
-    const data = await request<{ user: User }>(
+    const data = await request<{ user: User; organizations?: OrganizationSummary[] }>(
       '/crm/auth/me',
-      { headers: getAuthHeader() },
+      { headers: getCrmHeaders() },
       'Unauthorized'
     );
-    return data.user;
+    return { ...data.user, organizations: data.organizations };
   },
 
   async getCrmProjects(): Promise<Project[]> {
     const data = await request<{ projects: Project[] }>(
       '/crm/projects',
-      { headers: getAuthHeader() },
+      { headers: getCrmHeaders() },
       'Failed to load projects'
     );
     return data.projects || [];
@@ -242,7 +317,7 @@ export const api = {
       '/crm/projects',
       {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json', ...getAuthHeader() },
+        headers: getCrmHeaders({ 'Content-Type': 'application/json' }),
         body: JSON.stringify(payload)
       },
       'Failed to create project'
@@ -255,7 +330,7 @@ export const api = {
       `/crm/projects/${id}`,
       {
         method: 'DELETE',
-        headers: getAuthHeader()
+        headers: getCrmHeaders()
       },
       'Failed to delete project'
     );
@@ -266,7 +341,7 @@ export const api = {
       `/crm/projects/${id}`,
       {
         method: 'PUT',
-        headers: { 'Content-Type': 'application/json', ...getAuthHeader() },
+        headers: getCrmHeaders({ 'Content-Type': 'application/json' }),
         body: JSON.stringify(updates)
       },
       'Failed to update project'
@@ -277,7 +352,7 @@ export const api = {
   async getProjectHealth(id: string) {
     const data = await request<{ health: any }>(
       `/crm/projects/${id}/health`,
-      { headers: getAuthHeader() },
+      { headers: getCrmHeaders() },
       'Failed to load project health'
     );
     return data.health;
@@ -288,7 +363,7 @@ export const api = {
       `/crm/projects/${id}/layout-analysis/approve`,
       {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json', ...getAuthHeader() },
+        headers: getCrmHeaders({ 'Content-Type': 'application/json' }),
         body: JSON.stringify(updates)
       },
       'Failed to approve layout analysis'
@@ -301,7 +376,7 @@ export const api = {
       `/crm/projects/${id}/reconfigure`,
       {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json', ...getAuthHeader() },
+        headers: getCrmHeaders({ 'Content-Type': 'application/json' }),
         body: JSON.stringify({ newType, reason })
       },
       'Failed to reconfigure project'
@@ -315,7 +390,7 @@ export const api = {
     });
     const data = await request<{ properties: Property[]; total: number }>(
       `/crm/properties?${query.toString()}`,
-      { headers: getAuthHeader() },
+      { headers: getCrmHeaders() },
       'Failed to load inventory'
     );
     return { properties: data.properties || [], total: data.total || 0 };
@@ -326,7 +401,7 @@ export const api = {
       '/crm/properties',
       {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json', ...getAuthHeader() },
+        headers: getCrmHeaders({ 'Content-Type': 'application/json' }),
         body: JSON.stringify(propertyData)
       },
       'Failed to create property'
@@ -339,7 +414,7 @@ export const api = {
       `/crm/properties/${id}?draft=${isDraft}`,
       {
         method: 'PUT',
-        headers: { 'Content-Type': 'application/json', ...getAuthHeader() },
+        headers: getCrmHeaders({ 'Content-Type': 'application/json' }),
         body: JSON.stringify(propertyData)
       },
       'Failed to update property'
@@ -352,7 +427,7 @@ export const api = {
       `/crm/properties/${id}/stage-status`,
       {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json', ...getAuthHeader() },
+        headers: getCrmHeaders({ 'Content-Type': 'application/json' }),
         body: JSON.stringify({ status })
       },
       'Failed to stage status'
@@ -365,7 +440,7 @@ export const api = {
       `/crm/properties/${id}/archive`,
       {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json', ...getAuthHeader() },
+        headers: getCrmHeaders({ 'Content-Type': 'application/json' }),
         body: JSON.stringify({ reason })
       },
       'Failed to archive property'
@@ -377,7 +452,7 @@ export const api = {
       `/crm/properties/${propertyId}/geometry`,
       {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json', ...getAuthHeader() },
+        headers: getCrmHeaders({ 'Content-Type': 'application/json' }),
         body: JSON.stringify({ layoutId, geometryData })
       },
       'Failed to save geometry'
@@ -386,7 +461,7 @@ export const api = {
 
   async getPendingDrafts(projectId?: string) {
     const url = projectId ? `/crm/drafts?projectId=${projectId}` : '/crm/drafts';
-    return request(url, { headers: getAuthHeader() }, 'Failed to load drafts');
+    return request(url, { headers: getCrmHeaders() }, 'Failed to load drafts');
   },
 
   async publishDrafts(projectId: string) {
@@ -394,7 +469,7 @@ export const api = {
       '/crm/publish',
       {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json', ...getAuthHeader() },
+        headers: getCrmHeaders({ 'Content-Type': 'application/json' }),
         body: JSON.stringify({ projectId })
       },
       'Failed to publish'
@@ -406,7 +481,7 @@ export const api = {
       '/crm/discard-drafts',
       {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json', ...getAuthHeader() },
+        headers: getCrmHeaders({ 'Content-Type': 'application/json' }),
         body: JSON.stringify({ projectId })
       },
       'Failed to discard drafts'
@@ -420,7 +495,7 @@ export const api = {
       '/crm/excel/sheets',
       {
         method: 'POST',
-        headers: getAuthHeader(),
+        headers: getCrmHeaders(),
         body: formData
       },
       'Failed to parse Excel workbook'
@@ -431,7 +506,7 @@ export const api = {
     const url = projectId ? `/crm/audit-logs?projectId=${projectId}` : '/crm/audit-logs';
     const data = await request<{ logs: AuditLog[] }>(
       url,
-      { headers: getAuthHeader() },
+      { headers: getCrmHeaders() },
       'Failed to load audit logs'
     );
     return data.logs || [];
@@ -440,7 +515,7 @@ export const api = {
   async getProjectLayouts(projectId: string) {
     const data = await request<{ layouts: any[] }>(
       `/crm/projects/${projectId}/layouts`,
-      { headers: getAuthHeader() },
+      { headers: getCrmHeaders() },
       'Failed to fetch project layouts'
     );
     return data.layouts || [];
@@ -456,7 +531,7 @@ export const api = {
       `/crm/projects/${projectId}/layout`,
       {
         method: 'POST',
-        headers: getAuthHeader(),
+        headers: getCrmHeaders(),
         body: formData
       },
       'Failed to upload layout'
@@ -468,7 +543,7 @@ export const api = {
       `/crm/projects/${projectId}/layouts/${layoutId}/publish`,
       {
         method: 'POST',
-        headers: getAuthHeader()
+        headers: getCrmHeaders()
       },
       'Failed to publish layout'
     );
@@ -479,7 +554,7 @@ export const api = {
       `/crm/projects/${projectId}/layouts/${layoutId}`,
       {
         method: 'DELETE',
-        headers: getAuthHeader()
+        headers: getCrmHeaders()
       },
       'Failed to delete layout'
     );
@@ -490,7 +565,7 @@ export const api = {
       `/crm/projects/${projectId}/layout`,
       {
         method: 'DELETE',
-        headers: getAuthHeader()
+        headers: getCrmHeaders()
       },
       'Failed to deactivate layout'
     );
@@ -508,7 +583,7 @@ export const api = {
       '/crm/excel/preview',
       {
         method: 'POST',
-        headers: getAuthHeader(),
+        headers: getCrmHeaders(),
         body: formData
       },
       'Failed to generate preview'
@@ -524,7 +599,7 @@ export const api = {
       '/crm/excel/apply',
       {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json', ...getAuthHeader() },
+        headers: getCrmHeaders({ 'Content-Type': 'application/json' }),
         body: JSON.stringify({
           importId,
           skipInvalid: options?.skipInvalid,
@@ -540,7 +615,7 @@ export const api = {
       `/crm/projects/${projectId}/clear-inventory`,
       {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json', ...getAuthHeader() },
+        headers: getCrmHeaders({ 'Content-Type': 'application/json' }),
         body: JSON.stringify({ confirmation })
       },
       'Failed to clear project inventory'

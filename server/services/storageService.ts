@@ -45,7 +45,8 @@ export async function uploadLayoutToStorage(
   projectId: string,
   fileBuffer: Buffer,
   originalFilename: string,
-  mimeType?: string
+  mimeType?: string,
+  organizationId?: string
 ): Promise<{ success: boolean; publicUrl: string; storagePath: string; error?: string }> {
   if (!isSupabaseConfigured()) {
     return { success: false, publicUrl: '', storagePath: '', error: 'Supabase is not configured.' };
@@ -62,7 +63,8 @@ export async function uploadLayoutToStorage(
     const ext = path.extname(originalFilename).toLowerCase();
     const sanitizedProject = projectId.replace(/[^a-zA-Z0-9_-]/g, '_');
     const timestamp = Date.now();
-    const storagePath = `${sanitizedProject}/${sanitizedProject}_layout_${timestamp}${ext}`;
+    const orgPrefix = organizationId ? `org/${organizationId.replace(/[^a-zA-Z0-9_-]/g, '_')}/` : '';
+    const storagePath = `${orgPrefix}${sanitizedProject}/${sanitizedProject}_layout_${timestamp}${ext}`;
 
     let contentType = mimeType;
     if (!contentType) {

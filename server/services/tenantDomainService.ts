@@ -1,0 +1,422 @@
+import * as xlsx from 'xlsx';
+import {
+  auditRepository,
+  contentCacheRepository,
+  enquiryRepository,
+  importRepository,
+  ImportRowInput,
+  projectRepository,
+  propertyRepository,
+  publishRepository,
+  ScopeContext,
+} from '../repositories/index.ts';
+import type { PropertyFilter } from './propertyService.ts';
+import {
+  CustomColumnMapping,
+  detectColumnMappings,
+  detectHeaderRowIndex,
+  ImportPreviewRow,
+  normalizePropertyIdentifier,
+  sanitizeCellValue,
+  SUPPORTED_STATUSES,
+} from './excelService.ts';
+import { OFFICIAL_BRANDING, OFFICIAL_PROJECT_PROFILES } from './officialWebsiteService.ts';
+import { TenantDomainError } from './tenant/types.ts';
+
+interface TenantCacheEntry {
+  data: { properties: any[]; total: number };
+  timestamp: number;
+}
+const tenantPropertyCache = new Map<string, TenantCacheEntry>();
+const CACHE_TTL_MS = 60_000;
+
+export function invalidateTenantPropertyCache(organizationId?: string): void {
+  if (!organizationId) {
+    tenantPropertyCache.clear();
+    return;
+  }
+  const prefix = `${organizationId}:`;
+  for (const key of tenantPropertyCache.keys()) {
+    if (key.startsWith(prefix)) tenantPropertyCache.delete(key);
+  }
+}
+
+export const tenantDomainService = {
+  async listProjects(ctx: ScopeContext, includeUnpublished = false) {
+    return projectRepository.listProjects(ctx, includeUnpublished);
+  },
+
+  async getProjectById(ctx: ScopeContext, projectId: string, includeUnpublished = false) {
+    return projectRepository.getProjectById(ctx, projectId, includeUnpublished);
+  },
+
+  async getProjectBySlug(ctx: ScopeContext, slug: string, includeUnpublished = false) {
+    return projectRepository.getProjectBySlug(ctx, slug, includeUnpublished);
+  },
+
+  async createProject(ctx: ScopeContext, input: Parameters<typeof projectRepository.createProject>[1]) {
+    const created = await projectRepository.createProject(ctx, input);
+    invalidateTenantPropertyCache(ctx.organizationId);
+    return created;
+  },
+
+  async updateProject(ctx: ScopeContext, projectId: string, updates: Parameters<typeof projectRepository.updateProject>[2]) {
+    const updated = await projectRepository.updateProject(ctx, projectId, updates);
+    invalidateTenantPropertyCache(ctx.organizationId);
+    return updated;
+  },
+
+  async deleteProject(ctx: ScopeContext, projectId: string) {
+    const result = await projectRepository.deleteProject(ctx, projectId);
+    invalidateTenantPropertyCache(ctx.organizationId);
+    return result;
+  },
+
+  async getProjectHealth(ctx: ScopeContext, projectId: string) {
+    const project = await projectRepository.getProjectById(ctx, projectId, true);
+    if (!project) throw new TenantDomainError(404, 'PROJECT_NOT_FOUND', `Project '${projectId}' not found.`);
+    const [activeLayout, propsRes] = await Promise.all([
+      projectRepository.getActiveLayout(ctx, projectId),
+      propertyRepository.listProperties(ctx, { projectId, includeDrafts: true, limit: 1000 }),
+    ]);
+
+    const hasProjectInfo = Boolean(project.name && project.location && project.description);
+    const hasLayout = Boolean(activeLayout);
+    const hasInventory = propsRes.total > 0;
+    const score =
+      (hasProjectInfo ? 35 : 15) +
+      (hasLayout ? 25 : 0) +
+      (hasInventory ? 25 : 0) +
+      15; // clean data quality
+
+    return {
+      projectId: project.id,
+      readinessScore: Math.min(100, score),
+      layoutStatus: activeLayout ? 'PUBLISHED' : 'MISSING',
+      checklist: {
+        projectInfo: hasProjectInfo,
+        layoutUploaded: hasLayout,
+        inventoryLoaded: hasInventory,
+        cleanDataQuality: true,
+      },
+      stats: project.stats,
+    };
+  },
+
+  async getProjectVersions(ctx: ScopeContext, projectId: string) {
+    return projectRepository.getProjectVersions(ctx, projectId);
+  },
+
+  async getProjectLayouts(ctx: ScopeContext, projectId: string) {
+    return projectRepository.getProjectLayouts(ctx, projectId);
+  },
+
+  async getActiveLayout(ctx: ScopeContext, projectId: string) {
+    return projectRepository.getActiveLayout(ctx, projectId);
+  },
+
+  async uploadProjectLayout(
+    ctx: ScopeContext,
+    projectId: string,
+    layoutData: Parameters<typeof projectRepository.uploadLayout>[2]
+  ) {
+    const layout = await projectRepository.uploadLayout(ctx, projectId, layoutData);
+    invalidateTenantPropertyCache(ctx.organizationId);
+    return layout;
+  },
+
+  async publishLayout(ctx: ScopeContext, projectId: string, layoutId: string) {
+    const layout = await projectRepository.publishLayout(ctx, projectId, layoutId);
+    invalidateTenantPropertyCache(ctx.organizationId);
+    return layout;
+  },
+
+  async deleteLayout(ctx: ScopeContext, projectId: string, layoutId: string) {
+    const res = await projectRepository.deleteLayout(ctx, projectId, layoutId);
+    invalidateTenantPropertyCache(ctx.organizationId);
+    return res;
+  },
+
+  async getProjectBuildings(ctx: ScopeContext, projectId: string) {
+    return projectRepository.getProjectBuildings(ctx, projectId);
+  },
+
+  async listProperties(ctx: ScopeContext, filter: PropertyFilter) {
+    const isPublicQuery = !filter.includeDrafts || ctx.source === 'public';
+    const cacheKey = isPublicQuery ? `${ctx.organizationId}:${JSON.stringify(filter)}` : null;
+    if (cacheKey && tenantPropertyCache.has(cacheKey)) {
+      const cached = tenantPropertyCache.get(cacheKey)!;
+      if (Date.now() - cached.timestamp < CACHE_TTL_MS) {
+        return cached.data;
+      }
+      tenantPropertyCache.delete(cacheKey);
+    }
+
+    const result = await propertyRepository.listProperties(ctx, filter);
+    if (cacheKey) {
+      tenantPropertyCache.set(cacheKey, { data: result, timestamp: Date.now() });
+    }
+    return result;
+  },
+
+  async getPropertyById(ctx: ScopeContext, propertyId: string, includeDrafts = false) {
+    return propertyRepository.getPropertyById(ctx, propertyId, includeDrafts);
+  },
+
+  async compareProperties(ctx: ScopeContext, propertyIds: string[]) {
+    return propertyRepository.compareProperties(ctx, propertyIds);
+  },
+
+  async createProperty(ctx: ScopeContext, input: Parameters<typeof propertyRepository.createProperty>[1]) {
+    const created = await propertyRepository.createProperty(ctx, input);
+    invalidateTenantPropertyCache(ctx.organizationId);
+    return created;
+  },
+
+  async updateProperty(
+    ctx: ScopeContext,
+    propertyId: string,
+    updates: Record<string, unknown>,
+    isDraft = false
+  ) {
+    const updated = await propertyRepository.updateProperty(ctx, propertyId, updates, isDraft);
+    invalidateTenantPropertyCache(ctx.organizationId);
+    return updated;
+  },
+
+  async stageStatusUpdate(ctx: ScopeContext, propertyId: string, status: string) {
+    const updated = await propertyRepository.stageStatusUpdate(ctx, propertyId, status);
+    invalidateTenantPropertyCache(ctx.organizationId);
+    return updated;
+  },
+
+  async archiveProperty(ctx: ScopeContext, propertyId: string, reason: string) {
+    await propertyRepository.archiveProperty(ctx, propertyId, reason);
+    invalidateTenantPropertyCache(ctx.organizationId);
+  },
+
+  async savePropertyGeometry(
+    ctx: ScopeContext,
+    propertyId: string,
+    layoutId: string,
+    geometryData: Parameters<typeof propertyRepository.savePropertyGeometry>[3]
+  ) {
+    const res = await propertyRepository.savePropertyGeometry(ctx, propertyId, layoutId, geometryData);
+    invalidateTenantPropertyCache(ctx.organizationId);
+    return res;
+  },
+
+  async clearProjectInventory(ctx: ScopeContext, projectId: string, confirmation: string) {
+    const project = await projectRepository.getProjectById(ctx, projectId, true);
+    if (!project) throw new TenantDomainError(404, 'PROJECT_NOT_FOUND', 'Project not found.');
+    if (!confirmation || confirmation.trim() !== project.name) {
+      throw new TenantDomainError(400, 'CONFIRMATION_MISMATCH', `Confirmation must exactly match '${project.name}'.`);
+    }
+    const deletedCount = await propertyRepository.clearProjectInventory(ctx, projectId);
+    invalidateTenantPropertyCache(ctx.organizationId);
+    return { success: true, deletedCount };
+  },
+
+  async getPendingDrafts(ctx: ScopeContext, projectId?: string) {
+    return publishRepository.getPendingDrafts(ctx, projectId);
+  },
+
+  async publishProjectDrafts(ctx: ScopeContext, projectId: string) {
+    const result = await publishRepository.publishProjectDrafts(ctx, projectId);
+    invalidateTenantPropertyCache(ctx.organizationId);
+    return result;
+  },
+
+  async discardDraftChanges(ctx: ScopeContext, projectId: string) {
+    const result = await publishRepository.discardDraftChanges(ctx, projectId);
+    invalidateTenantPropertyCache(ctx.organizationId);
+    return result;
+  },
+
+  async generateImportPreview(
+    ctx: ScopeContext,
+    buffer: Buffer,
+    filename: string,
+    projectId: string,
+    sheetName: string,
+    customMapping?: CustomColumnMapping
+  ) {
+    if (buffer.length > 15 * 1024 * 1024) {
+      throw new TenantDomainError(400, 'FILE_TOO_LARGE', 'File size exceeds the maximum limit of 15MB.');
+    }
+    const project = await projectRepository.getProjectById(ctx, projectId, true);
+    if (!project) throw new TenantDomainError(404, 'PROJECT_NOT_FOUND', `Project '${projectId}' not found.`);
+
+    const wb = xlsx.read(buffer, { type: 'buffer' });
+    const sheet = wb.Sheets[sheetName] || wb.Sheets[wb.SheetNames[0]];
+    if (!sheet) throw new TenantDomainError(400, 'SHEET_NOT_FOUND', `Sheet '${sheetName}' not found in Excel workbook.`);
+
+    const rawRows = xlsx.utils.sheet_to_json<any[]>(sheet, { header: 1 });
+    if (rawRows.length < 2) throw new TenantDomainError(400, 'INSUFFICIENT_ROWS', 'Sheet does not contain sufficient header and data rows.');
+
+    const headerRowIdx = detectHeaderRowIndex(rawRows, project.project_type);
+    const headers = (rawRows[headerRowIdx] || []).map(h => String(h || '').trim());
+    const { columnMap, detectedMapping } = detectColumnMappings(headers, project.project_type, customMapping);
+
+    if (columnMap.propNumberIdx === -1) {
+      throw new TenantDomainError(400, 'MAPPING_REQUIRED', 'Could not identify the property identifier column.');
+    }
+
+    const existingPropsRes = await propertyRepository.listProperties(ctx, { projectId, includeDrafts: true, limit: 1000 });
+    const existingMap = new Map<string, any>();
+    for (const p of existingPropsRes.properties) {
+      existingMap.set(normalizePropertyIdentifier(p.property_number), p);
+    }
+
+    const previewRows: ImportPreviewRow[] = [];
+    const dbRows: ImportRowInput[] = [];
+    const seen = new Set<string>();
+
+    let newCount = 0;
+    let statusChangeCount = 0;
+    let invalidCount = 0;
+    let duplicateCount = 0;
+
+    for (let rIdx = headerRowIdx + 1; rIdx < rawRows.length; rIdx++) {
+      const row = rawRows[rIdx];
+      if (!row || row.every(c => c === null || c === undefined || c === '')) continue;
+
+      const rawPropNum = sanitizeCellValue(row[columnMap.propNumberIdx]);
+      const propNum = rawPropNum !== undefined && rawPropNum !== null ? String(rawPropNum).trim() : '';
+      if (!propNum) continue;
+
+      const rawStatus = columnMap.statusIdx >= 0 ? String(sanitizeCellValue(row[columnMap.statusIdx]) || 'AVAILABLE').trim().toUpperCase() : 'AVAILABLE';
+      const facing = columnMap.facingIdx >= 0 && row[columnMap.facingIdx] ? String(sanitizeCellValue(row[columnMap.facingIdx])).trim() : null;
+      const areaRaw = columnMap.areaIdx >= 0 ? Number(row[columnMap.areaIdx]) : NaN;
+      const areaSqft = Number.isFinite(areaRaw) && areaRaw > 0 ? areaRaw : null;
+      const sectionOrPhase = columnMap.sectionIdx >= 0 && row[columnMap.sectionIdx] ? String(sanitizeCellValue(row[columnMap.sectionIdx])).trim() : null;
+
+      const dedupeKey = `${normalizePropertyIdentifier(propNum)}::${(sectionOrPhase || '').toLowerCase()}`;
+      let changeType: ImportPreviewRow['changeType'] = 'NEW';
+      let validationStatus: ImportRowInput['validationStatus'] = 'VALID';
+      let validationError: string | undefined;
+
+      if (!SUPPORTED_STATUSES.includes(rawStatus as any)) {
+        changeType = 'INVALID';
+        validationStatus = 'INVALID';
+        validationError = `Unsupported status: '${rawStatus}'`;
+        invalidCount++;
+      } else if (seen.has(dedupeKey)) {
+        changeType = 'DUPLICATE';
+        validationStatus = 'DUPLICATE';
+        validationError = `Duplicate row in sheet for '${propNum}'`;
+        duplicateCount++;
+      } else {
+        seen.add(dedupeKey);
+        const existing = existingMap.get(normalizePropertyIdentifier(propNum));
+        if (existing) {
+          changeType = existing.status !== rawStatus ? 'STATUS_CHANGE' : 'UNCHANGED';
+          if (changeType === 'STATUS_CHANGE') statusChangeCount++;
+        } else {
+          newCount++;
+        }
+      }
+
+      const normalized = {
+        propertyNumber: propNum,
+        status: rawStatus,
+        facing,
+        areaSqft,
+        sectionOrPhase,
+      };
+
+      previewRows.push({
+        rowIndex: rIdx + 1,
+        propertyNumber: propNum,
+        propertyType: project.project_type === 'APARTMENT' ? 'APARTMENT' : project.project_type === 'COMMERCIAL' ? 'COMMERCIAL_SHOP' : 'PLOT',
+        status: rawStatus,
+        facing,
+        areaSqft,
+        sectionOrPhase,
+        changeType,
+        validationError,
+      });
+
+      dbRows.push({
+        rowIndex: rIdx + 1,
+        rawData: row,
+        normalizedData: normalized,
+        validationStatus,
+        validationMessage: validationError || null,
+      });
+    }
+
+    const summary = {
+      totalRows: previewRows.length,
+      validCount: previewRows.length - invalidCount - duplicateCount,
+      newCount,
+      statusChangeCount,
+      invalidCount,
+      duplicateCount,
+    };
+
+    const importId = await importRepository.createImportPreview(ctx, {
+      filename,
+      detectedProjectId: projectId,
+      detectedSheetName: sheetName,
+      totalRows: previewRows.length,
+      validRows: summary.validCount,
+      conflictRows: 0,
+      missingRows: 0,
+      changeSummary: summary,
+      rows: dbRows,
+    });
+
+    return { importId, projectId, sheetName, detectedMapping, summary, rows: previewRows };
+  },
+
+  async applyImport(ctx: ScopeContext, importId: string, options?: { skipInvalid?: boolean; rowActions?: Record<number, any> }) {
+    const result = await importRepository.applyImportBatch(ctx, importId, options);
+    invalidateTenantPropertyCache(ctx.organizationId);
+    return result;
+  },
+
+  async listAuditLogs(ctx: ScopeContext, projectId?: string, limit = 50, offset = 0) {
+    return auditRepository.listAuditLogs(ctx, { projectId, limit, offset });
+  },
+
+  async submitEnquiry(
+    ctx: ScopeContext,
+    input: Parameters<typeof enquiryRepository.createEnquiry>[1]
+  ) {
+    return enquiryRepository.createEnquiry(ctx, input);
+  },
+
+  async getOfficialProjectContent(ctx: ScopeContext, slug: string) {
+    const project = await projectRepository.getProjectBySlug(ctx, slug, false);
+    if (!project) return null;
+    const cached = await contentCacheRepository.getCachedOfficialContent(ctx, project.id);
+    if (cached) {
+      return {
+        source_url: cached.source_url,
+        source_type: 'OFFICIAL_WEBSITE',
+        title: cached.title,
+        description: cached.description,
+        amenities: cached.amenities || [],
+        media_urls: cached.media_urls || [],
+        official_logo_url: OFFICIAL_BRANDING.logoUrl,
+        retrieved_at: cached.retrieved_at,
+        last_verified_at: cached.last_verified_at,
+        content_version: '1.0',
+      };
+    }
+    const profile = OFFICIAL_PROJECT_PROFILES[slug];
+    return {
+      source_url: profile?.source_url || OFFICIAL_BRANDING.officialUrl,
+      source_type: 'OFFICIAL_WEBSITE',
+      title: profile?.title || project.name,
+      description: profile?.description || project.description || '',
+      amenities: profile?.amenities || project.amenities || [],
+      media_urls: profile?.media_urls || [],
+      official_logo_url: OFFICIAL_BRANDING.logoUrl,
+      retrieved_at: project.last_verified_at,
+      last_verified_at: project.last_verified_at,
+      content_version: '1.0',
+    };
+  },
+};

@@ -1,79 +1,147 @@
-import { Router, Request, Response } from 'express';
+import { Router, Request, Response, NextFunction } from 'express';
 import { getAllProjects, getProjectBySlug, getProjectLayout, getProjectBuildings } from '../services/projectService.ts';
 import { getProperties, getPropertyById, compareProperties } from '../services/propertyService.ts';
 import { officialWebsiteService } from '../services/officialWebsiteService.ts';
 import { layoutAnalysisService } from '../services/layoutAnalysisService.ts';
 import { getDb } from '../db/database.ts';
+import { isPostgresEnabled } from '../db/postgres/pool.ts';
+import { PublicContext, publicWorkspaceRepository } from '../repositories/index.ts';
+import { tenantDomainService } from '../services/tenantDomainService.ts';
+import { TenantDomainError } from '../services/tenant/types.ts';
 
 export const publicRouter = Router();
 
-// 1. Get all published projects
-publicRouter.get('/projects', (req: Request, res: Response) => {
+interface PublicRequest extends Request {
+  publicContext?: PublicContext;
+  publicWorkspace?: {
+    displayName: string;
+    branding: Record<string, unknown>;
+    locale: string;
+    timezone: string;
+  };
+}
+
+async function resolvePublicWorkspace(req: PublicRequest, res: Response, next: NextFunction) {
+  if (!isPostgresEnabled()) return next();
   try {
-    const projects = getAllProjects(false);
+    const slugHeader = typeof req.headers['x-organization-slug'] === 'string' ? req.headers['x-organization-slug'].trim() : '';
+    const slugQuery = typeof req.query.workspace === 'string'
+      ? req.query.workspace.trim()
+      : (typeof req.query.organizationSlug === 'string' ? req.query.organizationSlug.trim() : '');
+    const requestedSlug = slugHeader || slugQuery;
+
+    const workspace = requestedSlug
+      ? await publicWorkspaceRepository.resolvePublicWorkspaceBySlug(requestedSlug)
+      : await publicWorkspaceRepository.resolveDefaultPublicWorkspace();
+
+    req.publicContext = workspace.context;
+    req.publicWorkspace = {
+      displayName: workspace.displayName,
+      branding: workspace.branding,
+      locale: workspace.locale,
+      timezone: workspace.timezone,
+    };
+    next();
+  } catch (err) {
+    if (err instanceof TenantDomainError) {
+      return res.status(err.statusCode).json({ success: false, error: err.message, code: err.code });
+    }
+    console.error('[Public Workspace Error]:', err instanceof Error ? err.message : err);
+    return res.status(500).json({ success: false, error: 'Failed to resolve public workspace.' });
+  }
+}
+
+publicRouter.use(resolvePublicWorkspace);
+
+// 1. Get all published projects
+publicRouter.get('/projects', async (req: PublicRequest, res: Response) => {
+  try {
+    const projects = req.publicContext
+      ? await tenantDomainService.listProjects(req.publicContext, false)
+      : getAllProjects(false);
     res.json({ success: true, projects });
   } catch (err: any) {
-    res.status(500).json({ success: false, error: err.message || 'Failed to fetch projects.' });
+    res.status(err?.statusCode || 500).json({ success: false, error: err.message || 'Failed to fetch projects.' });
   }
 });
 
 // 2. Get project details by slug
-publicRouter.get('/projects/:slug', (req: Request, res: Response) => {
+publicRouter.get('/projects/:slug', async (req: PublicRequest, res: Response) => {
   try {
-    const project = getProjectBySlug(req.params.slug as string, false);
+    const slug = req.params.slug as string;
+    const project = req.publicContext
+      ? await tenantDomainService.getProjectBySlug(req.publicContext, slug, false)
+      : getProjectBySlug(slug, false);
     if (!project) {
-      return res.status(404).json({ success: false, error: `Project '${req.params.slug}' not found or not published.` });
+      return res.status(404).json({ success: false, error: `Project '${slug}' not found or not published.` });
     }
     res.json({ success: true, project });
   } catch (err: any) {
-    res.status(500).json({ success: false, error: err.message || 'Failed to fetch project.' });
+    res.status(err?.statusCode || 500).json({ success: false, error: err.message || 'Failed to fetch project.' });
   }
 });
 
 // 3. Get project layout plan (SVG & dimensions)
-publicRouter.get('/projects/:slug/layout', (req: Request, res: Response) => {
+publicRouter.get('/projects/:slug/layout', async (req: PublicRequest, res: Response) => {
   try {
-    const project = getProjectBySlug(req.params.slug as string, false);
+    const slug = req.params.slug as string;
+    if (req.publicContext) {
+      const project = await tenantDomainService.getProjectBySlug(req.publicContext, slug, false);
+      if (!project) return res.status(404).json({ success: false, error: `Project '${slug}' not found or not published.` });
+      const layout = await tenantDomainService.getActiveLayout(req.publicContext, project.id);
+      return res.json({ success: true, layout });
+    }
+    const project = getProjectBySlug(slug, false);
     if (!project) {
-      return res.status(404).json({ success: false, error: `Project '${req.params.slug}' not found.` });
+      return res.status(404).json({ success: false, error: `Project '${slug}' not found.` });
     }
     const layout = getProjectLayout(project.id);
     res.json({ success: true, layout });
   } catch (err: any) {
-    res.status(500).json({ success: false, error: err.message || 'Failed to fetch layout.' });
+    res.status(err?.statusCode || 500).json({ success: false, error: err.message || 'Failed to fetch layout.' });
   }
 });
 
 // 3b. Get project structured layout analysis (roads, entrances, parks, amenities)
-publicRouter.get('/projects/:slug/layout-analysis', (req: Request, res: Response) => {
+publicRouter.get('/projects/:slug/layout-analysis', async (req: PublicRequest, res: Response) => {
   try {
-    const project = getProjectBySlug(req.params.slug as string, false);
+    const slug = req.params.slug as string;
+    const project = req.publicContext
+      ? await tenantDomainService.getProjectBySlug(req.publicContext, slug, false)
+      : getProjectBySlug(slug, false);
     if (!project) {
-      return res.status(404).json({ success: false, error: `Project '${req.params.slug}' not found.` });
+      return res.status(404).json({ success: false, error: `Project '${slug}' not found.` });
     }
     const analysis = layoutAnalysisService.getLayoutAnalysis(project.id);
     res.json({ success: true, analysis });
   } catch (err: any) {
-    res.status(500).json({ success: false, error: err.message || 'Failed to fetch layout analysis.' });
+    res.status(err?.statusCode || 500).json({ success: false, error: err.message || 'Failed to fetch layout analysis.' });
   }
 });
 
 // 4. Get apartment project buildings and floors
-publicRouter.get('/projects/:slug/buildings', (req: Request, res: Response) => {
+publicRouter.get('/projects/:slug/buildings', async (req: PublicRequest, res: Response) => {
   try {
-    const project = getProjectBySlug(req.params.slug as string, false);
+    const slug = req.params.slug as string;
+    if (req.publicContext) {
+      const project = await tenantDomainService.getProjectBySlug(req.publicContext, slug, false);
+      if (!project) return res.status(404).json({ success: false, error: `Project '${slug}' not found.` });
+      const buildings = await tenantDomainService.getProjectBuildings(req.publicContext, project.id);
+      return res.json({ success: true, buildings });
+    }
+    const project = getProjectBySlug(slug, false);
     if (!project) {
-      return res.status(404).json({ success: false, error: `Project '${req.params.slug}' not found.` });
+      return res.status(404).json({ success: false, error: `Project '${slug}' not found.` });
     }
     const buildings = getProjectBuildings(project.id);
     res.json({ success: true, buildings });
   } catch (err: any) {
-    res.status(500).json({ success: false, error: err.message || 'Failed to fetch buildings.' });
+    res.status(err?.statusCode || 500).json({ success: false, error: err.message || 'Failed to fetch buildings.' });
   }
 });
 
 // 5. Search / filter published properties
-publicRouter.get('/properties', (req: Request, res: Response) => {
+publicRouter.get('/properties', async (req: PublicRequest, res: Response) => {
   try {
     const filter = {
       projectSlug: req.query.project_slug ? String(req.query.project_slug) : undefined,
@@ -87,53 +155,75 @@ publicRouter.get('/properties', (req: Request, res: Response) => {
       floorId: req.query.floorId ? String(req.query.floorId) : undefined,
       unitType: req.query.unitType ? String(req.query.unitType) : undefined,
       search: req.query.search ? String(req.query.search) : undefined,
-      includeSuperseded: false, // PUBLIC NEVER SEES SUPERSEDED
-      includeArchived: false,   // PUBLIC NEVER SEES ARCHIVED
-      includeDrafts: false,     // PUBLIC ONLY SEES PUBLISHED
+      includeSuperseded: false,
+      includeArchived: false,
+      includeDrafts: false,
       limit: req.query.limit ? parseInt(String(req.query.limit), 10) : 500,
       offset: req.query.offset ? parseInt(String(req.query.offset), 10) : 0,
     };
 
-    const result = getProperties(filter);
+    const result = req.publicContext
+      ? await tenantDomainService.listProperties(req.publicContext, filter)
+      : getProperties(filter);
     res.json({ success: true, total: result.total, properties: result.properties });
   } catch (err: any) {
-    res.status(500).json({ success: false, error: err.message || 'Failed to search properties.' });
+    res.status(err?.statusCode || 500).json({ success: false, error: err.message || 'Failed to search properties.' });
   }
 });
 
 // 6. Get single property details
-publicRouter.get('/properties/:id', (req: Request, res: Response) => {
+publicRouter.get('/properties/:id', async (req: PublicRequest, res: Response) => {
   try {
-    const property = getPropertyById(req.params.id as string);
+    const property = req.publicContext
+      ? await tenantDomainService.getPropertyById(req.publicContext, req.params.id as string, false)
+      : getPropertyById(req.params.id as string);
     if (!property || property.is_archived || property.is_superseded) {
       return res.status(404).json({ success: false, error: 'Property not found or is no longer available.' });
     }
     res.json({ success: true, property });
   } catch (err: any) {
-    res.status(500).json({ success: false, error: err.message || 'Failed to fetch property.' });
+    res.status(err?.statusCode || 500).json({ success: false, error: err.message || 'Failed to fetch property.' });
   }
 });
 
 // 7. Compare properties
-publicRouter.post('/properties/compare', (req: Request, res: Response) => {
+publicRouter.post('/properties/compare', async (req: PublicRequest, res: Response) => {
   try {
     const { propertyIds } = req.body;
     if (!Array.isArray(propertyIds) || propertyIds.length === 0) {
       return res.status(400).json({ success: false, error: 'propertyIds array is required.' });
     }
-    const comparison = compareProperties(propertyIds);
+    const comparison = req.publicContext
+      ? await tenantDomainService.compareProperties(req.publicContext, propertyIds)
+      : compareProperties(propertyIds);
     res.json({ success: true, comparison });
   } catch (err: any) {
-    res.status(500).json({ success: false, error: err.message || 'Failed to compare properties.' });
+    res.status(err?.statusCode || 500).json({ success: false, error: err.message || 'Failed to compare properties.' });
   }
 });
 
 // 8. Submit customer enquiry
-publicRouter.post('/enquiries', (req: Request, res: Response) => {
+publicRouter.post('/enquiries', async (req: PublicRequest, res: Response) => {
   try {
     const { projectId, propertyId, customerName, customerPhone, customerEmail, message } = req.body;
     if (!projectId || !customerName || !customerPhone) {
       return res.status(400).json({ success: false, error: 'Project, Customer Name, and Phone Number are required.' });
+    }
+
+    if (req.publicContext) {
+      const result = await tenantDomainService.submitEnquiry(req.publicContext, {
+        projectId,
+        propertyId: propertyId || null,
+        customerName,
+        customerPhone,
+        customerEmail: customerEmail || null,
+        message: message || '',
+      });
+      return res.json({
+        success: true,
+        enquiryId: result.enquiryId,
+        message: 'Thank you! Our property specialist will get in touch with you shortly.',
+      });
     }
 
     const db = getDb();
@@ -147,13 +237,23 @@ publicRouter.post('/enquiries', (req: Request, res: Response) => {
 
     res.json({ success: true, enquiryId: id, message: 'Thank you! Our Nova property specialist will get in touch with you shortly.' });
   } catch (err: any) {
-    res.status(500).json({ success: false, error: err.message || 'Failed to submit enquiry.' });
+    res.status(err?.statusCode || 500).json({ success: false, error: err.message || 'Failed to submit enquiry.' });
   }
 });
 
-// 9. Get Official Nova Branding
-publicRouter.get('/branding', (req: Request, res: Response) => {
+// 9. Get Official Branding
+publicRouter.get('/branding', (req: PublicRequest, res: Response) => {
   try {
+    if (req.publicWorkspace) {
+      return res.json({
+        success: true,
+        branding: {
+          ...officialWebsiteService.getBranding(),
+          name: req.publicWorkspace.displayName,
+          ...req.publicWorkspace.branding,
+        },
+      });
+    }
     const branding = officialWebsiteService.getBranding();
     res.json({ success: true, branding });
   } catch (err: any) {
@@ -162,12 +262,17 @@ publicRouter.get('/branding', (req: Request, res: Response) => {
 });
 
 // 10. Get Official Website Project Content
-publicRouter.get('/projects/:slug/official-content', (req: Request, res: Response) => {
+publicRouter.get('/projects/:slug/official-content', async (req: PublicRequest, res: Response) => {
   try {
-    const content = officialWebsiteService.getProjectContent(req.params.slug as string);
+    const slug = req.params.slug as string;
+    if (req.publicContext) {
+      const content = await tenantDomainService.getOfficialProjectContent(req.publicContext, slug);
+      if (!content) return res.status(404).json({ success: false, error: `Project '${slug}' not found.` });
+      return res.json({ success: true, content });
+    }
+    const content = officialWebsiteService.getProjectContent(slug);
     res.json({ success: true, content });
   } catch (err: any) {
-    res.status(500).json({ success: false, error: err.message || 'Failed to fetch official project content.' });
+    res.status(err?.statusCode || 500).json({ success: false, error: err.message || 'Failed to fetch official project content.' });
   }
 });
-
