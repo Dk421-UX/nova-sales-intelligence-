@@ -257,4 +257,188 @@ export function runMigrations(db: DatabaseType = getDb()) {
     insertMigration.run(10, '010_universal_ingestion_engine', new Date().toISOString());
     console.log('[Migration] Applied: 010_universal_ingestion_engine');
   }
+
+  // Migration 11: Stage 4.2 SaaS Identity, Invitations, Customer Master, Purchases & Provenance
+  if (!appliedVersions.has(11)) {
+    const addColIfMissing = (table: string, col: string, ddl: string) => {
+      const cols = db.prepare(`PRAGMA table_info("${table}")`).all() as Array<{ name: string }>;
+      if (!cols.some(c => c.name === col)) {
+        db.exec(`ALTER TABLE "${table}" ADD COLUMN ${ddl}`);
+      }
+    };
+
+    try {
+      addColIfMissing('imports', 'inferred_schema', `inferred_schema TEXT`);
+      addColIfMissing('imports', 'unmapped_columns_count', `unmapped_columns_count INTEGER NOT NULL DEFAULT 0`);
+
+      db.exec(`
+        CREATE TABLE IF NOT EXISTS saas_users (
+          id TEXT PRIMARY KEY,
+          auth_subject TEXT NOT NULL UNIQUE,
+          username TEXT,
+          email TEXT NOT NULL UNIQUE,
+          display_name TEXT NOT NULL,
+          password_hash TEXT NOT NULL,
+          email_verified INTEGER NOT NULL DEFAULT 0,
+          email_verification_token_hash TEXT,
+          email_verification_expires_at TEXT,
+          password_reset_token_hash TEXT,
+          password_reset_expires_at TEXT,
+          is_active INTEGER NOT NULL DEFAULT 1,
+          last_login_at TEXT,
+          created_at TEXT NOT NULL,
+          updated_at TEXT NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS saas_organizations (
+          id TEXT PRIMARY KEY,
+          slug TEXT NOT NULL UNIQUE,
+          display_name TEXT NOT NULL,
+          status TEXT NOT NULL DEFAULT 'ACTIVE',
+          created_at TEXT NOT NULL,
+          updated_at TEXT NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS saas_organization_settings (
+          organization_id TEXT PRIMARY KEY REFERENCES saas_organizations(id) ON DELETE CASCADE,
+          branding TEXT NOT NULL DEFAULT '{}',
+          public_catalog_enabled INTEGER NOT NULL DEFAULT 0,
+          locale TEXT NOT NULL DEFAULT 'en-IN',
+          timezone TEXT NOT NULL DEFAULT 'Asia/Kolkata',
+          business_category TEXT NOT NULL DEFAULT 'real_estate',
+          country TEXT NOT NULL DEFAULT 'India',
+          enabled_modules TEXT NOT NULL DEFAULT '["ingestion","data_intelligence","customers","purchases","projects","inventory","analytics","ai","team","settings"]',
+          custom_config TEXT NOT NULL DEFAULT '{}',
+          created_at TEXT NOT NULL,
+          updated_at TEXT NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS saas_memberships (
+          id TEXT PRIMARY KEY,
+          organization_id TEXT NOT NULL REFERENCES saas_organizations(id) ON DELETE CASCADE,
+          user_id TEXT NOT NULL REFERENCES saas_users(id) ON DELETE CASCADE,
+          status TEXT NOT NULL DEFAULT 'ACTIVE',
+          role_keys TEXT NOT NULL DEFAULT '["VIEWER"]',
+          permissions TEXT NOT NULL DEFAULT '["org:read","projects:read","properties:read"]',
+          invited_by TEXT,
+          joined_at TEXT,
+          revoked_at TEXT,
+          version INTEGER NOT NULL DEFAULT 1,
+          created_at TEXT NOT NULL,
+          updated_at TEXT NOT NULL,
+          UNIQUE(organization_id, user_id)
+        );
+
+        CREATE TABLE IF NOT EXISTS organization_invitations (
+          id TEXT PRIMARY KEY,
+          organization_id TEXT NOT NULL,
+          email TEXT NOT NULL,
+          role_keys TEXT NOT NULL DEFAULT '["VIEWER"]',
+          token_hash TEXT NOT NULL UNIQUE,
+          status TEXT NOT NULL DEFAULT 'PENDING',
+          invited_by TEXT,
+          accepted_by TEXT,
+          expires_at TEXT NOT NULL,
+          accepted_at TEXT,
+          revoked_at TEXT,
+          created_at TEXT NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS dataset_relationships (
+          id TEXT PRIMARY KEY,
+          organization_id TEXT NOT NULL DEFAULT '00000000-0000-4000-8000-000000000001',
+          source_import_id TEXT NOT NULL,
+          target_import_id TEXT,
+          source_category TEXT NOT NULL,
+          target_category TEXT NOT NULL,
+          relationship_type TEXT NOT NULL,
+          source_column TEXT NOT NULL,
+          target_column TEXT NOT NULL,
+          confidence REAL NOT NULL,
+          evidence TEXT NOT NULL DEFAULT '{}',
+          status TEXT NOT NULL DEFAULT 'SUGGESTED',
+          created_at TEXT NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS customers (
+          id TEXT PRIMARY KEY,
+          organization_id TEXT NOT NULL DEFAULT '00000000-0000-4000-8000-000000000001',
+          external_customer_code TEXT,
+          customer_name TEXT NOT NULL,
+          first_name TEXT,
+          last_name TEXT,
+          address TEXT,
+          city TEXT,
+          state TEXT,
+          country TEXT,
+          customer_status TEXT NOT NULL DEFAULT 'ACTIVE',
+          verification_status TEXT NOT NULL DEFAULT 'UNVERIFIED',
+          notes TEXT,
+          source_import_id TEXT,
+          source_row_index INTEGER,
+          created_at TEXT NOT NULL,
+          updated_at TEXT NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS customer_contacts (
+          id TEXT PRIMARY KEY,
+          organization_id TEXT NOT NULL DEFAULT '00000000-0000-4000-8000-000000000001',
+          customer_id TEXT NOT NULL REFERENCES customers(id) ON DELETE CASCADE,
+          contact_type TEXT NOT NULL,
+          raw_value TEXT NOT NULL,
+          normalized_value TEXT,
+          is_primary INTEGER NOT NULL DEFAULT 0,
+          verification_status TEXT NOT NULL DEFAULT 'UNVERIFIED',
+          source_import_id TEXT,
+          source_row_index INTEGER,
+          created_at TEXT NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS customer_purchases (
+          id TEXT PRIMARY KEY,
+          organization_id TEXT NOT NULL DEFAULT '00000000-0000-4000-8000-000000000001',
+          customer_id TEXT NOT NULL REFERENCES customers(id) ON DELETE RESTRICT,
+          purchase_reference TEXT,
+          project_id TEXT,
+          project_name_raw TEXT,
+          property_id TEXT,
+          property_number_raw TEXT,
+          purchase_date TEXT,
+          amount REAL,
+          currency TEXT NOT NULL DEFAULT 'INR',
+          transaction_status TEXT NOT NULL DEFAULT 'RECORDED',
+          verification_status TEXT NOT NULL DEFAULT 'UNVERIFIED',
+          source_import_id TEXT,
+          source_row_index INTEGER,
+          notes TEXT,
+          created_at TEXT NOT NULL,
+          updated_at TEXT NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS source_provenance (
+          id TEXT PRIMARY KEY,
+          organization_id TEXT NOT NULL DEFAULT '00000000-0000-4000-8000-000000000001',
+          entity_type TEXT NOT NULL,
+          entity_id TEXT NOT NULL,
+          import_id TEXT,
+          import_row_id TEXT,
+          source_filename TEXT,
+          source_row INTEGER,
+          source_column TEXT,
+          raw_values TEXT NOT NULL DEFAULT '{}',
+          normalized_values TEXT NOT NULL DEFAULT '{}',
+          transformation_notes TEXT NOT NULL DEFAULT '[]',
+          manual_corrections TEXT NOT NULL DEFAULT '{}',
+          verification_status TEXT NOT NULL DEFAULT 'UNVERIFIED',
+          created_at TEXT NOT NULL
+        );
+      `);
+    } catch (e: any) {
+      console.warn('[Migration 11 Warning]:', e?.message || e);
+    }
+
+    const insertMigration = db.prepare('INSERT INTO schema_migrations (version, name, applied_at) VALUES (?, ?, ?)');
+    insertMigration.run(11, '011_stage42_saas_customer_master', new Date().toISOString());
+    console.log('[Migration] Applied: 011_stage42_saas_customer_master');
+  }
 }

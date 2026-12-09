@@ -14,6 +14,11 @@ import {
   getAuthorizedSourceDownload,
   reanalyzeStoredIngestion,
 } from '../services/ingestion/orchestrator.ts';
+import {
+  discoverWorkspaceDatasetRelationships,
+  listWorkspaceRelationships,
+  updateRelationshipStatus,
+} from '../services/ingestion/crossDatasetAnalyzer.ts';
 import { DATASET_CATEGORIES, DatasetCategory } from '../services/ingestion/types.ts';
 import { MAX_INGESTION_FILE_BYTES } from '../services/storage/objectStorage.ts';
 import { PermissionKey, TenantDomainError } from '../services/tenant/types.ts';
@@ -244,6 +249,41 @@ ingestionRouter.get('/history', authenticateToken, withIngestionTenant('imports:
     handleIngestionError(res, err, 'Failed to load import history.', 500);
   }
 });
+
+ingestionRouter.get('/relationships', authenticateToken, withIngestionTenant('imports:apply'), async (req: AuthRequest, res: Response) => {
+  try {
+    const relationships = await listWorkspaceRelationships(getScopeContext(req));
+    res.json({ success: true, relationships });
+  } catch (err: any) {
+    handleIngestionError(res, err, 'Failed to load dataset relationships.', 500);
+  }
+});
+
+ingestionRouter.post('/relationships/discover', authenticateToken, withIngestionTenant('imports:apply'), async (req: AuthRequest, res: Response) => {
+  try {
+    const focusImportId = req.body?.importId ? String(req.body.importId) : undefined;
+    const discovered = await discoverWorkspaceDatasetRelationships(getScopeContext(req), focusImportId);
+    const relationships = await listWorkspaceRelationships(getScopeContext(req));
+    res.json({ success: true, newlyDiscovered: discovered.length, relationships });
+  } catch (err: any) {
+    handleIngestionError(res, err, 'Failed to discover cross-dataset relationships.', 500);
+  }
+});
+
+ingestionRouter.patch(
+  '/relationships/:relationshipId',
+  authenticateToken,
+  withIngestionTenant('imports:apply'),
+  validateBody(z.object({ status: z.enum(['CONFIRMED', 'DISMISSED']) }).strict()),
+  async (req: AuthRequest, res: Response) => {
+    try {
+      const result = await updateRelationshipStatus(getScopeContext(req), String(req.params.relationshipId), req.body.status);
+      res.json({ success: true, ...result });
+    } catch (err: any) {
+      handleIngestionError(res, err, 'Failed to update relationship status.');
+    }
+  }
+);
 
 ingestionRouter.get('/:importId', authenticateToken, withIngestionTenant('imports:apply'), async (req: AuthRequest, res: Response) => {
   try {

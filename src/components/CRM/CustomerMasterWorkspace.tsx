@@ -1,0 +1,380 @@
+import React, { useEffect, useState } from 'react';
+import {
+  FileText,
+  Mail,
+  Phone,
+  Plus,
+  RefreshCw,
+  Search,
+  ShoppingBag,
+  User,
+  X,
+} from 'lucide-react';
+import { api } from '../../services/api.ts';
+import { Project } from '../../types/models.ts';
+
+interface CustomerMasterWorkspaceProps {
+  organizationId: string;
+  projects: Project[];
+  initialSubTab?: 'CUSTOMERS' | 'PURCHASES';
+}
+
+export const CustomerMasterWorkspace: React.FC<CustomerMasterWorkspaceProps> = ({
+  organizationId,
+  projects,
+  initialSubTab = 'CUSTOMERS',
+}) => {
+  const [subTab, setSubTab] = useState<'CUSTOMERS' | 'PURCHASES'>(initialSubTab);
+  const [customers, setCustomers] = useState<any[]>([]);
+  const [purchases, setPurchases] = useState<any[]>([]);
+  const [searchQ, setSearchQ] = useState('');
+  const [statusFilter, setStatusFilter] = useState('');
+  const [isLoading, setIsLoading] = useState(false);
+  const [errorMsg, setErrorMsg] = useState<string | null>(null);
+
+  const [selectedProfile, setSelectedProfile] = useState<any | null>(null);
+  const [showNewCustomer, setShowNewCustomer] = useState(false);
+  const [newName, setNewName] = useState('');
+  const [newPhone, setNewPhone] = useState('');
+  const [newEmail, setNewEmail] = useState('');
+  const [newCity, setNewCity] = useState('');
+
+  // Quick add contact / purchase inside Customer 360
+  const [contactType, setContactType] = useState<'PHONE' | 'ALTERNATE_PHONE' | 'EMAIL' | 'ALTERNATE_EMAIL'>('PHONE');
+  const [contactValue, setContactValue] = useState('');
+  const [purchAmount, setPurchAmount] = useState('');
+  const [purchProjectId, setPurchProjectId] = useState('');
+  const [purchDate, setPurchDate] = useState('');
+  const [purchRef, setPurchRef] = useState('');
+
+  const loadData = async () => {
+    setIsLoading(true);
+    setErrorMsg(null);
+    try {
+      const [cRes, pRes] = await Promise.all([
+        api.listCustomers({ q: searchQ || undefined, status: statusFilter || undefined }),
+        api.listPurchases(),
+      ]);
+      setCustomers(cRes.customers || []);
+      setPurchases(pRes.purchases || []);
+    } catch (err: any) {
+      setErrorMsg(err?.message || 'Failed to load customer master records.');
+    } finally {
+      setIsLoading(false);
+    }
+  };
+
+  useEffect(() => {
+    setSelectedProfile(null);
+    loadData();
+  }, [organizationId]);
+
+  const handleOpenProfile = async (customerId: string) => {
+    setErrorMsg(null);
+    try {
+      const profile = await api.getCustomer360(customerId);
+      setSelectedProfile(profile);
+    } catch (err: any) {
+      setErrorMsg(err?.message || 'Failed to load customer 360 profile.');
+    }
+  };
+
+  const handleCreateCustomer = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!newName.trim()) return;
+    setErrorMsg(null);
+    try {
+      const contacts: any[] = [];
+      if (newPhone.trim()) contacts.push({ contactType: 'PHONE', value: newPhone.trim(), isPrimary: true });
+      if (newEmail.trim()) contacts.push({ contactType: 'EMAIL', value: newEmail.trim(), isPrimary: !newPhone.trim() });
+      await api.createCustomer({
+        customerName: newName.trim(),
+        city: newCity.trim() || null,
+        contacts,
+      });
+      setNewName('');
+      setNewPhone('');
+      setNewEmail('');
+      setNewCity('');
+      setShowNewCustomer(false);
+      await loadData();
+    } catch (err: any) {
+      setErrorMsg(err?.message || 'Failed to create customer.');
+    }
+  };
+
+  const handleAddContact = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!selectedProfile?.customer?.id || !contactValue.trim()) return;
+    try {
+      await api.addCustomerContact(selectedProfile.customer.id, { contactType, value: contactValue.trim() });
+      setContactValue('');
+      await handleOpenProfile(selectedProfile.customer.id);
+      await loadData();
+    } catch (err: any) {
+      setErrorMsg(err?.message || 'Failed to add contact.');
+    }
+  };
+
+  const handleRecordPurchase = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!selectedProfile?.customer?.id) return;
+    try {
+      await api.createPurchase({
+        customerId: selectedProfile.customer.id,
+        projectId: purchProjectId || null,
+        amount: purchAmount ? Number(purchAmount) : null,
+        purchaseDate: purchDate || null,
+        purchaseReference: purchRef.trim() || null,
+      });
+      setPurchAmount('');
+      setPurchProjectId('');
+      setPurchDate('');
+      setPurchRef('');
+      await handleOpenProfile(selectedProfile.customer.id);
+      await loadData();
+    } catch (err: any) {
+      setErrorMsg(err?.message || 'Failed to record purchase.');
+    }
+  };
+
+  return (
+    <div style={{ display: 'flex', flexDirection: 'column', gap: '1.25rem' }}>
+      {/* Header */}
+      <div style={{ background: 'var(--bg-surface)', border: '1px solid var(--border-medium)', borderRadius: 'var(--radius-md)', padding: '1.25rem 1.5rem', display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '1rem' }}>
+        <div>
+          <span style={{ fontSize: '0.72rem', color: 'var(--brand-gold)', fontWeight: 700, textTransform: 'uppercase', letterSpacing: '0.06em' }}>
+            Customer Master & Purchase Intelligence
+          </span>
+          <h3 style={{ margin: '0.2rem 0 0', fontSize: '1.25rem', color: '#fff' }}>
+            Organization Customer 360 Directory & Transaction Provenance
+          </h3>
+        </div>
+
+        <div style={{ display: 'flex', gap: '0.5rem', flexWrap: 'wrap' }}>
+          <button className={`btn btn-sm ${subTab === 'CUSTOMERS' ? 'btn-primary' : 'btn-secondary'}`} onClick={() => setSubTab('CUSTOMERS')}>
+            <User size={14} /> Customers ({customers.length})
+          </button>
+          <button className={`btn btn-sm ${subTab === 'PURCHASES' ? 'btn-primary' : 'btn-secondary'}`} onClick={() => setSubTab('PURCHASES')}>
+            <ShoppingBag size={14} /> Purchases ({purchases.length})
+          </button>
+          <button className="btn btn-primary btn-sm" onClick={() => setShowNewCustomer(!showNewCustomer)}>
+            <Plus size={14} /> Add Customer
+          </button>
+        </div>
+      </div>
+
+      {errorMsg && (
+        <div role="alert" style={{ padding: '0.8rem 1rem', borderRadius: 8, background: 'rgba(239,68,68,0.12)', border: '1px solid rgba(239,68,68,0.35)', color: '#fca5a5', fontSize: '0.86rem' }}>
+          {errorMsg}
+        </div>
+      )}
+
+      {showNewCustomer && (
+        <form onSubmit={handleCreateCustomer} style={{ background: 'var(--bg-surface)', border: '1px solid var(--border-medium)', borderRadius: 'var(--radius-md)', padding: '1.25rem', display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(180px, 1fr))', gap: '0.75rem', alignItems: 'end' }}>
+          <input type="text" required value={newName} onChange={e => setNewName(e.target.value)} placeholder="Customer Full Name *" />
+          <input type="text" value={newPhone} onChange={e => setNewPhone(e.target.value)} placeholder="Primary Phone" />
+          <input type="email" value={newEmail} onChange={e => setNewEmail(e.target.value)} placeholder="Primary Email" />
+          <input type="text" value={newCity} onChange={e => setNewCity(e.target.value)} placeholder="City" />
+          <button type="submit" className="btn btn-primary btn-sm">Save Customer</button>
+        </form>
+      )}
+
+      {subTab === 'CUSTOMERS' ? (
+        <div style={{ display: 'grid', gridTemplateColumns: selectedProfile ? 'minmax(300px, 1.1fr) minmax(320px, 1fr)' : '1fr', gap: '1.25rem', alignItems: 'start' }}>
+          <div style={{ background: 'var(--bg-surface)', border: '1px solid var(--border-medium)', borderRadius: 'var(--radius-md)', padding: '1.25rem' }}>
+            <div style={{ display: 'flex', gap: '0.6rem', marginBottom: '1rem', flexWrap: 'wrap' }}>
+              <div style={{ position: 'relative', flex: 1, minWidth: 200 }}>
+                <Search size={14} style={{ position: 'absolute', left: '0.75rem', top: '50%', transform: 'translateY(-50%)', color: 'var(--text-muted)' }} />
+                <input
+                  type="text"
+                  value={searchQ}
+                  onChange={e => setSearchQ(e.target.value)}
+                  onKeyDown={e => e.key === 'Enter' && loadData()}
+                  placeholder="Search by name, code, phone, or email..."
+                  style={{ width: '100%', paddingLeft: '2.2rem' }}
+                />
+              </div>
+              <select value={statusFilter} onChange={e => setStatusFilter(e.target.value)} style={{ padding: '0.45rem 0.65rem', background: 'var(--bg-surface-raised)', color: '#fff', border: '1px solid var(--border-medium)', borderRadius: 6 }}>
+                <option value="">All Statuses</option>
+                <option value="ACTIVE">ACTIVE</option>
+                <option value="PROSPECT">PROSPECT</option>
+                <option value="INACTIVE">INACTIVE</option>
+              </select>
+              <button className="btn btn-secondary btn-sm" onClick={loadData}>
+                <RefreshCw size={14} /> {isLoading ? 'Loading...' : 'Search'}
+              </button>
+            </div>
+
+            {customers.length === 0 ? (
+              <p style={{ color: 'var(--text-muted)', margin: '1rem 0' }}>
+                No customers in this organization yet. Upload a Customer or Purchase dataset in <strong>Data Intelligence</strong> or add one manually above.
+              </p>
+            ) : (
+              <div style={{ overflowX: 'auto' }}>
+                <table className="inventory-table" style={{ width: '100%' }}>
+                  <thead>
+                    <tr>
+                      <th>Customer</th>
+                      <th>Contacts</th>
+                      <th>City</th>
+                      <th>Verification</th>
+                      <th>Purchases</th>
+                      <th>Action</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {customers.map(c => (
+                      <tr key={c.id}>
+                        <td>
+                          <div style={{ fontWeight: 600, color: '#fff' }}>{c.customer_name}</div>
+                          <div style={{ fontSize: '0.72rem', color: 'var(--text-muted)' }}>{c.external_customer_code || c.id}</div>
+                        </td>
+                        <td style={{ fontSize: '0.8rem' }}>
+                          {(c.contacts || []).slice(0, 2).map((ct: any) => (
+                            <div key={ct.id}>{ct.contactType}: {ct.normalizedValue || ct.rawValue}</div>
+                          ))}
+                          {(!c.contacts || c.contacts.length === 0) && '—'}
+                        </td>
+                        <td>{c.city || '—'}</td>
+                        <td><span className="badge badge-draft">{c.verification_status}</span></td>
+                        <td>{c.purchase_count || 0}</td>
+                        <td>
+                          <button className="btn btn-secondary btn-sm" onClick={() => handleOpenProfile(c.id)}>
+                            Customer 360
+                          </button>
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            )}
+          </div>
+
+          {selectedProfile && (
+            <div style={{ background: 'var(--bg-surface)', border: '1px solid rgba(56, 189, 248, 0.35)', borderRadius: 'var(--radius-md)', padding: '1.25rem', display: 'flex', flexDirection: 'column', gap: '1rem' }}>
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start' }}>
+                <div>
+                  <span style={{ fontSize: '0.72rem', color: '#38bdf8', fontWeight: 700, textTransform: 'uppercase' }}>Customer 360 Profile</span>
+                  <h4 style={{ margin: '0.2rem 0 0', color: '#fff', fontSize: '1.15rem' }}>{selectedProfile.customer.customer_name}</h4>
+                  <div style={{ fontSize: '0.78rem', color: 'var(--text-muted)' }}>
+                    {selectedProfile.customer.city || 'No city'} • Status: {selectedProfile.customer.customer_status} • Verification: {selectedProfile.customer.verification_status}
+                  </div>
+                </div>
+                <button className="btn btn-secondary btn-sm" onClick={() => setSelectedProfile(null)} aria-label="Close profile">
+                  <X size={14} />
+                </button>
+              </div>
+
+              {/* Contacts */}
+              <div>
+                <div style={{ fontSize: '0.78rem', fontWeight: 700, color: '#cbd5e1', marginBottom: '0.45rem' }}>
+                  Contact Channels ({selectedProfile.contacts.length})
+                </div>
+                {selectedProfile.contacts.map((ct: any) => (
+                  <div key={ct.id} style={{ padding: '0.5rem 0.65rem', background: 'var(--bg-surface-raised)', borderRadius: 6, marginBottom: '0.4rem', fontSize: '0.8rem', display: 'flex', justifyContent: 'space-between', gap: '0.5rem' }}>
+                    <span style={{ display: 'inline-flex', alignItems: 'center', gap: '0.35rem' }}>
+                      {ct.contact_type.includes('EMAIL') ? <Mail size={13} /> : <Phone size={13} />}
+                      <strong>{ct.normalized_value || ct.raw_value}</strong>
+                      <span style={{ color: 'var(--text-muted)' }}>(raw: {ct.raw_value})</span>
+                    </span>
+                    <span className="badge badge-draft">{ct.verification_status}</span>
+                  </div>
+                ))}
+                <form onSubmit={handleAddContact} style={{ display: 'flex', gap: '0.4rem', marginTop: '0.5rem' }}>
+                  <select value={contactType} onChange={e => setContactType(e.target.value as any)} style={{ padding: '0.35rem', background: 'var(--bg-surface-raised)', color: '#fff', border: '1px solid var(--border-medium)', borderRadius: 6 }}>
+                    <option value="PHONE">Phone</option>
+                    <option value="ALTERNATE_PHONE">Alt Phone</option>
+                    <option value="EMAIL">Email</option>
+                    <option value="ALTERNATE_EMAIL">Alt Email</option>
+                  </select>
+                  <input type="text" value={contactValue} onChange={e => setContactValue(e.target.value)} placeholder="Add phone or email" style={{ flex: 1 }} />
+                  <button type="submit" className="btn btn-secondary btn-sm">Add</button>
+                </form>
+              </div>
+
+              {/* Purchase History */}
+              <div>
+                <div style={{ fontSize: '0.78rem', fontWeight: 700, color: '#cbd5e1', marginBottom: '0.45rem' }}>
+                  Purchase History ({selectedProfile.purchases.length})
+                </div>
+                {selectedProfile.purchases.length === 0 ? (
+                  <div style={{ fontSize: '0.8rem', color: 'var(--text-muted)' }}>No purchases recorded for this customer yet.</div>
+                ) : (
+                  selectedProfile.purchases.map((p: any) => (
+                    <div key={p.id} style={{ padding: '0.55rem 0.65rem', background: 'var(--bg-surface-raised)', borderRadius: 6, marginBottom: '0.4rem', fontSize: '0.8rem' }}>
+                      <div style={{ fontWeight: 600, color: '#fff' }}>
+                        {p.project_name || p.project_name_raw || 'Unlinked Project'} {p.property_number || p.property_number_raw ? `• Unit ${p.property_number || p.property_number_raw}` : ''}
+                      </div>
+                      <div style={{ color: 'var(--text-muted)' }}>
+                        Amount: {p.amount !== null ? `${p.currency} ${Number(p.amount).toLocaleString()}` : '—'} • Date: {p.purchase_date || '—'} • {p.transaction_status} ({p.verification_status})
+                      </div>
+                    </div>
+                  ))
+                )}
+
+                <form onSubmit={handleRecordPurchase} style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '0.4rem', marginTop: '0.55rem' }}>
+                  <select value={purchProjectId} onChange={e => setPurchProjectId(e.target.value)} style={{ padding: '0.35rem', background: 'var(--bg-surface-raised)', color: '#fff', border: '1px solid var(--border-medium)', borderRadius: 6 }}>
+                    <option value="">Project (Optional)</option>
+                    {projects.map(p => <option key={p.id} value={p.id}>{p.name}</option>)}
+                  </select>
+                  <input type="number" step="0.01" value={purchAmount} onChange={e => setPurchAmount(e.target.value)} placeholder="Amount (INR)" />
+                  <input type="date" value={purchDate} onChange={e => setPurchDate(e.target.value)} />
+                  <input type="text" value={purchRef} onChange={e => setPurchRef(e.target.value)} placeholder="Reference #" />
+                  <button type="submit" className="btn btn-secondary btn-sm" style={{ gridColumn: '1 / -1' }}>+ Record Purchase</button>
+                </form>
+              </div>
+
+              {/* Source Provenance */}
+              <div>
+                <div style={{ fontSize: '0.78rem', fontWeight: 700, color: '#cbd5e1', marginBottom: '0.45rem', display: 'flex', alignItems: 'center', gap: '0.35rem' }}>
+                  <FileText size={13} /> Source Provenance Lineage ({selectedProfile.provenance.length})
+                </div>
+                {selectedProfile.provenance.map((pv: any) => (
+                  <div key={pv.id} style={{ padding: '0.5rem 0.65rem', background: '#0f172a', borderRadius: 6, marginBottom: '0.35rem', fontSize: '0.75rem', color: '#94a3b8' }}>
+                    <div><strong>{pv.source_filename || 'Manual Entry'}</strong> {pv.source_row ? `(Row #${pv.source_row})` : ''} • {pv.entity_type} • {pv.verification_status}</div>
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
+        </div>
+      ) : (
+        <div style={{ background: 'var(--bg-surface)', border: '1px solid var(--border-medium)', borderRadius: 'var(--radius-md)', padding: '1.25rem' }}>
+          <h4 style={{ margin: '0 0 1rem', color: '#fff' }}>Organization Purchase History Ledger</h4>
+          {purchases.length === 0 ? (
+            <p style={{ color: 'var(--text-muted)', margin: 0 }}>No purchase records yet. Upload a Purchase dataset in Data Intelligence or record one on a Customer 360 profile.</p>
+          ) : (
+            <div style={{ overflowX: 'auto' }}>
+              <table className="inventory-table" style={{ width: '100%' }}>
+                <thead>
+                  <tr>
+                    <th>Customer</th>
+                    <th>Project / Unit</th>
+                    <th>Date</th>
+                    <th>Amount</th>
+                    <th>Transaction Status</th>
+                    <th>Verification</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {purchases.map(p => (
+                    <tr key={p.id}>
+                      <td style={{ fontWeight: 600, color: '#fff' }}>{p.customer_name}</td>
+                      <td>{p.project_name || p.project_name_raw || '—'} {p.property_number || p.property_number_raw ? `• ${p.property_number || p.property_number_raw}` : ''}</td>
+                      <td>{p.purchase_date || '—'}</td>
+                      <td>{p.amount !== null ? `${p.currency} ${Number(p.amount).toLocaleString()}` : '—'}</td>
+                      <td><span className="badge badge-available">{p.transaction_status}</span></td>
+                      <td><span className="badge badge-draft">{p.verification_status}</span></td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )}
+        </div>
+      )}
+    </div>
+  );
+};

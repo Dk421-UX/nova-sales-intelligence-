@@ -92,7 +92,11 @@ export async function runStage35Tests() {
         'app_schema_migrations',
         'audit_logs',
         'buildings',
+        'customer_contacts',
+        'customer_purchases',
+        'customers',
         'data_conflicts',
+        'dataset_relationships',
         'draft_changes',
         'enquiries',
         'floors',
@@ -104,6 +108,7 @@ export async function runStage35Tests() {
         'layouts',
         'membership_roles',
         'official_content_cache',
+        'organization_invitations',
         'organization_memberships',
         'organization_roles',
         'organization_settings',
@@ -117,6 +122,7 @@ export async function runStage35Tests() {
         'properties',
         'property_geometry',
         'role_permissions',
+        'source_provenance',
       ];
       assert.deepEqual(tableNames, expectedTables, 'Only expected Stage 3.4/3.5/3.6/4.1 infrastructure, identity, domain, and ingestion tables may exist');
 

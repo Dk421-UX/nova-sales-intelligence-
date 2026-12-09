@@ -776,4 +776,306 @@ export const api = {
     }
     return res.text();
   },
+
+  // -------------------------------------------------------------
+  // STAGE 4.2 UNIVERSAL SAAS AUTH, ONBOARDING, INVITATIONS,
+  // CROSS-DATASET RELATIONSHIPS & CUSTOMER 360 APIS
+  // -------------------------------------------------------------
+  async getPlatformMeta() {
+    return request<{
+      success: boolean;
+      productName: string;
+      productTagline: string;
+      publicShowcases: Array<{ slug: string; displayName: string; businessCategory: string; tagline?: string }>;
+    }>('/saas/platform-meta', {}, 'Failed to load platform metadata');
+  },
+
+  async registerSaasUser(payload: { email: string; password: string; displayName: string; username?: string }) {
+    const data = await request<any>(
+      '/saas/auth/register',
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+      },
+      'Registration failed'
+    );
+    if (data.token) localStorage.setItem(AUTH_TOKEN_KEY, data.token);
+    return data;
+  },
+
+  async loginSaasUser(identifier: string, password: string) {
+    const data = await request<any>(
+      '/saas/auth/login',
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ identifier, password }),
+      },
+      'Sign in failed'
+    );
+    if (data.token) localStorage.setItem(AUTH_TOKEN_KEY, data.token);
+    return data;
+  },
+
+  async getSaasSession() {
+    return request<{ success: boolean; user: any; organizations: OrganizationSummary[] }>(
+      '/saas/auth/me',
+      { headers: getCrmHeaders() },
+      'Failed to load session'
+    );
+  },
+
+  async forgotPassword(email: string) {
+    return request<{ success: boolean; requested: boolean; resetToken?: string }>(
+      '/saas/auth/forgot-password',
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ email }),
+      },
+      'Failed to initiate password reset'
+    );
+  },
+
+  async resetPassword(token: string, newPassword: string) {
+    return request<{ success: boolean; reset: boolean }>(
+      '/saas/auth/reset-password',
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ token, newPassword }),
+      },
+      'Failed to reset password'
+    );
+  },
+
+  async onboardCompany(payload: {
+    companyName: string;
+    organizationSlug: string;
+    businessCategory?: string;
+    country?: string;
+    publicCatalogEnabled?: boolean;
+    account?: { email: string; password: string; displayName: string; username?: string };
+  }) {
+    const data = await request<any>(
+      '/saas/onboarding',
+      {
+        method: 'POST',
+        headers: getCrmHeaders({ 'Content-Type': 'application/json' }),
+        body: JSON.stringify(payload),
+      },
+      'Company onboarding failed'
+    );
+    if (data.token) localStorage.setItem(AUTH_TOKEN_KEY, data.token);
+    if (data.organization?.id) localStorage.setItem(ACTIVE_ORG_KEY, data.organization.id);
+    return data;
+  },
+
+  async getSaasWorkspaces(): Promise<OrganizationSummary[]> {
+    const data = await request<{ success: boolean; organizations: OrganizationSummary[] }>(
+      '/saas/workspaces',
+      { headers: getCrmHeaders() },
+      'Failed to load workspaces'
+    );
+    return data.organizations || [];
+  },
+
+  async getWorkspaceConfig(organizationId: string) {
+    return request<{ success: boolean; organization: any; settings: any; tenantContext: any }>(
+      `/saas/workspaces/${encodeURIComponent(organizationId)}/config`,
+      { headers: getCrmHeaders() },
+      'Failed to load workspace settings'
+    );
+  },
+
+  async updateWorkspaceConfig(organizationId: string, payload: Record<string, unknown>) {
+    return request<{ success: boolean }>(
+      `/saas/workspaces/${encodeURIComponent(organizationId)}/config`,
+      {
+        method: 'PATCH',
+        headers: getCrmHeaders({ 'Content-Type': 'application/json' }),
+        body: JSON.stringify(payload),
+      },
+      'Failed to update workspace settings'
+    );
+  },
+
+  async inspectInvitation(token: string) {
+    return request<{ success: boolean; invitation: any }>(
+      `/saas/invitations/inspect?token=${encodeURIComponent(token)}`,
+      {},
+      'Failed to inspect invitation'
+    );
+  },
+
+  async acceptInvitation(token: string) {
+    return request<{ success: boolean; organizationId: string; roleKeys: string[]; organizations: OrganizationSummary[] }>(
+      '/saas/invitations/accept',
+      {
+        method: 'POST',
+        headers: getCrmHeaders({ 'Content-Type': 'application/json' }),
+        body: JSON.stringify({ token }),
+      },
+      'Failed to accept invitation'
+    );
+  },
+
+  async listWorkspaceInvitations(organizationId: string) {
+    return request<{ success: boolean; invitations: any[] }>(
+      `/saas/workspaces/${encodeURIComponent(organizationId)}/invitations`,
+      { headers: getCrmHeaders() },
+      'Failed to load invitations'
+    );
+  },
+
+  async createWorkspaceInvitation(organizationId: string, payload: { email: string; roleKeys: string[]; expiresInHours?: number }) {
+    return request<{ success: boolean; invitation: any; inviteToken: string }>(
+      `/saas/workspaces/${encodeURIComponent(organizationId)}/invitations`,
+      {
+        method: 'POST',
+        headers: getCrmHeaders({ 'Content-Type': 'application/json' }),
+        body: JSON.stringify(payload),
+      },
+      'Failed to create invitation'
+    );
+  },
+
+  async revokeWorkspaceInvitation(organizationId: string, invitationId: string) {
+    return request<{ success: boolean }>(
+      `/saas/workspaces/${encodeURIComponent(organizationId)}/invitations/${encodeURIComponent(invitationId)}/revoke`,
+      { method: 'POST', headers: getCrmHeaders() },
+      'Failed to revoke invitation'
+    );
+  },
+
+  async listWorkspaceMembers(organizationId: string) {
+    return request<{ success: boolean; members: any[] }>(
+      `/saas/workspaces/${encodeURIComponent(organizationId)}/members`,
+      { headers: getCrmHeaders() },
+      'Failed to load workspace members'
+    );
+  },
+
+  async updateWorkspaceMemberStatus(organizationId: string, membershipId: string, status: 'ACTIVE' | 'SUSPENDED' | 'REVOKED') {
+    return request<{ success: boolean }>(
+      `/saas/workspaces/${encodeURIComponent(organizationId)}/members/${encodeURIComponent(membershipId)}`,
+      {
+        method: 'PATCH',
+        headers: getCrmHeaders({ 'Content-Type': 'application/json' }),
+        body: JSON.stringify({ status }),
+      },
+      'Failed to update membership status'
+    );
+  },
+
+  async listDatasetRelationships() {
+    return request<{ success: boolean; relationships: any[] }>(
+      '/crm/ingestion/relationships',
+      { headers: getCrmHeaders() },
+      'Failed to load dataset relationships'
+    );
+  },
+
+  async discoverDatasetRelationships(importId?: string) {
+    return request<{ success: boolean; newlyDiscovered: number; relationships: any[] }>(
+      '/crm/ingestion/relationships/discover',
+      {
+        method: 'POST',
+        headers: getCrmHeaders({ 'Content-Type': 'application/json' }),
+        body: JSON.stringify(importId ? { importId } : {}),
+      },
+      'Failed to discover cross-dataset relationships'
+    );
+  },
+
+  async updateDatasetRelationshipStatus(relationshipId: string, status: 'CONFIRMED' | 'DISMISSED') {
+    return request<{ success: boolean }>(
+      `/crm/ingestion/relationships/${encodeURIComponent(relationshipId)}`,
+      {
+        method: 'PATCH',
+        headers: getCrmHeaders({ 'Content-Type': 'application/json' }),
+        body: JSON.stringify({ status }),
+      },
+      'Failed to update relationship status'
+    );
+  },
+
+  async listCustomers(filters?: { q?: string; city?: string; status?: string; verificationStatus?: string }) {
+    const params = new URLSearchParams();
+    if (filters?.q) params.set('q', filters.q);
+    if (filters?.city) params.set('city', filters.city);
+    if (filters?.status) params.set('status', filters.status);
+    if (filters?.verificationStatus) params.set('verificationStatus', filters.verificationStatus);
+    const qs = params.toString();
+    return request<{ success: boolean; customers: any[] }>(
+      `/crm/customers${qs ? `?${qs}` : ''}`,
+      { headers: getCrmHeaders() },
+      'Failed to load customers'
+    );
+  },
+
+  async getCustomer360(customerId: string) {
+    return request<{ success: boolean; customer: any; contacts: any[]; purchases: any[]; provenance: any[] }>(
+      `/crm/customers/${encodeURIComponent(customerId)}`,
+      { headers: getCrmHeaders() },
+      'Failed to load customer profile'
+    );
+  },
+
+  async createCustomer(payload: any) {
+    return request<{ success: boolean; customer: any }>(
+      '/crm/customers',
+      {
+        method: 'POST',
+        headers: getCrmHeaders({ 'Content-Type': 'application/json' }),
+        body: JSON.stringify(payload),
+      },
+      'Failed to create customer'
+    );
+  },
+
+  async addCustomerContact(customerId: string, payload: { contactType: string; value: string; isPrimary?: boolean }) {
+    return request<{ success: boolean; contact: any }>(
+      `/crm/customers/${encodeURIComponent(customerId)}/contacts`,
+      {
+        method: 'POST',
+        headers: getCrmHeaders({ 'Content-Type': 'application/json' }),
+        body: JSON.stringify(payload),
+      },
+      'Failed to add customer contact'
+    );
+  },
+
+  async listPurchases(filters?: { customerId?: string; projectId?: string }) {
+    const params = new URLSearchParams();
+    if (filters?.customerId) params.set('customerId', filters.customerId);
+    if (filters?.projectId) params.set('projectId', filters.projectId);
+    const qs = params.toString();
+    return request<{ success: boolean; purchases: any[] }>(
+      `/crm/customers/purchases/ledger${qs ? `?${qs}` : ''}`,
+      { headers: getCrmHeaders() },
+      'Failed to load purchase ledger'
+    );
+  },
+
+  async createPurchase(payload: any) {
+    return request<{ success: boolean; purchase: any }>(
+      '/crm/customers/purchases',
+      {
+        method: 'POST',
+        headers: getCrmHeaders({ 'Content-Type': 'application/json' }),
+        body: JSON.stringify(payload),
+      },
+      'Failed to record purchase'
+    );
+  },
+
+  async getWorkspaceAnalytics() {
+    return request<{ success: boolean; analytics: any }>(
+      '/crm/customers/analytics/summary',
+      { headers: getCrmHeaders() },
+      'Failed to load workspace analytics'
+    );
+  },
 };

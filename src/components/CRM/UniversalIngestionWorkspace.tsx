@@ -41,7 +41,8 @@ export const UniversalIngestionWorkspace: React.FC<UniversalIngestionWorkspacePr
   currentProjectId,
   onDataChanged,
 }) => {
-  const [subView, setSubView] = useState<'WORKSPACE' | 'HISTORY'>('WORKSPACE');
+  const [subView, setSubView] = useState<'WORKSPACE' | 'RELATIONSHIPS' | 'HISTORY'>('WORKSPACE');
+  const [relationships, setRelationships] = useState<any[]>([]);
   const [selectedProjectId, setSelectedProjectId] = useState<string>(currentProjectId || '');
   const [selectedTemplateId, setSelectedTemplateId] = useState<string>('');
   const [templates, setTemplates] = useState<any[]>([]);
@@ -70,14 +71,16 @@ export const UniversalIngestionWorkspace: React.FC<UniversalIngestionWorkspacePr
 
   const loadMetadata = async () => {
     try {
-      const [schemaRes, tplRes, histRes] = await Promise.all([
+      const [schemaRes, tplRes, histRes, relRes] = await Promise.all([
         api.getIngestionSchema(),
         api.listIngestionTemplates(),
         api.listIngestionHistory(30, 0),
+        api.listDatasetRelationships().catch(() => ({ relationships: [] })),
       ]);
       setCanonicalFields(schemaRes.canonicalFields || []);
       setTemplates(tplRes.templates || []);
       setHistory(histRes.imports || []);
+      setRelationships(relRes.relationships || []);
     } catch (err: any) {
       // Leave user error clean if permissions/RBAC block access
       if (err?.status === 403) {
@@ -297,6 +300,12 @@ export const UniversalIngestionWorkspace: React.FC<UniversalIngestionWorkspacePr
             <UploadCloud size={15} /> Ingestion Studio
           </button>
           <button
+            className={`btn btn-sm ${subView === 'RELATIONSHIPS' ? 'btn-primary' : 'btn-secondary'}`}
+            onClick={() => { setSubView('RELATIONSHIPS'); loadMetadata(); }}
+          >
+            <Database size={15} /> Relationships ({relationships.length})
+          </button>
+          <button
             className={`btn btn-sm ${subView === 'HISTORY' ? 'btn-primary' : 'btn-secondary'}`}
             onClick={() => { setSubView('HISTORY'); loadMetadata(); }}
           >
@@ -343,7 +352,92 @@ export const UniversalIngestionWorkspace: React.FC<UniversalIngestionWorkspacePr
         </div>
       )}
 
-      {subView === 'HISTORY' ? (
+      {subView === 'RELATIONSHIPS' ? (
+        <div style={{ background: 'var(--bg-surface)', border: '1px solid var(--border-medium)', borderRadius: 'var(--radius-md)', padding: '1.25rem' }}>
+          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '1rem', flexWrap: 'wrap', gap: '0.75rem' }}>
+            <div>
+              <h4 style={{ margin: 0, color: '#fff' }}>Cross-Dataset Relationship Suggestions</h4>
+              <div style={{ fontSize: '0.78rem', color: 'var(--text-muted)' }}>
+                Evidence-based links inferred across your uploaded datasets. Suggestions are never merged automatically without human confirmation.
+              </div>
+            </div>
+            <button
+              className="btn btn-primary btn-sm"
+              onClick={async () => {
+                setErrorMsg(null);
+                try {
+                  const res = await api.discoverDatasetRelationships();
+                  setRelationships(res.relationships || []);
+                  setSuccessMsg(`Analyzed workspace datasets (${res.newlyDiscovered} candidate links evaluated).`);
+                } catch (err: any) {
+                  setErrorMsg(err?.message || 'Relationship discovery failed.');
+                }
+              }}
+            >
+              <RefreshCw size={14} /> Run Cross-Dataset Discovery
+            </button>
+          </div>
+          {relationships.length === 0 ? (
+            <p style={{ color: 'var(--text-muted)', margin: 0 }}>
+              Upload at least two related datasets (for example, Customers + Purchases or Purchases + Properties) and click Run Cross-Dataset Discovery.
+            </p>
+          ) : (
+            <div style={{ overflowX: 'auto' }}>
+              <table className="inventory-table" style={{ width: '100%' }}>
+                <thead>
+                  <tr>
+                    <th>Relationship</th>
+                    <th>Datasets</th>
+                    <th>Matched Key</th>
+                    <th>Confidence & Evidence</th>
+                    <th>Status</th>
+                    <th>Review</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {relationships.map(rel => (
+                    <tr key={rel.id}>
+                      <td style={{ fontWeight: 600, color: '#fff' }}>{rel.relationshipType}</td>
+                      <td style={{ fontSize: '0.8rem' }}>
+                        {rel.sourceFilename || rel.sourceImportId} ({rel.sourceCategory}) ↔ {rel.targetFilename || rel.targetImportId} ({rel.targetCategory})
+                      </td>
+                      <td>{rel.sourceColumn} ↔ {rel.targetColumn}</td>
+                      <td style={{ fontSize: '0.8rem' }}>
+                        <strong>{Math.round((rel.confidence || 0) * 100)}%</strong> • {rel.evidence?.explanation || `${rel.evidence?.overlapCount || 0} shared values`}
+                      </td>
+                      <td><span className="badge badge-draft">{rel.status}</span></td>
+                      <td style={{ display: 'flex', gap: '0.35rem' }}>
+                        {rel.status === 'SUGGESTED' && (
+                          <>
+                            <button
+                              className="btn btn-primary btn-sm"
+                              onClick={async () => {
+                                await api.updateDatasetRelationshipStatus(rel.id, 'CONFIRMED');
+                                await loadMetadata();
+                              }}
+                            >
+                              Confirm
+                            </button>
+                            <button
+                              className="btn btn-secondary btn-sm"
+                              onClick={async () => {
+                                await api.updateDatasetRelationshipStatus(rel.id, 'DISMISSED');
+                                await loadMetadata();
+                              }}
+                            >
+                              Dismiss
+                            </button>
+                          </>
+                        )}
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )}
+        </div>
+      ) : subView === 'HISTORY' ? (
         <div style={{ background: 'var(--bg-surface)', border: '1px solid var(--border-medium)', borderRadius: 'var(--radius-md)', padding: '1.25rem' }}>
           <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '1rem' }}>
             <h4 style={{ margin: 0, color: '#fff' }}>Organization Import Audit & History</h4>

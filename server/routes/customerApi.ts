@@ -1,0 +1,130 @@
+import { Response, Router } from 'express';
+import { z } from 'zod';
+import { authenticateToken, AuthRequest } from '../middleware/auth.ts';
+import { validateBody } from '../middleware/security.ts';
+import { customerRepository } from '../repositories/customerRepository.ts';
+import { TenantDomainError } from '../services/tenant/types.ts';
+import { withSaasTenant } from './saasApi.ts';
+
+function handleCustomerError(res: Response, err: unknown, fallback = 'Customer request failed.') {
+  if (err instanceof TenantDomainError) {
+    return res.status(err.statusCode).json({ error: err.message, code: err.code });
+  }
+  console.error('[Customer API Error]', { message: err instanceof Error ? err.message : 'unknown error' });
+  return res.status(500).json({ error: fallback });
+}
+
+const createCustomerSchema = z.object({
+  customerName: z.string().trim().min(1).max(200),
+  externalCustomerCode: z.string().trim().max(100).nullable().optional(),
+  address: z.string().trim().max(500).nullable().optional(),
+  city: z.string().trim().max(100).nullable().optional(),
+  state: z.string().trim().max(100).nullable().optional(),
+  country: z.string().trim().max(100).nullable().optional(),
+  customerStatus: z.enum(['ACTIVE', 'PROSPECT', 'INACTIVE', 'ARCHIVED']).optional(),
+  verificationStatus: z.enum(['UNVERIFIED', 'PENDING_REVIEW', 'VERIFIED', 'DISPUTED']).optional(),
+  notes: z.string().max(2000).nullable().optional(),
+  contacts: z.array(z.object({
+    contactType: z.enum(['PHONE', 'ALTERNATE_PHONE', 'EMAIL', 'ALTERNATE_EMAIL']),
+    value: z.string().trim().min(2).max(200),
+    isPrimary: z.boolean().optional(),
+  }).strict()).max(10).optional(),
+}).strict();
+
+const addContactSchema = z.object({
+  contactType: z.enum(['PHONE', 'ALTERNATE_PHONE', 'EMAIL', 'ALTERNATE_EMAIL']),
+  value: z.string().trim().min(2).max(200),
+  isPrimary: z.boolean().optional(),
+}).strict();
+
+const createPurchaseSchema = z.object({
+  customerId: z.string().trim().min(1).max(160),
+  purchaseReference: z.string().trim().max(120).nullable().optional(),
+  projectId: z.string().trim().max(160).nullable().optional(),
+  projectNameRaw: z.string().trim().max(200).nullable().optional(),
+  propertyId: z.string().trim().max(160).nullable().optional(),
+  propertyNumberRaw: z.string().trim().max(120).nullable().optional(),
+  purchaseDate: z.string().trim().max(32).nullable().optional(),
+  amount: z.number().finite().nonnegative().nullable().optional(),
+  currency: z.string().trim().min(3).max(8).optional(),
+  transactionStatus: z.enum(['RECORDED', 'BOOKED', 'AGREEMENT_SIGNED', 'COMPLETED', 'CANCELLED', 'PENDING']).optional(),
+  notes: z.string().max(2000).nullable().optional(),
+}).strict();
+
+export const customerRouter = Router();
+
+customerRouter.get('/analytics/summary', authenticateToken, withSaasTenant('org:read'), async (req: AuthRequest, res: Response) => {
+  try {
+    const analytics = await customerRepository.getWorkspaceAnalytics(req.tenantContext!);
+    res.json({ success: true, analytics });
+  } catch (err) {
+    handleCustomerError(res, err, 'Failed to load workspace analytics.');
+  }
+});
+
+customerRouter.get('/purchases/ledger', authenticateToken, withSaasTenant('properties:read'), async (req: AuthRequest, res: Response) => {
+  try {
+    const purchases = await customerRepository.listPurchases(req.tenantContext!, {
+      customerId: req.query.customerId ? String(req.query.customerId) : undefined,
+      projectId: req.query.projectId ? String(req.query.projectId) : undefined,
+      limit: req.query.limit ? Number(req.query.limit) : 50,
+      offset: req.query.offset ? Number(req.query.offset) : 0,
+    });
+    res.json({ success: true, purchases });
+  } catch (err) {
+    handleCustomerError(res, err, 'Failed to load purchase ledger.');
+  }
+});
+
+customerRouter.post('/purchases', authenticateToken, withSaasTenant('properties:write'), validateBody(createPurchaseSchema), async (req: AuthRequest, res: Response) => {
+  try {
+    const purchase = await customerRepository.createPurchase(req.tenantContext!, req.body);
+    res.status(201).json({ success: true, purchase });
+  } catch (err) {
+    handleCustomerError(res, err, 'Failed to record purchase.');
+  }
+});
+
+customerRouter.get('/', authenticateToken, withSaasTenant('properties:read'), async (req: AuthRequest, res: Response) => {
+  try {
+    const customers = await customerRepository.listCustomers(req.tenantContext!, {
+      q: req.query.q ? String(req.query.q) : undefined,
+      city: req.query.city ? String(req.query.city) : undefined,
+      status: req.query.status ? String(req.query.status) : undefined,
+      verificationStatus: req.query.verificationStatus ? String(req.query.verificationStatus) : undefined,
+      limit: req.query.limit ? Number(req.query.limit) : 50,
+      offset: req.query.offset ? Number(req.query.offset) : 0,
+    });
+    res.json({ success: true, customers });
+  } catch (err) {
+    handleCustomerError(res, err, 'Failed to load customer directory.');
+  }
+});
+
+customerRouter.post('/', authenticateToken, withSaasTenant('properties:write'), validateBody(createCustomerSchema), async (req: AuthRequest, res: Response) => {
+  try {
+    const created = await customerRepository.createCustomer(req.tenantContext!, req.body);
+    res.status(201).json({ success: true, ...created });
+  } catch (err) {
+    handleCustomerError(res, err, 'Failed to create customer.');
+  }
+});
+
+customerRouter.get('/:customerId', authenticateToken, withSaasTenant('properties:read'), async (req: AuthRequest, res: Response) => {
+  try {
+    const profile = await customerRepository.getCustomer360(req.tenantContext!, String(req.params.customerId));
+    if (!profile) return res.status(404).json({ error: 'Customer not found in organization.' });
+    res.json({ success: true, ...profile });
+  } catch (err) {
+    handleCustomerError(res, err, 'Failed to load customer 360 profile.');
+  }
+});
+
+customerRouter.post('/:customerId/contacts', authenticateToken, withSaasTenant('properties:write'), validateBody(addContactSchema), async (req: AuthRequest, res: Response) => {
+  try {
+    const contact = await customerRepository.addContact(req.tenantContext!, String(req.params.customerId), req.body);
+    res.status(201).json({ success: true, contact });
+  } catch (err) {
+    handleCustomerError(res, err, 'Failed to add customer contact.');
+  }
+});

@@ -5,6 +5,8 @@ import { InventoryTable } from '../components/CRM/InventoryTable.tsx';
 import { PropertyEditModal } from '../components/CRM/PropertyEditModal.tsx';
 import { ExcelImportWizard } from '../components/CRM/ExcelImportWizard.tsx';
 import { UniversalIngestionWorkspace } from '../components/CRM/UniversalIngestionWorkspace.tsx';
+import { CustomerMasterWorkspace } from '../components/CRM/CustomerMasterWorkspace.tsx';
+import { TeamSettingsWorkspace } from '../components/CRM/TeamSettingsWorkspace.tsx';
 import { LayoutMapperTool } from '../components/CRM/LayoutMapperTool.tsx';
 import { PublishBar } from '../components/CRM/PublishBar.tsx';
 import { AuditLogViewer } from '../components/CRM/AuditLogViewer.tsx';
@@ -13,11 +15,18 @@ import { Layers, Building as BuildingIcon, FileSpreadsheet, RefreshCw, LogOut, C
 
 interface CrmDashboardViewProps {
   onLogout: () => void;
+  onOpenPublicShowcase?: (slug: string) => void;
+  onOpenWorkspaceSelector?: () => void;
 }
 
-export const CrmDashboardView: React.FC<CrmDashboardViewProps> = ({ onLogout }) => {
+export const CrmDashboardView: React.FC<CrmDashboardViewProps> = ({
+  onLogout,
+  onOpenPublicShowcase,
+  onOpenWorkspaceSelector,
+}) => {
   const [organizations, setOrganizations] = useState<OrganizationSummary[]>([]);
   const [selectedOrganizationId, setSelectedOrganizationId] = useState<string>(api.getActiveOrganizationId() || '');
+  const [workspaceAnalytics, setWorkspaceAnalytics] = useState<any | null>(null);
   const [permissionError, setPermissionError] = useState<string | null>(null);
   const [projects, setProjects] = useState<Project[]>([]);
   const [selectedProjectId, setSelectedProjectId] = useState<string>('');
@@ -25,7 +34,7 @@ export const CrmDashboardView: React.FC<CrmDashboardViewProps> = ({ onLogout }) 
   const [layout, setLayout] = useState<LayoutPlan | null>(null);
   const [buildings, setBuildings] = useState<Building[]>([]);
   const [draftCount, setDraftCount] = useState<number>(0);
-  const [activeTab, setActiveTab] = useState<'INVENTORY' | 'INGESTION' | 'HEALTH' | 'AUDIT'>('INVENTORY');
+  const [activeTab, setActiveTab] = useState<'OVERVIEW' | 'INGESTION' | 'CUSTOMERS' | 'PURCHASES' | 'INVENTORY' | 'HEALTH' | 'TEAM' | 'SETTINGS' | 'AUDIT'>('OVERVIEW');
   const [projectHealth, setProjectHealth] = useState<any>(null);
   const [layoutAnalysis, setLayoutAnalysis] = useState<any>(null);
 
@@ -79,9 +88,18 @@ export const CrmDashboardView: React.FC<CrmDashboardViewProps> = ({ onLogout }) 
     }
   }, [selectedProjectId]);
 
+  const loadAnalytics = async () => {
+    try {
+      const res = await api.getWorkspaceAnalytics();
+      setWorkspaceAnalytics(res.analytics || null);
+    } catch {
+      setWorkspaceAnalytics(null);
+    }
+  };
+
   const initializeWorkspace = async () => {
     try {
-      const orgs = await api.getOrganizations();
+      const orgs = await api.getSaasWorkspaces().catch(() => api.getOrganizations());
       setOrganizations(orgs);
       if (orgs.length > 0) {
         const stored = api.getActiveOrganizationId();
@@ -90,9 +108,9 @@ export const CrmDashboardView: React.FC<CrmDashboardViewProps> = ({ onLogout }) 
         setSelectedOrganizationId(activeOrg.organizationId);
       }
     } catch {
-      // Legacy SQLite mode returns 503 for /api/organizations; continue with legacy CRM mode
+      // Legacy SQLite mode without SaaS membership; continue cleanly
     }
-    await loadProjects();
+    await Promise.all([loadProjects(), loadAnalytics()]);
   };
 
   const handleOrganizationChange = async (orgId: string) => {
@@ -105,11 +123,12 @@ export const CrmDashboardView: React.FC<CrmDashboardViewProps> = ({ onLogout }) 
     setProjectHealth(null);
     setLayoutAnalysis(null);
     setAllLayouts([]);
+    setWorkspaceAnalytics(null);
     setLoadError(null);
     setPermissionError(null);
     setSelectedOrganizationId(orgId);
     api.setActiveOrganizationId(orgId || null);
-    await loadProjects();
+    await Promise.all([loadProjects(), loadAnalytics()]);
   };
 
   const loadProjects = async () => {
@@ -447,17 +466,37 @@ export const CrmDashboardView: React.FC<CrmDashboardViewProps> = ({ onLogout }) 
       <div style={{ background: 'var(--bg-surface)', borderBottom: '1px solid var(--border-subtle)', padding: '1.5rem 0' }}>
         <div className="max-w-7xl">
           <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '1.5rem' }}>
-            <div style={{ display: 'flex', alignItems: 'center', gap: '1.5rem', flexWrap: 'wrap' }}>
-              <NovaLogo height={34} showSubtitle={false} />
+            <div style={{ display: 'flex', alignItems: 'center', gap: '1.25rem', flexWrap: 'wrap' }}>
+              {(organizations.find(o => o.organizationId === selectedOrganizationId)?.slug === 'nova' || organizations.length === 0) ? (
+                <NovaLogo height={34} showSubtitle={false} />
+              ) : (
+                <div style={{ padding: '0.45rem 0.75rem', borderRadius: 8, background: '#1e293b', border: '1px solid rgba(56,189,248,0.35)', color: '#7dd3fc', fontWeight: 700, fontSize: '0.85rem' }}>
+                  {organizations.find(o => o.organizationId === selectedOrganizationId)?.slug || 'workspace'}
+                </div>
+              )}
 
               <div>
                 <span style={{ fontSize: '0.72rem', color: 'var(--brand-gold)', fontWeight: 600, textTransform: 'uppercase', letterSpacing: '0.05em' }}>
-                  {organizations.find(o => o.organizationId === selectedOrganizationId)?.displayName || 'Nova CRM'}
+                  {organizations.find(o => o.organizationId === selectedOrganizationId)?.displayName || 'Organization Workspace'}
                 </span>
-                <h1 style={{ fontSize: '1.6rem', color: '#fff', margin: 0 }}>
-                  Manage Projects &amp; Inventory
+                <h1 style={{ fontSize: '1.5rem', color: '#fff', margin: 0 }}>
+                  Universal Data Intelligence Workspace
                 </h1>
               </div>
+
+              {onOpenWorkspaceSelector && (
+                <button className="btn btn-secondary btn-sm" onClick={onOpenWorkspaceSelector}>
+                  Workspaces
+                </button>
+              )}
+              {onOpenPublicShowcase && (
+                <button
+                  className="btn btn-secondary btn-sm"
+                  onClick={() => onOpenPublicShowcase(organizations.find(o => o.organizationId === selectedOrganizationId)?.slug || 'nova')}
+                >
+                  Public Storefront
+                </button>
+              )}
 
               {organizations.length > 0 && (
                 <select
@@ -520,54 +559,58 @@ export const CrmDashboardView: React.FC<CrmDashboardViewProps> = ({ onLogout }) 
             </div>
 
             <div style={{ display: 'flex', alignItems: 'center', gap: '0.75rem', flexWrap: 'wrap' }}>
-              <button 
-                className="btn btn-secondary btn-sm"
-                onClick={() => setIsImportWizardOpen(true)}
-              >
-                <FileSpreadsheet size={15} /> Import Excel
-              </button>
+              {currentProject && (
+                <>
+                  <button 
+                    className="btn btn-secondary btn-sm"
+                    onClick={() => setIsImportWizardOpen(true)}
+                  >
+                    <FileSpreadsheet size={15} /> Import Excel
+                  </button>
 
-              <button 
-                className="btn btn-secondary btn-sm"
-                onClick={() => {
-                  setLayoutUploadName(`${currentProject.name} Official Layout`);
-                  setIsLayoutModalOpen(true);
-                }}
-              >
-                <Layers size={15} /> Upload Layout
-              </button>
+                  <button 
+                    className="btn btn-secondary btn-sm"
+                    onClick={() => {
+                      setLayoutUploadName(`${currentProject.name} Official Layout`);
+                      setIsLayoutModalOpen(true);
+                    }}
+                  >
+                    <Layers size={15} /> Upload Layout
+                  </button>
 
-              <button 
-                className="btn btn-secondary btn-sm"
-                onClick={() => {
-                  setReconfigType(currentProject.project_type === 'PLOT' ? 'APARTMENT' : 'PLOT');
-                  setIsReconfigOpen(true);
-                }}
-                title="Reconfigure Project Type (e.g. PLOT -> APARTMENT)"
-              >
-                <Settings size={15} /> Project Settings
-              </button>
+                  <button 
+                    className="btn btn-secondary btn-sm"
+                    onClick={() => {
+                      setReconfigType(currentProject.project_type === 'PLOT' ? 'APARTMENT' : 'PLOT');
+                      setIsReconfigOpen(true);
+                    }}
+                    title="Reconfigure Project Type (e.g. PLOT -> APARTMENT)"
+                  >
+                    <Settings size={15} /> Project Settings
+                  </button>
 
-              <button 
-                className="btn btn-secondary btn-sm"
-                onClick={() => {
-                  setClearInventoryInput('');
-                  setIsClearInventoryOpen(true);
-                }}
-                style={{ color: '#f59e0b', borderColor: 'rgba(245, 158, 11, 0.35)' }}
-                title={`Clear/Replace Inventory for ${currentProject.name}`}
-              >
-                <Trash2 size={15} /> Clear Inventory
-              </button>
+                  <button 
+                    className="btn btn-secondary btn-sm"
+                    onClick={() => {
+                      setClearInventoryInput('');
+                      setIsClearInventoryOpen(true);
+                    }}
+                    style={{ color: '#f59e0b', borderColor: 'rgba(245, 158, 11, 0.35)' }}
+                    title={`Clear/Replace Inventory for ${currentProject.name}`}
+                  >
+                    <Trash2 size={15} /> Clear Inventory
+                  </button>
 
-              <button 
-                className="btn btn-secondary btn-sm"
-                onClick={() => setIsDeleteProjectOpen(true)}
-                style={{ color: '#ef4444' }}
-                title="Delete Current Project"
-              >
-                <Trash2 size={15} /> Delete Project
-              </button>
+                  <button 
+                    className="btn btn-secondary btn-sm"
+                    onClick={() => setIsDeleteProjectOpen(true)}
+                    style={{ color: '#ef4444' }}
+                    title="Delete Current Project"
+                  >
+                    <Trash2 size={15} /> Delete Project
+                  </button>
+                </>
+              )}
 
               <button 
                 className="btn btn-secondary btn-sm"
@@ -580,6 +623,7 @@ export const CrmDashboardView: React.FC<CrmDashboardViewProps> = ({ onLogout }) 
           </div>
 
           {/* Quick Metrics Bar */}
+          {currentProject && (
           <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(180px, 1fr))', gap: '1rem', marginTop: '1.5rem' }}>
             <div style={{ background: 'var(--bg-surface-raised)', padding: '0.85rem 1rem', borderRadius: 'var(--radius-sm)', border: '1px solid var(--border-subtle)' }}>
               <div style={{ fontSize: '0.72rem', color: 'var(--text-muted)', textTransform: 'uppercase' }}>Project Type</div>
@@ -601,71 +645,115 @@ export const CrmDashboardView: React.FC<CrmDashboardViewProps> = ({ onLogout }) 
               <div style={{ fontSize: '1.1rem', fontWeight: 700, color: '#fff' }}>{currentProject.stats.total_inventory}</div>
             </div>
           </div>
+          )}
         </div>
       </div>
 
       {/* Main CRM Content Area */}
       <div className="max-w-7xl" style={{ width: '100%' }}>
         {/* Navigation Tabs */}
-        <div style={{ display: 'flex', gap: '0.5rem', marginBottom: '1.5rem', borderBottom: '1px solid var(--border-subtle)', paddingBottom: '0.5rem', flexWrap: 'wrap' }}>
-          <button
-            className={`btn btn-sm ${activeTab === 'INVENTORY' ? 'btn-primary' : 'btn-secondary'}`}
-            onClick={() => setActiveTab('INVENTORY')}
-          >
-            <Layers size={15} /> Inventory Management ({properties.length})
-          </button>
-          <button
-            className={`btn btn-sm ${activeTab === 'INGESTION' ? 'btn-primary' : 'btn-secondary'}`}
-            onClick={() => setActiveTab('INGESTION')}
-          >
-            <FileSpreadsheet size={15} /> Data Ingestion
-          </button>
-          <button
-            className={`btn btn-sm ${activeTab === 'HEALTH' ? 'btn-primary' : 'btn-secondary'}`}
-            onClick={() => setActiveTab('HEALTH')}
-          >
-            <ShieldCheck size={15} /> Project Health & Readiness ({projectHealth ? `${projectHealth.readinessScore}%` : '100%'})
-          </button>
-          <button
-            className={`btn btn-sm ${activeTab === 'AUDIT' ? 'btn-primary' : 'btn-secondary'}`}
-            onClick={() => setActiveTab('AUDIT')}
-          >
-            <Settings size={15} /> Operational Audit Trail
-          </button>
+        <div style={{ display: 'flex', gap: '0.45rem', marginBottom: '1.5rem', borderBottom: '1px solid var(--border-subtle)', paddingBottom: '0.6rem', flexWrap: 'wrap' }}>
+          {[
+            { key: 'OVERVIEW', label: 'Overview' },
+            { key: 'INGESTION', label: 'Data Ingestion & Intelligence' },
+            { key: 'CUSTOMERS', label: `Customers (${workspaceAnalytics?.total_customers ?? 0})` },
+            { key: 'PURCHASES', label: `Purchases (${workspaceAnalytics?.total_purchases ?? 0})` },
+            { key: 'INVENTORY', label: `Inventory (${properties.length})` },
+            { key: 'HEALTH', label: `Project Health (${projectHealth ? `${projectHealth.readinessScore}%` : '—'})` },
+            { key: 'TEAM', label: 'Team & Invitations' },
+            { key: 'SETTINGS', label: 'Settings' },
+            { key: 'AUDIT', label: 'Audit Trail' },
+          ].map(t => (
+            <button
+              key={t.key}
+              className={`btn btn-sm ${activeTab === t.key ? 'btn-primary' : 'btn-secondary'}`}
+              onClick={() => setActiveTab(t.key as any)}
+            >
+              {t.label}
+            </button>
+          ))}
         </div>
 
-        {activeTab === 'INVENTORY' ? (
-          <InventoryTable
-            properties={properties}
-            project={currentProject}
-            onAddProperty={() => {
-              setEditingProperty(null);
-              setIsEditModalOpen(true);
-            }}
-            onEditProperty={p => {
-              setEditingProperty(p);
-              setIsEditModalOpen(true);
-            }}
-            onStageStatus={handleStageStatus}
-            onArchiveProperty={handleArchiveProperty}
-            onOpenMapper={p => {
-              setMappingProperty(p);
-              setIsMapperOpen(true);
-            }}
-          />
+        {activeTab === 'OVERVIEW' ? (
+          <div style={{ display: 'flex', flexDirection: 'column', gap: '1.25rem' }}>
+            <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(185px, 1fr))', gap: '0.85rem' }}>
+              {[
+                { label: 'Total Customers', value: workspaceAnalytics?.total_customers ?? 0 },
+                { label: 'Customer Contacts', value: workspaceAnalytics?.total_contacts ?? 0 },
+                { label: 'Purchase Records', value: workspaceAnalytics?.total_purchases ?? 0 },
+                { label: 'Recorded Purchase Value', value: workspaceAnalytics?.total_purchase_value ? `₹${Number(workspaceAnalytics.total_purchase_value).toLocaleString()}` : '₹0' },
+                { label: 'Projects', value: workspaceAnalytics?.total_projects ?? projects.length },
+                { label: 'Active Inventory', value: workspaceAnalytics?.total_properties ?? properties.length },
+                { label: 'Completed Imports', value: workspaceAnalytics?.completed_imports ?? 0 },
+                { label: 'Dataset Link Suggestions', value: workspaceAnalytics?.suggested_relationships ?? 0 },
+              ].map(card => (
+                <div key={card.label} style={{ background: 'var(--bg-surface)', border: '1px solid var(--border-medium)', borderRadius: 'var(--radius-md)', padding: '1rem 1.15rem' }}>
+                  <div style={{ fontSize: '0.74rem', color: 'var(--text-muted)', marginBottom: '0.3rem' }}>{card.label}</div>
+                  <div style={{ fontSize: '1.35rem', fontWeight: 700, color: '#fff' }}>{card.value}</div>
+                </div>
+              ))}
+            </div>
+
+            <div style={{ background: 'var(--bg-surface)', border: '1px solid var(--border-medium)', borderRadius: 'var(--radius-md)', padding: '1.25rem', display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '1rem' }}>
+              <div>
+                <h4 style={{ margin: '0 0 0.25rem', color: '#fff' }}>Workspace Quick Actions</h4>
+                <div style={{ fontSize: '0.84rem', color: 'var(--text-muted)' }}>
+                  Upload business spreadsheets, inspect customer 360 records, manage inventory, or invite employees to this organization.
+                </div>
+              </div>
+              <div style={{ display: 'flex', gap: '0.5rem', flexWrap: 'wrap' }}>
+                <button className="btn btn-primary btn-sm" onClick={() => setActiveTab('INGESTION')}>Open Data Intelligence</button>
+                <button className="btn btn-secondary btn-sm" onClick={() => setActiveTab('CUSTOMERS')}>Open Customer 360</button>
+                <button className="btn btn-secondary btn-sm" onClick={() => setActiveTab('TEAM')}>Invite Team Members</button>
+              </div>
+            </div>
+          </div>
+        ) : activeTab === 'CUSTOMERS' ? (
+          <CustomerMasterWorkspace organizationId={selectedOrganizationId} projects={projects} initialSubTab="CUSTOMERS" />
+        ) : activeTab === 'PURCHASES' ? (
+          <CustomerMasterWorkspace organizationId={selectedOrganizationId} projects={projects} initialSubTab="PURCHASES" />
+        ) : activeTab === 'TEAM' ? (
+          <TeamSettingsWorkspace organizationId={selectedOrganizationId} initialView="TEAM" onConfigUpdated={initializeWorkspace} />
+        ) : activeTab === 'SETTINGS' ? (
+          <TeamSettingsWorkspace organizationId={selectedOrganizationId} initialView="SETTINGS" onConfigUpdated={initializeWorkspace} />
+        ) : activeTab === 'INVENTORY' ? (
+          currentProject ? (
+            <InventoryTable
+              properties={properties}
+              project={currentProject}
+              onAddProperty={() => {
+                setEditingProperty(null);
+                setIsEditModalOpen(true);
+              }}
+              onEditProperty={p => {
+                setEditingProperty(p);
+                setIsEditModalOpen(true);
+              }}
+              onStageStatus={handleStageStatus}
+              onArchiveProperty={handleArchiveProperty}
+              onOpenMapper={p => {
+                setMappingProperty(p);
+                setIsMapperOpen(true);
+              }}
+            />
+          ) : (
+            <div style={{ background: 'var(--bg-surface)', border: '1px solid var(--border-medium)', borderRadius: 'var(--radius-md)', padding: '1.5rem', color: 'var(--text-muted)' }}>
+              No projects created in this organization yet. Create a project above or import a Projects / Properties dataset in Data Intelligence.
+            </div>
+          )
         ) : activeTab === 'INGESTION' ? (
           <UniversalIngestionWorkspace
             organizationId={selectedOrganizationId}
             projects={projects}
-            currentProjectId={currentProject.id}
+            currentProjectId={currentProject?.id || ''}
             onDataChanged={async () => {
-              await loadProjects();
+              await Promise.all([loadProjects(), loadAnalytics()]);
               if (selectedProjectId) {
                 await loadProjectInventory(selectedProjectId);
               }
             }}
           />
-        ) : activeTab === 'HEALTH' ? (
+        ) : activeTab === 'HEALTH' && currentProject ? (
           <div style={{ display: 'flex', flexDirection: 'column', gap: '1.5rem' }}>
             {/* Deterministic Readiness Gauge Card */}
             <div style={{ background: 'var(--bg-surface)', padding: '1.75rem', borderRadius: 'var(--radius-md)', border: '1px solid var(--border-medium)' }}>

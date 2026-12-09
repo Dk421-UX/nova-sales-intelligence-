@@ -44,6 +44,7 @@ import { ingestionRepository } from '../server/repositories/ingestionRepository.
 import { authenticateToken } from '../server/middleware/auth.ts';
 import { rateLimit, resetRateLimitsForTests } from '../server/middleware/security.ts';
 import { assertNoPrivilegeEscalation, buildImmutableTenantContext, PERMISSION_CATALOG, SYSTEM_ROLE_TEMPLATE_MAP, verifyPermissionGrant } from '../server/services/tenant/index.ts';
+import { runStage42SaasAcceptanceTests } from './stage42SaasTests.ts';
 
 let passedTests = 0;
 let failedTests = 0;
@@ -587,6 +588,12 @@ async function runSuite() {
     (globalThis as any).localStorage = prevStorage;
     globalThis.fetch = prevFetch;
   }
+
+  // -------------------------------------------------------------
+  // TEST GROUP 19: Stage 4.2 SaaS identity, memberships & invitations
+  // -------------------------------------------------------------
+  console.log('\n[TEST GROUP 19] Stage 4.2 SaaS acceptance contracts');
+  await runStage42SaasAcceptanceTests(assert);
 
   // -------------------------------------------------------------
   // TEST GROUP 17: Stage 3.8 Production Environment Validation

@@ -287,6 +287,12 @@ export async function runStage41IngestionTests() {
         { tenantContext: { organizationId: orgId, source: 'system', requestId: crypto.randomUUID() } },
         async db => {
           for (const table of [
+            'source_provenance',
+            'customer_purchases',
+            'customer_contacts',
+            'customers',
+            'dataset_relationships',
+            'organization_invitations',
             'ingestion_duplicate_candidates',
             'ingestion_records',
             'ingestion_mapping_templates',

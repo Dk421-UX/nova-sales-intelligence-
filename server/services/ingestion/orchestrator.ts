@@ -14,6 +14,11 @@ import { parseTabularBuffer } from './fileParser.ts';
 import { detectColumnMappings } from './mapper.ts';
 import { escapeCsvCell } from './normalizer.ts';
 import { profileAndValidateDataset } from './profilerAndValidator.ts';
+import {
+  adviseSemanticMappings,
+  discoverWorkspaceDatasetRelationships,
+  inferDynamicDatasetSchema,
+} from './crossDatasetAnalyzer.ts';
 import { DatasetCategory, IngestionAnalysisResult, IngestionLifecycleStatus } from './types.ts';
 
 export async function analyzeAndStageIngestion(
@@ -75,6 +80,12 @@ export async function analyzeAndStageIngestion(
     dupLookup
   );
 
+  // 7b. Dynamic schema inference & optional advisory AI semantic hints for unmapped headers
+  const inferredSchema = inferDynamicDatasetSchema(parsed, profile);
+  const aiHints = mapping.unmappedColumns.length > 0
+    ? await adviseSemanticMappings(mapping.unmappedColumns)
+    : {};
+
   const needsAttention =
     classification.uncertain ||
     !mapping.isValidMapping ||
@@ -119,6 +130,8 @@ export async function analyzeAndStageIngestion(
     classification,
     mapping,
     profile,
+    inferredSchema,
+    aiHints,
     rows: rows.slice(0, 200),
     lifecycleStatus,
     duplicateUploadWarning: prevUpload

@@ -15,8 +15,10 @@ import { initAndSyncFromSupabase, waitForHydration, isDatabaseReady, getHydratio
 import { publicRouter } from './routes/publicApi.ts';
 import { crmRouter } from './routes/crmApi.ts';
 import { ingestionRouter } from './routes/ingestionApi.ts';
+import { customerRouter } from './routes/customerApi.ts';
 import { aiRouter } from './routes/aiApi.ts';
 import { organizationRouter } from './routes/organizationApi.ts';
+import { saasRouter } from './routes/saasApi.ts';
 import { rateLimit } from './middleware/security.ts';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -189,6 +191,9 @@ app.use('/public', rateLimit('public', Number(process.env.PUBLIC_RATE_LIMIT || 1
 app.use('/api/crm/ingestion', ingestionRouter);
 app.use('/crm/ingestion', ingestionRouter);
 
+app.use('/api/crm/customers', customerRouter);
+app.use('/crm/customers', customerRouter);
+
 app.use('/api/crm', crmRouter);
 app.use('/crm', crmRouter);
 
@@ -197,6 +202,12 @@ app.use('/ai', aiRouter);
 
 app.use('/api/organizations', organizationRouter);
 app.use('/organizations', organizationRouter);
+
+// Universal SaaS identity, onboarding, invitations and workspace administration.
+// These routes retain their own authentication and tenant guards; mounting them
+// separately keeps the legacy CRM path backward-compatible during migration.
+app.use('/api/saas', saasRouter);
+app.use('/saas', saasRouter);
 
 // Strict 404 for unhandled API routes (prevents accidental HTML fallback for missing API endpoints)
 app.use(['/api', '/public', '/crm/api', '/ai'], (req, res) => {

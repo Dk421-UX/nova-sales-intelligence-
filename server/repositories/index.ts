@@ -5,6 +5,7 @@ export * from './propertyRepository.ts';
 export * from './publishRepository.ts';
 export * from './importRepository.ts';
 export * from './ingestionRepository.ts';
+export * from './customerRepository.ts';
 export * from './enquiryRepository.ts';
 export * from './contentCacheRepository.ts';
 export * from './publicWorkspaceRepository.ts';

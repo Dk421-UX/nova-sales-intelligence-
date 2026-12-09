@@ -191,6 +191,9 @@ export interface IngestionAnalysisResult {
   classification: DatasetClassificationResult;
   mapping: MappingDetectionResult;
   profile: DatasetProfileSummary;
+  inferredSchema?: any[];
+  aiHints?: Record<string, { suggestedField: string; rationale: string }>;
+  relationshipSuggestions?: any[];
   rows: AnalyzedRowResult[];
   lifecycleStatus: IngestionLifecycleStatus;
   reusedExistingImport?: boolean;

@@ -272,6 +272,7 @@ export const ingestionRepository = {
       sourceSha256: string;
       sourceEncoding: string;
       mappingTemplateId?: string | null;
+      inferredSchema?: any[];
       lifecycleStatus: IngestionLifecycleStatus;
       durationMs: number;
     }
@@ -1208,7 +1209,130 @@ async function persistRowPostgres(
     }
   }
 
-  // CUSTOMERS, CUSTOMER_CONTACTS, PURCHASE_RECORDS, unresolved ENQUIRIES, OTHER_UNKNOWN -> curated staged ingestion_records
+  // CUSTOMERS, CUSTOMER_CONTACTS, PURCHASE_RECORDS -> promote to normalized Customer Master / Purchases + Provenance (zero auto-merging)
+  if (category === 'CUSTOMERS' || category === 'CUSTOMER_CONTACTS' || category === 'PURCHASE_RECORDS') {
+    const custName = String(norm.customer_name || '').trim() || 'Unnamed Customer';
+    const nameParts = custName.split(/\s+/);
+    const firstName = nameParts[0] || null;
+    const lastName = nameParts.length > 1 ? nameParts.slice(1).join(' ') : null;
+
+    // Idempotent within same (import_id, row_index) only; never merges across distinct customers automatically
+    const existingCust = await db.query<{ id: string }>(
+      `SELECT id FROM customers WHERE organization_id = $1 AND source_import_id = $2 AND source_row_index = $3 LIMIT 1`,
+      [organizationId, imp.id, row.row_index]
+    );
+    const custId = existingCust.rows[0]?.id || `cust_${Date.now()}_${row.row_index}_${crypto.randomBytes(2).toString('hex')}`;
+    if (!existingCust.rows[0]) {
+      await db.query(
+        `INSERT INTO customers (
+           id, organization_id, external_customer_code, customer_name, first_name, last_name,
+           address, city, customer_status, verification_status, notes, source_import_id, source_row_index
+         ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'ACTIVE', 'UNVERIFIED', $9, $10, $11)`,
+        [
+          custId,
+          organizationId,
+          norm.customer_code ? String(norm.customer_code) : null,
+          custName,
+          firstName,
+          lastName,
+          norm.location ? String(norm.location) : null,
+          norm.city ? String(norm.city) : null,
+          norm.notes ? String(norm.notes) : null,
+          imp.id,
+          row.row_index,
+        ]
+      );
+
+      const addContactPg = async (type: 'PHONE' | 'ALTERNATE_PHONE' | 'EMAIL', rawVal: unknown, normVal: unknown, isPrimary: boolean) => {
+        if (!rawVal && !normVal) return;
+        await db.query(
+          `INSERT INTO customer_contacts (
+             id, organization_id, customer_id, contact_type, raw_value, normalized_value, is_primary, verification_status, source_import_id, source_row_index
+           ) VALUES ($1, $2, $3, $4, $5, $6, $7, 'UNVERIFIED', $8, $9)`,
+          [
+            `cnt_${Date.now()}_${row.row_index}_${crypto.randomBytes(2).toString('hex')}`,
+            organizationId,
+            custId,
+            type,
+            String(rawVal || normVal),
+            normVal ? String(normVal) : null,
+            isPrimary,
+            imp.id,
+            row.row_index,
+          ]
+        );
+      };
+      await addContactPg('PHONE', raw.Mobile || raw.Phone || norm.phone, norm.phone, true);
+      await addContactPg('ALTERNATE_PHONE', norm.alternate_phone, norm.alternate_phone, false);
+      await addContactPg('EMAIL', raw.Email || raw.Mail || norm.email, norm.email, !norm.phone);
+    }
+
+    let finalEntityType: string = 'CUSTOMER';
+    let finalEntityId: string = custId;
+
+    if (category === 'PURCHASE_RECORDS') {
+      const existingPurch = await db.query<{ id: string }>(
+        `SELECT id FROM customer_purchases WHERE organization_id = $1 AND source_import_id = $2 AND source_row_index = $3 LIMIT 1`,
+        [organizationId, imp.id, row.row_index]
+      );
+      const purchId = existingPurch.rows[0]?.id || `purch_${Date.now()}_${row.row_index}_${crypto.randomBytes(2).toString('hex')}`;
+      if (!existingPurch.rows[0]) {
+        const proj = resolveProject();
+        let propId: string | null = null;
+        if (proj && norm.property_number) {
+          const propRes = await db.query<{ id: string }>(
+            `SELECT id FROM properties WHERE organization_id = $1 AND project_id = $2 AND LOWER(property_number) = LOWER($3) AND is_archived = false AND is_superseded = false LIMIT 1`,
+            [organizationId, proj.id, String(norm.property_number)]
+          );
+          propId = propRes.rows[0]?.id || null;
+        }
+        await db.query(
+          `INSERT INTO customer_purchases (
+             id, organization_id, customer_id, purchase_reference, project_id, project_name_raw,
+             property_id, property_number_raw, purchase_date, amount, currency,
+             transaction_status, verification_status, source_import_id, source_row_index, notes
+           ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9::date, $10, 'INR', 'RECORDED', 'UNVERIFIED', $11, $12, $13)`,
+          [
+            purchId,
+            organizationId,
+            custId,
+            norm.source_reference ? String(norm.source_reference) : null,
+            proj?.id || null,
+            norm.project_name ? String(norm.project_name) : null,
+            propId,
+            norm.property_number ? String(norm.property_number) : null,
+            typeof norm.purchase_date === 'string' ? norm.purchase_date : null,
+            typeof norm.purchase_amount === 'number' ? norm.purchase_amount : null,
+            imp.id,
+            row.row_index,
+            norm.notes ? String(norm.notes) : null,
+          ]
+        );
+      }
+      finalEntityType = 'PURCHASE';
+      finalEntityId = purchId;
+    }
+
+    await db.query(
+      `INSERT INTO source_provenance (
+         id, organization_id, entity_type, entity_id, import_id, import_row_id,
+         source_filename, source_row, raw_values, normalized_values, verification_status
+       ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9::jsonb, $10::jsonb, 'UNVERIFIED')`,
+      [
+        `prov_${Date.now()}_${row.row_index}_${crypto.randomBytes(2).toString('hex')}`,
+        organizationId,
+        finalEntityType,
+        finalEntityId,
+        imp.id,
+        row.id,
+        imp.filename,
+        row.row_index,
+        JSON.stringify(raw),
+        JSON.stringify(norm),
+      ]
+    );
+  }
+
   const entityKey = buildEntityKey(category, norm, row.row_index);
   const id = `ingrec_${Date.now()}_${row.row_index}_${crypto.randomBytes(2).toString('hex')}`;
   const res = await db.query<{ id: string }>(
@@ -1338,6 +1462,123 @@ function persistRowSqlite(
         .run(id, project.id, String(norm.customer_name), String(norm.phone || ''), norm.email ?? null, norm.notes ?? null, String(norm.status || 'NEW'), now);
       return { entityType: 'ENQUIRY', entityId: id };
     }
+  }
+
+  if (category === 'CUSTOMERS' || category === 'CUSTOMER_CONTACTS' || category === 'PURCHASE_RECORDS') {
+    const custName = String(norm.customer_name || '').trim() || 'Unnamed Customer';
+    const parts = custName.split(/\s+/);
+    const existingCust = db
+      .prepare(`SELECT id FROM customers WHERE organization_id = ? AND source_import_id = ? AND source_row_index = ? LIMIT 1`)
+      .get(organizationId, imp.id, row.row_index) as { id: string } | undefined;
+    const custId = existingCust?.id || `cust_${Date.now()}_${row.row_index}_${crypto.randomBytes(2).toString('hex')}`;
+    if (!existingCust) {
+      db.prepare(
+        `INSERT INTO customers (
+           id, organization_id, external_customer_code, customer_name, first_name, last_name,
+           address, city, customer_status, verification_status, notes, source_import_id, source_row_index, created_at, updated_at
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'ACTIVE', 'UNVERIFIED', ?, ?, ?, ?, ?)`
+      ).run(
+        custId,
+        organizationId,
+        norm.customer_code ? String(norm.customer_code) : null,
+        custName,
+        parts[0] || null,
+        parts.length > 1 ? parts.slice(1).join(' ') : null,
+        norm.location ? String(norm.location) : null,
+        norm.city ? String(norm.city) : null,
+        norm.notes ? String(norm.notes) : null,
+        imp.id,
+        row.row_index,
+        now,
+        now
+      );
+
+      const addContactSql = (type: string, rawVal: unknown, normVal: unknown, isPrimary: boolean) => {
+        if (!rawVal && !normVal) return;
+        db.prepare(
+          `INSERT INTO customer_contacts (
+             id, organization_id, customer_id, contact_type, raw_value, normalized_value, is_primary, verification_status, source_import_id, source_row_index, created_at
+           ) VALUES (?, ?, ?, ?, ?, ?, ?, 'UNVERIFIED', ?, ?, ?)`
+        ).run(
+          `cnt_${Date.now()}_${row.row_index}_${crypto.randomBytes(2).toString('hex')}`,
+          organizationId,
+          custId,
+          type,
+          String(rawVal || normVal),
+          normVal ? String(normVal) : null,
+          isPrimary ? 1 : 0,
+          imp.id,
+          row.row_index,
+          now
+        );
+      };
+      addContactSql('PHONE', norm.phone, norm.phone, true);
+      addContactSql('ALTERNATE_PHONE', norm.alternate_phone, norm.alternate_phone, false);
+      addContactSql('EMAIL', norm.email, norm.email, !norm.phone);
+    }
+
+    let finalEntityType = 'CUSTOMER';
+    let finalEntityId = custId;
+
+    if (category === 'PURCHASE_RECORDS') {
+      const existingPurch = db
+        .prepare(`SELECT id FROM customer_purchases WHERE organization_id = ? AND source_import_id = ? AND source_row_index = ? LIMIT 1`)
+        .get(organizationId, imp.id, row.row_index) as { id: string } | undefined;
+      const purchId = existingPurch?.id || `purch_${Date.now()}_${row.row_index}_${crypto.randomBytes(2).toString('hex')}`;
+      if (!existingPurch) {
+        const proj = resolveProject();
+        let propId: string | null = null;
+        if (proj && norm.property_number) {
+          const pr = db.prepare(`SELECT id FROM properties WHERE project_id = ? AND LOWER(property_number) = LOWER(?) AND is_archived = 0 AND is_superseded = 0 LIMIT 1`)
+            .get(proj.id, String(norm.property_number)) as any;
+          propId = pr?.id || null;
+        }
+        db.prepare(
+          `INSERT INTO customer_purchases (
+             id, organization_id, customer_id, purchase_reference, project_id, project_name_raw,
+             property_id, property_number_raw, purchase_date, amount, currency,
+             transaction_status, verification_status, source_import_id, source_row_index, notes, created_at, updated_at
+           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'INR', 'RECORDED', 'UNVERIFIED', ?, ?, ?, ?, ?)`
+        ).run(
+          purchId,
+          organizationId,
+          custId,
+          norm.source_reference ? String(norm.source_reference) : null,
+          proj?.id || null,
+          norm.project_name ? String(norm.project_name) : null,
+          propId,
+          norm.property_number ? String(norm.property_number) : null,
+          typeof norm.purchase_date === 'string' ? norm.purchase_date : null,
+          typeof norm.purchase_amount === 'number' ? norm.purchase_amount : null,
+          imp.id,
+          row.row_index,
+          norm.notes ? String(norm.notes) : null,
+          now,
+          now
+        );
+      }
+      finalEntityType = 'PURCHASE';
+      finalEntityId = purchId;
+    }
+
+    db.prepare(
+      `INSERT INTO source_provenance (
+         id, organization_id, entity_type, entity_id, import_id, import_row_id,
+         source_filename, source_row, raw_values, normalized_values, verification_status, created_at
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'UNVERIFIED', ?)`
+    ).run(
+      `prov_${Date.now()}_${row.row_index}_${crypto.randomBytes(2).toString('hex')}`,
+      organizationId,
+      finalEntityType,
+      finalEntityId,
+      imp.id,
+      row.id,
+      imp.filename,
+      row.row_index,
+      JSON.stringify(raw),
+      JSON.stringify(norm),
+      now
+    );
   }
 
   const entityKey = buildEntityKey(category, norm, row.row_index);
