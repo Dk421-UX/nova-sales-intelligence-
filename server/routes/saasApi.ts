@@ -194,8 +194,10 @@ saasRouter.get('/platform-meta', async (_req: Request, res: Response) => {
 
     res.json({
       success: true,
+      providerName: 'Viyaan AI',
+      providerLogoUrl: '/viyaan-ai-logo.png',
       productName: 'Universal Data Intelligence Platform',
-      productTagline: 'Upload, understand, normalize, connect, and analyze multi-source business data across isolated company workspaces.',
+      productTagline: 'Bring your business records into one private company workspace—clean customer profiles, resolve duplicates, and make confident decisions.',
       publicShowcases,
     });
   } catch (err) {

@@ -836,6 +836,10 @@ async function runSuite() {
     }
   }
 
+  // Stage 4.3 Data Cleaning, Entity Resolution, Conflicts, Merge & Viyaan AI SaaS
+  const { runStage43QualityTests } = await import('./stage43QualityTests.ts');
+  await runStage43QualityTests(assert);
+
   // -------------------------------------------------------------
   // SUMMARY & CLEANUP
   // -------------------------------------------------------------

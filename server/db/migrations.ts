@@ -441,4 +441,144 @@ export function runMigrations(db: DatabaseType = getDb()) {
     insertMigration.run(11, '011_stage42_saas_customer_master', new Date().toISOString());
     console.log('[Migration] Applied: 011_stage42_saas_customer_master');
   }
+
+  // Migration 12: Stage 4.3 Data Cleaning, Entity Resolution, Conflict Detection & Customer Merge Remediation
+  if (!appliedVersions.has(12)) {
+    try {
+      const custCols = db.prepare(`PRAGMA table_info(customers)`).all() as Array<{ name: string }>;
+      const custColNames = new Set(custCols.map(c => c.name));
+      if (!custColNames.has('merged_into_customer_id')) {
+        db.exec(`ALTER TABLE customers ADD COLUMN merged_into_customer_id TEXT`);
+      }
+      if (!custColNames.has('normalized_name')) {
+        db.exec(`ALTER TABLE customers ADD COLUMN normalized_name TEXT`);
+      }
+      if (!custColNames.has('quality_score')) {
+        db.exec(`ALTER TABLE customers ADD COLUMN quality_score INTEGER NOT NULL DEFAULT 100`);
+      }
+
+      db.exec(`
+        CREATE TABLE IF NOT EXISTS organization_cleaning_rules (
+          organization_id TEXT PRIMARY KEY,
+          default_country_code TEXT NOT NULL DEFAULT 'IN',
+          phone_dial_code TEXT NOT NULL DEFAULT '+91',
+          default_currency TEXT NOT NULL DEFAULT 'INR',
+          date_format TEXT NOT NULL DEFAULT 'DMY',
+          thresholds TEXT NOT NULL DEFAULT '{"exact":90,"strongProbable":70,"possible":48}',
+          custom_rules TEXT NOT NULL DEFAULT '{}',
+          created_at TEXT NOT NULL,
+          updated_at TEXT NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS data_quality_issues (
+          id TEXT PRIMARY KEY,
+          organization_id TEXT NOT NULL,
+          entity_type TEXT NOT NULL DEFAULT 'CUSTOMER',
+          entity_id TEXT NOT NULL,
+          field_name TEXT NOT NULL,
+          issue_type TEXT NOT NULL,
+          severity TEXT NOT NULL DEFAULT 'MEDIUM',
+          raw_value TEXT,
+          normalized_value TEXT,
+          rule_applied TEXT NOT NULL,
+          explanation TEXT NOT NULL,
+          status TEXT NOT NULL DEFAULT 'OPEN',
+          resolved_by TEXT,
+          resolved_at TEXT,
+          created_at TEXT NOT NULL,
+          updated_at TEXT NOT NULL,
+          UNIQUE(organization_id, entity_type, entity_id, field_name, issue_type)
+        );
+
+        CREATE TABLE IF NOT EXISTS entity_match_candidates (
+          id TEXT PRIMARY KEY,
+          organization_id TEXT NOT NULL,
+          entity_type TEXT NOT NULL DEFAULT 'CUSTOMER',
+          left_customer_id TEXT NOT NULL,
+          right_customer_id TEXT NOT NULL,
+          match_tier TEXT NOT NULL,
+          confidence_score INTEGER NOT NULL,
+          matching_signals TEXT NOT NULL DEFAULT '[]',
+          conflicting_signals TEXT NOT NULL DEFAULT '[]',
+          explanation TEXT NOT NULL,
+          recommended_action TEXT NOT NULL DEFAULT 'REVIEW_AND_MERGE',
+          status TEXT NOT NULL DEFAULT 'DETECTED',
+          reviewed_by TEXT,
+          reviewed_at TEXT,
+          review_notes TEXT,
+          created_at TEXT NOT NULL,
+          updated_at TEXT NOT NULL,
+          UNIQUE(organization_id, left_customer_id, right_customer_id)
+        );
+
+        CREATE TABLE IF NOT EXISTS field_conflicts (
+          id TEXT PRIMARY KEY,
+          organization_id TEXT NOT NULL,
+          entity_type TEXT NOT NULL DEFAULT 'CUSTOMER',
+          entity_id TEXT NOT NULL,
+          related_entity_id TEXT,
+          candidate_id TEXT,
+          field_name TEXT NOT NULL,
+          left_raw_value TEXT,
+          left_normalized_value TEXT,
+          left_source_ref TEXT,
+          right_raw_value TEXT,
+          right_normalized_value TEXT,
+          right_source_ref TEXT,
+          status TEXT NOT NULL DEFAULT 'OPEN',
+          chosen_value TEXT,
+          resolved_by TEXT,
+          resolved_at TEXT,
+          resolution_notes TEXT,
+          created_at TEXT NOT NULL,
+          updated_at TEXT NOT NULL,
+          UNIQUE(organization_id, entity_id, related_entity_id, field_name)
+        );
+
+        CREATE TABLE IF NOT EXISTS entity_merge_history (
+          id TEXT PRIMARY KEY,
+          organization_id TEXT NOT NULL,
+          surviving_customer_id TEXT NOT NULL,
+          merged_customer_id TEXT NOT NULL,
+          candidate_id TEXT,
+          idempotency_key TEXT NOT NULL UNIQUE,
+          merge_strategy TEXT NOT NULL DEFAULT '{}',
+          snapshot_before TEXT NOT NULL DEFAULT '{}',
+          reassigned_contacts_count INTEGER NOT NULL DEFAULT 0,
+          reassigned_purchases_count INTEGER NOT NULL DEFAULT 0,
+          reassigned_provenance_count INTEGER NOT NULL DEFAULT 0,
+          reassigned_enquiries_count INTEGER NOT NULL DEFAULT 0,
+          status TEXT NOT NULL DEFAULT 'COMPLETED',
+          merged_by TEXT,
+          merged_at TEXT NOT NULL,
+          remediated_by TEXT,
+          remediated_at TEXT,
+          remediation_notes TEXT
+        );
+
+        CREATE TABLE IF NOT EXISTS customer_aliases (
+          id TEXT PRIMARY KEY,
+          organization_id TEXT NOT NULL,
+          customer_id TEXT NOT NULL,
+          alias_type TEXT NOT NULL,
+          raw_value TEXT NOT NULL,
+          normalized_value TEXT,
+          source_merge_id TEXT,
+          created_at TEXT NOT NULL
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_sq_dq_issues_org ON data_quality_issues(organization_id, status);
+        CREATE INDEX IF NOT EXISTS idx_sq_match_candidates_org ON entity_match_candidates(organization_id, status);
+        CREATE INDEX IF NOT EXISTS idx_sq_field_conflicts_org ON field_conflicts(organization_id, status);
+        CREATE INDEX IF NOT EXISTS idx_sq_merge_history_org ON entity_merge_history(organization_id, surviving_customer_id);
+        CREATE INDEX IF NOT EXISTS idx_sq_customer_aliases_org ON customer_aliases(organization_id, customer_id);
+      `);
+    } catch (e: any) {
+      console.warn('[Migration 12 Warning]:', e?.message || e);
+    }
+
+    const insertMigration = db.prepare('INSERT INTO schema_migrations (version, name, applied_at) VALUES (?, ?, ?)');
+    insertMigration.run(12, '012_stage43_data_quality_entity_resolution', new Date().toISOString());
+    console.log('[Migration] Applied: 012_stage43_data_quality_entity_resolution');
+  }
 }

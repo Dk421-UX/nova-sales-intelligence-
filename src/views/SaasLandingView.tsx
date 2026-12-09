@@ -2,12 +2,12 @@ import React, { useEffect, useState } from 'react';
 import {
   ArrowRight,
   Building2,
-  Database,
-  Layers,
+  CheckCircle2,
+  FileSpreadsheet,
   Lock,
   ShieldCheck,
+  Sparkles,
   Users,
-  Workflow,
 } from 'lucide-react';
 import { api } from '../services/api.ts';
 
@@ -26,7 +26,7 @@ export const SaasLandingView: React.FC<SaasLandingViewProps> = ({
 }) => {
   const [productName, setProductName] = useState('Universal Data Intelligence Platform');
   const [productTagline, setProductTagline] = useState(
-    'Transform fragmented spreadsheets, customer rosters, and operational databases into connected, tenant-isolated business intelligence.'
+    'Bring scattered spreadsheets, customer records, and sales history into one private company workspace—so your team can trust every profile and make confident decisions.'
   );
   const [showcases, setShowcases] = useState<Array<{ slug: string; displayName: string; businessCategory: string; tagline?: string }>>([]);
 
@@ -52,13 +52,13 @@ export const SaasLandingView: React.FC<SaasLandingViewProps> = ({
 
   return (
     <div style={{ minHeight: '100vh', background: '#0b0f17', color: '#e2e8f0', display: 'flex', flexDirection: 'column' }}>
-      {/* Enterprise Public Navigation */}
+      {/* Public Navigation */}
       <header
         style={{
           position: 'sticky',
           top: 0,
           zIndex: 40,
-          background: 'rgba(11, 15, 23, 0.92)',
+          background: 'rgba(11, 15, 23, 0.94)',
           backdropFilter: 'blur(10px)',
           borderBottom: '1px solid rgba(148, 163, 184, 0.16)',
         }}
@@ -69,41 +69,36 @@ export const SaasLandingView: React.FC<SaasLandingViewProps> = ({
             display: 'flex',
             alignItems: 'center',
             justifyContent: 'space-between',
-            padding: '0.95rem 1.5rem',
+            padding: '0.9rem 1.5rem',
             gap: '1rem',
             flexWrap: 'wrap',
           }}
         >
-          <div style={{ display: 'flex', alignItems: 'center', gap: '0.65rem' }}>
-            <div
+          <div style={{ display: 'flex', alignItems: 'center', gap: '0.75rem' }}>
+            <img
+              src="/viyaan-ai-logo.png"
+              alt="Viyaan AI"
               style={{
-                width: 34,
-                height: 34,
-                borderRadius: 8,
-                background: '#1e293b',
-                border: '1px solid rgba(148, 163, 184, 0.3)',
-                display: 'flex',
-                alignItems: 'center',
-                justifyContent: 'center',
-                color: '#38bdf8',
+                height: 36,
+                width: 'auto',
+                borderRadius: 6,
+                objectFit: 'contain',
               }}
-            >
-              <Database size={18} />
-            </div>
+            />
             <div>
               <div style={{ fontWeight: 700, fontSize: '0.98rem', color: '#f8fafc', letterSpacing: '-0.01em' }}>
                 {productName}
               </div>
-              <div style={{ fontSize: '0.7rem', color: '#94a3b8' }}>Multi-Tenant Enterprise SaaS</div>
+              <div style={{ fontSize: '0.72rem', color: '#94a3b8' }}>Powered by Viyaan AI</div>
             </div>
           </div>
 
-          <nav style={{ display: 'flex', alignItems: 'center', gap: '1.25rem', flexWrap: 'wrap', fontSize: '0.88rem' }}>
+          <nav style={{ display: 'flex', alignItems: 'center', gap: '1.1rem', flexWrap: 'wrap', fontSize: '0.88rem' }}>
             <a href="#capabilities" style={{ color: '#cbd5e1', textDecoration: 'none' }}>Capabilities</a>
-            <a href="#security" style={{ color: '#cbd5e1', textDecoration: 'none' }}>Security</a>
-            <a href="#showcases" style={{ color: '#cbd5e1', textDecoration: 'none' }}>Industry Implementations</a>
+            <a href="#security" style={{ color: '#cbd5e1', textDecoration: 'none' }}>Privacy &amp; Access</a>
+            <a href="#showcases" style={{ color: '#cbd5e1', textDecoration: 'none' }}>Featured Workspaces</a>
             <button className="btn btn-secondary btn-sm" onClick={onAcceptInvite}>
-              Have an Invite?
+              Accept Invitation
             </button>
             <button className="btn btn-secondary btn-sm" onClick={onSignIn}>
               Sign In
@@ -115,210 +110,258 @@ export const SaasLandingView: React.FC<SaasLandingViewProps> = ({
         </div>
       </header>
 
-      {/* Hero Section */}
       <main style={{ flex: 1 }}>
+        {/* Hero Section */}
         <section
+          className="max-w-7xl"
           style={{
-            padding: '5rem 1.5rem 4rem',
-            borderBottom: '1px solid rgba(148, 163, 184, 0.14)',
-            background: '#0f1623',
+            padding: '4.5rem 1.5rem 3.5rem',
+            display: 'grid',
+            gridTemplateColumns: 'minmax(0, 1.25fr) minmax(0, 0.9fr)',
+            gap: '2.5rem',
+            alignItems: 'center',
           }}
         >
-          <div className="max-w-7xl" style={{ maxWidth: 960, margin: '0 auto' }}>
+          <div>
             <div
               style={{
                 display: 'inline-flex',
                 alignItems: 'center',
                 gap: '0.45rem',
-                padding: '0.3rem 0.75rem',
+                padding: '0.32rem 0.78rem',
                 borderRadius: 999,
-                border: '1px solid rgba(56, 189, 248, 0.35)',
-                background: 'rgba(56, 189, 248, 0.08)',
+                background: 'rgba(56, 189, 248, 0.1)',
+                border: '1px solid rgba(56, 189, 248, 0.25)',
                 color: '#7dd3fc',
-                fontSize: '0.75rem',
+                fontSize: '0.78rem',
                 fontWeight: 600,
-                marginBottom: '1.25rem',
+                marginBottom: '1.1rem',
               }}
             >
-              <ShieldCheck size={14} /> Row-Level Isolated Multi-Tenant Architecture
+              <Sparkles size={13} /> Private Company Workspaces by Viyaan AI
             </div>
-
             <h1
               style={{
-                fontSize: 'clamp(2rem, 4.5vw, 3.35rem)',
+                margin: 0,
+                fontSize: 'clamp(2rem, 4vw, 3.1rem)',
                 lineHeight: 1.12,
                 fontWeight: 800,
                 color: '#f8fafc',
-                margin: '0 0 1.25rem',
                 letterSpacing: '-0.025em',
               }}
             >
-              One intelligence workspace for every spreadsheet, customer record, and operational dataset.
+              Turn scattered business records into one trustworthy customer directory.
             </h1>
-
-            <p style={{ fontSize: '1.08rem', color: '#94a3b8', lineHeight: 1.65, maxWidth: 740, margin: '0 0 2rem' }}>
+            <p style={{ margin: '1.25rem 0 2rem', fontSize: '1.05rem', lineHeight: 1.65, color: '#94a3b8', maxWidth: 620 }}>
               {productTagline}
             </p>
-
             <div style={{ display: 'flex', gap: '0.85rem', flexWrap: 'wrap' }}>
-              <button
-                className="btn btn-primary"
-                onClick={onGetStarted}
-                style={{ padding: '0.85rem 1.4rem', fontWeight: 700, display: 'inline-flex', alignItems: 'center', gap: '0.45rem' }}
-              >
+              <button className="btn btn-primary" onClick={onGetStarted}>
                 Create Company Workspace <ArrowRight size={16} />
               </button>
-              <button
-                className="btn btn-secondary"
-                onClick={onSignIn}
-                style={{ padding: '0.85rem 1.35rem', fontWeight: 600 }}
-              >
-                Employee Sign In
-              </button>
-              <button
-                className="btn btn-secondary"
-                onClick={() => onOpenTenantShowcase('nova')}
-                style={{ padding: '0.85rem 1.35rem', fontWeight: 600, borderColor: 'rgba(212, 175, 55, 0.45)', color: '#f3d479' }}
-              >
-                Explore NOVA Life Space Storefront
+              <button className="btn btn-secondary" onClick={onSignIn}>
+                Sign In to Your Company
               </button>
             </div>
           </div>
-        </section>
 
-        {/* Core Platform Capabilities */}
-        <section id="capabilities" style={{ padding: '4rem 1.5rem', borderBottom: '1px solid rgba(148, 163, 184, 0.12)' }}>
-          <div className="max-w-7xl">
-            <div style={{ marginBottom: '2rem' }}>
-              <div style={{ fontSize: '0.76rem', textTransform: 'uppercase', letterSpacing: '0.08em', color: '#38bdf8', fontWeight: 700 }}>
-                Universal Platform Core
-              </div>
-              <h2 style={{ fontSize: '1.85rem', color: '#f8fafc', margin: '0.35rem 0 0' }}>
-                Built for Real Business Data, Not Rigid Templates
-              </h2>
+          {/* Right Summary Panel */}
+          <div
+            className="card"
+            style={{
+              padding: '1.6rem',
+              display: 'flex',
+              flexDirection: 'column',
+              gap: '1rem',
+              background: '#111827',
+              border: '1px solid rgba(148, 163, 184, 0.2)',
+            }}
+          >
+            <div style={{ fontSize: '0.78rem', fontWeight: 700, color: '#38bdf8', textTransform: 'uppercase', letterSpacing: '0.06em' }}>
+              Designed for Growing Teams
             </div>
-
-            <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(260px, 1fr))', gap: '1.25rem' }}>
-              {[
-                {
-                  icon: <Workflow size={20} color="#38bdf8" />,
-                  title: 'Universal Ingestion & Schema Understanding',
-                  body: 'Upload .xlsx, .xls, and .csv files with automatic header detection, semantic column-role inference, organization mapping templates, and safe preservation of unfamiliar columns.',
-                },
-                {
-                  icon: <Users size={20} color="#38bdf8" />,
-                  title: 'Customer Master & Purchase Intelligence',
-                  body: 'Normalized multi-contact customer profiles, verifiable purchase history, duplicate-candidate flagging without unsafe automatic merging, and row-level source provenance.',
-                },
-                {
-                  icon: <Layers size={20} color="#38bdf8" />,
-                  title: 'Cross-Dataset Relationship Discovery',
-                  body: 'Analyze multiple uploaded datasets together to surface evidence-backed links between buyers, enquiries, properties, and projects for explicit human review.',
-                },
-                {
-                  icon: <Lock size={20} color="#38bdf8" />,
-                  title: 'Strict Organization Isolation & RBAC',
-                  body: 'Individual employee identities, expiring invitation tokens, server-derived tenant contexts, private object storage, and forced PostgreSQL Row-Level Security.',
-                },
-              ].map(card => (
-                <div
-                  key={card.title}
-                  style={{
-                    background: '#111827',
-                    border: '1px solid rgba(148, 163, 184, 0.16)',
-                    borderRadius: 10,
-                    padding: '1.5rem',
-                    display: 'flex',
-                    flexDirection: 'column',
-                    gap: '0.65rem',
-                  }}
-                >
-                  <div>{card.icon}</div>
-                  <h3 style={{ margin: 0, fontSize: '1.05rem', color: '#f8fafc' }}>{card.title}</h3>
-                  <p style={{ margin: 0, fontSize: '0.88rem', color: '#94a3b8', lineHeight: 1.6 }}>{card.body}</p>
+            {[
+              {
+                title: 'One Private Space Per Company',
+                desc: 'Your company receives its own branded workspace, customer directory, settings, and team access controls.',
+              },
+              {
+                title: 'Individual Employee Accounts',
+                desc: 'Every team member signs in with their own account—start with one administrator and invite staff anytime.',
+              },
+              {
+                title: 'Clean, Verified Customer Records',
+                desc: 'Import spreadsheets, review duplicate customers side by side, resolve conflicting details, and keep complete record history.',
+              },
+            ].map(item => (
+              <div key={item.title} style={{ display: 'flex', gap: '0.75rem', alignItems: 'flex-start' }}>
+                <CheckCircle2 size={18} color="#34d399" style={{ flexShrink: 0, marginTop: 2 }} />
+                <div>
+                  <div style={{ fontWeight: 600, fontSize: '0.94rem', color: '#f8fafc' }}>{item.title}</div>
+                  <div style={{ fontSize: '0.83rem', color: '#94a3b8', lineHeight: 1.5, marginTop: 2 }}>{item.desc}</div>
                 </div>
-              ))}
-            </div>
+              </div>
+            ))}
           </div>
         </section>
 
-        {/* Security & Tenant Isolation */}
-        <section id="security" style={{ padding: '3.5rem 1.5rem', borderBottom: '1px solid rgba(148, 163, 184, 0.12)', background: '#0e1420' }}>
-          <div className="max-w-7xl" style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(290px, 1fr))', gap: '1.5rem', alignItems: 'center' }}>
-            <div>
-              <div style={{ fontSize: '0.76rem', textTransform: 'uppercase', letterSpacing: '0.08em', color: '#34d399', fontWeight: 700 }}>
-                Zero-Trust Multi-Tenancy
-              </div>
-              <h2 style={{ fontSize: '1.65rem', color: '#f8fafc', margin: '0.35rem 0 0.75rem' }}>
-                Organization A can never inspect or modify Organization B&rsquo;s records.
+        {/* Capabilities */}
+        <section id="capabilities" style={{ borderTop: '1px solid rgba(148, 163, 184, 0.12)', padding: '3.5rem 1.5rem' }}>
+          <div className="max-w-7xl">
+            <div style={{ marginBottom: '2rem', maxWidth: 660 }}>
+              <h2 style={{ margin: 0, fontSize: '1.65rem', fontWeight: 700, color: '#f8fafc' }}>
+                Everything your team needs to keep business records accurate
               </h2>
-              <p style={{ color: '#94a3b8', fontSize: '0.92rem', lineHeight: 1.65, margin: 0 }}>
-                Every request derives tenant authority strictly from server-verified membership records and executes database queries inside transaction-local RLS scopes under least-privilege database roles.
+              <p style={{ margin: '0.5rem 0 0', fontSize: '0.95rem', color: '#94a3b8' }}>
+                Built for business owners, operations managers, and customer teams—no technical background required.
               </p>
             </div>
-            <div style={{ background: '#111827', border: '1px solid rgba(148, 163, 184, 0.18)', borderRadius: 10, padding: '1.25rem', display: 'flex', flexDirection: 'column', gap: '0.6rem', fontSize: '0.86rem', color: '#cbd5e1' }}>
-              <div>• Individual employee accounts — zero shared company passwords</div>
-              <div>• SHA-256 hashed, expiring, revocable invitation tokens bound to recipient email</div>
-              <div>• Private tenant-scoped file storage with magic-byte content validation</div>
-              <div>• Immediate access revocation on membership suspension or removal</div>
-            </div>
-          </div>
-        </section>
-
-        {/* Industry Implementations / Public Tenant Showcases */}
-        <section id="showcases" style={{ padding: '4rem 1.5rem' }}>
-          <div className="max-w-7xl">
-            <div style={{ marginBottom: '1.75rem' }}>
-              <div style={{ fontSize: '0.76rem', textTransform: 'uppercase', letterSpacing: '0.08em', color: '#d4af37', fontWeight: 700 }}>
-                First Pilot Industry Implementation
-              </div>
-              <h2 style={{ fontSize: '1.65rem', color: '#f8fafc', margin: '0.35rem 0 0' }}>
-                Live Tenant Workspaces & Public Storefronts
-              </h2>
-            </div>
-
-            <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(280px, 1fr))', gap: '1.25rem' }}>
-              {showcases.map(item => (
-                <div
-                  key={item.slug}
-                  style={{
-                    background: '#111827',
-                    border: '1px solid rgba(212, 175, 55, 0.35)',
-                    borderRadius: 10,
-                    padding: '1.5rem',
-                    display: 'flex',
-                    flexDirection: 'column',
-                    justifyContent: 'space-between',
-                    gap: '1rem',
-                  }}
-                >
-                  <div>
-                    <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem', color: '#d4af37', fontSize: '0.75rem', fontWeight: 700, textTransform: 'uppercase' }}>
-                      <Building2 size={14} /> {item.businessCategory.replace('_', ' ')}
+            <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(260px, 1fr))', gap: '1.15rem' }}>
+              {[
+                {
+                  icon: FileSpreadsheet,
+                  title: 'Import Business Records',
+                  desc: 'Upload Excel and CSV files from your existing workflow, preview every column, and review errors before anything is saved.',
+                },
+                {
+                  icon: Users,
+                  title: 'Unified Customer Directory',
+                  desc: 'View every customer profile with all phone numbers, emails, purchase history, and where each record came from.',
+                },
+                {
+                  icon: CheckCircle2,
+                  title: 'Identify Duplicate Customers',
+                  desc: 'Review possible duplicate profiles side by side with clear reasons, merge approved records safely, and restore if needed.',
+                },
+                {
+                  icon: Building2,
+                  title: 'Industry-Ready Modules',
+                  desc: 'Enable modules tailored to your business—including real estate inventory, property layouts, and customer enquiry tracking.',
+                },
+              ].map(card => {
+                const Icon = card.icon;
+                return (
+                  <div key={card.title} className="card" style={{ padding: '1.4rem', display: 'flex', flexDirection: 'column', gap: '0.65rem' }}>
+                    <div
+                      style={{
+                        width: 38,
+                        height: 38,
+                        borderRadius: 9,
+                        background: 'rgba(56, 189, 248, 0.1)',
+                        color: '#38bdf8',
+                        display: 'flex',
+                        alignItems: 'center',
+                        justifyContent: 'center',
+                      }}
+                    >
+                      <Icon size={18} />
                     </div>
-                    <h3 style={{ margin: '0.35rem 0 0.4rem', color: '#f8fafc' }}>{item.displayName}</h3>
-                    <p style={{ margin: 0, fontSize: '0.88rem', color: '#94a3b8' }}>
-                      {item.tagline || 'Configured multi-tenant workspace with interactive public discovery.'}
-                    </p>
+                    <h3 style={{ margin: 0, fontSize: '1.02rem', fontWeight: 700, color: '#f8fafc' }}>{card.title}</h3>
+                    <p style={{ margin: 0, fontSize: '0.86rem', color: '#94a3b8', lineHeight: 1.55 }}>{card.desc}</p>
                   </div>
-                  <button
-                    className="btn btn-secondary btn-sm"
-                    onClick={() => onOpenTenantShowcase(item.slug)}
-                    style={{ alignSelf: 'flex-start', borderColor: 'rgba(212, 175, 55, 0.4)', color: '#f3d479' }}
-                  >
-                    Open Public Property Explorer <ArrowRight size={14} />
-                  </button>
-                </div>
-              ))}
+                );
+              })}
             </div>
           </div>
         </section>
+
+        {/* Privacy & Security */}
+        <section id="security" style={{ borderTop: '1px solid rgba(148, 163, 184, 0.12)', padding: '3.5rem 1.5rem', background: 'rgba(15, 23, 42, 0.35)' }}>
+          <div className="max-w-7xl">
+            <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(280px, 1fr))', gap: '1.25rem' }}>
+              {[
+                {
+                  icon: Lock,
+                  title: 'Strict Company Privacy',
+                  desc: 'Every company workspace is completely separated. Staff in one company can never view or modify another company’s customers or files.',
+                },
+                {
+                  icon: ShieldCheck,
+                  title: 'Controlled Team Access',
+                  desc: 'Invite employees with expiring private links, assign clear roles, and suspend or revoke access immediately whenever roles change.',
+                },
+                {
+                  icon: CheckCircle2,
+                  title: 'Complete Record History',
+                  desc: 'Original uploaded values are always preserved alongside standardized details, with an audit trail for every review and merge.',
+                },
+              ].map(item => {
+                const Icon = item.icon;
+                return (
+                  <div key={item.title} className="card" style={{ padding: '1.35rem', display: 'flex', gap: '0.9rem', alignItems: 'flex-start' }}>
+                    <Icon size={20} color="#34d399" style={{ flexShrink: 0, marginTop: 2 }} />
+                    <div>
+                      <h3 style={{ margin: 0, fontSize: '0.98rem', fontWeight: 700, color: '#f8fafc' }}>{item.title}</h3>
+                      <p style={{ margin: '0.4rem 0 0', fontSize: '0.85rem', color: '#94a3b8', lineHeight: 1.55 }}>{item.desc}</p>
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          </div>
+        </section>
+
+        {/* Featured Company Workspaces */}
+        {showcases.length > 0 && (
+          <section id="showcases" style={{ borderTop: '1px solid rgba(148, 163, 184, 0.12)', padding: '3.5rem 1.5rem' }}>
+            <div className="max-w-7xl">
+              <h2 style={{ margin: 0, fontSize: '1.45rem', fontWeight: 700, color: '#f8fafc' }}>
+                Public Company Showcases
+              </h2>
+              <p style={{ margin: '0.4rem 0 1.5rem', fontSize: '0.9rem', color: '#94a3b8' }}>
+                Explore public customer storefronts powered by independent company workspaces.
+              </p>
+              <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(280px, 1fr))', gap: '1rem' }}>
+                {showcases.map(sc => (
+                  <div
+                    key={sc.slug}
+                    className="card"
+                    style={{
+                      padding: '1.35rem',
+                      display: 'flex',
+                      justifyContent: 'space-between',
+                      alignItems: 'center',
+                      gap: '1rem',
+                    }}
+                  >
+                    <div>
+                      <div style={{ fontWeight: 700, fontSize: '1rem', color: '#f8fafc' }}>{sc.displayName}</div>
+                      <div style={{ fontSize: '0.82rem', color: '#94a3b8', marginTop: '0.2rem' }}>
+                        {sc.tagline || 'Independent Company Workspace'}
+                      </div>
+                    </div>
+                    <button className="btn btn-secondary btn-sm" onClick={() => onOpenTenantShowcase(sc.slug)}>
+                      Explore <ArrowRight size={14} />
+                    </button>
+                  </div>
+                ))}
+              </div>
+            </div>
+          </section>
+        )}
       </main>
 
-      <footer style={{ borderTop: '1px solid rgba(148, 163, 184, 0.14)', padding: '1.75rem 1.5rem', background: '#090d14', color: '#64748b', fontSize: '0.82rem' }}>
-        <div className="max-w-7xl" style={{ display: 'flex', justifyContent: 'space-between', flexWrap: 'wrap', gap: '1rem' }}>
-          <div>© {new Date().getFullYear()} {productName}. Configurable multi-tenant architecture.</div>
-          <div>First industry pilot: NOVA Life Space (Real Estate)</div>
+      {/* Footer with Viyaan AI Attribution */}
+      <footer style={{ borderTop: '1px solid rgba(148, 163, 184, 0.14)', padding: '1.75rem 1.5rem', background: '#080c13' }}>
+        <div
+          className="max-w-7xl"
+          style={{
+            display: 'flex',
+            justifyContent: 'space-between',
+            alignItems: 'center',
+            flexWrap: 'wrap',
+            gap: '1rem',
+            fontSize: '0.82rem',
+            color: '#64748b',
+          }}
+        >
+          <div style={{ display: 'flex', alignItems: 'center', gap: '0.6rem' }}>
+            <img src="/viyaan-ai-logo.png" alt="Viyaan AI" style={{ height: 22, width: 'auto', borderRadius: 4 }} />
+            <span>
+              <strong style={{ color: '#cbd5e1' }}>Viyaan AI</strong> · {productName}
+            </span>
+          </div>
+          <div>Private company workspaces · Individual team access · Verified business records</div>
         </div>
       </footer>
     </div>

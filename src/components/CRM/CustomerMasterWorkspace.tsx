@@ -326,10 +326,10 @@ export const CustomerMasterWorkspace: React.FC<CustomerMasterWorkspaceProps> = (
                 </form>
               </div>
 
-              {/* Source Provenance */}
+              {/* Record History */}
               <div>
                 <div style={{ fontSize: '0.78rem', fontWeight: 700, color: '#cbd5e1', marginBottom: '0.45rem', display: 'flex', alignItems: 'center', gap: '0.35rem' }}>
-                  <FileText size={13} /> Source Provenance Lineage ({selectedProfile.provenance.length})
+                  <FileText size={13} /> Record History ({selectedProfile.provenance.length})
                 </div>
                 {selectedProfile.provenance.map((pv: any) => (
                   <div key={pv.id} style={{ padding: '0.5rem 0.65rem', background: '#0f172a', borderRadius: 6, marginBottom: '0.35rem', fontSize: '0.75rem', color: '#94a3b8' }}>
@@ -337,6 +337,33 @@ export const CustomerMasterWorkspace: React.FC<CustomerMasterWorkspaceProps> = (
                   </div>
                 ))}
               </div>
+
+              {/* Alternate Names / IDs & Merge History */}
+              {Array.isArray(selectedProfile.aliases) && selectedProfile.aliases.length > 0 && (
+                <div>
+                  <div style={{ fontSize: '0.78rem', fontWeight: 700, color: '#cbd5e1', marginBottom: '0.4rem' }}>
+                    Alternate References ({selectedProfile.aliases.length})
+                  </div>
+                  {selectedProfile.aliases.map((al: any) => (
+                    <div key={al.id} style={{ padding: '0.4rem 0.6rem', background: '#0f172a', borderRadius: 6, marginBottom: '0.3rem', fontSize: '0.75rem', color: '#94a3b8' }}>
+                      <strong>{String(al.alias_type).replace(/_/g, ' ')}:</strong> {al.raw_value}
+                    </div>
+                  ))}
+                </div>
+              )}
+
+              {Array.isArray(selectedProfile.mergeHistory) && selectedProfile.mergeHistory.length > 0 && (
+                <div>
+                  <div style={{ fontSize: '0.78rem', fontWeight: 700, color: '#cbd5e1', marginBottom: '0.4rem' }}>
+                    Merge History ({selectedProfile.mergeHistory.length})
+                  </div>
+                  {selectedProfile.mergeHistory.map((mh: any) => (
+                    <div key={mh.id} style={{ padding: '0.45rem 0.6rem', background: '#0f172a', borderRadius: 6, marginBottom: '0.3rem', fontSize: '0.75rem', color: '#94a3b8' }}>
+                      Status: <strong style={{ color: mh.status === 'COMPLETED' ? '#34d399' : '#fbbf24' }}>{mh.status}</strong> · Preserved {mh.reassigned_contacts_count} contact(s) &amp; {mh.reassigned_purchases_count} purchase(s)
+                    </div>
+                  ))}
+                </div>
+              )}
             </div>
           )}
         </div>

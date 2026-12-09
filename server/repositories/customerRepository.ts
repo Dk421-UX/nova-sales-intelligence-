@@ -43,6 +43,8 @@ export const customerRepository = {
         if (filters.status) {
           params.push(filters.status);
           clauses.push(`c.customer_status = $${params.length}`);
+        } else {
+          clauses.push(`c.customer_status <> 'MERGED'`);
         }
         if (filters.verificationStatus) {
           params.push(filters.verificationStatus);
@@ -84,6 +86,8 @@ export const customerRepository = {
     if (filters.status) {
       clauses.push(`c.customer_status = ?`);
       params.push(filters.status);
+    } else {
+      clauses.push(`c.customer_status <> 'MERGED'`);
     }
     if (filters.verificationStatus) {
       clauses.push(`c.verification_status = ?`);
@@ -121,7 +125,7 @@ export const customerRepository = {
         );
         if (!cRes.rows[0]) return null;
 
-        const [contactsRes, purchasesRes, provRes] = await Promise.all([
+        const [contactsRes, purchasesRes, provRes, aliasRes, mergeRes, issuesRes] = await Promise.all([
           db.query<any>(
             `SELECT * FROM customer_contacts WHERE organization_id = $1 AND customer_id = $2 ORDER BY is_primary DESC, created_at ASC`,
             [ctx.organizationId, customerId]
@@ -141,6 +145,18 @@ export const customerRepository = {
              ORDER BY created_at DESC`,
             [ctx.organizationId, customerId]
           ),
+          db.query<any>(
+            `SELECT * FROM customer_aliases WHERE organization_id = $1 AND customer_id = $2 ORDER BY created_at DESC`,
+            [ctx.organizationId, customerId]
+          ),
+          db.query<any>(
+            `SELECT * FROM entity_merge_history WHERE organization_id = $1 AND (surviving_customer_id = $2 OR merged_customer_id = $2) ORDER BY merged_at DESC`,
+            [ctx.organizationId, customerId]
+          ),
+          db.query<any>(
+            `SELECT * FROM data_quality_issues WHERE organization_id = $1 AND entity_id = $2 ORDER BY created_at DESC`,
+            [ctx.organizationId, customerId]
+          ),
         ]);
 
         return {
@@ -148,6 +164,9 @@ export const customerRepository = {
           contacts: contactsRes.rows,
           purchases: purchasesRes.rows,
           provenance: provRes.rows,
+          aliases: aliasRes.rows,
+          mergeHistory: mergeRes.rows,
+          qualityIssues: issuesRes.rows,
         };
       });
     }
@@ -174,6 +193,10 @@ export const customerRepository = {
       )
       .all(ctx.organizationId, customerId, ctx.organizationId, customerId) as any[];
 
+    const aliases = db.prepare(`SELECT * FROM customer_aliases WHERE organization_id = ? AND customer_id = ? ORDER BY created_at DESC`).all(ctx.organizationId, customerId);
+    const mergeHistory = db.prepare(`SELECT * FROM entity_merge_history WHERE organization_id = ? AND (surviving_customer_id = ? OR merged_customer_id = ?) ORDER BY merged_at DESC`).all(ctx.organizationId, customerId, customerId);
+    const qualityIssues = db.prepare(`SELECT * FROM data_quality_issues WHERE organization_id = ? AND entity_id = ? ORDER BY created_at DESC`).all(ctx.organizationId, customerId);
+
     return {
       customer,
       contacts,
@@ -184,6 +207,9 @@ export const customerRepository = {
         normalized_values: parseJsonSafe(p.normalized_values, {}),
         transformation_notes: parseJsonSafe(p.transformation_notes, []),
       })),
+      aliases,
+      mergeHistory,
+      qualityIssues,
     };
   },
 

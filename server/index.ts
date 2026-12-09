@@ -16,6 +16,7 @@ import { publicRouter } from './routes/publicApi.ts';
 import { crmRouter } from './routes/crmApi.ts';
 import { ingestionRouter } from './routes/ingestionApi.ts';
 import { customerRouter } from './routes/customerApi.ts';
+import { qualityRouter } from './routes/qualityApi.ts';
 import { aiRouter } from './routes/aiApi.ts';
 import { organizationRouter } from './routes/organizationApi.ts';
 import { saasRouter } from './routes/saasApi.ts';
@@ -193,6 +194,9 @@ app.use('/crm/ingestion', ingestionRouter);
 
 app.use('/api/crm/customers', customerRouter);
 app.use('/crm/customers', customerRouter);
+
+app.use('/api/crm/quality', qualityRouter);
+app.use('/crm/quality', qualityRouter);
 
 app.use('/api/crm', crmRouter);
 app.use('/crm', crmRouter);

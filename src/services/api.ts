@@ -1078,4 +1078,145 @@ export const api = {
       'Failed to load workspace analytics'
     );
   },
+
+  // --- Stage 4.3: Record Quality, Duplicate Review, Conflicts & Merge Management ---
+  async getQualityOverview() {
+    return request<{ success: boolean; overview: any }>(
+      '/crm/quality/overview',
+      { headers: getCrmHeaders() },
+      'Failed to load record quality overview'
+    );
+  },
+
+  async updateQualityRules(payload: Record<string, unknown>) {
+    return request<{ success: boolean; rules: any }>(
+      '/crm/quality/rules',
+      {
+        method: 'PATCH',
+        headers: getCrmHeaders({ 'Content-Type': 'application/json' }),
+        body: JSON.stringify(payload),
+      },
+      'Failed to update standardization rules'
+    );
+  },
+
+  async runQualityAssessment() {
+    return request<{ success: boolean; summary: any }>(
+      '/crm/quality/assess',
+      { method: 'POST', headers: getCrmHeaders() },
+      'Failed to run record quality scan'
+    );
+  },
+
+  async listQualityIssues(filters?: { status?: string; severity?: string }) {
+    const params = new URLSearchParams();
+    if (filters?.status) params.set('status', filters.status);
+    if (filters?.severity) params.set('severity', filters.severity);
+    const qs = params.toString();
+    return request<{ success: boolean; issues: any[] }>(
+      `/crm/quality/issues${qs ? `?${qs}` : ''}`,
+      { headers: getCrmHeaders() },
+      'Failed to load record quality issues'
+    );
+  },
+
+  async updateQualityIssueStatus(issueId: string, status: 'OPEN' | 'RESOLVED' | 'DISMISSED') {
+    return request<{ success: boolean; issue: any }>(
+      `/crm/quality/issues/${encodeURIComponent(issueId)}`,
+      {
+        method: 'PATCH',
+        headers: getCrmHeaders({ 'Content-Type': 'application/json' }),
+        body: JSON.stringify({ status }),
+      },
+      'Failed to update issue status'
+    );
+  },
+
+  async listDuplicateCandidates(status?: string) {
+    const qs = status ? `?status=${encodeURIComponent(status)}` : '';
+    return request<{ success: boolean; candidates: any[] }>(
+      `/crm/quality/candidates${qs}`,
+      { headers: getCrmHeaders() },
+      'Failed to load duplicate customer candidates'
+    );
+  },
+
+  async updateCandidateDecision(
+    candidateId: string,
+    decision: 'PENDING_REVIEW' | 'APPROVED' | 'REJECTED' | 'DEFERRED' | 'CLOSED',
+    reviewNotes?: string
+  ) {
+    return request<{ success: boolean; candidate: any }>(
+      `/crm/quality/candidates/${encodeURIComponent(candidateId)}/decision`,
+      {
+        method: 'PATCH',
+        headers: getCrmHeaders({ 'Content-Type': 'application/json' }),
+        body: JSON.stringify({ decision, reviewNotes }),
+      },
+      'Failed to record review decision'
+    );
+  },
+
+  async listFieldConflicts(status?: string) {
+    const qs = status ? `?status=${encodeURIComponent(status)}` : '';
+    return request<{ success: boolean; conflicts: any[] }>(
+      `/crm/quality/conflicts${qs}`,
+      { headers: getCrmHeaders() },
+      'Failed to load information conflicts'
+    );
+  },
+
+  async resolveFieldConflict(
+    conflictId: string,
+    payload: { resolution: 'RESOLVED_LEFT' | 'RESOLVED_RIGHT' | 'RESOLVED_CUSTOM' | 'DISMISSED'; customValue?: string; resolutionNotes?: string }
+  ) {
+    return request<{ success: boolean; conflict: any }>(
+      `/crm/quality/conflicts/${encodeURIComponent(conflictId)}/resolve`,
+      {
+        method: 'PATCH',
+        headers: getCrmHeaders({ 'Content-Type': 'application/json' }),
+        body: JSON.stringify(payload),
+      },
+      'Failed to resolve information conflict'
+    );
+  },
+
+  async listMergeHistory() {
+    return request<{ success: boolean; merges: any[] }>(
+      '/crm/quality/merges',
+      { headers: getCrmHeaders() },
+      'Failed to load merge history'
+    );
+  },
+
+  async executeCustomerMerge(payload: {
+    survivingCustomerId: string;
+    mergedCustomerId: string;
+    candidateId?: string | null;
+    idempotencyKey?: string;
+    preferredFields?: { customerName?: string; city?: string; address?: string };
+    notes?: string;
+  }) {
+    return request<{ success: boolean; merge: any; idempotentReplay: boolean }>(
+      '/crm/quality/merges',
+      {
+        method: 'POST',
+        headers: getCrmHeaders({ 'Content-Type': 'application/json' }),
+        body: JSON.stringify(payload),
+      },
+      'Failed to merge customer profiles'
+    );
+  },
+
+  async remediateCustomerMerge(mergeId: string, notes?: string) {
+    return request<{ success: boolean; merge: any }>(
+      `/crm/quality/merges/${encodeURIComponent(mergeId)}/remediate`,
+      {
+        method: 'POST',
+        headers: getCrmHeaders({ 'Content-Type': 'application/json' }),
+        body: JSON.stringify({ notes }),
+      },
+      'Failed to restore merged customer profile'
+    );
+  },
 };

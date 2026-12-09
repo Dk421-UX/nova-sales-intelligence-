@@ -6,6 +6,7 @@ import { PropertyEditModal } from '../components/CRM/PropertyEditModal.tsx';
 import { ExcelImportWizard } from '../components/CRM/ExcelImportWizard.tsx';
 import { UniversalIngestionWorkspace } from '../components/CRM/UniversalIngestionWorkspace.tsx';
 import { CustomerMasterWorkspace } from '../components/CRM/CustomerMasterWorkspace.tsx';
+import { RecordQualityWorkspace } from '../components/CRM/RecordQualityWorkspace.tsx';
 import { TeamSettingsWorkspace } from '../components/CRM/TeamSettingsWorkspace.tsx';
 import { LayoutMapperTool } from '../components/CRM/LayoutMapperTool.tsx';
 import { PublishBar } from '../components/CRM/PublishBar.tsx';
@@ -34,7 +35,7 @@ export const CrmDashboardView: React.FC<CrmDashboardViewProps> = ({
   const [layout, setLayout] = useState<LayoutPlan | null>(null);
   const [buildings, setBuildings] = useState<Building[]>([]);
   const [draftCount, setDraftCount] = useState<number>(0);
-  const [activeTab, setActiveTab] = useState<'OVERVIEW' | 'INGESTION' | 'CUSTOMERS' | 'PURCHASES' | 'INVENTORY' | 'HEALTH' | 'TEAM' | 'SETTINGS' | 'AUDIT'>('OVERVIEW');
+  const [activeTab, setActiveTab] = useState<'OVERVIEW' | 'INGESTION' | 'QUALITY' | 'CUSTOMERS' | 'PURCHASES' | 'INVENTORY' | 'HEALTH' | 'TEAM' | 'SETTINGS' | 'AUDIT'>('OVERVIEW');
   const [projectHealth, setProjectHealth] = useState<any>(null);
   const [layoutAnalysis, setLayoutAnalysis] = useState<any>(null);
 
@@ -476,11 +477,17 @@ export const CrmDashboardView: React.FC<CrmDashboardViewProps> = ({
               )}
 
               <div>
-                <span style={{ fontSize: '0.72rem', color: 'var(--brand-gold)', fontWeight: 600, textTransform: 'uppercase', letterSpacing: '0.05em' }}>
-                  {organizations.find(o => o.organizationId === selectedOrganizationId)?.displayName || 'Organization Workspace'}
-                </span>
-                <h1 style={{ fontSize: '1.5rem', color: '#fff', margin: 0 }}>
-                  Universal Data Intelligence Workspace
+                <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem' }}>
+                  <span style={{ fontSize: '0.72rem', color: 'var(--brand-gold)', fontWeight: 600, textTransform: 'uppercase', letterSpacing: '0.05em' }}>
+                    Company Workspace
+                  </span>
+                  <span style={{ display: 'inline-flex', alignItems: 'center', gap: '0.3rem', fontSize: '0.7rem', color: '#94a3b8', padding: '0.1rem 0.45rem', borderRadius: 999, background: 'rgba(148,163,184,0.1)' }}>
+                    <img src="/viyaan-ai-logo.png" alt="Viyaan AI" style={{ height: 13, width: 'auto', borderRadius: 2 }} />
+                    Powered by Viyaan AI
+                  </span>
+                </div>
+                <h1 style={{ fontSize: '1.45rem', color: '#fff', margin: 0 }}>
+                  {organizations.find(o => o.organizationId === selectedOrganizationId)?.displayName || 'Company Workspace'}
                 </h1>
               </div>
 
@@ -641,7 +648,7 @@ export const CrmDashboardView: React.FC<CrmDashboardViewProps> = ({
             </div>
 
             <div style={{ background: 'var(--bg-surface-raised)', padding: '0.85rem 1rem', borderRadius: 'var(--radius-sm)', border: '1px solid var(--border-subtle)' }}>
-              <div style={{ fontSize: '0.72rem', color: 'var(--text-muted)', textTransform: 'uppercase' }}>Total Database Inventory</div>
+              <div style={{ fontSize: '0.72rem', color: 'var(--text-muted)', textTransform: 'uppercase' }}>Total Inventory Records</div>
               <div style={{ fontSize: '1.1rem', fontWeight: 700, color: '#fff' }}>{currentProject.stats.total_inventory}</div>
             </div>
           </div>
@@ -655,14 +662,15 @@ export const CrmDashboardView: React.FC<CrmDashboardViewProps> = ({
         <div style={{ display: 'flex', gap: '0.45rem', marginBottom: '1.5rem', borderBottom: '1px solid var(--border-subtle)', paddingBottom: '0.6rem', flexWrap: 'wrap' }}>
           {[
             { key: 'OVERVIEW', label: 'Overview' },
-            { key: 'INGESTION', label: 'Data Ingestion & Intelligence' },
-            { key: 'CUSTOMERS', label: `Customers (${workspaceAnalytics?.total_customers ?? 0})` },
+            { key: 'INGESTION', label: 'Data Ingestion & Records' },
+            { key: 'QUALITY', label: 'Record Quality' },
+            { key: 'CUSTOMERS', label: `Customer Directory (${workspaceAnalytics?.total_customers ?? 0})` },
             { key: 'PURCHASES', label: `Purchases (${workspaceAnalytics?.total_purchases ?? 0})` },
             { key: 'INVENTORY', label: `Inventory (${properties.length})` },
             { key: 'HEALTH', label: `Project Health (${projectHealth ? `${projectHealth.readinessScore}%` : '—'})` },
-            { key: 'TEAM', label: 'Team & Invitations' },
-            { key: 'SETTINGS', label: 'Settings' },
-            { key: 'AUDIT', label: 'Audit Trail' },
+            { key: 'TEAM', label: 'Team Access' },
+            { key: 'SETTINGS', label: 'Company Settings' },
+            { key: 'AUDIT', label: 'Activity History' },
           ].map(t => (
             <button
               key={t.key}
@@ -685,7 +693,7 @@ export const CrmDashboardView: React.FC<CrmDashboardViewProps> = ({
                 { label: 'Projects', value: workspaceAnalytics?.total_projects ?? projects.length },
                 { label: 'Active Inventory', value: workspaceAnalytics?.total_properties ?? properties.length },
                 { label: 'Completed Imports', value: workspaceAnalytics?.completed_imports ?? 0 },
-                { label: 'Dataset Link Suggestions', value: workspaceAnalytics?.suggested_relationships ?? 0 },
+                { label: 'Connected Record Suggestions', value: workspaceAnalytics?.suggested_relationships ?? 0 },
               ].map(card => (
                 <div key={card.label} style={{ background: 'var(--bg-surface)', border: '1px solid var(--border-medium)', borderRadius: 'var(--radius-md)', padding: '1rem 1.15rem' }}>
                   <div style={{ fontSize: '0.74rem', color: 'var(--text-muted)', marginBottom: '0.3rem' }}>{card.label}</div>
@@ -696,18 +704,21 @@ export const CrmDashboardView: React.FC<CrmDashboardViewProps> = ({
 
             <div style={{ background: 'var(--bg-surface)', border: '1px solid var(--border-medium)', borderRadius: 'var(--radius-md)', padding: '1.25rem', display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '1rem' }}>
               <div>
-                <h4 style={{ margin: '0 0 0.25rem', color: '#fff' }}>Workspace Quick Actions</h4>
+                <h4 style={{ margin: '0 0 0.25rem', color: '#fff' }}>Quick Actions</h4>
                 <div style={{ fontSize: '0.84rem', color: 'var(--text-muted)' }}>
-                  Upload business spreadsheets, inspect customer 360 records, manage inventory, or invite employees to this organization.
+                  Import business spreadsheets, review duplicate customers, inspect customer profiles, or invite team members to this company workspace.
                 </div>
               </div>
               <div style={{ display: 'flex', gap: '0.5rem', flexWrap: 'wrap' }}>
-                <button className="btn btn-primary btn-sm" onClick={() => setActiveTab('INGESTION')}>Open Data Intelligence</button>
-                <button className="btn btn-secondary btn-sm" onClick={() => setActiveTab('CUSTOMERS')}>Open Customer 360</button>
+                <button className="btn btn-primary btn-sm" onClick={() => setActiveTab('INGESTION')}>Import Business Records</button>
+                <button className="btn btn-secondary btn-sm" onClick={() => setActiveTab('QUALITY')}>Review Record Quality</button>
+                <button className="btn btn-secondary btn-sm" onClick={() => setActiveTab('CUSTOMERS')}>Open Customer Directory</button>
                 <button className="btn btn-secondary btn-sm" onClick={() => setActiveTab('TEAM')}>Invite Team Members</button>
               </div>
             </div>
           </div>
+        ) : activeTab === 'QUALITY' ? (
+          <RecordQualityWorkspace />
         ) : activeTab === 'CUSTOMERS' ? (
           <CustomerMasterWorkspace organizationId={selectedOrganizationId} projects={projects} initialSubTab="CUSTOMERS" />
         ) : activeTab === 'PURCHASES' ? (

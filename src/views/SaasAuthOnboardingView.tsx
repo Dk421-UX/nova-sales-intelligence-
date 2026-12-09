@@ -217,16 +217,22 @@ export const SaasAuthOnboardingView: React.FC<SaasAuthOnboardingViewProps> = ({
 
         <div style={{ background: '#111827', border: '1px solid rgba(148, 163, 184, 0.2)', borderRadius: 12, padding: '2rem' }}>
           <div style={{ marginBottom: '1.5rem' }}>
-            <div style={{ fontSize: '0.72rem', textTransform: 'uppercase', letterSpacing: '0.07em', color: '#38bdf8', fontWeight: 700 }}>
-              Universal Data Intelligence Platform
+            <div style={{ display: 'flex', alignItems: 'center', gap: '0.65rem', marginBottom: '0.75rem' }}>
+              <img src="/viyaan-ai-logo.png" alt="Viyaan AI" style={{ height: 30, width: 'auto', borderRadius: 5 }} />
+              <div>
+                <div style={{ fontSize: '0.72rem', textTransform: 'uppercase', letterSpacing: '0.07em', color: '#38bdf8', fontWeight: 700 }}>
+                  Universal Data Intelligence Platform
+                </div>
+                <div style={{ fontSize: '0.72rem', color: '#94a3b8' }}>Powered by Viyaan AI</div>
+              </div>
             </div>
             <h2 style={{ margin: '0.25rem 0 0.35rem', color: '#f8fafc', fontSize: '1.45rem' }}>
               {mode === 'login' && 'Sign In to Your Account'}
-              {mode === 'register' && 'Create Individual Account'}
+              {mode === 'register' && 'Create Your Account'}
               {mode === 'onboarding' && 'Create Company Workspace'}
               {mode === 'invite' && 'Accept Team Invitation'}
               {mode === 'forgot' && 'Password Recovery'}
-              {mode === 'workspace-select' && 'Select Organization Workspace'}
+              {mode === 'workspace-select' && 'Select Company Workspace'}
             </h2>
           </div>
 
