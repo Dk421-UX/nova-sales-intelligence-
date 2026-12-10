@@ -942,4 +942,37 @@ export function runMigrations(db: DatabaseType = getDb()) {
     insertMigration.run(17, '017_sqlite_multitenant_organization_columns_and_indexes', new Date().toISOString());
     console.log('[Migration] Applied: 017_sqlite_multitenant_organization_columns_and_indexes');
   }
+
+  // Migration 18: SQLite imports organization_id column, safe ownership reconciliation, and index
+  if (!appliedVersions.has(18)) {
+    const impCols = db.prepare(`PRAGMA table_info(imports)`).all() as Array<{ name: string }>;
+    if (impCols.length > 0) {
+      if (!impCols.some(c => c.name === 'organization_id')) {
+        db.exec(`ALTER TABLE imports ADD COLUMN organization_id TEXT`);
+      }
+
+      // Reconcile existing imports from parent project ownership first
+      db.exec(`
+        UPDATE imports
+        SET organization_id = (SELECT p.organization_id FROM projects p WHERE p.id = imports.detected_project_id)
+        WHERE (organization_id IS NULL OR TRIM(organization_id) = '') AND detected_project_id IS NOT NULL
+      `);
+
+      // Reconcile imports with org-scoped storage key prefix (orgs/<orgId>/...)
+      const remaining = db
+        .prepare(`SELECT id, source_storage_key FROM imports WHERE organization_id IS NULL OR TRIM(organization_id) = ''`)
+        .all() as Array<{ id: string; source_storage_key: string | null }>;
+      const updateImpOrg = db.prepare(`UPDATE imports SET organization_id = ? WHERE id = ?`);
+      for (const row of remaining) {
+        const m = String(row.source_storage_key || '').match(/^orgs\/([^/]+)\//);
+        updateImpOrg.run(m ? m[1] : 'UNASSIGNED_QUARANTINE', row.id);
+      }
+
+      db.exec(`CREATE INDEX IF NOT EXISTS idx_sq_imports_org ON imports(organization_id, created_at);`);
+    }
+
+    const insertMigration = db.prepare('INSERT INTO schema_migrations (version, name, applied_at) VALUES (?, ?, ?)');
+    insertMigration.run(18, '018_sqlite_imports_organization_scoping', new Date().toISOString());
+    console.log('[Migration] Applied: 018_sqlite_imports_organization_scoping');
+  }
 }

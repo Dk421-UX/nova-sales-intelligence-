@@ -104,14 +104,15 @@ export const ingestionRepository = {
     }
 
     const db = getDb();
-    const projs = db.prepare(`SELECT id, slug, name FROM projects`).all() as Array<{ id: string; slug: string; name: string }>;
+    const orgId = getSqlOrgId(ctx);
+    const projs = db.prepare(`SELECT id, slug, name FROM projects WHERE organization_id = ?`).all(orgId) as Array<{ id: string; slug: string; name: string }>;
     for (const p of projs) {
       projectSlugsOrNames.set(p.slug.toLowerCase(), { id: p.id, name: p.name });
       projectSlugsOrNames.set(p.name.trim().toLowerCase(), { id: p.id, name: p.name });
     }
     const props = (projectId
-      ? db.prepare(`SELECT id, property_number, section_or_phase, status FROM properties WHERE project_id = ? AND is_archived = 0 AND is_superseded = 0 LIMIT 10000`).all(projectId)
-      : db.prepare(`SELECT id, property_number, section_or_phase, status FROM properties WHERE is_archived = 0 AND is_superseded = 0 LIMIT 10000`).all()) as any[];
+      ? db.prepare(`SELECT id, property_number, section_or_phase, status FROM properties WHERE organization_id = ? AND project_id = ? AND is_archived = 0 AND is_superseded = 0 LIMIT 10000`).all(orgId, projectId)
+      : db.prepare(`SELECT id, property_number, section_or_phase, status FROM properties WHERE organization_id = ? AND is_archived = 0 AND is_superseded = 0 LIMIT 10000`).all(orgId)) as any[];
     for (const row of props) {
       const pNum = String(row.property_number).toLowerCase().replace(/[^a-z0-9]/g, '');
       const phase = String(row.section_or_phase || '').toLowerCase().replace(/[^a-z0-9]/g, '');
@@ -477,10 +478,11 @@ export const ingestionRepository = {
 
     // SQLite local compatibility transaction
     const db = getDb();
+    const sqlOrgId = getSqlOrgId(ctx);
     const now = new Date().toISOString();
     const tx = db.transaction(() => {
       if (input.isReanalysis) {
-        const existing = db.prepare(`SELECT status FROM imports WHERE id = ?`).get(input.importId) as any;
+        const existing = db.prepare(`SELECT status FROM imports WHERE organization_id = ? AND id = ?`).get(sqlOrgId, input.importId) as any;
         if (!existing) throw new TenantDomainError(404, 'IMPORT_NOT_FOUND', `Import '${input.importId}' not found.`);
         if (existing.status === 'APPLIED') throw new TenantDomainError(409, 'IMPORT_ALREADY_APPLIED', 'Completed import cannot be reanalyzed.');
         db.prepare(`DELETE FROM ingestion_duplicate_candidates WHERE import_id = ?`).run(input.importId);
@@ -492,7 +494,7 @@ export const ingestionRepository = {
              classification_confidence = ?, lifecycle_status = ?, mapping_config = ?,
              mapping_template_id = ?, profile_summary = ?, duplicate_summary = ?,
              error_count = ?, warning_count = ?, duration_ms = ?
-           WHERE id = ?`
+           WHERE organization_id = ? AND id = ?`
         ).run(
           input.detectedProjectId || null,
           input.detectedSheetName,
@@ -511,20 +513,22 @@ export const ingestionRepository = {
           errorCount,
           warningCount,
           input.durationMs,
+          sqlOrgId,
           input.importId
         );
       } else {
         db.prepare(
           `INSERT INTO imports (
-             id, filename, uploaded_by, detected_project_id, detected_sheet_name,
+             id, organization_id, filename, uploaded_by, detected_project_id, detected_sheet_name,
              total_rows, valid_rows, conflict_rows, missing_rows, status, change_summary, created_at,
              dataset_category, classification_confidence, lifecycle_status,
              source_storage_key, source_mime_type, source_size_bytes, source_sha256, source_encoding,
              mapping_config, mapping_template_id, profile_summary, duplicate_summary,
              error_count, warning_count, duration_ms
-           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'PREVIEW', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'PREVIEW', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
         ).run(
           input.importId,
+          sqlOrgId,
           input.filename,
           ctx.userId,
           input.detectedProjectId || null,
@@ -636,8 +640,8 @@ export const ingestionRepository = {
 
     const db = getDb();
     const rows = db
-      .prepare(`SELECT * FROM imports ORDER BY created_at DESC LIMIT ? OFFSET ?`)
-      .all(safeLimit, safeOffset) as any[];
+      .prepare(`SELECT * FROM imports WHERE organization_id = ? ORDER BY created_at DESC LIMIT ? OFFSET ?`)
+      .all(getSqlOrgId(ctx), safeLimit, safeOffset) as any[];
     return rows.map(r => ({
       ...r,
       profile_summary: parseJsonCol(r.profile_summary, null),
@@ -699,7 +703,7 @@ export const ingestionRepository = {
     }
 
     const db = getDb();
-    const imp = db.prepare(`SELECT * FROM imports WHERE id = ?`).get(importId) as any;
+    const imp = db.prepare(`SELECT * FROM imports WHERE organization_id = ? AND id = ?`).get(getSqlOrgId(ctx), importId) as any;
     if (!imp) return null;
 
     const clauses = ['import_id = ?'];
@@ -942,7 +946,7 @@ export const ingestionRepository = {
 
     // SQLite fallback
     const db = getDb();
-    const imp = db.prepare(`SELECT * FROM imports WHERE id = ?`).get(importId) as any;
+    const imp = db.prepare(`SELECT * FROM imports WHERE organization_id = ? AND id = ?`).get(getSqlOrgId(ctx), importId) as any;
     if (!imp) throw new TenantDomainError(404, 'IMPORT_NOT_FOUND', `Import '${importId}' not found.`);
     if (imp.lifecycle_status === 'CANCELLED') throw new TenantDomainError(409, 'IMPORT_CANCELLED', 'Cancelled import cannot be executed.');
     if (imp.lifecycle_status === 'COMPLETED' || imp.status === 'APPLIED') {
@@ -1376,15 +1380,15 @@ function persistRowSqlite(
   const now = new Date().toISOString();
   const resolveProject = (): any => {
     if (typeof norm.project_slug === 'string') {
-      const p = db.prepare(`SELECT id, project_type FROM projects WHERE LOWER(slug) = LOWER(?)`).get(norm.project_slug);
+      const p = db.prepare(`SELECT id, project_type FROM projects WHERE organization_id = ? AND LOWER(slug) = LOWER(?)`).get(organizationId, norm.project_slug);
       if (p) return p;
     }
     if (typeof norm.project_name === 'string') {
-      const p = db.prepare(`SELECT id, project_type FROM projects WHERE LOWER(name) = LOWER(?)`).get(norm.project_name);
+      const p = db.prepare(`SELECT id, project_type FROM projects WHERE organization_id = ? AND LOWER(name) = LOWER(?)`).get(organizationId, norm.project_name);
       if (p) return p;
     }
     if (imp.detected_project_id) {
-      return db.prepare(`SELECT id, project_type FROM projects WHERE id = ?`).get(imp.detected_project_id);
+      return db.prepare(`SELECT id, project_type FROM projects WHERE organization_id = ? AND id = ?`).get(organizationId, imp.detected_project_id);
     }
     return null;
   };
@@ -1392,17 +1396,18 @@ function persistRowSqlite(
   if (category === 'PROJECTS') {
     const name = String(norm.project_name || '');
     const slug = slugify(String(norm.project_slug || name));
-    const existing = db.prepare(`SELECT id FROM projects WHERE slug = ?`).get(slug) as any;
+    const existing = db.prepare(`SELECT id FROM projects WHERE organization_id = ? AND slug = ?`).get(organizationId, slug) as any;
     if (existing) {
-      db.prepare(`UPDATE projects SET name = ?, location = ?, city = COALESCE(NULLIF(?, ''), city), status = ?, updated_at = ? WHERE id = ?`)
-        .run(name, String(norm.location || 'TBD'), String(norm.city || ''), String(norm.status || 'ACTIVE'), now, existing.id);
+      db.prepare(`UPDATE projects SET name = ?, location = ?, city = COALESCE(NULLIF(?, ''), city), status = ?, updated_at = ? WHERE organization_id = ? AND id = ?`)
+        .run(name, String(norm.location || 'TBD'), String(norm.city || ''), String(norm.status || 'ACTIVE'), now, organizationId, existing.id);
       return { entityType: 'PROJECT', entityId: existing.id };
     }
     const id = `proj_${Date.now()}_${row.row_index}_${crypto.randomBytes(2).toString('hex')}`;
+    const uniqueSlug = db.prepare(`SELECT 1 FROM projects WHERE slug = ?`).get(slug) ? `${slug}-${crypto.randomBytes(2).toString('hex')}` : slug;
     db.prepare(
-      `INSERT INTO projects (id, slug, name, project_type, location, city, description, status, last_verified_at, created_at, updated_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
-    ).run(id, slug, name, String(norm.project_type || 'PLOT'), String(norm.location || 'TBD'), String(norm.city || ''), norm.notes ?? null, String(norm.status || 'ACTIVE'), now, now, now);
+      `INSERT INTO projects (id, organization_id, slug, name, project_type, location, city, description, status, last_verified_at, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+    ).run(id, organizationId, uniqueSlug, name, String(norm.project_type || 'PLOT'), String(norm.location || 'TBD'), String(norm.city || ''), norm.notes ?? null, String(norm.status || 'ACTIVE'), now, now, now);
     return { entityType: 'PROJECT', entityId: id };
   }
 
@@ -1417,22 +1422,22 @@ function persistRowSqlite(
     );
 
     const existing = db.prepare(
-      `SELECT id FROM properties WHERE project_id = ? AND property_number = ? AND COALESCE(section_or_phase, '') = COALESCE(?, '') AND is_archived = 0 AND is_superseded = 0`
-    ).get(project.id, propNum, phase) as any;
+      `SELECT id FROM properties WHERE organization_id = ? AND project_id = ? AND property_number = ? AND COALESCE(section_or_phase, '') = COALESCE(?, '') AND is_archived = 0 AND is_superseded = 0`
+    ).get(organizationId, project.id, propNum, phase) as any;
 
     if (existing) {
       db.prepare(
         `UPDATE properties SET status = COALESCE(?, status), facing = COALESCE(?, facing), area_sqft = COALESCE(?, area_sqft),
-         price = COALESCE(?, price), unit_type = COALESCE(?, unit_type), source_document = ?, source_sheet = ?, source_row = ?, last_verified_at = ?, updated_at = ? WHERE id = ?`
-      ).run(norm.status ?? null, norm.facing ?? null, norm.area_sqft ?? null, norm.price ?? null, norm.unit_type ?? null, imp.filename, imp.detected_sheet_name, row.row_index, now, now, existing.id);
+         price = COALESCE(?, price), unit_type = COALESCE(?, unit_type), source_document = ?, source_sheet = ?, source_row = ?, last_verified_at = ?, updated_at = ? WHERE organization_id = ? AND id = ?`
+      ).run(norm.status ?? null, norm.facing ?? null, norm.area_sqft ?? null, norm.price ?? null, norm.unit_type ?? null, imp.filename, imp.detected_sheet_name, row.row_index, now, now, organizationId, existing.id);
       return { entityType: 'PROPERTY', entityId: existing.id };
     }
 
     const id = `prop_${Date.now()}_${row.row_index}_${crypto.randomBytes(2).toString('hex')}`;
     db.prepare(
-      `INSERT INTO properties (id, project_id, property_type, property_number, status, section_or_phase, facing, area_sqft, price, unit_type, source_document, source_sheet, source_row, last_verified_at, created_at, updated_at, published_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
-    ).run(id, project.id, pType, propNum, String(norm.status || 'AVAILABLE'), phase, norm.facing ?? null, norm.area_sqft ?? null, norm.price ?? null, norm.unit_type ?? null, imp.filename, imp.detected_sheet_name, row.row_index, now, now, now, now);
+      `INSERT INTO properties (id, organization_id, project_id, property_type, property_number, status, section_or_phase, facing, area_sqft, price, unit_type, source_document, source_sheet, source_row, last_verified_at, created_at, updated_at, published_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+    ).run(id, organizationId, project.id, pType, propNum, String(norm.status || 'AVAILABLE'), phase, norm.facing ?? null, norm.area_sqft ?? null, norm.price ?? null, norm.unit_type ?? null, imp.filename, imp.detected_sheet_name, row.row_index, now, now, now, now);
     return { entityType: 'PROPERTY', entityId: id };
   }
 

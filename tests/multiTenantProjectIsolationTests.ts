@@ -114,6 +114,22 @@ export async function runMultiTenantProjectIsolationTests(assertFn: (cond: boole
       'Newly created Viyaan AI organization sees 0 projects (zero seeded NOVA projects leak)'
     );
 
+    // 2a-ii. Dashboard KPI analytics for newly created Viyaan AI MUST also report 0 projects, 0 properties, 0 imports (fixes 12/287 screenshot leak)
+    const initialAAnalytics = ((await (
+      await fetch(`${base}/api/crm/customers/analytics/summary`, {
+        headers: { Authorization: `Bearer ${tokenA}`, 'X-Organization-Id': orgAId },
+      })
+    ).json()) as any).analytics;
+    assertFn(
+      initialAAnalytics &&
+        initialAAnalytics.total_projects === 0 &&
+        initialAAnalytics.total_properties === 0 &&
+        initialAAnalytics.available_properties === 0 &&
+        initialAAnalytics.total_imports === 0 &&
+        initialAAnalytics.completed_imports === 0,
+      'Dashboard analytics KPIs for empty Viyaan AI workspace report 0 projects, 0 inventory, and 0 imports (zero NOVA KPI leak)'
+    );
+
     // 2b. Viyaan AI creates its own project & property; NOVA creates its own project & property
     const projARes = (await (
       await fetch(`${base}/api/crm/projects`, {
@@ -228,6 +244,7 @@ export async function runMultiTenantProjectIsolationTests(assertFn: (cond: boole
         CREATE TABLE projects (id TEXT PRIMARY KEY, slug TEXT NOT NULL, name TEXT NOT NULL, project_type TEXT, location TEXT, city TEXT, status TEXT, is_published INTEGER DEFAULT 1, created_at TEXT, updated_at TEXT);
         CREATE TABLE properties (id TEXT PRIMARY KEY, project_id TEXT NOT NULL, property_number TEXT NOT NULL, status TEXT, is_published INTEGER DEFAULT 1, is_archived INTEGER DEFAULT 0, is_superseded INTEGER DEFAULT 0);
         CREATE TABLE audit_logs (id TEXT PRIMARY KEY, entity_type TEXT, entity_id TEXT, project_id TEXT, action TEXT, old_values TEXT, new_values TEXT, performed_by TEXT, user_role TEXT, ip_address TEXT, created_at TEXT);
+        CREATE TABLE imports (id TEXT PRIMARY KEY, filename TEXT, detected_project_id TEXT, source_storage_key TEXT, created_at TEXT);
       `);
       for (const v of [1, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]) {
         legacyDb.prepare('INSERT INTO schema_migrations (version, name, applied_at) VALUES (?, ?, ?)').run(v, `legacy_${v}`, new Date().toISOString());
@@ -236,6 +253,7 @@ export async function runMultiTenantProjectIsolationTests(assertFn: (cond: boole
       legacyDb.prepare(`INSERT INTO projects (id, slug, name, project_type, status) VALUES ('proj_unknown_legacy', 'unknown-site', 'Mystery Legacy Site', 'PLOT', 'ACTIVE')`).run();
       legacyDb.prepare(`INSERT INTO properties (id, project_id, property_number, status) VALUES ('prop_nova_1', 'proj_nova_legacy', '101', 'AVAILABLE')`).run();
       legacyDb.prepare(`INSERT INTO properties (id, project_id, property_number, status) VALUES ('prop_unk_1', 'proj_unknown_legacy', '201', 'AVAILABLE')`).run();
+      legacyDb.prepare(`INSERT INTO imports (id, filename, detected_project_id, source_storage_key) VALUES ('imp_nova_1', 'nova.xlsx', 'proj_nova_legacy', NULL)`).run();
 
       // Confirm exact bug before Migration 17
       let missingColErr = '';

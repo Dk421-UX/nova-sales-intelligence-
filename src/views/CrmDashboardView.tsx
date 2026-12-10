@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import { Project, Property, Building, LayoutPlan, OrganizationSummary } from '../types/models.ts';
 import { api } from '../services/api.ts';
 import { InventoryTable } from '../components/CRM/InventoryTable.tsx';
@@ -91,11 +91,15 @@ export const CrmDashboardView: React.FC<CrmDashboardViewProps> = ({
   const [clearInventoryInput, setClearInventoryInput] = useState('');
   const [isClearingInventory, setIsClearingInventory] = useState(false);
 
+  const [workspaceStatus, setWorkspaceStatus] = useState<'initializing' | 'ready' | 'error'>('initializing');
+  const [isSwitchingOrg, setIsSwitchingOrg] = useState(false);
+  const [analyticsWarning, setAnalyticsWarning] = useState<string | null>(null);
   const [isLoading, setIsLoading] = useState(true);
   const [loadError, setLoadError] = useState<string | null>(null);
+  const loadEpochRef = useRef(0);
 
   useEffect(() => {
-    initializeWorkspace();
+    void initializeWorkspace();
   }, []);
 
   // Sync URL route changes (Browser Back / Forward / deep link) into workspace state
@@ -143,40 +147,79 @@ export const CrmDashboardView: React.FC<CrmDashboardViewProps> = ({
   }, [selectedOrganizationId]);
 
   useEffect(() => {
-    if (selectedProjectId) {
-      loadProjectInventory(selectedProjectId);
+    if (selectedProjectId && projects.some(p => p.id === selectedProjectId)) {
+      void loadProjectInventory(selectedProjectId, loadEpochRef.current);
     }
-  }, [selectedProjectId]);
+  }, [selectedProjectId, projects]);
 
-  const loadAnalytics = async () => {
+  const loadAnalytics = async (epoch = loadEpochRef.current) => {
     try {
       const res = await api.getWorkspaceAnalytics();
+      if (epoch !== loadEpochRef.current) return;
       setWorkspaceAnalytics(res.analytics || null);
-    } catch {
+      setAnalyticsWarning(null);
+    } catch (err: any) {
+      if (epoch !== loadEpochRef.current) return;
       setWorkspaceAnalytics(null);
+      setAnalyticsWarning(err?.message || 'Optional workspace analytics are temporarily unavailable.');
     }
   };
 
   const initializeWorkspace = async () => {
+    const epoch = ++loadEpochRef.current;
+    setWorkspaceStatus('initializing');
+    setIsLoading(true);
+    setLoadError(null);
+    setPermissionError(null);
+    setAnalyticsWarning(null);
+
     try {
-      const orgs = await api.getSaasWorkspaces().catch(() => api.getOrganizations());
+      let orgs: OrganizationSummary[] = [];
+      try {
+        orgs = await api.getSaasWorkspaces();
+      } catch (err: any) {
+        if (err?.status === 401) {
+          api.clearWorkspaceState();
+          onLogout();
+          return;
+        }
+        orgs = await api.getOrganizations().catch(() => []);
+      }
+
+      if (epoch !== loadEpochRef.current) return;
       setOrganizations(orgs);
+
       if (orgs.length > 0) {
         const requested = routeOrganizationId || api.getActiveOrganizationId();
-        const activeOrg = orgs.find(o => o.organizationId === requested) || orgs[0];
         if (routeOrganizationId && !orgs.some(o => o.organizationId === routeOrganizationId)) {
           setPermissionError('You do not have access to the requested company workspace.');
+          setLoadError('You do not have permission to open this organization workspace.');
+          setWorkspaceStatus('error');
           onOpenWorkspaceSelector?.();
           return;
         }
+        const activeOrg = orgs.find(o => o.organizationId === requested) || orgs[0];
         api.setActiveOrganizationId(activeOrg.organizationId);
         setSelectedOrganizationId(activeOrg.organizationId);
         onRouteChange?.(activeOrg.organizationId, routeSection || activeTab, routeProjectId || undefined, true);
       }
-    } catch {
-      // Legacy SQLite mode without SaaS membership; continue cleanly
+
+      const [projectsOk] = await Promise.all([
+        loadProjects(epoch),
+        loadAnalytics(epoch),
+      ]);
+
+      if (epoch !== loadEpochRef.current) return;
+      setWorkspaceStatus(projectsOk ? 'ready' : 'error');
+    } catch (err: any) {
+      if (epoch !== loadEpochRef.current) return;
+      setLoadError(err?.message || 'Unable to initialize company workspace.');
+      setWorkspaceStatus('error');
+    } finally {
+      if (epoch === loadEpochRef.current) {
+        setIsLoading(false);
+      }
     }
-    await Promise.all([loadProjects(), loadAnalytics()]);
   };
 
   const handleTabChange = (nextTab: WorkspaceSectionKey) => {
@@ -194,6 +237,8 @@ export const CrmDashboardView: React.FC<CrmDashboardViewProps> = ({
   };
 
   const handleOrganizationChange = async (orgId: string, pushUrl = true) => {
+    const epoch = ++loadEpochRef.current;
+    setIsSwitchingOrg(true);
     setProjects([]);
     setSelectedProjectId('');
     setProperties([]);
@@ -204,6 +249,7 @@ export const CrmDashboardView: React.FC<CrmDashboardViewProps> = ({
     setLayoutAnalysis(null);
     setAllLayouts([]);
     setWorkspaceAnalytics(null);
+    setAnalyticsWarning(null);
     setLoadError(null);
     setPermissionError(null);
     setSelectedOrganizationId(orgId);
@@ -212,46 +258,64 @@ export const CrmDashboardView: React.FC<CrmDashboardViewProps> = ({
       onRouteChange?.(orgId, 'OVERVIEW', undefined, false);
       setActiveTab('OVERVIEW');
     }
-    await Promise.all([loadProjects(), loadAnalytics()]);
+    try {
+      const [projectsOk] = await Promise.all([
+        loadProjects(epoch),
+        loadAnalytics(epoch),
+      ]);
+      if (epoch !== loadEpochRef.current) return;
+      setWorkspaceStatus(projectsOk ? 'ready' : 'error');
+    } finally {
+      if (epoch === loadEpochRef.current) {
+        setIsSwitchingOrg(false);
+        setIsLoading(false);
+      }
+    }
   };
 
-  const loadProjects = async () => {
+  const loadProjects = async (epoch = loadEpochRef.current): Promise<boolean> => {
     setLoadError(null);
     setPermissionError(null);
     try {
       const projList = await api.getCrmProjects();
-      setProjects(projList || []);
-      if (projList && projList.length > 0) {
+      if (epoch !== loadEpochRef.current) return false;
+      const safeList = projList || [];
+      setProjects(safeList);
+      if (safeList.length > 0) {
         setSelectedProjectId(prev => {
-          if (routeProjectId && projList.some(p => p.id === routeProjectId)) return routeProjectId;
-          if (prev && projList.some(p => p.id === prev)) return prev;
-          return projList[0].id;
+          if (routeProjectId && safeList.some(p => p.id === routeProjectId)) return routeProjectId;
+          if (prev && safeList.some(p => p.id === prev)) return prev;
+          return safeList[0].id;
         });
       } else {
         setSelectedProjectId('');
         setProperties([]);
         setLayout(null);
         setBuildings([]);
+        setDraftCount(0);
         setProjectHealth(null);
         setLayoutAnalysis(null);
         setAllLayouts([]);
       }
+      return true;
     } catch (err: any) {
+      if (epoch !== loadEpochRef.current) return false;
       console.error('Failed to load CRM projects:', err);
       const msg = err.message || 'Failed to load projects';
       if (err?.status === 401 || msg.includes('401') || msg.toLowerCase().includes('unauthorized') || msg.toLowerCase().includes('token')) {
         api.clearWorkspaceState();
         onLogout();
-        return;
+        return false;
       }
       if (err?.status === 403) {
         setPermissionError(msg);
       }
       setLoadError(msg);
+      return false;
     }
   };
 
-  const loadProjectInventory = async (projId: string) => {
+  const loadProjectInventory = async (projId: string, epoch = loadEpochRef.current) => {
     setIsLoading(true);
     try {
       const selectedProj = projects.find(p => p.id === projId);
@@ -271,6 +335,7 @@ export const CrmDashboardView: React.FC<CrmDashboardViewProps> = ({
         selectedProj ? api.getProjectLayoutAnalysis(selectedProj.slug).catch(() => null) : Promise.resolve(null)
       ]);
 
+      if (epoch !== loadEpochRef.current) return;
       setProperties(propsData.properties || []);
       setDraftCount(draftsData?.count ?? draftsData?.totalDrafts ?? draftsData?.drafts?.length ?? 0);
       setBuildings(buildingsData || []);
@@ -281,7 +346,9 @@ export const CrmDashboardView: React.FC<CrmDashboardViewProps> = ({
     } catch (err: any) {
       console.error('Failed to load inventory for project:', err);
     } finally {
-      setIsLoading(false);
+      if (epoch === loadEpochRef.current) {
+        setIsLoading(false);
+      }
     }
   };
 
@@ -426,56 +493,62 @@ export const CrmDashboardView: React.FC<CrmDashboardViewProps> = ({
     }
   };
 
-  if (!currentProject) {
-    if (loadError) {
-      return (
-        <div className="max-w-7xl" style={{ padding: '4rem 1.5rem', textAlign: 'center' }}>
-          <div style={{ background: 'rgba(239, 68, 68, 0.1)', color: '#ef4444', padding: '2rem 1.5rem', borderRadius: 'var(--radius-lg)', maxWidth: '520px', margin: '0 auto', border: '1px solid rgba(239, 68, 68, 0.25)' }}>
-            <AlertTriangle size={36} style={{ margin: '0 auto 1rem', color: '#ef4444' }} />
-            <h3 style={{ fontSize: '1.2rem', marginBottom: '0.5rem', color: '#fff', fontWeight: 600 }}>
-              {permissionError ? 'Workspace Permission Required' : 'CRM Workspace Notice'}
-            </h3>
-            <p style={{ fontSize: '0.88rem', color: 'var(--text-secondary)', marginBottom: '1.25rem', lineHeight: 1.5 }}>{loadError}</p>
-            {organizations.length > 0 && (
-              <div style={{ marginBottom: '1.25rem' }}>
-                <select
-                  aria-label="Workspace Organization"
-                  value={selectedOrganizationId}
-                  onChange={e => handleOrganizationChange(e.target.value)}
-                  style={{
-                    padding: '0.55rem 1rem',
-                    fontSize: '0.88rem',
-                    fontWeight: 600,
-                    background: 'var(--bg-surface-raised)',
-                    borderColor: 'var(--border-medium)',
-                    color: '#fff',
-                    width: '100%',
-                  }}
-                >
-                  {organizations.map(org => (
-                    <option key={org.organizationId} value={org.organizationId}>
-                      {org.displayName} ({org.roleKeys.join(', ') || 'MEMBER'})
-                    </option>
-                  ))}
-                </select>
-              </div>
-            )}
-            <div style={{ display: 'flex', gap: '0.75rem', justifyContent: 'center', flexWrap: 'wrap' }}>
-              <button onClick={() => loadProjects()} className="btn btn-primary btn-sm" style={{ display: 'inline-flex', alignItems: 'center', gap: '0.4rem' }}>
-                <RefreshCw size={14} /> Retry Loading
-              </button>
-              <button onClick={onLogout} className="btn btn-secondary btn-sm" style={{ display: 'inline-flex', alignItems: 'center', gap: '0.4rem' }}>
-                <LogOut size={14} /> Re-login
-              </button>
+  if (workspaceStatus === 'initializing') {
+    return (
+      <div className="max-w-7xl" style={{ padding: '4rem 1.5rem', textAlign: 'center' }}>
+        <RefreshCw size={28} className="animate-spin" style={{ margin: '0 auto 1rem', color: 'var(--brand-gold)' }} />
+        <p style={{ color: 'var(--text-secondary)', margin: 0 }}>Loading Company Workspace...</p>
+      </div>
+    );
+  }
+
+  if (workspaceStatus === 'error' && loadError) {
+    return (
+      <div className="max-w-7xl" style={{ padding: '4rem 1.5rem', textAlign: 'center' }}>
+        <div style={{ background: 'rgba(239, 68, 68, 0.1)', color: '#ef4444', padding: '2rem 1.5rem', borderRadius: 'var(--radius-lg)', maxWidth: '520px', margin: '0 auto', border: '1px solid rgba(239, 68, 68, 0.25)' }}>
+          <AlertTriangle size={36} style={{ margin: '0 auto 1rem', color: '#ef4444' }} />
+          <h3 style={{ fontSize: '1.2rem', marginBottom: '0.5rem', color: '#fff', fontWeight: 600 }}>
+            {permissionError ? 'Workspace Permission Required' : 'Workspace Loading Error'}
+          </h3>
+          <p style={{ fontSize: '0.88rem', color: 'var(--text-secondary)', marginBottom: '1.25rem', lineHeight: 1.5 }}>{loadError}</p>
+          {organizations.length > 0 && (
+            <div style={{ marginBottom: '1.25rem' }}>
+              <select
+                aria-label="Workspace Organization"
+                value={selectedOrganizationId}
+                onChange={e => handleOrganizationChange(e.target.value)}
+                style={{
+                  padding: '0.55rem 1rem',
+                  fontSize: '0.88rem',
+                  fontWeight: 600,
+                  background: 'var(--bg-surface-raised)',
+                  borderColor: 'var(--border-medium)',
+                  color: '#fff',
+                  width: '100%',
+                }}
+              >
+                {organizations.map(org => (
+                  <option key={org.organizationId} value={org.organizationId}>
+                    {org.displayName} ({org.roleKeys.join(', ') || 'MEMBER'})
+                  </option>
+                ))}
+              </select>
             </div>
+          )}
+          <div style={{ display: 'flex', gap: '0.75rem', justifyContent: 'center', flexWrap: 'wrap' }}>
+            <button onClick={() => void initializeWorkspace()} className="btn btn-primary btn-sm" style={{ display: 'inline-flex', alignItems: 'center', gap: '0.4rem' }}>
+              <RefreshCw size={14} /> Retry Loading
+            </button>
+            {onOpenWorkspaceSelector && (
+              <button onClick={onOpenWorkspaceSelector} className="btn btn-secondary btn-sm">
+                Workspaces
+              </button>
+            )}
+            <button onClick={onLogout} className="btn btn-secondary btn-sm" style={{ display: 'inline-flex', alignItems: 'center', gap: '0.4rem' }}>
+              <LogOut size={14} /> Re-login
+            </button>
           </div>
         </div>
-      );
-    }
-    return (
-      <div className="max-w-7xl" style={{ padding: '4rem 0', textAlign: 'center' }}>
-        <RefreshCw size={28} className="animate-spin" style={{ margin: '0 auto 1rem', color: 'var(--brand-gold)' }} />
-        <p style={{ color: 'var(--text-secondary)' }}>Loading CRM Inventory System...</p>
       </div>
     );
   }
@@ -847,8 +920,39 @@ export const CrmDashboardView: React.FC<CrmDashboardViewProps> = ({
           ))}
         </div>
 
+        {isSwitchingOrg && (
+          <div style={{ padding: '0.65rem 1rem', marginBottom: '1rem', borderRadius: 'var(--radius-sm)', background: 'rgba(212, 175, 55, 0.12)', border: '1px solid rgba(212, 175, 55, 0.3)', color: 'var(--brand-gold)', fontSize: '0.84rem', display: 'flex', alignItems: 'center', gap: '0.5rem' }}>
+            <RefreshCw size={14} className="animate-spin" /> Switching organization workspace...
+          </div>
+        )}
+
+        {analyticsWarning && (
+          <div style={{ padding: '0.6rem 0.9rem', marginBottom: '1rem', borderRadius: 'var(--radius-sm)', background: 'rgba(245, 158, 11, 0.1)', border: '1px solid rgba(245, 158, 11, 0.3)', color: '#fbbf24', fontSize: '0.82rem', display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '0.75rem', flexWrap: 'wrap' }}>
+            <span>{analyticsWarning}</span>
+            <button type="button" className="btn btn-secondary btn-sm" onClick={() => void loadAnalytics()}>Retry Analytics</button>
+          </div>
+        )}
+
         {activeTab === 'OVERVIEW' ? (
           <div style={{ display: 'flex', flexDirection: 'column', gap: '1.25rem' }}>
+            {projects.length === 0 && (
+              <div style={{ background: 'var(--bg-surface)', border: '1px solid rgba(212, 175, 55, 0.35)', borderRadius: 'var(--radius-md)', padding: '1.25rem', display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '1rem' }}>
+                <div>
+                  <h4 style={{ margin: '0 0 0.3rem', color: '#fff' }}>Welcome to your private company workspace</h4>
+                  <div style={{ fontSize: '0.85rem', color: 'var(--text-secondary)' }}>
+                    No projects have been created in this organization yet. Create your first project or import business records to get started.
+                  </div>
+                </div>
+                <div style={{ display: 'flex', gap: '0.5rem', flexWrap: 'wrap' }}>
+                  <button className="btn btn-primary btn-sm" onClick={() => setIsCreateProjectOpen(true)}>
+                    + Create First Project
+                  </button>
+                  <button className="btn btn-secondary btn-sm" onClick={() => handleTabChange('INGESTION')}>
+                    Import Business Records
+                  </button>
+                </div>
+              </div>
+            )}
             <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(185px, 1fr))', gap: '0.85rem' }}>
               {[
                 { label: 'Total Customers', value: workspaceAnalytics?.total_customers ?? 0 },
@@ -937,8 +1041,9 @@ export const CrmDashboardView: React.FC<CrmDashboardViewProps> = ({
               }
             }}
           />
-        ) : activeTab === 'HEALTH' && currentProject ? (
-          <div style={{ display: 'flex', flexDirection: 'column', gap: '1.5rem' }}>
+        ) : activeTab === 'HEALTH' ? (
+          currentProject ? (
+            <div style={{ display: 'flex', flexDirection: 'column', gap: '1.5rem' }}>
             {/* Deterministic Readiness Gauge Card */}
             <div style={{ background: 'var(--bg-surface)', padding: '1.75rem', borderRadius: 'var(--radius-md)', border: '1px solid var(--border-medium)' }}>
               <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', flexWrap: 'wrap', gap: '1rem', marginBottom: '1.5rem' }}>
@@ -1045,13 +1150,18 @@ export const CrmDashboardView: React.FC<CrmDashboardViewProps> = ({
               </div>
             )}
           </div>
+          ) : (
+            <div style={{ background: 'var(--bg-surface)', border: '1px solid var(--border-medium)', borderRadius: 'var(--radius-md)', padding: '1.5rem', color: 'var(--text-muted)' }}>
+              No projects exist in this organization yet. Create a project to inspect Project Health readiness metrics.
+            </div>
+          )
         ) : (
-          <AuditLogViewer projectId={currentProject.id} />
+          <AuditLogViewer key={`audit-${selectedOrganizationId}`} projectId={currentProject?.id} />
         )}
       </div>
 
       {/* Edit Property Modal */}
-      {isEditModalOpen && (
+      {isEditModalOpen && currentProject && (
         <PropertyEditModal
           property={editingProperty}
           project={currentProject}
@@ -1062,7 +1172,7 @@ export const CrmDashboardView: React.FC<CrmDashboardViewProps> = ({
       )}
 
       {/* Excel Import Wizard */}
-      {isImportWizardOpen && (
+      {isImportWizardOpen && currentProject && (
         <ExcelImportWizard
           project={currentProject}
           onClose={() => setIsImportWizardOpen(false)}
@@ -1074,7 +1184,7 @@ export const CrmDashboardView: React.FC<CrmDashboardViewProps> = ({
       )}
 
       {/* Layout Upload & Lifecycle Management Modal */}
-      {isLayoutModalOpen && (
+      {isLayoutModalOpen && currentProject && (
         <div className="modal-overlay" onClick={() => setIsLayoutModalOpen(false)}>
           <div className="modal-content" style={{ maxWidth: '640px', maxHeight: '90vh', overflowY: 'auto' }} onClick={e => e.stopPropagation()}>
             <div className="modal-header">
@@ -1281,7 +1391,7 @@ export const CrmDashboardView: React.FC<CrmDashboardViewProps> = ({
       )}
 
       {/* Project Reconfiguration Modal (e.g. PLOT -> APARTMENT) */}
-      {isReconfigOpen && (
+      {isReconfigOpen && currentProject && (
         <div className="modal-overlay" onClick={() => setIsReconfigOpen(false)}>
           <div className="modal-content" style={{ maxWidth: '520px' }} onClick={e => e.stopPropagation()}>
             <div className="modal-header">
@@ -1448,7 +1558,7 @@ export const CrmDashboardView: React.FC<CrmDashboardViewProps> = ({
       )}
 
       {/* Delete Project Confirmation Modal */}
-      {isDeleteProjectOpen && (
+      {isDeleteProjectOpen && currentProject && (
         <div className="modal-overlay" onClick={() => setIsDeleteProjectOpen(false)}>
           <div className="modal-content" style={{ maxWidth: '480px' }} onClick={e => e.stopPropagation()}>
             <div className="modal-header">

@@ -203,24 +203,38 @@ async function hydrateTableBatch(supabase: any, db: any, tables: string[], isCor
       counts[table] = rows.length;
 
       if (rows && rows.length > 0) {
+        const tableCols = new Set(
+          (db.prepare(`PRAGMA table_info("${table}")`).all() as Array<{ name: string }>).map(c => c.name)
+        );
+        const hasOrgCol = tableCols.has('organization_id');
+        const NOVA_ORG_ID = '00000000-0000-4000-8000-000000000001';
+
         const sample = rows[0];
-        const cols = Object.keys(sample);
+        const remoteCols = Object.keys(sample).filter(c => tableCols.has(c));
+        const needsDefaultOrg = hasOrgCol && !remoteCols.includes('organization_id');
+        const cols = needsDefaultOrg ? [...remoteCols, 'organization_id'] : remoteCols;
         const placeholders = cols.map(() => '?').join(', ');
         const colNames = cols.map(c => `"${c}"`).join(', ');
         const insertStmt = db.prepare(`INSERT OR REPLACE INTO "${table}" (${colNames}) VALUES (${placeholders})`);
 
         for (const item of rows) {
-          const vals = cols.map(c => item[c] === undefined ? null : item[c]);
+          const vals = remoteCols.map(c => (item[c] === undefined ? null : item[c]));
+          if (needsDefaultOrg) vals.push(NOVA_ORG_ID);
           insertStmt.run(...vals);
         }
 
-        // For core catalog tables, clean up any orphaned records not present in authoritative Supabase dataset
+        // For core catalog tables, clean up any orphaned NOVA records not present in authoritative Supabase dataset.
+        // Never touch records owned by other multi-tenant organizations (e.g., Viyaan AI).
         if (isCore && ['projects', 'layouts', 'buildings', 'floors', 'properties'].includes(table)) {
           const validIds = rows.map(r => r.id).filter(Boolean);
           if (validIds.length > 0) {
             const placeholdersIds = validIds.map(() => '?').join(', ');
             try {
-              db.prepare(`DELETE FROM "${table}" WHERE id NOT IN (${placeholdersIds})`).run(...validIds);
+              if (hasOrgCol) {
+                db.prepare(`DELETE FROM "${table}" WHERE organization_id = ? AND id NOT IN (${placeholdersIds})`).run(NOVA_ORG_ID, ...validIds);
+              } else {
+                db.prepare(`DELETE FROM "${table}" WHERE id NOT IN (${placeholdersIds})`).run(...validIds);
+              }
             } catch (delErr: any) {
               console.warn(`[SupabaseSync] Mirror cleanup notice for ${table}:`, delErr.message);
             }
