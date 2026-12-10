@@ -105,6 +105,7 @@ export async function runStage35Tests() {
         'customer_contacts',
         'customer_followups',
         'customer_lifecycle_events',
+        'customer_preferences',
         'customer_purchases',
         'customer_segments',
         'customers',

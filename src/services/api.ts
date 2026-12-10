@@ -1089,7 +1089,28 @@ export const api = {
   },
 
   async getCustomer360(customerId: string) {
-    return request<{ success: boolean; customer: any; contacts: any[]; purchases: any[]; provenance: any[] }>(
+    return request<{
+      success: boolean;
+      customer: any;
+      contacts: any[];
+      purchases: any[];
+      provenance: any[];
+      aliases?: any[];
+      mergeHistory?: any[];
+      qualityIssues?: any[];
+      lifecycleEvents?: any[];
+      activities?: any[];
+      followups?: any[];
+      recommendations?: any[];
+      preferences?: any;
+      consents?: any[];
+      communications?: any[];
+      enquiries?: any[];
+      dataReliability?: any;
+      relationshipTimeline?: any;
+      inactivityState?: any;
+      relationshipInsights?: any[];
+    }>(
       `/crm/customers/${encodeURIComponent(customerId)}`,
       { headers: getCrmHeaders() },
       'Failed to load customer profile'
@@ -1937,6 +1958,51 @@ export const api = {
         body: formData,
       },
       'Workbook intelligence analysis failed'
+    );
+  },
+
+  // ==========================================
+  // STAGE 5.3 CUSTOMER 360 IDENTIFIERS & PREFERENCES
+  // ==========================================
+
+  async addCustomerSourceIdentifier(
+    customerId: string,
+    payload: { aliasType: 'EXTERNAL_CODE' | 'ALTERNATE_NAME'; rawValue: string; sourceSystem?: string | null; verificationStatus?: 'UNVERIFIED' | 'SOURCE_BACKED' | 'VERIFIED' | 'CONFLICTING' }
+  ) {
+    return request<{ success: boolean; identifier: any }>(
+      `/crm/customers/${encodeURIComponent(customerId)}/identifiers`,
+      {
+        method: 'POST',
+        headers: getCrmHeaders({ 'Content-Type': 'application/json' }),
+        body: JSON.stringify(payload),
+      },
+      'Failed to add source identifier'
+    );
+  },
+
+  async upsertCustomerPreferences(
+    customerId: string,
+    payload: {
+      preferredCities?: string[];
+      preferredCategories?: string[];
+      budgetMin?: number | null;
+      budgetMax?: number | null;
+      preferredAreaMinSqft?: number | null;
+      preferredAreaMaxSqft?: number | null;
+      preferredFacing?: string | null;
+      preferredChannel?: 'WHATSAPP_OFFICIAL' | 'EMAIL_SMTP' | 'PHONE' | 'IN_PERSON' | null;
+      preferenceSource?: string;
+      notes?: string | null;
+    }
+  ) {
+    return request<{ success: boolean; preferences: any }>(
+      `/crm/customers/${encodeURIComponent(customerId)}/preferences`,
+      {
+        method: 'PUT',
+        headers: getCrmHeaders({ 'Content-Type': 'application/json' }),
+        body: JSON.stringify(payload),
+      },
+      'Failed to save customer preferences'
     );
   },
 };

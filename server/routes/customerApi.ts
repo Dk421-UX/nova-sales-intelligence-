@@ -121,9 +121,36 @@ const updateCustomerSchema = z.object({
   notes: z.string().max(2000).nullable().optional(),
 }).strict();
 
+const addIdentifierSchema = z.object({
+  aliasType: z.enum(['EXTERNAL_CODE', 'ALTERNATE_NAME']),
+  rawValue: z.string().trim().min(1).max(200),
+  sourceSystem: z.string().trim().max(120).nullable().optional(),
+  verificationStatus: z.enum(['UNVERIFIED', 'SOURCE_BACKED', 'VERIFIED', 'CONFLICTING']).optional(),
+}).strict();
+
+const preferencesSchema = z.object({
+  preferredCities: z.array(z.string().trim().min(1).max(100)).max(20).optional(),
+  preferredCategories: z.array(z.string().trim().min(1).max(100)).max(20).optional(),
+  budgetMin: z.number().finite().nonnegative().max(100000000000).nullable().optional(),
+  budgetMax: z.number().finite().nonnegative().max(100000000000).nullable().optional(),
+  preferredAreaMinSqft: z.number().finite().nonnegative().max(10000000).nullable().optional(),
+  preferredAreaMaxSqft: z.number().finite().nonnegative().max(10000000).nullable().optional(),
+  preferredFacing: z.string().trim().max(80).nullable().optional(),
+  preferredChannel: z.enum(['WHATSAPP_OFFICIAL', 'EMAIL_SMTP', 'PHONE', 'IN_PERSON']).nullable().optional(),
+  customPreferences: z.record(z.string(), z.unknown()).optional(),
+  preferenceSource: z.string().trim().max(80).optional(),
+  verificationStatus: z.enum(['UNVERIFIED', 'SOURCE_BACKED', 'VERIFIED']).optional(),
+  notes: z.string().max(1000).nullable().optional(),
+}).strict();
+
 customerRouter.get('/:customerId', authenticateToken, withSaasTenant('properties:read'), async (req: AuthRequest, res: Response) => {
   try {
-    const profile = await customerRepository.getCustomer360(req.tenantContext!, String(req.params.customerId));
+    const timelineOffset = req.query.timelineOffset ? Number(req.query.timelineOffset) : 0;
+    const timelineLimit = req.query.timelineLimit ? Number(req.query.timelineLimit) : 40;
+    const profile = await customerRepository.getCustomer360(req.tenantContext!, String(req.params.customerId), {
+      offset: Number.isFinite(timelineOffset) ? timelineOffset : 0,
+      limit: Number.isFinite(timelineLimit) ? timelineLimit : 40,
+    });
     if (!profile) return res.status(404).json({ error: 'Customer not found in organization.' });
     res.json({ success: true, ...profile });
   } catch (err) {
@@ -146,5 +173,23 @@ customerRouter.post('/:customerId/contacts', authenticateToken, withSaasTenant('
     res.status(201).json({ success: true, contact });
   } catch (err) {
     handleCustomerError(res, err, 'Failed to add customer contact.');
+  }
+});
+
+customerRouter.post('/:customerId/identifiers', authenticateToken, withSaasTenant('properties:write'), validateBody(addIdentifierSchema), async (req: AuthRequest, res: Response) => {
+  try {
+    const identifier = await customerRepository.addSourceIdentifier(req.tenantContext!, String(req.params.customerId), req.body);
+    res.status(201).json({ success: true, identifier });
+  } catch (err) {
+    handleCustomerError(res, err, 'Failed to add source identifier.');
+  }
+});
+
+customerRouter.put('/:customerId/preferences', authenticateToken, withSaasTenant('properties:write'), validateBody(preferencesSchema), async (req: AuthRequest, res: Response) => {
+  try {
+    const preferences = await customerRepository.upsertCustomerPreferences(req.tenantContext!, String(req.params.customerId), req.body);
+    res.json({ success: true, preferences });
+  } catch (err) {
+    handleCustomerError(res, err, 'Failed to save customer preferences.');
   }
 });

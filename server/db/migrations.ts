@@ -1164,4 +1164,47 @@ export function runMigrations(db: DatabaseType = getDb()) {
     insertMigration.run(20, '020_stage52_universal_data_intelligence', new Date().toISOString());
     console.log('[Migration] Applied: 020_stage52_universal_data_intelligence');
   }
+
+  // Migration 21: Stage 5.3 Customer 360 & Relationship Intelligence (extend customer_aliases + add customer_preferences)
+  if (!appliedVersions.has(21)) {
+    const aliasCols = db.prepare(`PRAGMA table_info(customer_aliases)`).all() as Array<{ name: string }>;
+    if (aliasCols.length > 0) {
+      if (!aliasCols.some(c => c.name === 'source_system')) {
+        db.exec(`ALTER TABLE customer_aliases ADD COLUMN source_system TEXT`);
+      }
+      if (!aliasCols.some(c => c.name === 'verification_status')) {
+        db.exec(`ALTER TABLE customer_aliases ADD COLUMN verification_status TEXT NOT NULL DEFAULT 'UNVERIFIED'`);
+      }
+    }
+
+    db.exec(`
+      CREATE TABLE IF NOT EXISTS customer_preferences (
+        id TEXT PRIMARY KEY,
+        organization_id TEXT NOT NULL,
+        customer_id TEXT NOT NULL,
+        preferred_cities TEXT NOT NULL DEFAULT '[]',
+        preferred_categories TEXT NOT NULL DEFAULT '[]',
+        budget_min REAL,
+        budget_max REAL,
+        preferred_area_min_sqft REAL,
+        preferred_area_max_sqft REAL,
+        preferred_facing TEXT,
+        preferred_channel TEXT,
+        custom_preferences TEXT NOT NULL DEFAULT '{}',
+        preference_source TEXT NOT NULL DEFAULT 'STAFF_RECORDED',
+        verification_status TEXT NOT NULL DEFAULT 'VERIFIED',
+        notes TEXT,
+        recorded_by TEXT,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        UNIQUE(organization_id, customer_id)
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_sq_customer_preferences_org ON customer_preferences(organization_id, customer_id);
+    `);
+
+    const insertMigration = db.prepare('INSERT INTO schema_migrations (version, name, applied_at) VALUES (?, ?, ?)');
+    insertMigration.run(21, '021_stage53_customer_360_intelligence', new Date().toISOString());
+    console.log('[Migration] Applied: 021_stage53_customer_360_intelligence');
+  }
 }

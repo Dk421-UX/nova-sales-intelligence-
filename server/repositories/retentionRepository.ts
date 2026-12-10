@@ -723,9 +723,59 @@ export const retentionRepository = {
     assertStaffContext(ctx);
     const snapshots = await this.loadCustomerSnapshots(ctx);
     const matched = evaluateSegmentConditions(snapshots, input.logicOperator, input.conditions);
+    const matchedIds = new Set(matched.map(m => m.id));
+
+    // Stage 5.3F: Compute explicit consent summary so CRM segments are NEVER conflated with marketing audiences
+    let optedIn = 0;
+    let optedOut = 0;
+    const seenConsentCust = new Set<string>();
+    try {
+      if (isPostgresEnabled()) {
+        await runScopedRead(ctx, async db => {
+          const res = await db.query<{ customer_id: string; consent_status: string }>(
+            `SELECT customer_id, consent_status FROM customer_comm_consents WHERE organization_id = $1`,
+            [ctx.organizationId]
+          );
+          for (const row of res.rows) {
+            if (!matchedIds.has(row.customer_id)) continue;
+            if (row.consent_status === 'OPTED_IN' && !seenConsentCust.has(`${row.customer_id}:IN`)) {
+              seenConsentCust.add(`${row.customer_id}:IN`);
+              optedIn++;
+            } else if (row.consent_status === 'OPTED_OUT' && !seenConsentCust.has(`${row.customer_id}:OUT`)) {
+              seenConsentCust.add(`${row.customer_id}:OUT`);
+              optedOut++;
+            }
+          }
+        });
+      } else {
+        const rows = getDb()
+          .prepare(`SELECT customer_id, consent_status FROM customer_comm_consents WHERE organization_id = ?`)
+          .all(ctx.organizationId) as Array<{ customer_id: string; consent_status: string }>;
+        for (const row of rows) {
+          if (!matchedIds.has(row.customer_id)) continue;
+          if (row.consent_status === 'OPTED_IN' && !seenConsentCust.has(`${row.customer_id}:IN`)) {
+            seenConsentCust.add(`${row.customer_id}:IN`);
+            optedIn++;
+          } else if (row.consent_status === 'OPTED_OUT' && !seenConsentCust.has(`${row.customer_id}:OUT`)) {
+            seenConsentCust.add(`${row.customer_id}:OUT`);
+            optedOut++;
+          }
+        }
+      }
+    } catch {
+      // Non-blocking if consent table not initialized
+    }
+
+    const unspecified = Math.max(0, matched.length - optedIn);
     return {
       totalEvaluated: snapshots.length,
       memberCount: matched.length,
+      consentSummary: {
+        optedIn,
+        optedOut,
+        unspecified,
+        notice: 'CRM segment membership does not grant marketing permission. Explicit channel-specific consent is enforced at campaign creation and send time.',
+      },
       members: matched.slice(0, 100).map(m => ({
         id: m.id,
         customerName: m.customerName,

@@ -1,12 +1,17 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
+  Archive,
+  Edit3,
   FileText,
   Mail,
   Phone,
   Plus,
   RefreshCw,
+  RotateCcw,
   Search,
+  ShieldCheck,
   ShoppingBag,
+  Sparkles,
   User,
   X,
 } from 'lucide-react';
@@ -24,6 +29,7 @@ export const CustomerMasterWorkspace: React.FC<CustomerMasterWorkspaceProps> = (
   projects,
   initialSubTab = 'CUSTOMERS',
 }) => {
+  const loadEpochRef = useRef(0);
   const [subTab, setSubTab] = useState<'CUSTOMERS' | 'PURCHASES'>(initialSubTab);
   const [customers, setCustomers] = useState<any[]>([]);
   const [purchases, setPurchases] = useState<any[]>([]);
@@ -31,6 +37,7 @@ export const CustomerMasterWorkspace: React.FC<CustomerMasterWorkspaceProps> = (
   const [statusFilter, setStatusFilter] = useState('');
   const [isLoading, setIsLoading] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [noticeMsg, setNoticeMsg] = useState<string | null>(null);
 
   const [selectedProfile, setSelectedProfile] = useState<any | null>(null);
   const [showNewCustomer, setShowNewCustomer] = useState(false);
@@ -38,6 +45,23 @@ export const CustomerMasterWorkspace: React.FC<CustomerMasterWorkspaceProps> = (
   const [newPhone, setNewPhone] = useState('');
   const [newEmail, setNewEmail] = useState('');
   const [newCity, setNewCity] = useState('');
+
+  // Edit customer inline state
+  const [isEditingCustomer, setIsEditingCustomer] = useState(false);
+  const [editName, setEditName] = useState('');
+  const [editCity, setEditCity] = useState('');
+  const [editAddress, setEditAddress] = useState('');
+  const [editNotes, setEditNotes] = useState('');
+
+  // Source identifier & recorded preferences state
+  const [idType, setIdType] = useState<'EXTERNAL_CODE' | 'ALTERNATE_NAME'>('EXTERNAL_CODE');
+  const [idValue, setIdValue] = useState('');
+  const [idSystem, setIdSystem] = useState('');
+  const [prefCities, setPrefCities] = useState('');
+  const [prefBudgetMax, setPrefBudgetMax] = useState('');
+  const [prefAreaMin, setPrefAreaMin] = useState('');
+  const [prefFacing, setPrefFacing] = useState('');
+  const [prefNotes, setPrefNotes] = useState('');
 
   // Quick add contact / purchase inside Customer 360
   const [contactType, setContactType] = useState<'PHONE' | 'ALTERNATE_PHONE' | 'EMAIL' | 'ALTERNATE_EMAIL'>('PHONE');
@@ -47,7 +71,7 @@ export const CustomerMasterWorkspace: React.FC<CustomerMasterWorkspaceProps> = (
   const [purchDate, setPurchDate] = useState('');
   const [purchRef, setPurchRef] = useState('');
 
-  const loadData = async () => {
+  const loadData = async (epoch = loadEpochRef.current) => {
     setIsLoading(true);
     setErrorMsg(null);
     try {
@@ -55,27 +79,121 @@ export const CustomerMasterWorkspace: React.FC<CustomerMasterWorkspaceProps> = (
         api.listCustomers({ q: searchQ || undefined, status: statusFilter || undefined }),
         api.listPurchases(),
       ]);
+      if (epoch !== loadEpochRef.current) return;
       setCustomers(cRes.customers || []);
       setPurchases(pRes.purchases || []);
     } catch (err: any) {
+      if (epoch !== loadEpochRef.current) return;
       setErrorMsg(err?.message || 'Failed to load customer master records.');
     } finally {
-      setIsLoading(false);
+      if (epoch === loadEpochRef.current) setIsLoading(false);
     }
   };
 
   useEffect(() => {
+    loadEpochRef.current += 1;
     setSelectedProfile(null);
-    loadData();
+    setIsEditingCustomer(false);
+    setNoticeMsg(null);
+    setErrorMsg(null);
+    setCustomers([]);
+    setPurchases([]);
+    void loadData(loadEpochRef.current);
   }, [organizationId]);
 
   const handleOpenProfile = async (customerId: string) => {
     setErrorMsg(null);
+    setIsEditingCustomer(false);
     try {
       const profile = await api.getCustomer360(customerId);
       setSelectedProfile(profile);
+      setEditName(profile?.customer?.customer_name || '');
+      setEditCity(profile?.customer?.city || '');
+      setEditAddress(profile?.customer?.address || '');
+      setEditNotes(profile?.customer?.notes || '');
+      setPrefCities(Array.isArray(profile?.preferences?.preferred_cities) ? profile.preferences.preferred_cities.join(', ') : '');
+      setPrefBudgetMax(profile?.preferences?.budget_max != null ? String(profile.preferences.budget_max) : '');
+      setPrefAreaMin(profile?.preferences?.preferred_area_min_sqft != null ? String(profile.preferences.preferred_area_min_sqft) : '');
+      setPrefFacing(profile?.preferences?.preferred_facing || '');
+      setPrefNotes(profile?.preferences?.notes || '');
     } catch (err: any) {
       setErrorMsg(err?.message || 'Failed to load customer 360 profile.');
+    }
+  };
+
+  const handleSaveCustomerEdit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!selectedProfile?.customer?.id || !editName.trim()) return;
+    setErrorMsg(null);
+    try {
+      await api.updateCustomer(selectedProfile.customer.id, {
+        customerName: editName.trim(),
+        city: editCity.trim() || null,
+        address: editAddress.trim() || null,
+        notes: editNotes.trim() || null,
+      });
+      setIsEditingCustomer(false);
+      setNoticeMsg('Customer profile updated.');
+      await handleOpenProfile(selectedProfile.customer.id);
+      await loadData();
+    } catch (err: any) {
+      setErrorMsg(err?.message || 'Failed to update customer.');
+    }
+  };
+
+  const handleToggleArchiveCustomer = async () => {
+    if (!selectedProfile?.customer?.id) return;
+    const isArchived = selectedProfile.customer.customer_status === 'ARCHIVED';
+    setErrorMsg(null);
+    try {
+      await api.updateCustomer(selectedProfile.customer.id, {
+        customerStatus: isArchived ? 'ACTIVE' : 'ARCHIVED',
+      });
+      setNoticeMsg(isArchived ? 'Customer restored to ACTIVE.' : 'Customer archived cleanly (records preserved).');
+      await handleOpenProfile(selectedProfile.customer.id);
+      await loadData();
+    } catch (err: any) {
+      setErrorMsg(err?.message || 'Failed to update customer status.');
+    }
+  };
+
+  const handleAddIdentifier = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!selectedProfile?.customer?.id || !idValue.trim()) return;
+    setErrorMsg(null);
+    try {
+      await api.addCustomerSourceIdentifier(selectedProfile.customer.id, {
+        aliasType: idType,
+        rawValue: idValue.trim(),
+        sourceSystem: idSystem.trim() || null,
+        verificationStatus: 'SOURCE_BACKED',
+      });
+      setIdValue('');
+      setIdSystem('');
+      setNoticeMsg('Source identifier saved.');
+      await handleOpenProfile(selectedProfile.customer.id);
+    } catch (err: any) {
+      setErrorMsg(err?.message || 'Failed to add source identifier.');
+    }
+  };
+
+  const handleSavePreferences = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!selectedProfile?.customer?.id) return;
+    setErrorMsg(null);
+    try {
+      await api.upsertCustomerPreferences(selectedProfile.customer.id, {
+        preferredCities: prefCities.split(',').map(s => s.trim()).filter(Boolean),
+        budgetMax: prefBudgetMax ? Number(prefBudgetMax) : null,
+        preferredAreaMinSqft: prefAreaMin ? Number(prefAreaMin) : null,
+        preferredFacing: prefFacing.trim() || null,
+        notes: prefNotes.trim() || null,
+        preferenceSource: 'STAFF_RECORDED',
+      });
+      setNoticeMsg('Recorded customer preferences saved.');
+      await handleOpenProfile(selectedProfile.customer.id);
+    } catch (err: any) {
+      setErrorMsg(err?.message || 'Failed to save customer preferences.');
     }
   };
 
@@ -201,7 +319,7 @@ export const CustomerMasterWorkspace: React.FC<CustomerMasterWorkspaceProps> = (
                 <option value="PROSPECT">PROSPECT</option>
                 <option value="INACTIVE">INACTIVE</option>
               </select>
-              <button className="btn btn-secondary btn-sm" onClick={loadData}>
+              <button className="btn btn-secondary btn-sm" onClick={() => void loadData()}>
                 <RefreshCw size={14} /> {isLoading ? 'Loading...' : 'Search'}
               </button>
             </div>
@@ -326,6 +444,95 @@ export const CustomerMasterWorkspace: React.FC<CustomerMasterWorkspaceProps> = (
                 </form>
               </div>
 
+              {/* Edit / Archive / Restore Customer Controls */}
+              <div style={{ display: 'flex', gap: '0.45rem', flexWrap: 'wrap' }}>
+                <button type="button" className="btn btn-secondary btn-sm" onClick={() => setIsEditingCustomer(v => !v)} style={{ display: 'inline-flex', alignItems: 'center', gap: '0.3rem' }}>
+                  <Edit3 size={13} /> {isEditingCustomer ? 'Cancel Edit' : 'Edit Profile'}
+                </button>
+                <button type="button" className="btn btn-secondary btn-sm" onClick={() => void handleToggleArchiveCustomer()} style={{ display: 'inline-flex', alignItems: 'center', gap: '0.3rem' }}>
+                  {selectedProfile.customer.customer_status === 'ARCHIVED' ? <><RotateCcw size={13} /> Restore</> : <><Archive size={13} /> Archive</>}
+                </button>
+              </div>
+              {noticeMsg && (
+                <div style={{ padding: '0.45rem 0.65rem', borderRadius: 6, background: 'rgba(16,185,129,0.12)', border: '1px solid rgba(16,185,129,0.3)', color: '#6ee7b7', fontSize: '0.76rem' }}>
+                  {noticeMsg}
+                </div>
+              )}
+              {isEditingCustomer && (
+                <form onSubmit={handleSaveCustomerEdit} style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '0.45rem', padding: '0.65rem', background: '#0f172a', borderRadius: 8 }}>
+                  <input type="text" value={editName} onChange={e => setEditName(e.target.value)} placeholder="Customer Name *" required />
+                  <input type="text" value={editCity} onChange={e => setEditCity(e.target.value)} placeholder="City" />
+                  <input type="text" value={editAddress} onChange={e => setEditAddress(e.target.value)} placeholder="Address" style={{ gridColumn: '1 / -1' }} />
+                  <input type="text" value={editNotes} onChange={e => setEditNotes(e.target.value)} placeholder="Notes" style={{ gridColumn: '1 / -1' }} />
+                  <button type="submit" className="btn btn-primary btn-sm" style={{ gridColumn: '1 / -1' }}>Save Changes</button>
+                </form>
+              )}
+
+              {/* Profile Reliability & Data Trust (Completeness separated from Trust) */}
+              {selectedProfile.dataReliability && (
+                <div style={{ padding: '0.65rem 0.75rem', background: '#0f172a', borderRadius: 8, border: '1px solid var(--border-subtle)', fontSize: '0.76rem' }}>
+                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 4 }}>
+                    <strong style={{ color: '#fff', display: 'inline-flex', alignItems: 'center', gap: '0.3rem' }}>
+                      <ShieldCheck size={13} color="#34d399" /> Profile Reliability
+                    </strong>
+                    <span style={{ color: '#38bdf8', fontWeight: 700 }}>
+                      Completeness: {selectedProfile.dataReliability.completenessScore}% · Trust: {selectedProfile.dataReliability.overallTrustStatus}
+                    </span>
+                  </div>
+                  <div style={{ color: '#94a3b8', fontSize: '0.72rem' }}>
+                    {selectedProfile.dataReliability.completenessNotice}
+                    {selectedProfile.inactivityState ? ` • Activity State: ${selectedProfile.inactivityState.classification}` : ''}
+                  </div>
+                </div>
+              )}
+
+              {/* Communication Consents */}
+              <div>
+                <div style={{ fontSize: '0.78rem', fontWeight: 700, color: '#cbd5e1', marginBottom: '0.35rem' }}>
+                  Communication Consents
+                </div>
+                {Array.isArray(selectedProfile.consents) && selectedProfile.consents.length > 0 ? (
+                  <div style={{ display: 'flex', gap: '0.4rem', flexWrap: 'wrap' }}>
+                    {selectedProfile.consents.map((c: any) => (
+                      <span key={c.id} style={{ fontSize: '0.72rem', padding: '0.22rem 0.5rem', borderRadius: 6, background: '#0f172a', border: '1px solid var(--border-subtle)', color: c.consent_status === 'OPTED_IN' ? '#6ee7b7' : '#fca5a5' }}>
+                        {c.channel_type}: {c.consent_status}
+                      </span>
+                    ))}
+                  </div>
+                ) : (
+                  <div style={{ fontSize: '0.74rem', color: '#94a3b8' }}>No explicit channel consent recorded (UNSPECIFIED — not eligible for campaigns).</div>
+                )}
+              </div>
+
+              {/* Recorded Preferences */}
+              <div>
+                <div style={{ fontSize: '0.78rem', fontWeight: 700, color: '#cbd5e1', marginBottom: '0.35rem' }}>
+                  Recorded Preferences (Explicit Staff/Customer Input Only)
+                </div>
+                <form onSubmit={handleSavePreferences} style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '0.4rem' }}>
+                  <input type="text" value={prefCities} onChange={e => setPrefCities(e.target.value)} placeholder="Preferred Cities (comma separated)" />
+                  <input type="text" value={prefFacing} onChange={e => setPrefFacing(e.target.value)} placeholder="Preferred Facing (e.g., East)" />
+                  <input type="number" value={prefBudgetMax} onChange={e => setPrefBudgetMax(e.target.value)} placeholder="Max Budget (INR)" />
+                  <input type="number" value={prefAreaMin} onChange={e => setPrefAreaMin(e.target.value)} placeholder="Min Area (Sq.Ft)" />
+                  <input type="text" value={prefNotes} onChange={e => setPrefNotes(e.target.value)} placeholder="Preference notes" style={{ gridColumn: '1 / -1' }} />
+                  <button type="submit" className="btn btn-secondary btn-sm" style={{ gridColumn: '1 / -1' }}>Save Recorded Preferences</button>
+                </form>
+              </div>
+
+              {/* Evidence-Backed Relationship Insights */}
+              {Array.isArray(selectedProfile.relationshipInsights) && selectedProfile.relationshipInsights.length > 0 && (
+                <div>
+                  <div style={{ fontSize: '0.78rem', fontWeight: 700, color: '#cbd5e1', marginBottom: '0.4rem', display: 'flex', alignItems: 'center', gap: '0.3rem' }}>
+                    <Sparkles size={13} color="#38bdf8" /> Evidence-Backed Relationship Insights ({selectedProfile.relationshipInsights.length})
+                  </div>
+                  {selectedProfile.relationshipInsights.slice(0, 6).map((ins: any, idx: number) => (
+                    <div key={idx} style={{ padding: '0.45rem 0.65rem', background: 'rgba(56,189,248,0.08)', border: '1px solid rgba(56,189,248,0.2)', borderRadius: 6, marginBottom: '0.3rem', fontSize: '0.75rem', color: '#cbd5e1' }}>
+                      <strong style={{ color: '#7dd3fc' }}>{String(ins.insightType).replace(/_/g, ' ')}</strong>: {ins.explanation}
+                    </div>
+                  ))}
+                </div>
+              )}
+
               {/* Record History */}
               <div>
                 <div style={{ fontSize: '0.78rem', fontWeight: 700, color: '#cbd5e1', marginBottom: '0.45rem', display: 'flex', alignItems: 'center', gap: '0.35rem' }}>
@@ -338,15 +545,37 @@ export const CustomerMasterWorkspace: React.FC<CustomerMasterWorkspaceProps> = (
                 ))}
               </div>
 
-              {/* Alternate Names / IDs & Merge History */}
-              {Array.isArray(selectedProfile.aliases) && selectedProfile.aliases.length > 0 && (
+              {/* Source Identifiers & Alternate References */}
+              <div>
+                <div style={{ fontSize: '0.78rem', fontWeight: 700, color: '#cbd5e1', marginBottom: '0.4rem' }}>
+                  Source Identifiers &amp; Aliases ({selectedProfile.aliases?.length || 0})
+                </div>
+                {(selectedProfile.aliases || []).map((al: any) => (
+                  <div key={al.id} style={{ padding: '0.4rem 0.6rem', background: '#0f172a', borderRadius: 6, marginBottom: '0.3rem', fontSize: '0.75rem', color: '#94a3b8' }}>
+                    <strong>{String(al.alias_type).replace(/_/g, ' ')}:</strong> {al.raw_value}
+                    {al.source_system ? ` · ${al.source_system}` : ''} ({al.verification_status || 'UNVERIFIED'})
+                  </div>
+                ))}
+                <form onSubmit={handleAddIdentifier} style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '0.4rem', marginTop: '0.4rem' }}>
+                  <select value={idType} onChange={e => setIdType(e.target.value as any)}>
+                    <option value="EXTERNAL_CODE">External Code</option>
+                    <option value="ALTERNATE_NAME">Alternate Name</option>
+                  </select>
+                  <input type="text" value={idSystem} onChange={e => setIdSystem(e.target.value)} placeholder="Source System (e.g., Tally)" />
+                  <input type="text" value={idValue} onChange={e => setIdValue(e.target.value)} placeholder="Identifier value" style={{ gridColumn: '1 / -1' }} />
+                  <button type="submit" className="btn btn-secondary btn-sm" style={{ gridColumn: '1 / -1' }}>+ Add Source Identifier</button>
+                </form>
+              </div>
+
+              {/* Unified Chronological Relationship Timeline */}
+              {selectedProfile.relationshipTimeline?.events?.length > 0 && (
                 <div>
                   <div style={{ fontSize: '0.78rem', fontWeight: 700, color: '#cbd5e1', marginBottom: '0.4rem' }}>
-                    Alternate References ({selectedProfile.aliases.length})
+                    Unified Relationship Timeline ({selectedProfile.relationshipTimeline.total})
                   </div>
-                  {selectedProfile.aliases.map((al: any) => (
-                    <div key={al.id} style={{ padding: '0.4rem 0.6rem', background: '#0f172a', borderRadius: 6, marginBottom: '0.3rem', fontSize: '0.75rem', color: '#94a3b8' }}>
-                      <strong>{String(al.alias_type).replace(/_/g, ' ')}:</strong> {al.raw_value}
+                  {selectedProfile.relationshipTimeline.events.slice(0, 10).map((ev: any) => (
+                    <div key={ev.eventId} style={{ padding: '0.4rem 0.6rem', background: '#0f172a', borderRadius: 6, marginBottom: '0.3rem', fontSize: '0.75rem', color: '#94a3b8' }}>
+                      <strong style={{ color: '#e2e8f0' }}>{ev.title}</strong> · {ev.sourceModule} · {ev.occurredAt ? new Date(ev.occurredAt).toLocaleDateString() : 'Unknown Date'}
                     </div>
                   ))}
                 </div>

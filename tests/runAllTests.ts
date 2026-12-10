@@ -868,6 +868,10 @@ async function runSuite() {
   const { runStage52DataIntelligenceTests } = await import('./stage52DataIntelligenceTests.ts');
   await runStage52DataIntelligenceTests(assert);
 
+  // Stage 5.3 Customer 360, Relationship Intelligence, Preferences & Segment Consent
+  const { runStage53Customer360Tests } = await import('./stage53Customer360Tests.ts');
+  await runStage53Customer360Tests(assert);
+
   // -------------------------------------------------------------
   // SUMMARY & CLEANUP
   // -------------------------------------------------------------

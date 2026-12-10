@@ -5,6 +5,11 @@ import {
   normalizeEmailField,
   normalizePhoneField,
 } from '../services/ingestion/normalizer.ts';
+import {
+  buildRelationshipInsights,
+  buildUnifiedRelationshipTimeline,
+  computeCustomerDataReliability,
+} from '../services/customer/customer360Intelligence.ts';
 import { TenantDomainError } from '../services/tenant/types.ts';
 import { auditRepository } from './auditRepository.ts';
 import { assertStaffContext, runScopedRead, runScopedWrite, ScopeContext } from './types.ts';
@@ -115,7 +120,11 @@ export const customerRepository = {
     });
   },
 
-  async getCustomer360(ctx: ScopeContext, customerId: string) {
+  async getCustomer360(
+    ctx: ScopeContext,
+    customerId: string,
+    timelinePagination: { offset?: number; limit?: number } = {}
+  ) {
     assertStaffContext(ctx);
     if (isPostgresEnabled()) {
       return runScopedRead(ctx, async db => {
@@ -125,7 +134,22 @@ export const customerRepository = {
         );
         if (!cRes.rows[0]) return null;
 
-        const [contactsRes, purchasesRes, provRes, aliasRes, mergeRes, issuesRes, lifecycleRes, actRes, fupRes, recRes] = await Promise.all([
+        const [
+          contactsRes,
+          purchasesRes,
+          provRes,
+          aliasRes,
+          mergeRes,
+          issuesRes,
+          lifecycleRes,
+          actRes,
+          fupRes,
+          recRes,
+          prefRes,
+          consentsRes,
+          commRes,
+          enqRes,
+        ] = await Promise.all([
           db.query<any>(
             `SELECT * FROM customer_contacts WHERE organization_id = $1 AND customer_id = $2 ORDER BY is_primary DESC, created_at ASC`,
             [ctx.organizationId, customerId]
@@ -173,7 +197,64 @@ export const customerRepository = {
             `SELECT * FROM retention_recommendations WHERE organization_id = $1 AND customer_id = $2 ORDER BY created_at DESC LIMIT 20`,
             [ctx.organizationId, customerId]
           ),
+          db.query<any>(
+            `SELECT * FROM customer_preferences WHERE organization_id = $1 AND customer_id = $2 LIMIT 1`,
+            [ctx.organizationId, customerId]
+          ),
+          db.query<any>(
+            `SELECT * FROM customer_comm_consents WHERE organization_id = $1 AND customer_id = $2 ORDER BY channel_type ASC`,
+            [ctx.organizationId, customerId]
+          ),
+          db.query<any>(
+            `SELECT * FROM comm_messages WHERE organization_id = $1 AND customer_id = $2 ORDER BY created_at DESC LIMIT 30`,
+            [ctx.organizationId, customerId]
+          ),
+          db.query<any>(
+            `SELECT e.*, p.name AS project_name
+             FROM enquiries e
+             LEFT JOIN projects p ON p.organization_id = e.organization_id AND p.id = e.project_id
+             WHERE e.organization_id = $1
+               AND (
+                 LOWER(COALESCE(e.customer_email, '')) IN (SELECT LOWER(COALESCE(normalized_value, raw_value)) FROM customer_contacts WHERE organization_id = $1 AND customer_id = $2)
+                 OR LOWER(COALESCE(e.customer_phone, '')) IN (SELECT LOWER(COALESCE(normalized_value, raw_value)) FROM customer_contacts WHERE organization_id = $1 AND customer_id = $2)
+               )
+             ORDER BY e.created_at DESC LIMIT 25`,
+            [ctx.organizationId, customerId]
+          ),
         ]);
+
+        const preferences = prefRes.rows[0] || null;
+        const dataReliability = computeCustomerDataReliability({
+          customer: cRes.rows[0],
+          contacts: contactsRes.rows,
+          provenance: provRes.rows,
+          qualityIssues: issuesRes.rows,
+          preferences,
+        });
+        const relationshipTimeline = buildUnifiedRelationshipTimeline(
+          {
+            customer: cRes.rows[0],
+            purchases: purchasesRes.rows,
+            enquiries: enqRes.rows,
+            activities: actRes.rows,
+            followups: fupRes.rows,
+            lifecycleEvents: lifecycleRes.rows,
+            communications: commRes.rows,
+            consents: consentsRes.rows,
+          },
+          timelinePagination
+        );
+        const { inactivityState, insights: relationshipInsights } = buildRelationshipInsights({
+          customer: cRes.rows[0],
+          contacts: contactsRes.rows,
+          purchases: purchasesRes.rows,
+          enquiries: enqRes.rows,
+          activities: actRes.rows,
+          followups: fupRes.rows,
+          communications: commRes.rows,
+          consents: consentsRes.rows,
+          reliability: dataReliability,
+        });
 
         return {
           customer: cRes.rows[0],
@@ -187,6 +268,14 @@ export const customerRepository = {
           activities: actRes.rows,
           followups: fupRes.rows,
           recommendations: recRes.rows,
+          preferences,
+          consents: consentsRes.rows,
+          communications: commRes.rows,
+          enquiries: enqRes.rows,
+          dataReliability,
+          relationshipTimeline,
+          inactivityState,
+          relationshipInsights,
         };
       });
     }
@@ -194,7 +283,7 @@ export const customerRepository = {
     const db = getDb();
     const customer = db.prepare(`SELECT * FROM customers WHERE organization_id = ? AND id = ?`).get(ctx.organizationId, customerId) as any;
     if (!customer) return null;
-    const contacts = db.prepare(`SELECT * FROM customer_contacts WHERE organization_id = ? AND customer_id = ? ORDER BY is_primary DESC, created_at ASC`).all(ctx.organizationId, customerId);
+    const contacts = db.prepare(`SELECT * FROM customer_contacts WHERE organization_id = ? AND customer_id = ? ORDER BY is_primary DESC, created_at ASC`).all(ctx.organizationId, customerId) as any[];
     const purchases = db
       .prepare(
         `SELECT cp.*, p.name AS project_name, p.slug AS project_slug, pr.property_number, pr.status AS property_current_status
@@ -204,7 +293,7 @@ export const customerRepository = {
          WHERE cp.organization_id = ? AND cp.customer_id = ?
          ORDER BY cp.purchase_date DESC, cp.created_at DESC`
       )
-      .all(ctx.organizationId, customerId);
+      .all(ctx.organizationId, customerId) as any[];
     const provRows = db
       .prepare(
         `SELECT * FROM source_provenance
@@ -215,22 +304,77 @@ export const customerRepository = {
 
     const aliases = db.prepare(`SELECT * FROM customer_aliases WHERE organization_id = ? AND customer_id = ? ORDER BY created_at DESC`).all(ctx.organizationId, customerId);
     const mergeHistory = db.prepare(`SELECT * FROM entity_merge_history WHERE organization_id = ? AND (surviving_customer_id = ? OR merged_customer_id = ?) ORDER BY merged_at DESC`).all(ctx.organizationId, customerId, customerId);
-    const qualityIssues = db.prepare(`SELECT * FROM data_quality_issues WHERE organization_id = ? AND entity_id = ? ORDER BY created_at DESC`).all(ctx.organizationId, customerId);
-    const lifecycleEvents = db.prepare(`SELECT * FROM customer_lifecycle_events WHERE organization_id = ? AND customer_id = ? ORDER BY occurred_at DESC LIMIT 30`).all(ctx.organizationId, customerId);
-    const activities = db.prepare(`SELECT * FROM customer_activities WHERE organization_id = ? AND customer_id = ? ORDER BY occurred_at DESC LIMIT 50`).all(ctx.organizationId, customerId);
-    const followups = db.prepare(`SELECT * FROM customer_followups WHERE organization_id = ? AND customer_id = ? ORDER BY due_at ASC LIMIT 30`).all(ctx.organizationId, customerId);
+    const qualityIssues = db.prepare(`SELECT * FROM data_quality_issues WHERE organization_id = ? AND entity_id = ? ORDER BY created_at DESC`).all(ctx.organizationId, customerId) as any[];
+    const lifecycleEvents = db.prepare(`SELECT * FROM customer_lifecycle_events WHERE organization_id = ? AND customer_id = ? ORDER BY occurred_at DESC LIMIT 30`).all(ctx.organizationId, customerId) as any[];
+    const activities = db.prepare(`SELECT * FROM customer_activities WHERE organization_id = ? AND customer_id = ? ORDER BY occurred_at DESC LIMIT 50`).all(ctx.organizationId, customerId) as any[];
+    const followups = db.prepare(`SELECT * FROM customer_followups WHERE organization_id = ? AND customer_id = ? ORDER BY due_at ASC LIMIT 30`).all(ctx.organizationId, customerId) as any[];
     const recommendations = db.prepare(`SELECT * FROM retention_recommendations WHERE organization_id = ? AND customer_id = ? ORDER BY created_at DESC LIMIT 20`).all(ctx.organizationId, customerId);
+
+    let preferences: any = null;
+    try {
+      const prefRow = db.prepare(`SELECT * FROM customer_preferences WHERE organization_id = ? AND customer_id = ? LIMIT 1`).get(ctx.organizationId, customerId) as any;
+      if (prefRow) {
+        preferences = {
+          ...prefRow,
+          preferred_cities: parseJsonSafe(prefRow.preferred_cities, []),
+          preferred_categories: parseJsonSafe(prefRow.preferred_categories, []),
+          custom_preferences: parseJsonSafe(prefRow.custom_preferences, {}),
+        };
+      }
+    } catch {}
+
+    let consents: any[] = [];
+    let communications: any[] = [];
+    try {
+      consents = db.prepare(`SELECT * FROM customer_comm_consents WHERE organization_id = ? AND customer_id = ? ORDER BY channel_type ASC`).all(ctx.organizationId, customerId) as any[];
+      communications = db.prepare(`SELECT * FROM comm_messages WHERE organization_id = ? AND customer_id = ? ORDER BY created_at DESC LIMIT 30`).all(ctx.organizationId, customerId) as any[];
+    } catch {}
+
+    const enquiries: any[] = [];
+    const parsedProv = provRows.map(p => ({
+      ...p,
+      raw_values: parseJsonSafe(p.raw_values, {}),
+      normalized_values: parseJsonSafe(p.normalized_values, {}),
+      transformation_notes: parseJsonSafe(p.transformation_notes, []),
+    }));
+
+    const dataReliability = computeCustomerDataReliability({
+      customer,
+      contacts,
+      provenance: parsedProv,
+      qualityIssues,
+      preferences,
+    });
+    const relationshipTimeline = buildUnifiedRelationshipTimeline(
+      {
+        customer,
+        purchases,
+        enquiries,
+        activities,
+        followups,
+        lifecycleEvents,
+        communications,
+        consents,
+      },
+      timelinePagination
+    );
+    const { inactivityState, insights: relationshipInsights } = buildRelationshipInsights({
+      customer,
+      contacts,
+      purchases,
+      enquiries,
+      activities,
+      followups,
+      communications,
+      consents,
+      reliability: dataReliability,
+    });
 
     return {
       customer,
       contacts,
       purchases,
-      provenance: provRows.map(p => ({
-        ...p,
-        raw_values: parseJsonSafe(p.raw_values, {}),
-        normalized_values: parseJsonSafe(p.normalized_values, {}),
-        transformation_notes: parseJsonSafe(p.transformation_notes, []),
-      })),
+      provenance: parsedProv,
       aliases,
       mergeHistory,
       qualityIssues,
@@ -238,6 +382,216 @@ export const customerRepository = {
       activities,
       followups,
       recommendations,
+      preferences,
+      consents,
+      communications,
+      enquiries,
+      dataReliability,
+      relationshipTimeline,
+      inactivityState,
+      relationshipInsights,
+    };
+  },
+
+  async addSourceIdentifier(
+    ctx: ScopeContext,
+    customerId: string,
+    input: {
+      aliasType: 'EXTERNAL_CODE' | 'ALTERNATE_NAME';
+      rawValue: string;
+      sourceSystem?: string | null;
+      verificationStatus?: 'UNVERIFIED' | 'SOURCE_BACKED' | 'VERIFIED' | 'CONFLICTING';
+    }
+  ) {
+    assertStaffContext(ctx);
+    const id = `als_${crypto.randomBytes(6).toString('hex')}`;
+    const rawVal = input.rawValue.trim();
+    const normVal = rawVal.toLowerCase().replace(/\s+/g, ' ');
+    const verStatus = input.verificationStatus || 'SOURCE_BACKED';
+    const now = new Date().toISOString();
+
+    if (isPostgresEnabled()) {
+      return runScopedWrite(ctx, async db => {
+        const exists = await db.query(`SELECT id FROM customers WHERE organization_id = $1 AND id = $2`, [ctx.organizationId, customerId]);
+        if (!exists.rows[0]) throw new TenantDomainError(404, 'CUSTOMER_NOT_FOUND', 'Customer not found in organization.');
+        const res = await db.query<any>(
+          `INSERT INTO customer_aliases (
+             id, organization_id, customer_id, alias_type, raw_value, normalized_value, source_system, verification_status
+           ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+           RETURNING *`,
+          [id, ctx.organizationId, customerId, input.aliasType, rawVal, normVal, input.sourceSystem?.trim() || null, verStatus]
+        );
+        await auditRepository.recordAuditLog(ctx, {
+          entityType: 'CONFIG',
+          entityId: customerId,
+          action: 'CUSTOMER_SOURCE_IDENTIFIER_ADDED',
+          newValues: { aliasId: id, aliasType: input.aliasType, sourceSystem: input.sourceSystem || null },
+        }, db);
+        return res.rows[0];
+      });
+    }
+
+    const db = getDb();
+    const exists = db.prepare(`SELECT id FROM customers WHERE organization_id = ? AND id = ?`).get(ctx.organizationId, customerId);
+    if (!exists) throw new TenantDomainError(404, 'CUSTOMER_NOT_FOUND', 'Customer not found in organization.');
+    db.prepare(
+      `INSERT INTO customer_aliases (
+         id, organization_id, customer_id, alias_type, raw_value, normalized_value, source_system, verification_status, created_at
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
+    ).run(id, ctx.organizationId, customerId, input.aliasType, rawVal, normVal, input.sourceSystem?.trim() || null, verStatus, now);
+    return db.prepare(`SELECT * FROM customer_aliases WHERE organization_id = ? AND id = ?`).get(ctx.organizationId, id);
+  },
+
+  async upsertCustomerPreferences(
+    ctx: ScopeContext,
+    customerId: string,
+    input: {
+      preferredCities?: string[];
+      preferredCategories?: string[];
+      budgetMin?: number | null;
+      budgetMax?: number | null;
+      preferredAreaMinSqft?: number | null;
+      preferredAreaMaxSqft?: number | null;
+      preferredFacing?: string | null;
+      preferredChannel?: 'WHATSAPP_OFFICIAL' | 'EMAIL_SMTP' | 'PHONE' | 'IN_PERSON' | null;
+      customPreferences?: Record<string, unknown>;
+      preferenceSource?: string;
+      verificationStatus?: 'UNVERIFIED' | 'SOURCE_BACKED' | 'VERIFIED';
+      notes?: string | null;
+    }
+  ) {
+    assertStaffContext(ctx);
+    const id = `pref_${crypto.randomBytes(6).toString('hex')}`;
+    const actor = ctx.source === 'staff' ? ctx.userId : 'system';
+    const now = new Date().toISOString();
+    const cities = (input.preferredCities || []).map(c => c.trim()).filter(Boolean);
+    const categories = (input.preferredCategories || []).map(c => c.trim()).filter(Boolean);
+    const source = input.preferenceSource?.trim() || 'STAFF_RECORDED';
+    const verStatus = input.verificationStatus || 'VERIFIED';
+
+    if (isPostgresEnabled()) {
+      return runScopedWrite(ctx, async db => {
+        const exists = await db.query(`SELECT id FROM customers WHERE organization_id = $1 AND id = $2`, [ctx.organizationId, customerId]);
+        if (!exists.rows[0]) throw new TenantDomainError(404, 'CUSTOMER_NOT_FOUND', 'Customer not found in organization.');
+        const res = await db.query<any>(
+          `INSERT INTO customer_preferences (
+             id, organization_id, customer_id, preferred_cities, preferred_categories,
+             budget_min, budget_max, preferred_area_min_sqft, preferred_area_max_sqft,
+             preferred_facing, preferred_channel, custom_preferences, preference_source,
+             verification_status, notes, recorded_by
+           ) VALUES ($1, $2, $3, $4::jsonb, $5::jsonb, $6, $7, $8, $9, $10, $11, $12::jsonb, $13, $14, $15, $16)
+           ON CONFLICT (organization_id, customer_id) DO UPDATE SET
+             preferred_cities = EXCLUDED.preferred_cities,
+             preferred_categories = EXCLUDED.preferred_categories,
+             budget_min = EXCLUDED.budget_min,
+             budget_max = EXCLUDED.budget_max,
+             preferred_area_min_sqft = EXCLUDED.preferred_area_min_sqft,
+             preferred_area_max_sqft = EXCLUDED.preferred_area_max_sqft,
+             preferred_facing = EXCLUDED.preferred_facing,
+             preferred_channel = EXCLUDED.preferred_channel,
+             custom_preferences = EXCLUDED.custom_preferences,
+             preference_source = EXCLUDED.preference_source,
+             verification_status = EXCLUDED.verification_status,
+             notes = EXCLUDED.notes,
+             recorded_by = EXCLUDED.recorded_by,
+             updated_at = now()
+           RETURNING *`,
+          [
+            id,
+            ctx.organizationId,
+            customerId,
+            JSON.stringify(cities),
+            JSON.stringify(categories),
+            input.budgetMin ?? null,
+            input.budgetMax ?? null,
+            input.preferredAreaMinSqft ?? null,
+            input.preferredAreaMaxSqft ?? null,
+            input.preferredFacing?.trim() || null,
+            input.preferredChannel ?? null,
+            JSON.stringify(input.customPreferences || {}),
+            source,
+            verStatus,
+            input.notes?.trim() || null,
+            actor,
+          ]
+        );
+        await auditRepository.recordAuditLog(ctx, {
+          entityType: 'CONFIG',
+          entityId: customerId,
+          action: 'CUSTOMER_PREFERENCES_UPDATED',
+          newValues: { preferredCities: cities, preferredFacing: input.preferredFacing || null, source },
+        }, db);
+        return res.rows[0];
+      });
+    }
+
+    const db = getDb();
+    const exists = db.prepare(`SELECT id FROM customers WHERE organization_id = ? AND id = ?`).get(ctx.organizationId, customerId);
+    if (!exists) throw new TenantDomainError(404, 'CUSTOMER_NOT_FOUND', 'Customer not found in organization.');
+
+    const existing = db.prepare(`SELECT id FROM customer_preferences WHERE organization_id = ? AND customer_id = ?`).get(ctx.organizationId, customerId) as any;
+    if (existing) {
+      db.prepare(
+        `UPDATE customer_preferences
+         SET preferred_cities = ?, preferred_categories = ?, budget_min = ?, budget_max = ?,
+             preferred_area_min_sqft = ?, preferred_area_max_sqft = ?, preferred_facing = ?,
+             preferred_channel = ?, custom_preferences = ?, preference_source = ?,
+             verification_status = ?, notes = ?, recorded_by = ?, updated_at = ?
+         WHERE organization_id = ? AND customer_id = ?`
+      ).run(
+        JSON.stringify(cities),
+        JSON.stringify(categories),
+        input.budgetMin ?? null,
+        input.budgetMax ?? null,
+        input.preferredAreaMinSqft ?? null,
+        input.preferredAreaMaxSqft ?? null,
+        input.preferredFacing?.trim() || null,
+        input.preferredChannel ?? null,
+        JSON.stringify(input.customPreferences || {}),
+        source,
+        verStatus,
+        input.notes?.trim() || null,
+        actor,
+        now,
+        ctx.organizationId,
+        customerId
+      );
+    } else {
+      db.prepare(
+        `INSERT INTO customer_preferences (
+           id, organization_id, customer_id, preferred_cities, preferred_categories,
+           budget_min, budget_max, preferred_area_min_sqft, preferred_area_max_sqft,
+           preferred_facing, preferred_channel, custom_preferences, preference_source,
+           verification_status, notes, recorded_by, created_at, updated_at
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      ).run(
+        id,
+        ctx.organizationId,
+        customerId,
+        JSON.stringify(cities),
+        JSON.stringify(categories),
+        input.budgetMin ?? null,
+        input.budgetMax ?? null,
+        input.preferredAreaMinSqft ?? null,
+        input.preferredAreaMaxSqft ?? null,
+        input.preferredFacing?.trim() || null,
+        input.preferredChannel ?? null,
+        JSON.stringify(input.customPreferences || {}),
+        source,
+        verStatus,
+        input.notes?.trim() || null,
+        actor,
+        now,
+        now
+      );
+    }
+
+    const row = db.prepare(`SELECT * FROM customer_preferences WHERE organization_id = ? AND customer_id = ?`).get(ctx.organizationId, customerId) as any;
+    return {
+      ...row,
+      preferred_cities: parseJsonSafe(row.preferred_cities, []),
+      preferred_categories: parseJsonSafe(row.preferred_categories, []),
+      custom_preferences: parseJsonSafe(row.custom_preferences, {}),
     };
   },
 
