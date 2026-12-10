@@ -1287,4 +1287,166 @@ export const api = {
       'Failed to restore merged customer profile'
     );
   },
+
+  // --- Stage 4.4: Customer Relationship & Retention Intelligence ---
+  async getRetentionDashboard() {
+    return request<{ success: boolean; dashboard: any }>(
+      '/crm/retention/dashboard',
+      { headers: getCrmHeaders() },
+      'Failed to load customer retention overview'
+    );
+  },
+
+  async updateRetentionConfig(payload: Record<string, unknown>) {
+    return request<{ success: boolean; config: any }>(
+      '/crm/retention/config',
+      {
+        method: 'PATCH',
+        headers: getCrmHeaders({ 'Content-Type': 'application/json' }),
+        body: JSON.stringify(payload),
+      },
+      'Failed to update lifecycle preferences'
+    );
+  },
+
+  async refreshRetentionInsights() {
+    return request<{ success: boolean; summary: any }>(
+      '/crm/retention/refresh',
+      { method: 'POST', headers: getCrmHeaders() },
+      'Failed to refresh customer insights'
+    );
+  },
+
+  async listRetentionRecommendations(status?: string) {
+    const qs = status ? `?status=${encodeURIComponent(status)}` : '';
+    return request<{ success: boolean; recommendations: any[] }>(
+      `/crm/retention/recommendations${qs}`,
+      { headers: getCrmHeaders() },
+      'Failed to load retention opportunities'
+    );
+  },
+
+  async updateRetentionRecommendation(recId: string, status: 'OPEN' | 'ACTIONED' | 'DISMISSED') {
+    return request<{ success: boolean; recommendation: any }>(
+      `/crm/retention/recommendations/${encodeURIComponent(recId)}`,
+      {
+        method: 'PATCH',
+        headers: getCrmHeaders({ 'Content-Type': 'application/json' }),
+        body: JSON.stringify({ status }),
+      },
+      'Failed to update recommendation'
+    );
+  },
+
+  async listCustomerSegments() {
+    return request<{ success: boolean; segments: any[] }>(
+      '/crm/retention/segments',
+      { headers: getCrmHeaders() },
+      'Failed to load customer segments'
+    );
+  },
+
+  async previewCustomerSegment(payload: { logicOperator: 'AND' | 'OR'; conditions: any[] }) {
+    return request<{ success: boolean; preview: any }>(
+      '/crm/retention/segments/preview',
+      {
+        method: 'POST',
+        headers: getCrmHeaders({ 'Content-Type': 'application/json' }),
+        body: JSON.stringify(payload),
+      },
+      'Failed to preview customer segment'
+    );
+  },
+
+  async createCustomerSegment(payload: { name: string; description?: string; logicOperator: 'AND' | 'OR'; conditions: any[] }) {
+    return request<{ success: boolean; segment: any }>(
+      '/crm/retention/segments',
+      {
+        method: 'POST',
+        headers: getCrmHeaders({ 'Content-Type': 'application/json' }),
+        body: JSON.stringify(payload),
+      },
+      'Failed to save customer segment'
+    );
+  },
+
+  async deleteCustomerSegment(segmentId: string) {
+    return request<{ success: boolean }>(
+      `/crm/retention/segments/${encodeURIComponent(segmentId)}`,
+      { method: 'DELETE', headers: getCrmHeaders() },
+      'Failed to delete customer segment'
+    );
+  },
+
+  async getSegmentMembers(segmentId: string) {
+    return request<{ success: boolean; segment: any; memberCount: number; members: any[] }>(
+      `/crm/retention/segments/${encodeURIComponent(segmentId)}/members`,
+      { headers: getCrmHeaders() },
+      'Failed to load segment members'
+    );
+  },
+
+  async listCustomerFollowups(status?: string) {
+    const qs = status ? `?status=${encodeURIComponent(status)}` : '';
+    return request<{ success: boolean; followups: any[] }>(
+      `/crm/retention/followups${qs}`,
+      { headers: getCrmHeaders() },
+      'Failed to load follow-ups'
+    );
+  },
+
+  async createCustomerFollowup(payload: {
+    customerId: string;
+    assignedToUserId?: string | null;
+    category?: string;
+    title: string;
+    notes?: string;
+    dueAt: string;
+  }) {
+    return request<{ success: boolean; followup: any }>(
+      '/crm/retention/followups',
+      {
+        method: 'POST',
+        headers: getCrmHeaders({ 'Content-Type': 'application/json' }),
+        body: JSON.stringify(payload),
+      },
+      'Failed to create follow-up'
+    );
+  },
+
+  async updateCustomerFollowup(
+    followupId: string,
+    payload: { status?: 'PENDING' | 'COMPLETED' | 'CANCELLED'; dueAt?: string; notes?: string; title?: string }
+  ) {
+    return request<{ success: boolean; followup: any }>(
+      `/crm/retention/followups/${encodeURIComponent(followupId)}`,
+      {
+        method: 'PATCH',
+        headers: getCrmHeaders({ 'Content-Type': 'application/json' }),
+        body: JSON.stringify(payload),
+      },
+      'Failed to update follow-up'
+    );
+  },
+
+  async listCustomerActivities(customerId?: string) {
+    const qs = customerId ? `?customerId=${encodeURIComponent(customerId)}` : '';
+    return request<{ success: boolean; activities: any[] }>(
+      `/crm/retention/activities${qs}`,
+      { headers: getCrmHeaders() },
+      'Failed to load activity history'
+    );
+  },
+
+  async logCustomerActivity(payload: { customerId: string; activityType: string; title: string; details?: Record<string, unknown> }) {
+    return request<{ success: boolean; activity: any }>(
+      '/crm/retention/activities',
+      {
+        method: 'POST',
+        headers: getCrmHeaders({ 'Content-Type': 'application/json' }),
+        body: JSON.stringify(payload),
+      },
+      'Failed to log activity'
+    );
+  },
 };

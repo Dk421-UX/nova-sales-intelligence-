@@ -17,6 +17,7 @@ import { crmRouter } from './routes/crmApi.ts';
 import { ingestionRouter } from './routes/ingestionApi.ts';
 import { customerRouter } from './routes/customerApi.ts';
 import { qualityRouter } from './routes/qualityApi.ts';
+import { retentionRouter } from './routes/retentionApi.ts';
 import { aiRouter } from './routes/aiApi.ts';
 import { organizationRouter } from './routes/organizationApi.ts';
 import { saasRouter } from './routes/saasApi.ts';
@@ -197,6 +198,9 @@ app.use('/crm/customers', customerRouter);
 
 app.use('/api/crm/quality', qualityRouter);
 app.use('/crm/quality', qualityRouter);
+
+app.use('/api/crm/retention', retentionRouter);
+app.use('/crm/retention', retentionRouter);
 
 app.use('/api/crm', crmRouter);
 app.use('/crm', crmRouter);

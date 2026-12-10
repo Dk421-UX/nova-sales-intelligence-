@@ -259,7 +259,7 @@ export const CustomerMasterWorkspace: React.FC<CustomerMasterWorkspaceProps> = (
                   <span style={{ fontSize: '0.72rem', color: '#38bdf8', fontWeight: 700, textTransform: 'uppercase' }}>Customer 360 Profile</span>
                   <h4 style={{ margin: '0.2rem 0 0', color: '#fff', fontSize: '1.15rem' }}>{selectedProfile.customer.customer_name}</h4>
                   <div style={{ fontSize: '0.78rem', color: 'var(--text-muted)' }}>
-                    {selectedProfile.customer.city || 'No city'} • Status: {selectedProfile.customer.customer_status} • Verification: {selectedProfile.customer.verification_status}
+                    {selectedProfile.customer.city || 'No city'} • Stage: {String(selectedProfile.customer.lifecycle_stage || 'NEW_CUSTOMER').replace(/_/g, ' ')} • Status: {selectedProfile.customer.customer_status}
                   </div>
                 </div>
                 <button className="btn btn-secondary btn-sm" onClick={() => setSelectedProfile(null)} aria-label="Close profile">
@@ -347,6 +347,45 @@ export const CustomerMasterWorkspace: React.FC<CustomerMasterWorkspaceProps> = (
                   {selectedProfile.aliases.map((al: any) => (
                     <div key={al.id} style={{ padding: '0.4rem 0.6rem', background: '#0f172a', borderRadius: 6, marginBottom: '0.3rem', fontSize: '0.75rem', color: '#94a3b8' }}>
                       <strong>{String(al.alias_type).replace(/_/g, ' ')}:</strong> {al.raw_value}
+                    </div>
+                  ))}
+                </div>
+              )}
+
+              {Array.isArray(selectedProfile.recommendations) && selectedProfile.recommendations.length > 0 && (
+                <div>
+                  <div style={{ fontSize: '0.78rem', fontWeight: 700, color: '#cbd5e1', marginBottom: '0.4rem' }}>
+                    Retention Insights ({selectedProfile.recommendations.length})
+                  </div>
+                  {selectedProfile.recommendations.map((rec: any) => (
+                    <div key={rec.id} style={{ padding: '0.5rem 0.65rem', background: 'rgba(56,189,248,0.08)', border: '1px solid rgba(56,189,248,0.22)', borderRadius: 6, marginBottom: '0.35rem', fontSize: '0.76rem', color: '#cbd5e1' }}>
+                      <strong style={{ color: '#7dd3fc' }}>{rec.title}</strong> — {rec.explanation}
+                    </div>
+                  ))}
+                </div>
+              )}
+
+              {Array.isArray(selectedProfile.followups) && selectedProfile.followups.length > 0 && (
+                <div>
+                  <div style={{ fontSize: '0.78rem', fontWeight: 700, color: '#cbd5e1', marginBottom: '0.4rem' }}>
+                    Scheduled Follow-ups ({selectedProfile.followups.length})
+                  </div>
+                  {selectedProfile.followups.map((f: any) => (
+                    <div key={f.id} style={{ padding: '0.45rem 0.6rem', background: '#0f172a', borderRadius: 6, marginBottom: '0.3rem', fontSize: '0.75rem', color: '#94a3b8' }}>
+                      <strong style={{ color: '#f8fafc' }}>{f.title}</strong> • {f.status} • Due {new Date(f.due_at).toLocaleDateString()}
+                    </div>
+                  ))}
+                </div>
+              )}
+
+              {Array.isArray(selectedProfile.activities) && selectedProfile.activities.length > 0 && (
+                <div>
+                  <div style={{ fontSize: '0.78rem', fontWeight: 700, color: '#cbd5e1', marginBottom: '0.4rem' }}>
+                    Relationship Timeline ({selectedProfile.activities.length})
+                  </div>
+                  {selectedProfile.activities.slice(0, 8).map((a: any) => (
+                    <div key={a.id} style={{ padding: '0.4rem 0.6rem', background: '#0f172a', borderRadius: 6, marginBottom: '0.3rem', fontSize: '0.75rem', color: '#94a3b8' }}>
+                      <strong style={{ color: '#e2e8f0' }}>{a.title}</strong> • {String(a.activity_type).replace(/_/g, ' ')} • {new Date(a.occurred_at).toLocaleDateString()}
                     </div>
                   ))}
                 </div>

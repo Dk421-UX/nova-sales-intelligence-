@@ -610,4 +610,124 @@ export function runMigrations(db: DatabaseType = getDb()) {
     insertMigration.run(13, '013_stage43_company_profile_and_first_login', new Date().toISOString());
     console.log('[Migration] Applied: 013_stage43_company_profile_and_first_login');
   }
+
+  // Migration 14: Stage 4.4 Customer Relationship & Retention Intelligence
+  if (!appliedVersions.has(14)) {
+    try {
+      const custCols = db.prepare(`PRAGMA table_info(customers)`).all() as Array<{ name: string }>;
+      const custColNames = new Set(custCols.map(c => c.name));
+      if (!custColNames.has('lifecycle_stage')) {
+        db.exec(`ALTER TABLE customers ADD COLUMN lifecycle_stage TEXT NOT NULL DEFAULT 'NEW_CUSTOMER'`);
+      }
+      if (!custColNames.has('last_interaction_at')) {
+        db.exec(`ALTER TABLE customers ADD COLUMN last_interaction_at TEXT`);
+      }
+
+      db.exec(`
+        CREATE TABLE IF NOT EXISTS organization_lifecycle_config (
+          organization_id TEXT PRIMARY KEY,
+          industry_adapter TEXT NOT NULL DEFAULT 'universal',
+          stages TEXT NOT NULL DEFAULT '[]',
+          inactivity_days INTEGER NOT NULL DEFAULT 60,
+          followup_categories TEXT NOT NULL DEFAULT '["General Follow-up","Enquiry Response","Post-Purchase Check-in","Re-engagement"]',
+          created_at TEXT NOT NULL,
+          updated_at TEXT NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS customer_lifecycle_events (
+          id TEXT PRIMARY KEY,
+          organization_id TEXT NOT NULL,
+          customer_id TEXT NOT NULL,
+          from_stage TEXT,
+          to_stage TEXT NOT NULL,
+          reason TEXT NOT NULL,
+          evidence TEXT NOT NULL DEFAULT '{}',
+          source TEXT NOT NULL DEFAULT 'SYSTEM_RULE',
+          recorded_by TEXT,
+          occurred_at TEXT NOT NULL,
+          created_at TEXT NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS customer_activities (
+          id TEXT PRIMARY KEY,
+          organization_id TEXT NOT NULL,
+          customer_id TEXT NOT NULL,
+          activity_type TEXT NOT NULL,
+          title TEXT NOT NULL,
+          details TEXT NOT NULL DEFAULT '{}',
+          source TEXT NOT NULL DEFAULT 'SYSTEM',
+          dedupe_key TEXT,
+          performed_by TEXT,
+          provenance_ref TEXT,
+          occurred_at TEXT NOT NULL,
+          created_at TEXT NOT NULL,
+          UNIQUE(organization_id, dedupe_key)
+        );
+
+        CREATE TABLE IF NOT EXISTS customer_segments (
+          id TEXT PRIMARY KEY,
+          organization_id TEXT NOT NULL,
+          name TEXT NOT NULL,
+          description TEXT,
+          logic_operator TEXT NOT NULL DEFAULT 'AND',
+          conditions TEXT NOT NULL DEFAULT '[]',
+          last_member_count INTEGER NOT NULL DEFAULT 0,
+          last_evaluated_at TEXT,
+          created_by TEXT,
+          created_at TEXT NOT NULL,
+          updated_at TEXT NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS customer_followups (
+          id TEXT PRIMARY KEY,
+          organization_id TEXT NOT NULL,
+          customer_id TEXT NOT NULL,
+          assigned_to_user_id TEXT,
+          category TEXT NOT NULL DEFAULT 'General Follow-up',
+          title TEXT NOT NULL,
+          notes TEXT,
+          due_at TEXT NOT NULL,
+          status TEXT NOT NULL DEFAULT 'PENDING',
+          idempotency_key TEXT UNIQUE,
+          completed_at TEXT,
+          cancelled_at TEXT,
+          created_by TEXT,
+          created_at TEXT NOT NULL,
+          updated_at TEXT NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS retention_recommendations (
+          id TEXT PRIMARY KEY,
+          organization_id TEXT NOT NULL,
+          customer_id TEXT NOT NULL,
+          recommendation_key TEXT NOT NULL,
+          category TEXT NOT NULL,
+          title TEXT NOT NULL,
+          explanation TEXT NOT NULL,
+          supporting_evidence TEXT NOT NULL DEFAULT '{}',
+          evidence_strength TEXT NOT NULL DEFAULT 'VERIFIED_FACT',
+          suggested_action TEXT NOT NULL,
+          relevant_date TEXT,
+          status TEXT NOT NULL DEFAULT 'OPEN',
+          acted_by TEXT,
+          acted_at TEXT,
+          created_at TEXT NOT NULL,
+          updated_at TEXT NOT NULL,
+          UNIQUE(organization_id, customer_id, recommendation_key)
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_sq_lifecycle_events_org ON customer_lifecycle_events(organization_id, customer_id);
+        CREATE INDEX IF NOT EXISTS idx_sq_customer_activities_org ON customer_activities(organization_id, customer_id);
+        CREATE INDEX IF NOT EXISTS idx_sq_customer_segments_org ON customer_segments(organization_id);
+        CREATE INDEX IF NOT EXISTS idx_sq_customer_followups_org ON customer_followups(organization_id, status, due_at);
+        CREATE INDEX IF NOT EXISTS idx_sq_retention_recs_org ON retention_recommendations(organization_id, status);
+      `);
+    } catch (e: any) {
+      console.warn('[Migration 14 Warning]:', e?.message || e);
+    }
+
+    const insertMigration = db.prepare('INSERT INTO schema_migrations (version, name, applied_at) VALUES (?, ?, ?)');
+    insertMigration.run(14, '014_stage44_customer_retention_intelligence', new Date().toISOString());
+    console.log('[Migration] Applied: 014_stage44_customer_retention_intelligence');
+  }
 }

@@ -840,6 +840,10 @@ async function runSuite() {
   const { runStage43QualityTests } = await import('./stage43QualityTests.ts');
   await runStage43QualityTests(assert);
 
+  // Stage 4.4 Customer Relationship, Lifecycle, Segmentation & Retention Intelligence
+  const { runStage44RetentionTests } = await import('./stage44RetentionTests.ts');
+  await runStage44RetentionTests(assert);
+
   // -------------------------------------------------------------
   // SUMMARY & CLEANUP
   // -------------------------------------------------------------
