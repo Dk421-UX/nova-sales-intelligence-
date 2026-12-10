@@ -1,5 +1,7 @@
 import express from 'express';
 import { Server } from 'http';
+import Database from 'better-sqlite3';
+import { runMigrations } from '../server/db/migrations.ts';
 import { saasRouter } from '../server/routes/saasApi.ts';
 import { crmRouter } from '../server/routes/crmApi.ts';
 import { customerRouter } from '../server/routes/customerApi.ts';
@@ -215,6 +217,65 @@ export async function runMultiTenantProjectIsolationTests(assertFn: (cond: boole
       spoofProjects.status === 403 && spoofCustomers.status === 403 && spoofOpps.status === 403,
       'Spoofing another organization X-Organization-Id header is rejected with 403 across projects, customers, and opportunities'
     );
+
+    // ------------------------------------------------------------------
+    // 3. Legacy SQLite Schema Upgrade Regression Test (reproduces "no such column: p.organization_id")
+    // ------------------------------------------------------------------
+    const legacyDb = new Database(':memory:');
+    try {
+      legacyDb.exec(`
+        CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, name TEXT NOT NULL, applied_at TEXT NOT NULL);
+        CREATE TABLE projects (id TEXT PRIMARY KEY, slug TEXT NOT NULL, name TEXT NOT NULL, project_type TEXT, location TEXT, city TEXT, status TEXT, is_published INTEGER DEFAULT 1, created_at TEXT, updated_at TEXT);
+        CREATE TABLE properties (id TEXT PRIMARY KEY, project_id TEXT NOT NULL, property_number TEXT NOT NULL, status TEXT, is_published INTEGER DEFAULT 1, is_archived INTEGER DEFAULT 0, is_superseded INTEGER DEFAULT 0);
+        CREATE TABLE audit_logs (id TEXT PRIMARY KEY, entity_type TEXT, entity_id TEXT, project_id TEXT, action TEXT, old_values TEXT, new_values TEXT, performed_by TEXT, user_role TEXT, ip_address TEXT, created_at TEXT);
+      `);
+      for (const v of [1, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]) {
+        legacyDb.prepare('INSERT INTO schema_migrations (version, name, applied_at) VALUES (?, ?, ?)').run(v, `legacy_${v}`, new Date().toISOString());
+      }
+      legacyDb.prepare(`INSERT INTO projects (id, slug, name, project_type, status) VALUES ('proj_nova_legacy', 'nova-legacy', 'Nova Legacy Park', 'PLOT', 'ACTIVE')`).run();
+      legacyDb.prepare(`INSERT INTO projects (id, slug, name, project_type, status) VALUES ('proj_unknown_legacy', 'unknown-site', 'Mystery Legacy Site', 'PLOT', 'ACTIVE')`).run();
+      legacyDb.prepare(`INSERT INTO properties (id, project_id, property_number, status) VALUES ('prop_nova_1', 'proj_nova_legacy', '101', 'AVAILABLE')`).run();
+      legacyDb.prepare(`INSERT INTO properties (id, project_id, property_number, status) VALUES ('prop_unk_1', 'proj_unknown_legacy', '201', 'AVAILABLE')`).run();
+
+      // Confirm exact bug before Migration 17
+      let missingColErr = '';
+      try {
+        legacyDb.prepare('SELECT p.organization_id FROM projects p').all();
+      } catch (e: any) {
+        missingColErr = String(e?.message || '');
+      }
+      assertFn(
+        missingColErr.includes('no such column: p.organization_id'),
+        'Legacy SQLite database reproduces exact "no such column: p.organization_id" failure before Migration 17'
+      );
+
+      // Apply Migration 17 twice (idempotency check)
+      runMigrations(legacyDb);
+      runMigrations(legacyDb);
+
+      const novaRow = legacyDb.prepare(`SELECT organization_id FROM projects WHERE id = 'proj_nova_legacy'`).get() as any;
+      const unkRow = legacyDb.prepare(`SELECT organization_id FROM projects WHERE id = 'proj_unknown_legacy'`).get() as any;
+      const propNovaRow = legacyDb.prepare(`SELECT organization_id FROM properties WHERE id = 'prop_nova_1'`).get() as any;
+      const propUnkRow = legacyDb.prepare(`SELECT organization_id FROM properties WHERE id = 'prop_unk_1'`).get() as any;
+      const auditCols = (legacyDb.prepare('PRAGMA table_info(audit_logs)').all() as any[]).map(c => c.name);
+
+      assertFn(
+        novaRow?.organization_id === '00000000-0000-4000-8000-000000000001' &&
+          propNovaRow?.organization_id === '00000000-0000-4000-8000-000000000001',
+        'Migration 17 maps legacy NOVA projects and child properties to NOVA organization safely'
+      );
+      assertFn(
+        unkRow?.organization_id === 'UNASSIGNED_QUARANTINE' &&
+          propUnkRow?.organization_id === 'UNASSIGNED_QUARANTINE',
+        'Migration 17 quarantines unresolvable legacy projects/properties instead of exposing them to active organizations'
+      );
+      assertFn(
+        auditCols.includes('organization_id'),
+        'Migration 17 adds organization_id to legacy SQLite audit_logs table cleanly'
+      );
+    } finally {
+      legacyDb.close();
+    }
   } finally {
     await new Promise<void>(resolve => server.close(() => resolve()));
   }

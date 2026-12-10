@@ -878,4 +878,68 @@ export function runMigrations(db: DatabaseType = getDb()) {
     insertMigration.run(16, '016_stage47_ai_business_intelligence', new Date().toISOString());
     console.log('[Migration] Applied: 016_stage47_ai_business_intelligence');
   }
+
+  // Migration 17: SQLite multi-tenant organization_id columns, safe ownership reconciliation, and indexes
+  if (!appliedVersions.has(17)) {
+    const NOVA_ORG_ID = '00000000-0000-4000-8000-000000000001';
+    const QUARANTINE_ORG_ID = 'UNASSIGNED_QUARANTINE';
+
+    const projCols = db.prepare(`PRAGMA table_info(projects)`).all() as Array<{ name: string }>;
+    if (!projCols.some(c => c.name === 'organization_id')) {
+      db.exec(`ALTER TABLE projects ADD COLUMN organization_id TEXT`);
+    }
+
+    const propCols = db.prepare(`PRAGMA table_info(properties)`).all() as Array<{ name: string }>;
+    if (!propCols.some(c => c.name === 'organization_id')) {
+      db.exec(`ALTER TABLE properties ADD COLUMN organization_id TEXT`);
+    }
+
+    const auditCols = db.prepare(`PRAGMA table_info(audit_logs)`).all() as Array<{ name: string }>;
+    if (!auditCols.some(c => c.name === 'organization_id')) {
+      db.exec(`ALTER TABLE audit_logs ADD COLUMN organization_id TEXT`);
+    }
+
+    // Reconcile projects with NULL/blank organization_id safely:
+    // Only unambiguously identifiable NOVA projects map to NOVA_ORG_ID;
+    // any unresolvable legacy project is quarantined and never exposed to arbitrary organizations.
+    db.prepare(`
+      UPDATE projects
+      SET organization_id = ?
+      WHERE (organization_id IS NULL OR TRIM(organization_id) = '')
+        AND (id LIKE 'proj_nova_%' OR slug LIKE 'nova-%' OR LOWER(name) LIKE 'nova %')
+    `).run(NOVA_ORG_ID);
+
+    db.prepare(`
+      UPDATE projects
+      SET organization_id = ?
+      WHERE organization_id IS NULL OR TRIM(organization_id) = ''
+    `).run(QUARANTINE_ORG_ID);
+
+    // Properties inherit organization_id from their parent project
+    db.exec(`
+      UPDATE properties
+      SET organization_id = COALESCE(
+        (SELECT p.organization_id FROM projects p WHERE p.id = properties.project_id),
+        'UNASSIGNED_QUARANTINE'
+      )
+      WHERE organization_id IS NULL OR TRIM(organization_id) = ''
+    `);
+
+    // Audit logs inherit organization_id from their parent project when available
+    db.exec(`
+      UPDATE audit_logs
+      SET organization_id = (SELECT p.organization_id FROM projects p WHERE p.id = audit_logs.project_id)
+      WHERE (organization_id IS NULL OR TRIM(organization_id) = '') AND project_id IS NOT NULL
+    `);
+
+    db.exec(`
+      CREATE INDEX IF NOT EXISTS idx_sq_projects_org ON projects(organization_id, name);
+      CREATE INDEX IF NOT EXISTS idx_sq_properties_org ON properties(organization_id, project_id, status);
+      CREATE INDEX IF NOT EXISTS idx_sq_audit_logs_org ON audit_logs(organization_id, created_at);
+    `);
+
+    const insertMigration = db.prepare('INSERT INTO schema_migrations (version, name, applied_at) VALUES (?, ?, ?)');
+    insertMigration.run(17, '017_sqlite_multitenant_organization_columns_and_indexes', new Date().toISOString());
+    console.log('[Migration] Applied: 017_sqlite_multitenant_organization_columns_and_indexes');
+  }
 }

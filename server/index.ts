@@ -89,6 +89,8 @@ try {
       console.error(errMsg);
       throw new Error(errMsg);
     }
+    // Always run SQLite migrations synchronously when SQLite serves request-time queries
+    runMigrations(getDb());
     console.log('[Startup] Production Database: Supabase PostgreSQL is the permanent authoritative source of truth.');
     // Hydrate state from Supabase PostgreSQL asynchronously
     initAndSyncFromSupabase().catch(err => {
