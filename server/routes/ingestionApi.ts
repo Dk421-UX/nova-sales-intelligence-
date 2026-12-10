@@ -22,6 +22,7 @@ import {
 import { DATASET_CATEGORIES, DatasetCategory } from '../services/ingestion/types.ts';
 import { MAX_INGESTION_FILE_BYTES } from '../services/storage/objectStorage.ts';
 import { PermissionKey, TenantDomainError } from '../services/tenant/types.ts';
+import { withSaasTenant } from './saasApi.ts';
 
 const LOCAL_DEV_ORG_ID = '00000000-0000-4000-8000-000000000001';
 const LOCAL_DEV_USER_ID = '00000000-0000-4000-8000-000000000002';
@@ -43,7 +44,8 @@ function withIngestionTenant(permission: PermissionKey = 'imports:apply') {
     if (isPostgresEnabled()) {
       return resolveTenantContext(req, res, () => requirePermission(permission)(req, res, next));
     }
-    return requireRole(['ADMIN', 'CRM_STAFF'])(req, res, next);
+    // Stage 5.2A: Use real server-derived TenantContext in SQLite mode too (never hardcode NOVA org for other tenants)
+    return withSaasTenant(permission)(req, res, next);
   };
 }
 
@@ -51,16 +53,7 @@ function getScopeContext(req: AuthRequest): ScopeContext {
   if (req.tenantContext) {
     return req.tenantContext;
   }
-  return Object.freeze({
-    organizationId: LOCAL_DEV_ORG_ID,
-    userId: LOCAL_DEV_USER_ID,
-    membershipId: LOCAL_DEV_MEMBERSHIP_ID,
-    roleKeys: Object.freeze([req.user?.role || 'ADMIN']),
-    permissions: Object.freeze(['imports:apply', 'projects:read', 'properties:read'] as PermissionKey[]),
-    membershipVersion: 1,
-    requestId: 'local-sqlite-ingestion',
-    source: 'staff' as const,
-  });
+  throw new TenantDomainError(403, 'TENANT_CONTEXT_REQUIRED', 'Verified organization context is required for data ingestion.');
 }
 
 function handleIngestionError(res: Response, err: any, fallback = 'Ingestion request failed.', defaultStatus = 400) {

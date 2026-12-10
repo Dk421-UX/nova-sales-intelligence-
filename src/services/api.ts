@@ -1838,4 +1838,105 @@ export const api = {
       'Failed to cancel campaign'
     );
   },
+
+  // ==========================================
+  // STAGE 5.2 UNIVERSAL DATA INTELLIGENCE HUB
+  // ==========================================
+
+  async getDataObservability() {
+    return request<{ success: boolean; summary: any }>(
+      '/crm/data-intelligence/observability',
+      { headers: getCrmHeaders() },
+      'Failed to load data observability summary'
+    );
+  },
+
+  async listDataSources() {
+    return request<{ success: boolean; sources: any[] }>(
+      '/crm/data-intelligence/sources',
+      { headers: getCrmHeaders() },
+      'Failed to load data sources'
+    );
+  },
+
+  async createDataSource(payload: { name: string; sourceType?: string; description?: string | null; retentionDays?: number; dataClassification?: string }) {
+    return request<{ success: boolean; source: any }>(
+      '/crm/data-intelligence/sources',
+      {
+        method: 'POST',
+        headers: getCrmHeaders({ 'Content-Type': 'application/json' }),
+        body: JSON.stringify(payload),
+      },
+      'Failed to register data source'
+    );
+  },
+
+  async listSemanticSchemas() {
+    return request<{ success: boolean; builtInProfiles: any[]; canonicalFields: any[]; categorySchemas: any[]; customSchemas: any[] }>(
+      '/crm/data-intelligence/schemas',
+      { headers: getCrmHeaders() },
+      'Failed to load semantic schemas'
+    );
+  },
+
+  async createCustomSchemaVersion(payload: { entityKey: string; displayName: string; industryProfile?: string; fields: Array<{ key: string; label: string; dataType: string; required?: boolean }> }) {
+    return request<{ success: boolean; schema: any }>(
+      '/crm/data-intelligence/schemas',
+      {
+        method: 'POST',
+        headers: getCrmHeaders({ 'Content-Type': 'application/json' }),
+        body: JSON.stringify(payload),
+      },
+      'Failed to save custom schema version'
+    );
+  },
+
+  async listDataCatalog(params?: { q?: string; assetType?: string }) {
+    const qs = new URLSearchParams();
+    if (params?.q) qs.set('q', params.q);
+    if (params?.assetType) qs.set('assetType', params.assetType);
+    const suffix = qs.toString() ? `?${qs.toString()}` : '';
+    return request<{ success: boolean; assets: any[] }>(
+      `/crm/data-intelligence/catalog${suffix}`,
+      { headers: getCrmHeaders() },
+      'Failed to load data catalog'
+    );
+  },
+
+  async listSchemaDriftEvents(reviewStatus?: string) {
+    const qs = reviewStatus ? `?reviewStatus=${encodeURIComponent(reviewStatus)}` : '';
+    return request<{ success: boolean; events: any[] }>(
+      `/crm/data-intelligence/drift-events${qs}`,
+      { headers: getCrmHeaders() },
+      'Failed to load schema drift events'
+    );
+  },
+
+  async reviewSchemaDriftEvent(eventId: string, reviewStatus: 'ACKNOWLEDGED' | 'ACCEPTED' | 'REJECTED') {
+    return request<{ success: boolean; event: any }>(
+      `/crm/data-intelligence/drift-events/${encodeURIComponent(eventId)}`,
+      {
+        method: 'PATCH',
+        headers: getCrmHeaders({ 'Content-Type': 'application/json' }),
+        body: JSON.stringify({ reviewStatus }),
+      },
+      'Failed to review schema drift event'
+    );
+  },
+
+  async analyzeWorkbookIntelligence(file: File, options?: { sourceId?: string | null; dataClassification?: string }) {
+    const formData = new FormData();
+    formData.append('file', file);
+    if (options?.sourceId) formData.append('sourceId', options.sourceId);
+    if (options?.dataClassification) formData.append('dataClassification', options.dataClassification);
+    return request<{ success: boolean; assetId: string; driftEventId: string | null; duplicateSourceStatus: string; report: any; quality: any; drift: any; reconciliation: any }>(
+      '/crm/data-intelligence/analyze-workbook',
+      {
+        method: 'POST',
+        headers: getCrmHeaders(),
+        body: formData,
+      },
+      'Workbook intelligence analysis failed'
+    );
+  },
 };

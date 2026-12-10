@@ -11,6 +11,7 @@ import { runStage44PgTests } from './stage44PgTests.ts';
 import { runStage4546PgTests } from './stage4546PgTests.ts';
 import { runStage47PgTests } from './stage47PgTests.ts';
 import { runStage5CommPgTests } from './stage5CommPgTests.ts';
+import { runStage52PgTests } from './stage52PgTests.ts';
 
 async function run() {
   if (!isPostgresEnabled() || !process.env.POSTGRES_TEST_DATABASE_URL) {
@@ -41,6 +42,7 @@ async function run() {
   await runStage4546PgTests();
   await runStage47PgTests();
   await runStage5CommPgTests();
+  await runStage52PgTests();
   const postRlsHealth = await getPostgresHealth(); if (!postRlsHealth.healthy) throw new Error('Post-RLS health check failed.');
   const status = await migrationStatus(); if (!status.every(item => item.checksumMatches)) throw new Error('Migration checksum verification failed.'); const poolStats = postgresPoolStats(); if (poolStats.total < 1 || poolStats.idle < 1) throw new Error('Connection cleanup verification failed.');
   await closePostgresPool(); console.log('PASS: PostgreSQL connectivity, pool lifecycle, commit/rollback, read-only transactions, isolation, idempotent/concurrent migration execution, failure handling, tracking, checksum verification, Stage 3.5/3.6 suites, and Stage 3.7 RLS penetration tests.');

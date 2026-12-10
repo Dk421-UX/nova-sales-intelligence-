@@ -14,6 +14,7 @@ import {
 } from 'lucide-react';
 import { api } from '../../services/api.ts';
 import { Project } from '../../types/models.ts';
+import { DataIntelligenceHubPanel } from './DataIntelligenceHubPanel.tsx';
 
 interface UniversalIngestionWorkspaceProps {
   organizationId: string;
@@ -41,7 +42,7 @@ export const UniversalIngestionWorkspace: React.FC<UniversalIngestionWorkspacePr
   currentProjectId,
   onDataChanged,
 }) => {
-  const [subView, setSubView] = useState<'WORKSPACE' | 'RELATIONSHIPS' | 'HISTORY'>('WORKSPACE');
+  const [subView, setSubView] = useState<'WORKSPACE' | 'INTELLIGENCE_HUB' | 'RELATIONSHIPS' | 'HISTORY'>('WORKSPACE');
   const [relationships, setRelationships] = useState<any[]>([]);
   const [selectedProjectId, setSelectedProjectId] = useState<string>(currentProjectId || '');
   const [selectedTemplateId, setSelectedTemplateId] = useState<string>('');
@@ -285,19 +286,25 @@ export const UniversalIngestionWorkspace: React.FC<UniversalIngestionWorkspacePr
       >
         <div>
           <span style={{ fontSize: '0.72rem', color: 'var(--brand-gold)', fontWeight: 700, letterSpacing: '0.06em', textTransform: 'uppercase' }}>
-            Universal Data Ingestion Engine • Stage 4.1
+            Universal Data Intelligence &amp; Ingestion Hub
           </span>
           <h3 style={{ margin: '0.2rem 0 0', fontSize: '1.25rem', color: '#fff' }}>
-            Multi-Dataset Validation, Profiling & Tenant-Isolated Import Pipeline
+            Workbook Inspection, Validation, Data Catalog &amp; Safe Import Pipeline
           </h3>
         </div>
 
-        <div style={{ display: 'flex', gap: '0.5rem' }}>
+        <div style={{ display: 'flex', gap: '0.5rem', flexWrap: 'wrap' }}>
           <button
             className={`btn btn-sm ${subView === 'WORKSPACE' ? 'btn-primary' : 'btn-secondary'}`}
             onClick={() => setSubView('WORKSPACE')}
           >
             <UploadCloud size={15} /> Ingestion Studio
+          </button>
+          <button
+            className={`btn btn-sm ${subView === 'INTELLIGENCE_HUB' ? 'btn-primary' : 'btn-secondary'}`}
+            onClick={() => setSubView('INTELLIGENCE_HUB')}
+          >
+            <FileSpreadsheet size={15} /> Workbook Inspector &amp; Catalog
           </button>
           <button
             className={`btn btn-sm ${subView === 'RELATIONSHIPS' ? 'btn-primary' : 'btn-secondary'}`}
@@ -350,6 +357,10 @@ export const UniversalIngestionWorkspace: React.FC<UniversalIngestionWorkspacePr
         >
           <CheckCircle2 size={17} /> <span>{successMsg}</span>
         </div>
+      )}
+
+      {subView === 'INTELLIGENCE_HUB' && (
+        <DataIntelligenceHubPanel organizationId={organizationId} />
       )}
 
       {subView === 'RELATIONSHIPS' ? (

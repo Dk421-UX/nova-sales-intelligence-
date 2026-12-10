@@ -864,6 +864,10 @@ async function runSuite() {
   const { runStage51SecurityWebsiteTests } = await import('./stage51SecurityWebsiteTests.ts');
   await runStage51SecurityWebsiteTests(assert);
 
+  // Stage 5.2 Universal Data Intelligence Platform, Workbook Analysis, Drift & NOVA Validation
+  const { runStage52DataIntelligenceTests } = await import('./stage52DataIntelligenceTests.ts');
+  await runStage52DataIntelligenceTests(assert);
+
   // -------------------------------------------------------------
   // SUMMARY & CLEANUP
   // -------------------------------------------------------------

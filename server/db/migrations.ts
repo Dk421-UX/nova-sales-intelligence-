@@ -1084,4 +1084,84 @@ export function runMigrations(db: DatabaseType = getDb()) {
     insertMigration.run(19, '019_stage5_communications_and_consent', new Date().toISOString());
     console.log('[Migration] Applied: 019_stage5_communications_and_consent');
   }
+
+  // Migration 20: Stage 5.2 Universal Data Intelligence (Sources, Custom Schemas, Catalog, Schema Drift)
+  if (!appliedVersions.has(20)) {
+    db.exec(`
+      CREATE TABLE IF NOT EXISTS data_sources (
+        id TEXT PRIMARY KEY,
+        organization_id TEXT NOT NULL,
+        name TEXT NOT NULL,
+        source_type TEXT NOT NULL DEFAULT 'FILE_UPLOAD',
+        description TEXT,
+        connection_status TEXT NOT NULL DEFAULT 'ACTIVE',
+        retention_days INTEGER NOT NULL DEFAULT 365,
+        data_classification TEXT NOT NULL DEFAULT 'INTERNAL',
+        last_file_checksum TEXT,
+        last_schema_snapshot TEXT,
+        last_synced_at TEXT,
+        last_error TEXT,
+        owner_user_id TEXT,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS organization_custom_schemas (
+        id TEXT PRIMARY KEY,
+        organization_id TEXT NOT NULL,
+        entity_key TEXT NOT NULL,
+        display_name TEXT NOT NULL,
+        industry_profile TEXT NOT NULL DEFAULT 'universal',
+        version INTEGER NOT NULL DEFAULT 1,
+        fields_json TEXT NOT NULL DEFAULT '[]',
+        status TEXT NOT NULL DEFAULT 'ACTIVE',
+        created_by TEXT,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        UNIQUE(organization_id, entity_key, version)
+      );
+
+      CREATE TABLE IF NOT EXISTS data_catalog_assets (
+        id TEXT PRIMARY KEY,
+        organization_id TEXT NOT NULL,
+        source_id TEXT,
+        asset_type TEXT NOT NULL,
+        name TEXT NOT NULL,
+        description TEXT,
+        file_checksum TEXT,
+        data_classification TEXT NOT NULL DEFAULT 'INTERNAL',
+        row_count INTEGER NOT NULL DEFAULT 0,
+        column_count INTEGER NOT NULL DEFAULT 0,
+        schema_snapshot TEXT NOT NULL DEFAULT '{}',
+        quality_summary TEXT NOT NULL DEFAULT '{}',
+        lineage_metadata TEXT NOT NULL DEFAULT '{}',
+        owner_user_id TEXT,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS schema_drift_events (
+        id TEXT PRIMARY KEY,
+        organization_id TEXT NOT NULL,
+        source_id TEXT,
+        asset_id TEXT,
+        severity TEXT NOT NULL,
+        summary TEXT NOT NULL,
+        drift_details TEXT NOT NULL DEFAULT '{}',
+        review_status TEXT NOT NULL DEFAULT 'PENDING',
+        reviewed_by TEXT,
+        reviewed_at TEXT,
+        created_at TEXT NOT NULL
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_sq_data_sources_org ON data_sources(organization_id, connection_status);
+      CREATE INDEX IF NOT EXISTS idx_sq_custom_schemas_org ON organization_custom_schemas(organization_id, entity_key, version);
+      CREATE INDEX IF NOT EXISTS idx_sq_catalog_assets_org ON data_catalog_assets(organization_id, asset_type, created_at);
+      CREATE INDEX IF NOT EXISTS idx_sq_schema_drift_org ON schema_drift_events(organization_id, review_status, created_at);
+    `);
+
+    const insertMigration = db.prepare('INSERT INTO schema_migrations (version, name, applied_at) VALUES (?, ?, ?)');
+    insertMigration.run(20, '020_stage52_universal_data_intelligence', new Date().toISOString());
+    console.log('[Migration] Applied: 020_stage52_universal_data_intelligence');
+  }
 }
