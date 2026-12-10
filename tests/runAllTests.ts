@@ -848,6 +848,10 @@ async function runSuite() {
   const { runStage4546IntelligenceTests } = await import('./stage4546IntelligenceTests.ts');
   await runStage4546IntelligenceTests(assert);
 
+  // Stage 4.7 Evidence-Grounded Universal AI Business Intelligence Engine
+  const { runStage47AiBiTests } = await import('./stage47AiBiTests.ts');
+  await runStage47AiBiTests(assert);
+
   // -------------------------------------------------------------
   // SUMMARY & CLEANUP
   // -------------------------------------------------------------

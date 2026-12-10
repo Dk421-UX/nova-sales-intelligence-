@@ -9,6 +9,7 @@ export * from './customerRepository.ts';
 export * from './qualityRepository.ts';
 export * from './retentionRepository.ts';
 export * from './intelligenceRepository.ts';
+export * from './aiBiRepository.ts';
 export * from './enquiryRepository.ts';
 export * from './contentCacheRepository.ts';
 export * from './publicWorkspaceRepository.ts';

@@ -1544,4 +1544,116 @@ export const api = {
       'Failed to save opportunity review'
     );
   },
+
+  // --- Stage 4.7: Evidence-Grounded Universal AI Business Intelligence Engine ---
+  async getAiBiConfig() {
+    return request<{ success: boolean; config: any }>(
+      '/crm/ai-bi/config',
+      { headers: getCrmHeaders() },
+      'Failed to load AI assistant settings'
+    );
+  },
+
+  async updateAiBiConfig(payload: {
+    providerType?: 'deterministic_only' | 'openai_compatible' | 'ollama' | 'lm_studio' | 'groq';
+    modelName?: string | null;
+    endpointUrl?: string | null;
+    externalAiEnabled?: boolean;
+    maxContextChars?: number;
+    timeoutMs?: number;
+  }) {
+    return request<{ success: boolean; config: any }>(
+      '/crm/ai-bi/config',
+      {
+        method: 'PATCH',
+        headers: getCrmHeaders({ 'Content-Type': 'application/json' }),
+        body: JSON.stringify(payload),
+      },
+      'Failed to update AI assistant settings'
+    );
+  },
+
+  async askAiBi(payload: { question: string; conversationId?: string }) {
+    return request<{
+      success: boolean;
+      conversationId: string;
+      answer: string;
+      answerType: string;
+      evidenceReferences: any[];
+      calculationExplanation: string;
+      evidenceStrength: string;
+      limitations: string[];
+      suggestedNextAction: string | null;
+      executedOperations: string[];
+      providerUsed: string;
+    }>(
+      '/crm/ai-bi/ask',
+      {
+        method: 'POST',
+        headers: getCrmHeaders({ 'Content-Type': 'application/json' }),
+        body: JSON.stringify(payload),
+      },
+      'Failed to answer business question'
+    );
+  },
+
+  async getAiBiInsights() {
+    return request<{ success: boolean; insights: any[]; labels?: any }>(
+      '/crm/ai-bi/insights',
+      { headers: getCrmHeaders() },
+      'Failed to load business insights'
+    );
+  },
+
+  async listAiBiConversations() {
+    return request<{ success: boolean; conversations: any[] }>(
+      '/crm/ai-bi/conversations',
+      { headers: getCrmHeaders() },
+      'Failed to load conversation history'
+    );
+  },
+
+  async getAiBiConversation(conversationId: string) {
+    return request<{ success: boolean; conversation: any; messages: any[] }>(
+      `/crm/ai-bi/conversations/${encodeURIComponent(conversationId)}`,
+      { headers: getCrmHeaders() },
+      'Failed to load conversation'
+    );
+  },
+
+  async deleteAiBiConversation(conversationId: string) {
+    return request<{ success: boolean }>(
+      `/crm/ai-bi/conversations/${encodeURIComponent(conversationId)}`,
+      { method: 'DELETE', headers: getCrmHeaders() },
+      'Failed to delete conversation'
+    );
+  },
+
+  async listAiBiDocuments() {
+    return request<{ success: boolean; documents: any[] }>(
+      '/crm/ai-bi/documents',
+      { headers: getCrmHeaders() },
+      'Failed to load company knowledge documents'
+    );
+  },
+
+  async createAiBiDocument(payload: { title: string; sourceType?: 'COMPANY_DOC' | 'PROJECT_NOTE' | 'POLICY' | 'FAQ'; contentText: string }) {
+    return request<{ success: boolean; document: any }>(
+      '/crm/ai-bi/documents',
+      {
+        method: 'POST',
+        headers: getCrmHeaders({ 'Content-Type': 'application/json' }),
+        body: JSON.stringify(payload),
+      },
+      'Failed to save knowledge document'
+    );
+  },
+
+  async deleteAiBiDocument(docId: string) {
+    return request<{ success: boolean }>(
+      `/crm/ai-bi/documents/${encodeURIComponent(docId)}`,
+      { method: 'DELETE', headers: getCrmHeaders() },
+      'Failed to delete knowledge document'
+    );
+  },
 };

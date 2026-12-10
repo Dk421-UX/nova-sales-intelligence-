@@ -1,0 +1,878 @@
+import React, { useEffect, useState } from 'react';
+import { api } from '../../services/api.ts';
+import {
+  Sparkles,
+  Send,
+  FileText,
+  History,
+  Settings,
+  BarChart3,
+  ShieldCheck,
+  AlertTriangle,
+  Trash2,
+  Plus,
+  RefreshCw,
+  CheckCircle2,
+  BookOpen,
+} from 'lucide-react';
+
+interface EvidenceReference {
+  sourceType: string;
+  sourceId: string;
+  label: string;
+  timestamp?: string | null;
+  excerpt?: string;
+}
+
+interface GroundedAnswer {
+  answer: string;
+  answerType: 'VERIFIED_FACT' | 'DERIVED_CALCULATION' | 'INFERENCE' | 'RECOMMENDATION' | 'INSUFFICIENT_DATA';
+  evidenceReferences: EvidenceReference[];
+  calculationExplanation: string;
+  evidenceStrength: 'STRONG' | 'MODERATE' | 'LIMITED' | 'INSUFFICIENT';
+  limitations: string[];
+  suggestedNextAction: string | null;
+  executedOperations: string[];
+  providerUsed: string;
+  blockedBySafetyGuard?: boolean;
+}
+
+interface ChatTurn {
+  id: string;
+  role: 'user' | 'assistant';
+  content: string;
+  answer?: GroundedAnswer | null;
+  createdAt?: string;
+}
+
+const QUICK_PROMPTS = [
+  'Give me a complete business summary across customers, inventory, and opportunities',
+  'How many available, booked, and sold inventory items do we have?',
+  'Which customers need follow-up or attention right now?',
+  'What business opportunities should our team review next?',
+  'What record quality issues or duplicate customer alerts are open?',
+  'Summarize our company policies from knowledge documents',
+];
+
+const ANSWER_TYPE_LABELS: Record<string, { label: string; color: string; bg: string }> = {
+  VERIFIED_FACT: { label: 'Verified Fact', color: '#34d399', bg: 'rgba(16, 185, 129, 0.14)' },
+  DERIVED_CALCULATION: { label: 'Calculated Summary', color: '#60a5fa', bg: 'rgba(59, 130, 246, 0.14)' },
+  INFERENCE: { label: 'Guided Interpretation', color: '#c084fc', bg: 'rgba(168, 85, 247, 0.14)' },
+  RECOMMENDATION: { label: 'Reviewable Recommendation', color: '#fbbf24', bg: 'rgba(245, 158, 11, 0.14)' },
+  INSUFFICIENT_DATA: { label: 'Insufficient Records', color: '#f87171', bg: 'rgba(239, 68, 68, 0.14)' },
+};
+
+const STRENGTH_LABELS: Record<string, { label: string; color: string }> = {
+  HIGH_VERIFIED: { label: 'Strong Verified Evidence', color: '#34d399' },
+  STRONG: { label: 'Strong Verified Evidence', color: '#34d399' },
+  MODERATE_PARTIAL: { label: 'Moderate Evidence', color: '#60a5fa' },
+  MODERATE: { label: 'Moderate Evidence', color: '#60a5fa' },
+  LOW_LIMITED: { label: 'Limited Evidence', color: '#fbbf24' },
+  LIMITED: { label: 'Limited Evidence', color: '#fbbf24' },
+  INSUFFICIENT: { label: 'No Supporting Records', color: '#f87171' },
+};
+
+export const AiBusinessIntelligenceWorkspace: React.FC = () => {
+  const [subTab, setSubTab] = useState<'ASK' | 'INSIGHTS' | 'DOCUMENTS' | 'HISTORY' | 'SETTINGS'>('ASK');
+
+  // Ask state
+  const [question, setQuestion] = useState('');
+  const [activeConversationId, setActiveConversationId] = useState<string | null>(null);
+  const [turns, setTurns] = useState<ChatTurn[]>([]);
+  const [isAsking, setIsAsking] = useState(false);
+  const [askError, setAskError] = useState<string | null>(null);
+
+  // Insights state
+  const [insights, setInsights] = useState<any | null>(null);
+  const [loadingInsights, setLoadingInsights] = useState(false);
+
+  // Documents state
+  const [documents, setDocuments] = useState<any[]>([]);
+  const [loadingDocs, setLoadingDocs] = useState(false);
+  const [docTitle, setDocTitle] = useState('');
+  const [docCategory, setDocCategory] = useState('POLICY');
+  const [docContent, setDocContent] = useState('');
+  const [savingDoc, setSavingDoc] = useState(false);
+  const [docMessage, setDocMessage] = useState<string | null>(null);
+
+  // History state
+  const [conversations, setConversations] = useState<any[]>([]);
+  const [loadingHistory, setLoadingHistory] = useState(false);
+
+  // Settings state
+  const [config, setConfig] = useState<any | null>(null);
+  const [savingConfig, setSavingConfig] = useState(false);
+  const [configMessage, setConfigMessage] = useState<string | null>(null);
+
+  useEffect(() => {
+    loadInsights();
+    loadConversations();
+    loadDocuments();
+    loadConfig();
+  }, []);
+
+  const loadInsights = async () => {
+    setLoadingInsights(true);
+    try {
+      const res = await api.getAiBiInsights();
+      setInsights(res.insights || null);
+    } catch {
+      setInsights(null);
+    } finally {
+      setLoadingInsights(false);
+    }
+  };
+
+  const loadConversations = async () => {
+    setLoadingHistory(true);
+    try {
+      const res = await api.listAiBiConversations();
+      setConversations(res.conversations || []);
+    } catch {
+      setConversations([]);
+    } finally {
+      setLoadingHistory(false);
+    }
+  };
+
+  const loadDocuments = async () => {
+    setLoadingDocs(true);
+    try {
+      const res = await api.listAiBiDocuments();
+      setDocuments(res.documents || []);
+    } catch {
+      setDocuments([]);
+    } finally {
+      setLoadingDocs(false);
+    }
+  };
+
+  const loadConfig = async () => {
+    try {
+      const res = await api.getAiBiConfig();
+      setConfig(res.config || null);
+    } catch {
+      setConfig(null);
+    }
+  };
+
+  const handleAsk = async (promptText?: string) => {
+    const q = (promptText ?? question).trim();
+    if (!q || isAsking) return;
+    setAskError(null);
+    setIsAsking(true);
+
+    const optimisticUserTurn: ChatTurn = {
+      id: `user-${Date.now()}`,
+      role: 'user',
+      content: q,
+      createdAt: new Date().toISOString(),
+    };
+    setTurns(prev => [...prev, optimisticUserTurn]);
+    if (!promptText) setQuestion('');
+
+    try {
+      const res = await api.askAiBi({
+        question: q,
+        conversationId: activeConversationId || undefined,
+      });
+      setActiveConversationId(res.conversationId);
+      setTurns(prev => [
+        ...prev,
+        {
+          id: `assistant-${Date.now()}`,
+          role: 'assistant',
+          content: res.answer,
+          answer: {
+            answer: res.answer,
+            answerType: (res.answerType as any) || 'DERIVED_CALCULATION',
+            evidenceReferences: Array.isArray(res.evidenceReferences) ? res.evidenceReferences : [],
+            calculationExplanation: res.calculationExplanation || '',
+            evidenceStrength: (res.evidenceStrength as any) || 'MODERATE_PARTIAL',
+            limitations: Array.isArray(res.limitations) ? res.limitations : [],
+            suggestedNextAction: res.suggestedNextAction || null,
+            executedOperations: Array.isArray(res.executedOperations) ? res.executedOperations : [],
+            providerUsed: res.providerUsed || 'deterministic_engine',
+          },
+          createdAt: new Date().toISOString(),
+        },
+      ]);
+      loadConversations();
+    } catch (err: any) {
+      setAskError(err?.message || 'Unable to process your question right now. Please try again.');
+    } finally {
+      setIsAsking(false);
+    }
+  };
+
+  const handleOpenConversation = async (conversationId: string) => {
+    try {
+      const res = await api.getAiBiConversation(conversationId);
+      setActiveConversationId(conversationId);
+      const mapped: ChatTurn[] = (res.messages || []).map((m: any) => ({
+        id: m.id,
+        role: m.role,
+        content: m.content,
+        answer:
+          m.role === 'assistant'
+            ? {
+                answer: m.content,
+                answerType: m.answer_type || 'DERIVED_CALCULATION',
+                evidenceReferences: Array.isArray(m.evidence_json) ? m.evidence_json : [],
+                calculationExplanation: m.calculation_explanation || '',
+                evidenceStrength: m.evidence_strength || 'MODERATE',
+                limitations: Array.isArray(m.limitations_json) ? m.limitations_json : [],
+                suggestedNextAction: m.suggested_next_action || null,
+                executedOperations: Array.isArray(m.executed_operations_json) ? m.executed_operations_json : [],
+                providerUsed: m.provider_used || 'deterministic_only',
+              }
+            : null,
+        createdAt: m.created_at,
+      }));
+      setTurns(mapped);
+      setSubTab('ASK');
+    } catch (err: any) {
+      setAskError(err?.message || 'Failed to open conversation');
+    }
+  };
+
+  const handleDeleteConversation = async (conversationId: string) => {
+    try {
+      await api.deleteAiBiConversation(conversationId);
+      if (activeConversationId === conversationId) {
+        setActiveConversationId(null);
+        setTurns([]);
+      }
+      loadConversations();
+    } catch {
+      // Ignore transient errors
+    }
+  };
+
+  const handleCreateDocument = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!docTitle.trim() || !docContent.trim()) return;
+    setSavingDoc(true);
+    setDocMessage(null);
+    try {
+      await api.createAiBiDocument({
+        title: docTitle.trim(),
+        sourceType: (docCategory === 'GUIDE' || docCategory === 'GENERAL' ? 'COMPANY_DOC' : docCategory) as any,
+        contentText: docContent.trim(),
+      });
+      setDocTitle('');
+      setDocContent('');
+      setDocMessage('Company knowledge document saved and indexed for evidence-backed answers.');
+      loadDocuments();
+    } catch (err: any) {
+      setDocMessage(err?.message || 'Could not save knowledge document.');
+    } finally {
+      setSavingDoc(false);
+    }
+  };
+
+  const handleDeleteDocument = async (docId: string) => {
+    try {
+      await api.deleteAiBiDocument(docId);
+      loadDocuments();
+    } catch {
+      // Ignore
+    }
+  };
+
+  const handleSaveConfig = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!config) return;
+    setSavingConfig(true);
+    setConfigMessage(null);
+    try {
+      const res = await api.updateAiBiConfig({
+        providerType: config.providerType || config.provider_type || 'deterministic_only',
+        modelName: config.modelName ?? config.model_name ?? null,
+        endpointUrl: config.endpointUrl ?? config.endpoint_url ?? null,
+        externalAiEnabled: Boolean(config.externalAiEnabled ?? config.external_ai_enabled),
+        timeoutMs: Number(config.timeoutMs ?? config.timeout_ms) || 12000,
+      });
+      setConfig(res.config);
+      setConfigMessage('Assistant preferences saved.');
+    } catch (err: any) {
+      setConfigMessage(err?.message || 'Could not save settings.');
+    } finally {
+      setSavingConfig(false);
+    }
+  };
+
+  return (
+    <div style={{ display: 'flex', flexDirection: 'column', gap: '1.25rem', width: '100%' }}>
+      {/* Header Banner */}
+      <div
+        style={{
+          background: 'var(--bg-surface)',
+          border: '1px solid var(--border-medium)',
+          borderRadius: 'var(--radius-md)',
+          padding: '1.25rem',
+          display: 'flex',
+          flexWrap: 'wrap',
+          justifyContent: 'space-between',
+          alignItems: 'center',
+          gap: '1rem',
+        }}
+      >
+        <div>
+          <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem', marginBottom: '0.35rem' }}>
+            <Sparkles size={18} style={{ color: 'var(--brand-gold)' }} />
+            <h3 style={{ margin: 0, fontSize: '1.15rem', color: '#fff' }}>Ask Your Business</h3>
+          </div>
+          <p style={{ margin: 0, fontSize: '0.86rem', color: 'var(--text-muted)', maxWidth: '680px' }}>
+            Ask business questions about your customers, inventory, opportunities, record quality, and company documents. Every answer cites supporting company records and stays strictly read-only.
+          </p>
+        </div>
+
+        <div style={{ display: 'flex', gap: '0.45rem', flexWrap: 'wrap' }}>
+          {[
+            { key: 'ASK', label: 'Ask Assistant', icon: Sparkles },
+            { key: 'INSIGHTS', label: 'Business Insights', icon: BarChart3 },
+            { key: 'DOCUMENTS', label: `Knowledge Docs (${documents.length})`, icon: BookOpen },
+            { key: 'HISTORY', label: `My History (${conversations.length})`, icon: History },
+            { key: 'SETTINGS', label: 'Assistant Settings', icon: Settings },
+          ].map(tab => {
+            const Icon = tab.icon;
+            return (
+              <button
+                key={tab.key}
+                className={`btn btn-sm ${subTab === tab.key ? 'btn-primary' : 'btn-secondary'}`}
+                onClick={() => setSubTab(tab.key as any)}
+                style={{ display: 'inline-flex', alignItems: 'center', gap: '0.35rem' }}
+              >
+                <Icon size={14} /> {tab.label}
+              </button>
+            );
+          })}
+        </div>
+      </div>
+
+      {/* SUB-TAB 1: ASK YOUR BUSINESS */}
+      {subTab === 'ASK' && (
+        <div style={{ display: 'flex', flexDirection: 'column', gap: '1rem' }}>
+          {/* Quick business prompts */}
+          <div
+            style={{
+              background: 'var(--bg-surface)',
+              border: '1px solid var(--border-subtle)',
+              borderRadius: 'var(--radius-md)',
+              padding: '1rem',
+            }}
+          >
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '0.65rem', flexWrap: 'wrap', gap: '0.5rem' }}>
+              <span style={{ fontSize: '0.78rem', fontWeight: 600, color: 'var(--text-muted)', textTransform: 'uppercase', letterSpacing: '0.04em' }}>
+                Suggested Business Questions
+              </span>
+              {turns.length > 0 && (
+                <button
+                  className="btn btn-secondary btn-sm"
+                  onClick={() => {
+                    setActiveConversationId(null);
+                    setTurns([]);
+                    setAskError(null);
+                  }}
+                >
+                  + New Conversation
+                </button>
+              )}
+            </div>
+            <div style={{ display: 'flex', flexWrap: 'wrap', gap: '0.5rem' }}>
+              {QUICK_PROMPTS.map(prompt => (
+                <button
+                  key={prompt}
+                  className="btn btn-secondary btn-sm"
+                  disabled={isAsking}
+                  onClick={() => handleAsk(prompt)}
+                  style={{ textAlign: 'left', whiteSpace: 'normal', lineHeight: 1.35 }}
+                >
+                  {prompt}
+                </button>
+              ))}
+            </div>
+          </div>
+
+          {/* Conversation Stream */}
+          <div
+            style={{
+              background: 'var(--bg-surface)',
+              border: '1px solid var(--border-medium)',
+              borderRadius: 'var(--radius-md)',
+              padding: '1.15rem',
+              minHeight: '280px',
+              display: 'flex',
+              flexDirection: 'column',
+              gap: '1rem',
+            }}
+          >
+            {turns.length === 0 ? (
+              <div style={{ textAlign: 'center', padding: '2.5rem 1rem', color: 'var(--text-muted)' }}>
+                <ShieldCheck size={32} style={{ color: 'var(--brand-gold)', marginBottom: '0.5rem' }} />
+                <div style={{ fontSize: '0.98rem', fontWeight: 600, color: '#fff', marginBottom: '0.35rem' }}>
+                  Evidence-Backed Business Answers
+                </div>
+                <div style={{ fontSize: '0.84rem', maxWidth: '520px', margin: '0 auto' }}>
+                  Choose a suggested question above or type your own below. Answers are calculated from your private company records with clear sources and limitations.
+                </div>
+              </div>
+            ) : (
+              turns.map(turn => (
+                <div
+                  key={turn.id}
+                  style={{
+                    alignSelf: turn.role === 'user' ? 'flex-end' : 'stretch',
+                    maxWidth: turn.role === 'user' ? '82%' : '100%',
+                    background: turn.role === 'user' ? 'rgba(212, 175, 55, 0.14)' : 'var(--bg-surface-raised)',
+                    border: `1px solid ${turn.role === 'user' ? 'rgba(212, 175, 55, 0.35)' : 'var(--border-subtle)'}`,
+                    borderRadius: 'var(--radius-md)',
+                    padding: '0.95rem 1.1rem',
+                  }}
+                >
+                  <div style={{ fontSize: '0.72rem', fontWeight: 700, color: 'var(--text-muted)', textTransform: 'uppercase', marginBottom: '0.35rem' }}>
+                    {turn.role === 'user' ? 'You' : 'Business Assistant'}
+                  </div>
+                  <div style={{ fontSize: '0.92rem', color: '#fff', whiteSpace: 'pre-wrap', lineHeight: 1.55 }}>
+                    {turn.content}
+                  </div>
+
+                  {turn.answer && (
+                    <div style={{ marginTop: '0.85rem', display: 'flex', flexDirection: 'column', gap: '0.75rem', borderTop: '1px solid var(--border-subtle)', paddingTop: '0.75rem' }}>
+                      {/* Badges */}
+                      <div style={{ display: 'flex', flexWrap: 'wrap', gap: '0.5rem', alignItems: 'center' }}>
+                        {(() => {
+                          const meta = ANSWER_TYPE_LABELS[turn.answer.answerType] || ANSWER_TYPE_LABELS.DERIVED_CALCULATION;
+                          return (
+                            <span style={{ fontSize: '0.74rem', fontWeight: 700, padding: '0.2rem 0.55rem', borderRadius: '999px', color: meta.color, background: meta.bg }}>
+                              {meta.label}
+                            </span>
+                          );
+                        })()}
+                        {(() => {
+                          const str = STRENGTH_LABELS[turn.answer.evidenceStrength] || STRENGTH_LABELS.MODERATE;
+                          return (
+                            <span style={{ fontSize: '0.74rem', fontWeight: 600, color: str.color }}>
+                              • {str.label}
+                            </span>
+                          );
+                        })()}
+                      </div>
+
+                      {/* How this was calculated */}
+                      {turn.answer.calculationExplanation && (
+                        <div style={{ fontSize: '0.82rem', color: 'var(--text-secondary)' }}>
+                          <strong style={{ color: '#fff' }}>How this was determined:</strong> {turn.answer.calculationExplanation}
+                        </div>
+                      )}
+
+                      {/* Evidence references */}
+                      {turn.answer.evidenceReferences.length > 0 && (
+                        <div>
+                          <div style={{ fontSize: '0.75rem', fontWeight: 700, color: 'var(--text-muted)', textTransform: 'uppercase', marginBottom: '0.4rem' }}>
+                            Supporting Company Records ({turn.answer.evidenceReferences.length})
+                          </div>
+                          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(220px, 1fr))', gap: '0.5rem' }}>
+                            {turn.answer.evidenceReferences.map((ev, idx) => (
+                              <div
+                                key={`${ev.sourceId}-${idx}`}
+                                style={{
+                                  background: 'var(--bg-surface)',
+                                  border: '1px solid var(--border-subtle)',
+                                  borderRadius: 'var(--radius-sm)',
+                                  padding: '0.55rem 0.7rem',
+                                  fontSize: '0.78rem',
+                                }}
+                              >
+                                <div style={{ fontWeight: 600, color: '#fff' }}>{ev.label}</div>
+                                {ev.excerpt && (
+                                  <div style={{ color: 'var(--text-muted)', marginTop: '0.2rem', lineHeight: 1.35 }}>
+                                    {ev.excerpt}
+                                  </div>
+                                )}
+                              </div>
+                            ))}
+                          </div>
+                        </div>
+                      )}
+
+                      {/* Limitations */}
+                      {turn.answer.limitations.length > 0 && (
+                        <div style={{ fontSize: '0.8rem', color: '#fbbf24', display: 'flex', flexDirection: 'column', gap: '0.25rem' }}>
+                          {turn.answer.limitations.map((lim, i) => (
+                            <div key={i} style={{ display: 'flex', alignItems: 'flex-start', gap: '0.4rem' }}>
+                              <AlertTriangle size={14} style={{ flexShrink: 0, marginTop: '2px' }} />
+                              <span>{lim}</span>
+                            </div>
+                          ))}
+                        </div>
+                      )}
+
+                      {/* Suggested Next Action */}
+                      {turn.answer.suggestedNextAction && (
+                        <div style={{ fontSize: '0.82rem', color: '#34d399', display: 'flex', alignItems: 'flex-start', gap: '0.4rem' }}>
+                          <CheckCircle2 size={14} style={{ flexShrink: 0, marginTop: '2px' }} />
+                          <span>
+                            <strong>Suggested next step:</strong> {turn.answer.suggestedNextAction}
+                          </span>
+                        </div>
+                      )}
+                    </div>
+                  )}
+                </div>
+              ))
+            )}
+
+            {isAsking && (
+              <div style={{ fontSize: '0.86rem', color: 'var(--brand-gold)', display: 'flex', alignItems: 'center', gap: '0.5rem' }}>
+                <RefreshCw size={14} className="spin" /> Reviewing your company records and preparing an evidence-backed answer…
+              </div>
+            )}
+
+            {askError && (
+              <div style={{ padding: '0.75rem', borderRadius: 'var(--radius-sm)', background: 'rgba(239, 68, 68, 0.14)', border: '1px solid rgba(239, 68, 68, 0.35)', color: '#fca5a5', fontSize: '0.85rem' }}>
+                {askError}
+              </div>
+            )}
+          </div>
+
+          {/* Question Form */}
+          <form
+            onSubmit={e => {
+              e.preventDefault();
+              handleAsk();
+            }}
+            style={{ display: 'flex', gap: '0.6rem', flexWrap: 'wrap' }}
+          >
+            <input
+              type="text"
+              value={question}
+              onChange={e => setQuestion(e.target.value)}
+              placeholder="Ask about customers, inventory availability, opportunities, record quality, or company policies..."
+              style={{
+                flex: '1 1 260px',
+                padding: '0.75rem 1rem',
+                borderRadius: 'var(--radius-sm)',
+                background: 'var(--bg-surface)',
+                border: '1px solid var(--border-medium)',
+                color: '#fff',
+                fontSize: '0.92rem',
+              }}
+            />
+            <button
+              type="submit"
+              className="btn btn-primary"
+              disabled={isAsking || !question.trim()}
+              style={{ display: 'inline-flex', alignItems: 'center', gap: '0.4rem' }}
+            >
+              <Send size={15} /> Ask
+            </button>
+          </form>
+        </div>
+      )}
+
+      {/* SUB-TAB 2: BUSINESS INSIGHTS */}
+      {subTab === 'INSIGHTS' && (
+        <div style={{ display: 'flex', flexDirection: 'column', gap: '1rem' }}>
+          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '0.5rem' }}>
+            <h4 style={{ margin: 0, color: '#fff' }}>Executive Business Snapshot</h4>
+            <button className="btn btn-secondary btn-sm" onClick={loadInsights} disabled={loadingInsights}>
+              <RefreshCw size={14} /> Refresh
+            </button>
+          </div>
+          {loadingInsights || !insights ? (
+            <div style={{ color: 'var(--text-muted)', padding: '2rem', textAlign: 'center' }}>
+              {loadingInsights ? 'Loading verified business insights…' : 'No insights available yet.'}
+            </div>
+          ) : (
+            <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(240px, 1fr))', gap: '0.9rem' }}>
+              {(Array.isArray(insights) ? insights : []).map((card: any) => (
+                <div
+                  key={card.id}
+                  style={{
+                    background: 'var(--bg-surface)',
+                    border: '1px solid var(--border-medium)',
+                    borderRadius: 'var(--radius-md)',
+                    padding: '1.1rem',
+                    display: 'flex',
+                    flexDirection: 'column',
+                    gap: '0.45rem',
+                  }}
+                >
+                  <div style={{ fontSize: '0.74rem', color: 'var(--brand-gold)', fontWeight: 700, textTransform: 'uppercase' }}>
+                    {card.category}
+                  </div>
+                  <div style={{ fontSize: '1.05rem', fontWeight: 700, color: '#fff' }}>{card.title}</div>
+                  <div style={{ fontSize: '0.84rem', color: 'var(--text-secondary)', lineHeight: 1.45 }}>{card.summary}</div>
+                  {card.calculation && (
+                    <div style={{ fontSize: '0.74rem', color: 'var(--text-muted)', marginTop: '0.2rem' }}>{card.calculation}</div>
+                  )}
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* SUB-TAB 3: KNOWLEDGE DOCUMENTS */}
+      {subTab === 'DOCUMENTS' && (
+        <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(300px, 1fr))', gap: '1.1rem' }}>
+          <form
+            onSubmit={handleCreateDocument}
+            style={{
+              background: 'var(--bg-surface)',
+              border: '1px solid var(--border-medium)',
+              borderRadius: 'var(--radius-md)',
+              padding: '1.15rem',
+              display: 'flex',
+              flexDirection: 'column',
+              gap: '0.75rem',
+            }}
+          >
+            <h4 style={{ margin: 0, color: '#fff', display: 'flex', alignItems: 'center', gap: '0.4rem' }}>
+              <Plus size={16} /> Add Company Reference Document
+            </h4>
+            <p style={{ margin: 0, fontSize: '0.8rem', color: 'var(--text-muted)' }}>
+              Add company policies, pricing guidelines, FAQs, or project notes so the assistant can cite them when answering team questions.
+            </p>
+            <input
+              type="text"
+              required
+              value={docTitle}
+              onChange={e => setDocTitle(e.target.value)}
+              placeholder="Document title (e.g., Booking & Cancellation Policy)"
+              style={{ padding: '0.6rem 0.8rem', borderRadius: 'var(--radius-sm)', background: 'var(--bg-surface-raised)', border: '1px solid var(--border-medium)', color: '#fff' }}
+            />
+            <select
+              value={docCategory}
+              onChange={e => setDocCategory(e.target.value)}
+              style={{ padding: '0.6rem 0.8rem', borderRadius: 'var(--radius-sm)', background: 'var(--bg-surface-raised)', border: '1px solid var(--border-medium)', color: '#fff' }}
+            >
+              <option value="POLICY">Company Policy</option>
+              <option value="PROJECT_NOTE">Project Note</option>
+              <option value="FAQ">Frequently Asked Questions</option>
+              <option value="GUIDE">Sales & Operations Guide</option>
+              <option value="GENERAL">General Reference</option>
+            </select>
+            <textarea
+              required
+              rows={6}
+              value={docContent}
+              onChange={e => setDocContent(e.target.value)}
+              placeholder="Paste the document text here..."
+              style={{ padding: '0.65rem 0.8rem', borderRadius: 'var(--radius-sm)', background: 'var(--bg-surface-raised)', border: '1px solid var(--border-medium)', color: '#fff', resize: 'vertical' }}
+            />
+            {docMessage && <div style={{ fontSize: '0.82rem', color: 'var(--brand-gold)' }}>{docMessage}</div>}
+            <button type="submit" className="btn btn-primary btn-sm" disabled={savingDoc}>
+              {savingDoc ? 'Saving…' : 'Save Knowledge Document'}
+            </button>
+          </form>
+
+          <div
+            style={{
+              background: 'var(--bg-surface)',
+              border: '1px solid var(--border-medium)',
+              borderRadius: 'var(--radius-md)',
+              padding: '1.15rem',
+              display: 'flex',
+              flexDirection: 'column',
+              gap: '0.75rem',
+            }}
+          >
+            <h4 style={{ margin: 0, color: '#fff', display: 'flex', alignItems: 'center', gap: '0.4rem' }}>
+              <FileText size={16} /> Active Company Documents ({documents.length})
+            </h4>
+            {loadingDocs ? (
+              <div style={{ color: 'var(--text-muted)', fontSize: '0.85rem' }}>Loading documents…</div>
+            ) : documents.length === 0 ? (
+              <div style={{ color: 'var(--text-muted)', fontSize: '0.85rem' }}>
+                No company reference documents added yet.
+              </div>
+            ) : (
+              documents.map(doc => (
+                <div
+                  key={doc.id}
+                  style={{
+                    background: 'var(--bg-surface-raised)',
+                    border: '1px solid var(--border-subtle)',
+                    borderRadius: 'var(--radius-sm)',
+                    padding: '0.75rem',
+                    display: 'flex',
+                    justifyContent: 'space-between',
+                    alignItems: 'flex-start',
+                    gap: '0.75rem',
+                  }}
+                >
+                  <div>
+                    <div style={{ fontWeight: 600, color: '#fff', fontSize: '0.9rem' }}>{doc.title}</div>
+                    <div style={{ fontSize: '0.75rem', color: 'var(--text-muted)', marginTop: '0.2rem' }}>
+                      {doc.source_type || doc.category || 'COMPANY_DOC'} • Version {doc.version} • {Array.isArray(doc.chunks) ? doc.chunks.length : 1} searchable sections
+                    </div>
+                  </div>
+                  <button
+                    className="btn btn-secondary btn-sm"
+                    onClick={() => handleDeleteDocument(doc.id)}
+                    title="Remove document"
+                    style={{ color: '#f87171' }}
+                  >
+                    <Trash2 size={14} />
+                  </button>
+                </div>
+              ))
+            )}
+          </div>
+        </div>
+      )}
+
+      {/* SUB-TAB 4: CONVERSATION HISTORY */}
+      {subTab === 'HISTORY' && (
+        <div
+          style={{
+            background: 'var(--bg-surface)',
+            border: '1px solid var(--border-medium)',
+            borderRadius: 'var(--radius-md)',
+            padding: '1.15rem',
+            display: 'flex',
+            flexDirection: 'column',
+            gap: '0.75rem',
+          }}
+        >
+          <h4 style={{ margin: 0, color: '#fff' }}>Your Private Conversation History</h4>
+          <p style={{ margin: 0, fontSize: '0.82rem', color: 'var(--text-muted)' }}>
+            Only you can view or delete your assistant conversations within this company workspace.
+          </p>
+          {loadingHistory ? (
+            <div style={{ color: 'var(--text-muted)', fontSize: '0.85rem' }}>Loading conversations…</div>
+          ) : conversations.length === 0 ? (
+            <div style={{ color: 'var(--text-muted)', fontSize: '0.85rem' }}>No saved conversations yet. Ask a question to start one.</div>
+          ) : (
+            conversations.map(conv => (
+              <div
+                key={conv.id}
+                style={{
+                  background: 'var(--bg-surface-raised)',
+                  border: '1px solid var(--border-subtle)',
+                  borderRadius: 'var(--radius-sm)',
+                  padding: '0.75rem 0.9rem',
+                  display: 'flex',
+                  justifyContent: 'space-between',
+                  alignItems: 'center',
+                  gap: '0.75rem',
+                  flexWrap: 'wrap',
+                }}
+              >
+                <div style={{ flex: '1 1 200px' }}>
+                  <div style={{ fontWeight: 600, color: '#fff', fontSize: '0.9rem' }}>{conv.title}</div>
+                  <div style={{ fontSize: '0.74rem', color: 'var(--text-muted)' }}>
+                    Updated {conv.updated_at ? new Date(conv.updated_at).toLocaleString() : 'recently'}
+                  </div>
+                </div>
+                <div style={{ display: 'flex', gap: '0.45rem' }}>
+                  <button className="btn btn-primary btn-sm" onClick={() => handleOpenConversation(conv.id)}>
+                    Open
+                  </button>
+                  <button
+                    className="btn btn-secondary btn-sm"
+                    onClick={() => handleDeleteConversation(conv.id)}
+                    style={{ color: '#f87171' }}
+                  >
+                    <Trash2 size={14} />
+                  </button>
+                </div>
+              </div>
+            ))
+          )}
+        </div>
+      )}
+
+      {/* SUB-TAB 5: ASSISTANT SETTINGS */}
+      {subTab === 'SETTINGS' && (
+        <form
+          onSubmit={handleSaveConfig}
+          style={{
+            background: 'var(--bg-surface)',
+            border: '1px solid var(--border-medium)',
+            borderRadius: 'var(--radius-md)',
+            padding: '1.25rem',
+            display: 'flex',
+            flexDirection: 'column',
+            gap: '0.9rem',
+            maxWidth: '640px',
+          }}
+        >
+          <h4 style={{ margin: 0, color: '#fff' }}>Business Assistant Configuration</h4>
+          <p style={{ margin: 0, fontSize: '0.82rem', color: 'var(--text-muted)' }}>
+            By default, all business answers are calculated privately using the built-in verified engine without sending company records to any external AI provider.
+          </p>
+
+          {config ? (
+            <>
+              <label style={{ display: 'flex', flexDirection: 'column', gap: '0.35rem', fontSize: '0.84rem', color: '#fff' }}>
+                Assistant Engine Mode
+                <select
+                  value={config.providerType || config.provider_type || 'deterministic_only'}
+                  onChange={e => setConfig({ ...config, providerType: e.target.value })}
+                  style={{ padding: '0.6rem 0.8rem', borderRadius: 'var(--radius-sm)', background: 'var(--bg-surface-raised)', border: '1px solid var(--border-medium)', color: '#fff' }}
+                >
+                  <option value="deterministic_only">Built-in Verified Engine (No External AI)</option>
+                  <option value="openai_compatible">OpenAI-Compatible Cloud Model</option>
+                  <option value="ollama">Local Model Server (Ollama)</option>
+                  <option value="lm_studio">Local Model Server (LM Studio)</option>
+                  <option value="groq">Groq Language Model</option>
+                </select>
+              </label>
+
+              <label style={{ display: 'flex', alignItems: 'center', gap: '0.5rem', fontSize: '0.85rem', color: '#fff' }}>
+                <input
+                  type="checkbox"
+                  checked={Boolean(config.externalAiEnabled ?? config.external_ai_enabled)}
+                  onChange={e => setConfig({ ...config, externalAiEnabled: e.target.checked })}
+                />
+                Allow sending summarized, verified business facts to the selected language model for polished narrative phrasing
+              </label>
+
+              <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(220px, 1fr))', gap: '0.75rem' }}>
+                <label style={{ display: 'flex', flexDirection: 'column', gap: '0.3rem', fontSize: '0.82rem', color: 'var(--text-muted)' }}>
+                  Model Name (optional)
+                  <input
+                    type="text"
+                    value={config.modelName ?? config.model_name ?? ''}
+                    onChange={e => setConfig({ ...config, modelName: e.target.value })}
+                    placeholder="e.g., llama3.1 or gpt-4o-mini"
+                    style={{ padding: '0.55rem 0.75rem', borderRadius: 'var(--radius-sm)', background: 'var(--bg-surface-raised)', border: '1px solid var(--border-medium)', color: '#fff' }}
+                  />
+                </label>
+
+                <label style={{ display: 'flex', flexDirection: 'column', gap: '0.3rem', fontSize: '0.82rem', color: 'var(--text-muted)' }}>
+                  Custom Endpoint URL (optional)
+                  <input
+                    type="text"
+                    value={config.endpointUrl ?? config.endpoint_url ?? ''}
+                    onChange={e => setConfig({ ...config, endpointUrl: e.target.value })}
+                    placeholder="e.g., http://localhost:11434/v1/chat/completions"
+                    style={{ padding: '0.55rem 0.75rem', borderRadius: 'var(--radius-sm)', background: 'var(--bg-surface-raised)', border: '1px solid var(--border-medium)', color: '#fff' }}
+                  />
+                </label>
+              </div>
+
+              <div style={{ fontSize: '0.78rem', color: 'var(--text-muted)' }}>
+                Note: Provider access keys are managed securely on the server and are never exposed in the browser. If an external model is unavailable or times out, the assistant automatically returns the verified built-in answer.
+              </div>
+
+              {configMessage && <div style={{ fontSize: '0.84rem', color: 'var(--brand-gold)' }}>{configMessage}</div>}
+
+              <div>
+                <button type="submit" className="btn btn-primary btn-sm" disabled={savingConfig}>
+                  {savingConfig ? 'Saving…' : 'Save Assistant Settings'}
+                </button>
+              </div>
+            </>
+          ) : (
+            <div style={{ fontSize: '0.85rem', color: 'var(--text-muted)' }}>Loading settings…</div>
+          )}
+        </form>
+      )}
+    </div>
+  );
+};

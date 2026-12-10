@@ -807,4 +807,75 @@ export function runMigrations(db: DatabaseType = getDb()) {
     insertMigration.run(15, '015_stage45_46_inventory_and_opportunity_intelligence', new Date().toISOString());
     console.log('[Migration] Applied: 015_stage45_46_inventory_and_opportunity_intelligence');
   }
+
+  // Migration 16: Stage 4.7 Evidence-Grounded Universal AI Business Intelligence Engine
+  if (!appliedVersions.has(16)) {
+    try {
+      db.exec(`
+        CREATE TABLE IF NOT EXISTS organization_ai_settings (
+          organization_id TEXT PRIMARY KEY,
+          provider_type TEXT NOT NULL DEFAULT 'deterministic_only',
+          endpoint_url TEXT,
+          model_name TEXT,
+          external_ai_enabled INTEGER NOT NULL DEFAULT 0,
+          max_context_chars INTEGER NOT NULL DEFAULT 6000,
+          timeout_ms INTEGER NOT NULL DEFAULT 12000,
+          created_at TEXT NOT NULL,
+          updated_at TEXT NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS ai_bi_conversations (
+          id TEXT PRIMARY KEY,
+          organization_id TEXT NOT NULL,
+          user_id TEXT NOT NULL,
+          title TEXT NOT NULL,
+          created_at TEXT NOT NULL,
+          updated_at TEXT NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS ai_bi_messages (
+          id TEXT PRIMARY KEY,
+          organization_id TEXT NOT NULL,
+          conversation_id TEXT NOT NULL REFERENCES ai_bi_conversations(id) ON DELETE CASCADE,
+          user_id TEXT NOT NULL,
+          role TEXT NOT NULL,
+          content TEXT NOT NULL,
+          answer_type TEXT,
+          evidence_strength TEXT,
+          evidence_references TEXT NOT NULL DEFAULT '[]',
+          calculation_explanation TEXT,
+          limitations TEXT NOT NULL DEFAULT '[]',
+          suggested_action TEXT,
+          executed_operations TEXT NOT NULL DEFAULT '[]',
+          provider_used TEXT,
+          created_at TEXT NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS ai_knowledge_documents (
+          id TEXT PRIMARY KEY,
+          organization_id TEXT NOT NULL,
+          title TEXT NOT NULL,
+          source_type TEXT NOT NULL DEFAULT 'COMPANY_DOC',
+          source_ref TEXT,
+          version INTEGER NOT NULL DEFAULT 1,
+          content_text TEXT NOT NULL,
+          chunks TEXT NOT NULL DEFAULT '[]',
+          is_stale INTEGER NOT NULL DEFAULT 0,
+          uploaded_by TEXT,
+          created_at TEXT NOT NULL,
+          updated_at TEXT NOT NULL
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_sq_ai_bi_conv_org ON ai_bi_conversations(organization_id, user_id, updated_at);
+        CREATE INDEX IF NOT EXISTS idx_sq_ai_bi_msg_org ON ai_bi_messages(organization_id, conversation_id, created_at);
+        CREATE INDEX IF NOT EXISTS idx_sq_ai_docs_org ON ai_knowledge_documents(organization_id, updated_at);
+      `);
+    } catch (e: any) {
+      console.warn('[Migration 16 Warning]:', e?.message || e);
+    }
+
+    const insertMigration = db.prepare('INSERT INTO schema_migrations (version, name, applied_at) VALUES (?, ?, ?)');
+    insertMigration.run(16, '016_stage47_ai_business_intelligence', new Date().toISOString());
+    console.log('[Migration] Applied: 016_stage47_ai_business_intelligence');
+  }
 }

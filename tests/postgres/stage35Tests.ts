@@ -89,6 +89,9 @@ export async function runStage35Tests() {
       );
       const tableNames = tablesRes.rows.map(r => r.tablename);
       const expectedTables = [
+        'ai_bi_conversations',
+        'ai_bi_messages',
+        'ai_knowledge_documents',
         'app_schema_migrations',
         'audit_logs',
         'buildings',
@@ -119,6 +122,7 @@ export async function runStage35Tests() {
         'layouts',
         'membership_roles',
         'official_content_cache',
+        'organization_ai_settings',
         'organization_cleaning_rules',
         'organization_intelligence_labels',
         'organization_invitations',

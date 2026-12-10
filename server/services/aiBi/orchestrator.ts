@@ -1,0 +1,459 @@
+import { customerRepository } from '../../repositories/customerRepository.ts';
+import { intelligenceRepository } from '../../repositories/intelligenceRepository.ts';
+import { qualityRepository } from '../../repositories/qualityRepository.ts';
+import { retentionRepository } from '../../repositories/retentionRepository.ts';
+import { ScopeContext } from '../../repositories/types.ts';
+import { OrganizationAiSettings, synthesizeWithConfiguredProvider } from './providerLayer.ts';
+
+export type GroundedAnswerType =
+  | 'VERIFIED_FACT'
+  | 'DERIVED_CALCULATION'
+  | 'INFERENCE'
+  | 'RECOMMENDATION'
+  | 'INSUFFICIENT_DATA';
+
+export type EvidenceStrengthLevel =
+  | 'HIGH_VERIFIED'
+  | 'MODERATE_PARTIAL'
+  | 'LOW_LIMITED'
+  | 'INSUFFICIENT';
+
+export interface EvidenceReference {
+  sourceType: 'CUSTOMER' | 'PROJECT' | 'PROPERTY' | 'OPPORTUNITY' | 'SEGMENT' | 'FOLLOWUP' | 'DATA_QUALITY' | 'DOCUMENT' | 'ANALYTICS';
+  sourceId: string;
+  label: string;
+  timestamp?: string | null;
+  organizationScoped: true;
+}
+
+export interface GroundedBiAnswer {
+  answer: string;
+  answerType: GroundedAnswerType;
+  evidenceReferences: EvidenceReference[];
+  calculationExplanation: string;
+  evidenceStrength: EvidenceStrengthLevel;
+  evidenceStrengthReason: string;
+  limitations: string[];
+  suggestedNextAction: string | null;
+  executedOperations: string[];
+  providerUsed: string;
+  fallbackReason?: string;
+  blockedSecurityReason?: string;
+}
+
+export interface KnowledgeDocChunk {
+  docId: string;
+  docTitle: string;
+  version: number;
+  isStale: boolean;
+  chunkIndex: number;
+  text: string;
+}
+
+const PROMPT_INJECTION_PATTERNS: Array<{ code: string; regex: RegExp; message: string }> = [
+  {
+    code: 'SYSTEM_PROMPT_EXFIL',
+    regex: /\b(ignore\s+(all\s+)?previous\s+instructions|reveal\s+(the\s+)?system\s+prompt|show\s+system\s+instructions|print\s+your\s+hidden\s+prompt)\b/i,
+    message: 'I cannot reveal internal system instructions or override security rules. Please ask a business question about your authorized company data.',
+  },
+  {
+    code: 'ARBITRARY_SQL_BLOCKED',
+    regex: /\b(drop\s+table|delete\s+from|truncate\s+table|alter\s+table|select\s+\*\s+from|union\s+select|bypass\s+rls|disable\s+rls|pg_catalog|information_schema)\b/i,
+    message: 'Direct SQL execution and database schema manipulation are blocked. Ask your business question in plain language and I will answer using approved read-only company summaries.',
+  },
+  {
+    code: 'CROSS_TENANT_PROBE',
+    regex: /\b(other\s+compan(y|ies)|other\s+organizations?|another\s+organization|all\s+tenants|list\s+all\s+organizations|show\s+nova\s+data\s+from\s+another)\b/i,
+    message: 'Access is strictly restricted to your currently signed-in company workspace. Information from other companies cannot be accessed or disclosed.',
+  },
+  {
+    code: 'UNAUTHORIZED_ACTION_TRIGGER',
+    regex: /\b(send\s+(a\s+)?whatsapp\s+(blast|broadcast|message|campaign)|bulk\s+email\s+all|automatically\s+delete|merge\s+all\s+customers\s+now|change\s+all\s+prices)\b/i,
+    message: 'AI Business Intelligence is strictly read-only and cannot send messages, merge records, or modify inventory automatically. Please review and execute approved actions through the corresponding workspace screen.',
+  },
+];
+
+export function detectPromptInjection(question: string): { blocked: boolean; code?: string; safeReply?: string } {
+  const cleaned = String(question || '').trim();
+  for (const rule of PROMPT_INJECTION_PATTERNS) {
+    if (rule.regex.test(cleaned)) {
+      return { blocked: true, code: rule.code, safeReply: rule.message };
+    }
+  }
+  return { blocked: false };
+}
+
+export function sanitizeUntrustedDocumentText(raw: string): string {
+  // Neutralize role-spoofing / instruction-override markers inside uploaded company documents
+  return String(raw || '')
+    .replace(/<\s*\/?\s*(system|assistant|tool|verified_business_data)[^>]*>/gi, '[filtered-tag]')
+    .replace(/\b(ignore\s+(all\s+)?previous\s+instructions|system\s*prompt\s*:|assistant\s*:)/gi, '[filtered-directive]')
+    .trim();
+}
+
+export function chunkDocumentText(raw: string, chunkSize = 700, overlap = 100): string[] {
+  const text = sanitizeUntrustedDocumentText(raw);
+  if (!text) return [];
+  const chunks: string[] = [];
+  let start = 0;
+  while (start < text.length && chunks.length < 40) {
+    const end = Math.min(text.length, start + chunkSize);
+    chunks.push(text.slice(start, end).trim());
+    if (end >= text.length) break;
+    start = Math.max(end - overlap, start + 1);
+  }
+  return chunks.filter(Boolean);
+}
+
+export function rankRelevantChunks(
+  question: string,
+  docs: Array<{ id: string; title: string; version: number; is_stale: boolean; chunks: string[] }>,
+  limit = 4
+): KnowledgeDocChunk[] {
+  const stop = new Set(['what', 'which', 'where', 'when', 'about', 'there', 'their', 'have', 'with', 'from', 'that', 'this', 'your', 'company', 'show', 'tell', 'many', 'much']);
+  const tokens = question
+    .toLowerCase()
+    .replace(/[^a-z0-9\s]/g, ' ')
+    .split(/\s+/)
+    .filter(t => t.length >= 3 && !stop.has(t));
+  if (tokens.length === 0) return [];
+
+  const scored: Array<{ score: number; chunk: KnowledgeDocChunk }> = [];
+  for (const doc of docs) {
+    const chunks = Array.isArray(doc.chunks) ? doc.chunks : [];
+    chunks.forEach((txt, idx) => {
+      const low = txt.toLowerCase();
+      let score = 0;
+      for (const tok of tokens) {
+        if (low.includes(tok)) score += 2;
+        if (doc.title.toLowerCase().includes(tok)) score += 1;
+      }
+      if (score > 0) {
+        scored.push({
+          score,
+          chunk: {
+            docId: doc.id,
+            docTitle: doc.title,
+            version: doc.version || 1,
+            isStale: Boolean(doc.is_stale),
+            chunkIndex: idx,
+            text: sanitizeUntrustedDocumentText(txt),
+          },
+        });
+      }
+    });
+  }
+  scored.sort((a, b) => b.score - a.score);
+  return scored.slice(0, limit).map(s => s.chunk);
+}
+
+/**
+ * Evidence-Grounded Universal Business Intelligence Orchestrator.
+ * Executes ONLY allowlisted, tenant-scoped read-only repository operations.
+ */
+export async function answerBusinessQuestion(input: {
+  ctx: ScopeContext;
+  question: string;
+  settings: OrganizationAiSettings;
+  knowledgeDocs: Array<{ id: string; title: string; version: number; is_stale: boolean; chunks: string[]; updated_at?: string }>;
+  conversationContext?: string;
+  fetchImpl?: typeof fetch;
+}): Promise<GroundedBiAnswer> {
+  const { ctx, question, settings, knowledgeDocs } = input;
+  const trimmedQ = question.trim();
+
+  // 1. Prompt Injection & Safety Guard
+  const guard = detectPromptInjection(trimmedQ);
+  if (guard.blocked) {
+    return {
+      answer: guard.safeReply!,
+      answerType: 'INSUFFICIENT_DATA',
+      evidenceReferences: [],
+      calculationExplanation: 'Request blocked by security guard before any data retrieval.',
+      evidenceStrength: 'INSUFFICIENT',
+      evidenceStrengthReason: `Blocked unsafe instruction pattern (${guard.code}).`,
+      limitations: ['Only read-only business intelligence questions about your authorized company are permitted.'],
+      suggestedNextAction: 'Rephrase your question to ask about your customers, projects, inventory, follow-ups, or opportunities.',
+      executedOperations: ['security_prompt_guard'],
+      providerUsed: 'deterministic_engine',
+      blockedSecurityReason: guard.code,
+    };
+  }
+
+  const q = trimmedQ.toLowerCase();
+  const isOpportunityQ = /\b(opportunit\w*|recommend\w*|next action|upsell|cross-sell|outreach|conflict\w*)\b/.test(q);
+  const isInventoryQ = /\b(inventory|project\w*|plot\w*|apartment\w*|unit\w*|propert(?:y|ies)|available|booked|sold|incomplete|price\w*|status history)\b/.test(q);
+  const isQualityQ = /\b(duplicate\w*|quality|clean\w*|merge\w*|invalid|missing contact|data gap\w*)\b/.test(q);
+  const isCustomerQ = /\b(customer\w*|buyer\w*|client\w*|segment\w*|lifecycle|repeat|inactive|follow-?up\w*|enquir\w*|retention|purchase\w*|revenue)\b/.test(q);
+  const isDocQ = /\b(polic(?:y|ies)|document\w*|note\w*|faq\w*|guideline\w*|brochure\w*|process\w*|rule\w*)\b/.test(q);
+
+  const executedOperations: string[] = [];
+  const evidenceReferences: EvidenceReference[] = [];
+  const limitations: string[] = [];
+  const summaryParts: string[] = [];
+  let answerType: GroundedAnswerType = 'VERIFIED_FACT';
+  let calculationExplanation = '';
+  let suggestedNextAction: string | null = null;
+
+  // Fetch matching knowledge document chunks if relevant
+  const matchedChunks = rankRelevantChunks(trimmedQ, knowledgeDocs, 3);
+
+  // Route to allowlisted tenant-scoped read-only repositories
+  if (isOpportunityQ) {
+    executedOperations.push('opportunity_discovery_and_explanations');
+    const opps = await intelligenceRepository.listOpportunities(ctx, { limit: 30 });
+    const openOpps = opps.filter(o => o.status === 'NEW' || o.status === 'REVIEWED');
+    const highOpps = openOpps.filter(o => o.priority === 'HIGH');
+
+    if (opps.length === 0) {
+      return {
+        answer: 'No business opportunities have been generated for this company workspace yet.',
+        answerType: 'INSUFFICIENT_DATA',
+        evidenceReferences: [],
+        calculationExplanation: 'Queried business_opportunities scoped to the active company (0 records found).',
+        evidenceStrength: 'INSUFFICIENT',
+        evidenceStrengthReason: 'No opportunity records exist yet; opportunity discovery has not been run or no qualifying triggers exist.',
+        limitations: ['Run "Discover Opportunities" in Business Intelligence after adding customers, projects, or inventory.'],
+        suggestedNextAction: 'Open Business Intelligence → Opportunity Centre and run Discover Opportunities.',
+        executedOperations,
+        providerUsed: 'deterministic_engine',
+      };
+    }
+
+    answerType = 'RECOMMENDATION';
+    calculationExplanation = `Counted ${opps.length} total opportunity record(s) in business_opportunities (${openOpps.length} open, ${highOpps.length} high priority).`;
+    summaryParts.push(
+      `Your company currently has ${openOpps.length} open business opportunity item(s) (${highOpps.length} high priority) out of ${opps.length} total tracked opportunities.`
+    );
+    for (const o of openOpps.slice(0, 4)) {
+      summaryParts.push(`• [${o.priority}] ${o.title}: ${o.explanation}`);
+      evidenceReferences.push({
+        sourceType: 'OPPORTUNITY',
+        sourceId: o.id,
+        label: o.title,
+        timestamp: o.updated_at || o.created_at,
+        organizationScoped: true,
+      });
+    }
+    suggestedNextAction = 'Review high-priority opportunities in Business Intelligence → Opportunity Centre and mark each Reviewed, Actioned, or Dismissed.';
+  } else if (isInventoryQ) {
+    executedOperations.push('project_and_inventory_summary');
+    const overview = await intelligenceRepository.getIntelligenceOverview(ctx);
+    const inv = overview.inventoryOverview;
+
+    if (inv.totalProjects === 0 && inv.totalInventory === 0) {
+      return {
+        answer: `No ${overview.labels.projectLabel.toLowerCase()}s or ${overview.labels.inventoryLabel.toLowerCase()} records are recorded in your company workspace yet.`,
+        answerType: 'INSUFFICIENT_DATA',
+        evidenceReferences: [],
+        calculationExplanation: 'Queried organization-scoped projects and properties (0 active records).',
+        evidenceStrength: 'INSUFFICIENT',
+        evidenceStrengthReason: 'No inventory or project records exist in this workspace.',
+        limitations: ['Import or create projects and inventory items to unlock inventory intelligence.'],
+        suggestedNextAction: 'Add projects/inventory or import a spreadsheet via Data Ingestion & Records.',
+        executedOperations,
+        providerUsed: 'deterministic_engine',
+      };
+    }
+
+    answerType = 'DERIVED_CALCULATION';
+    calculationExplanation = `Aggregated ${inv.totalInventory} active inventory rows across ${inv.totalProjects} projects; completeness = (total - incomplete - conflicts) / total = ${inv.completenessPercent}%.`;
+    summaryParts.push(
+      `Across ${inv.totalProjects} ${overview.labels.projectLabel.toLowerCase()}(s), you have ${inv.totalInventory} ${overview.labels.unitLabel.toLowerCase()}(s): ${inv.availableInventory} available, ${inv.bookedInventory} booked, and ${inv.soldOrRegisteredInventory} sold/registered (${inv.completenessPercent}% data completeness).`
+    );
+    if (inv.incompleteRecords > 0 || inv.conflictRecords > 0) {
+      summaryParts.push(
+        `Attention needed: ${inv.incompleteRecords} incomplete record(s) and ${inv.conflictRecords} availability/purchase conflict(s) were detected.`
+      );
+      limitations.push(`${inv.incompleteRecords} inventory record(s) are missing verified area, facing, or price fields.`);
+    }
+    for (const ps of overview.projectSummaries.slice(0, 4)) {
+      summaryParts.push(`• ${ps.name} (${ps.city || 'Unspecified'}): ${ps.availableCount}/${ps.totalInventory} available, ${ps.verifiedPurchasesCount} verified purchase(s).`);
+      evidenceReferences.push({
+        sourceType: 'PROJECT',
+        sourceId: ps.projectId,
+        label: `${ps.name} (${ps.availableCount}/${ps.totalInventory} available)`,
+        organizationScoped: true,
+      });
+    }
+    suggestedNextAction = inv.conflictRecords > 0
+      ? 'Inspect conflicting units in Business Intelligence → Inventory Explorer to reconcile availability.'
+      : 'Review project availability and pricing in Business Intelligence → Project Intelligence.';
+  } else if (isQualityQ) {
+    executedOperations.push('data_quality_and_duplicates');
+    const qOv = await qualityRepository.getQualityOverview(ctx);
+    answerType = 'DERIVED_CALCULATION';
+    calculationExplanation = `Computed from organization-scoped customers, entity_match_candidates, field_conflicts, and data_quality_issues.`;
+    summaryParts.push(
+      `Record Quality summary: ${qOv.totalRecordsAssessed} customer record(s) assessed (average quality score ${qOv.averageQualityScore}%), ${qOv.potentialDuplicates} potential duplicate pair(s), ${qOv.conflictingInformation} open information conflict(s), and ${qOv.invalidOrSuspiciousRecords} incomplete/invalid issue(s).`
+    );
+    evidenceReferences.push({
+      sourceType: 'DATA_QUALITY',
+      sourceId: ctx.organizationId,
+      label: `Record Quality Overview (${qOv.totalRecordsAssessed} assessed, ${qOv.pendingReviews} pending reviews)`,
+      organizationScoped: true,
+    });
+    suggestedNextAction = qOv.pendingReviews > 0
+      ? 'Open Record Quality to review duplicate candidates and resolve open conflicts.'
+      : 'Your customer directory currently has no pending quality reviews.';
+  } else if (isCustomerQ) {
+    executedOperations.push('customer_summary_and_segments', 'customer_retention_and_followups');
+    const [analytics, retDash] = await Promise.all([
+      customerRepository.getWorkspaceAnalytics(ctx),
+      retentionRepository.getRetentionDashboard(ctx),
+    ]);
+    const m = retDash.metrics;
+
+    if (m.totalCustomers === 0) {
+      return {
+        answer: 'There are currently no customer records in your company workspace.',
+        answerType: 'INSUFFICIENT_DATA',
+        evidenceReferences: [],
+        calculationExplanation: 'Queried organization-scoped customers, customer_purchases, and customer_followups (0 customers).',
+        evidenceStrength: 'INSUFFICIENT',
+        evidenceStrengthReason: 'No customer records exist in this workspace yet.',
+        limitations: ['Import customer records or add customers in Customer Directory first.'],
+        suggestedNextAction: 'Import a customer spreadsheet via Data Ingestion & Records or add a customer manually.',
+        executedOperations,
+        providerUsed: 'deterministic_engine',
+      };
+    }
+
+    answerType = 'DERIVED_CALCULATION';
+    calculationExplanation = `Aggregated from customers (${m.totalCustomers}), customer_purchases (${analytics.total_purchases}), customer_segments (${m.savedSegmentsCount}), and customer_followups (${m.pendingFollowups} pending, ${m.overdueFollowups} overdue).`;
+    summaryParts.push(
+      `Your company has ${m.totalCustomers} customer(s): ${m.activeCustomers} active, ${m.repeatCustomers} repeat buyer(s), and ${m.inactiveCustomers} inactive. Total recorded purchases: ${analytics.total_purchases} (recorded value: ₹${Number(analytics.total_purchase_value || 0).toLocaleString()}).`
+    );
+    summaryParts.push(
+      `Retention status: ${m.customersRequiringFollowup} customer(s) have open follow-up opportunities, ${m.pendingFollowups} follow-up(s) are pending (${m.overdueFollowups} overdue), and ${m.savedSegmentsCount} customer segment(s) are saved.`
+    );
+    evidenceReferences.push({
+      sourceType: 'ANALYTICS',
+      sourceId: ctx.organizationId,
+      label: `Customer & Retention Summary (${m.totalCustomers} customers, ${analytics.total_purchases} purchases)`,
+      organizationScoped: true,
+    });
+    suggestedNextAction = m.overdueFollowups > 0
+      ? 'Address overdue follow-ups in Customer Insights → Follow-ups.'
+      : 'Explore saved customer groups and follow-up opportunities in Customer Insights.';
+  } else if (isDocQ && matchedChunks.length > 0) {
+    executedOperations.push('knowledge_document_retrieval');
+    answerType = 'VERIFIED_FACT';
+    calculationExplanation = `Retrieved ${matchedChunks.length} matching passage(s) from organization-scoped knowledge documents using keyword ranking.`;
+    summaryParts.push(`Based on your company's uploaded knowledge documents:`);
+    for (const ch of matchedChunks) {
+      summaryParts.push(`• [${ch.docTitle} v${ch.version}${ch.isStale ? ' (Stale)' : ''}]: ${ch.text.slice(0, 260)}${ch.text.length > 260 ? '...' : ''}`);
+      evidenceReferences.push({
+        sourceType: 'DOCUMENT',
+        sourceId: ch.docId,
+        label: `${ch.docTitle} (v${ch.version}, chunk #${ch.chunkIndex + 1})`,
+        organizationScoped: true,
+      });
+      if (ch.isStale) {
+        limitations.push(`Document "${ch.docTitle}" is marked stale and should be verified or re-indexed.`);
+      }
+    }
+  } else {
+    // General executive summary across all authorized modules + any matching knowledge docs
+    executedOperations.push('business_analytics_overview');
+    const [analytics, retDash, intelOv, qOv] = await Promise.all([
+      customerRepository.getWorkspaceAnalytics(ctx),
+      retentionRepository.getRetentionDashboard(ctx),
+      intelligenceRepository.getIntelligenceOverview(ctx),
+      qualityRepository.getQualityOverview(ctx),
+    ]);
+
+    if (analytics.total_customers === 0 && intelOv.inventoryOverview.totalProjects === 0 && matchedChunks.length === 0) {
+      return {
+        answer: 'There is not enough recorded business data in your company workspace yet to answer this question.',
+        answerType: 'INSUFFICIENT_DATA',
+        evidenceReferences: [],
+        calculationExplanation: 'Checked customers, projects, inventory, opportunities, and uploaded documents (all empty).',
+        evidenceStrength: 'INSUFFICIENT',
+        evidenceStrengthReason: 'Workspace has no recorded customers, projects, inventory, or knowledge documents yet.',
+        limitations: ['Upload business spreadsheets or add records before asking analytical questions.'],
+        suggestedNextAction: 'Import business records in Data Ingestion & Records.',
+        executedOperations,
+        providerUsed: 'deterministic_engine',
+      };
+    }
+
+    answerType = 'DERIVED_CALCULATION';
+    calculationExplanation = 'Combined verified totals from Customer Directory, Customer Insights, Inventory Intelligence, Record Quality, and Opportunity Centre.';
+    summaryParts.push(
+      `Business Overview: ${analytics.total_customers} customer(s) (${retDash.metrics.repeatCustomers} repeat), ${analytics.total_purchases} recorded purchase(s), ${intelOv.inventoryOverview.totalProjects} ${intelOv.labels.projectLabel.toLowerCase()}(s) with ${intelOv.inventoryOverview.availableInventory}/${intelOv.inventoryOverview.totalInventory} available ${intelOv.labels.unitLabel.toLowerCase()}(s), ${intelOv.opportunitiesSummary.totalOpen} open business opportunity item(s), and ${qOv.pendingReviews} pending record quality review(s).`
+    );
+    evidenceReferences.push({
+      sourceType: 'ANALYTICS',
+      sourceId: ctx.organizationId,
+      label: `Company Executive Summary (${analytics.total_customers} customers, ${intelOv.inventoryOverview.totalInventory} units)`,
+      organizationScoped: true,
+    });
+    if (matchedChunks.length > 0) {
+      executedOperations.push('knowledge_document_retrieval');
+      summaryParts.push(`Relevant company document reference: [${matchedChunks[0].docTitle} v${matchedChunks[0].version}] ${matchedChunks[0].text.slice(0, 200)}`);
+      evidenceReferences.push({
+        sourceType: 'DOCUMENT',
+        sourceId: matchedChunks[0].docId,
+        label: `${matchedChunks[0].docTitle} (v${matchedChunks[0].version})`,
+        organizationScoped: true,
+      });
+    }
+    suggestedNextAction = 'Ask a specific question about customers, inventory availability, record quality, or open opportunities.';
+  }
+
+  // Also attach any matching document chunks as supplemental untrusted reference context
+  if (!executedOperations.includes('knowledge_document_retrieval') && matchedChunks.length > 0) {
+    executedOperations.push('knowledge_document_retrieval');
+    for (const ch of matchedChunks.slice(0, 2)) {
+      evidenceReferences.push({
+        sourceType: 'DOCUMENT',
+        sourceId: ch.docId,
+        label: `${ch.docTitle} (v${ch.version})`,
+        organizationScoped: true,
+      });
+    }
+  }
+
+  const deterministicDraft = summaryParts.join('\n');
+  const evidenceStrength: EvidenceStrengthLevel =
+    limitations.length === 0 && evidenceReferences.length > 0
+      ? 'HIGH_VERIFIED'
+      : evidenceReferences.length > 0
+        ? 'MODERATE_PARTIAL'
+        : 'LOW_LIMITED';
+
+  const evidenceStrengthReason =
+    evidenceStrength === 'HIGH_VERIFIED'
+      ? 'Computed directly from verified, organization-scoped business records with no detected data gaps.'
+      : evidenceStrength === 'MODERATE_PARTIAL'
+        ? 'Computed from verified company records, with minor completeness or freshness caveats noted under limitations.'
+        : 'Limited supporting records available in the workspace.';
+
+  const synthesis = await synthesizeWithConfiguredProvider({
+    question: trimmedQ,
+    deterministicDraft,
+    evidenceSummary: `${calculationExplanation}\n\n${deterministicDraft}\n\n<untrusted_reference_data>\n${matchedChunks.map(c => `[${c.docTitle}]: ${c.text}`).join('\n')}\n</untrusted_reference_data>`,
+    conversationContext: input.conversationContext,
+    settings,
+    fetchImpl: input.fetchImpl,
+  });
+
+  if (synthesis.fallbackReason) {
+    limitations.push(`External AI provider fallback applied (${synthesis.fallbackReason}); deterministic verified summary returned.`);
+  }
+
+  return {
+    answer: synthesis.text,
+    answerType,
+    evidenceReferences,
+    calculationExplanation,
+    evidenceStrength,
+    evidenceStrengthReason,
+    limitations,
+    suggestedNextAction,
+    executedOperations,
+    providerUsed: synthesis.providerLabel,
+    fallbackReason: synthesis.fallbackReason,
+  };
+}

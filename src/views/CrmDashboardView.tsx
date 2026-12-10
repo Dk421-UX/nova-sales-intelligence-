@@ -8,6 +8,7 @@ import { UniversalIngestionWorkspace } from '../components/CRM/UniversalIngestio
 import { CustomerMasterWorkspace } from '../components/CRM/CustomerMasterWorkspace.tsx';
 import { CustomerRetentionWorkspace } from '../components/CRM/CustomerRetentionWorkspace.tsx';
 import { BusinessIntelligenceWorkspace } from '../components/CRM/BusinessIntelligenceWorkspace.tsx';
+import { AiBusinessIntelligenceWorkspace } from '../components/CRM/AiBusinessIntelligenceWorkspace.tsx';
 import { RecordQualityWorkspace } from '../components/CRM/RecordQualityWorkspace.tsx';
 import { TeamSettingsWorkspace } from '../components/CRM/TeamSettingsWorkspace.tsx';
 import { LayoutMapperTool } from '../components/CRM/LayoutMapperTool.tsx';
@@ -38,7 +39,7 @@ export const CrmDashboardView: React.FC<CrmDashboardViewProps> = ({
   const [layout, setLayout] = useState<LayoutPlan | null>(null);
   const [buildings, setBuildings] = useState<Building[]>([]);
   const [draftCount, setDraftCount] = useState<number>(0);
-  const [activeTab, setActiveTab] = useState<'OVERVIEW' | 'INTELLIGENCE' | 'RETENTION' | 'INGESTION' | 'QUALITY' | 'CUSTOMERS' | 'PURCHASES' | 'INVENTORY' | 'HEALTH' | 'TEAM' | 'SETTINGS' | 'AUDIT'>('OVERVIEW');
+  const [activeTab, setActiveTab] = useState<'OVERVIEW' | 'AI_BI' | 'INTELLIGENCE' | 'RETENTION' | 'INGESTION' | 'QUALITY' | 'CUSTOMERS' | 'PURCHASES' | 'INVENTORY' | 'HEALTH' | 'TEAM' | 'SETTINGS' | 'AUDIT'>('OVERVIEW');
   const [projectHealth, setProjectHealth] = useState<any>(null);
   const [layoutAnalysis, setLayoutAnalysis] = useState<any>(null);
 
@@ -690,6 +691,7 @@ export const CrmDashboardView: React.FC<CrmDashboardViewProps> = ({
         <div style={{ display: 'flex', gap: '0.45rem', marginBottom: '1.5rem', borderBottom: '1px solid var(--border-subtle)', paddingBottom: '0.6rem', flexWrap: 'wrap' }}>
           {[
             { key: 'OVERVIEW', label: 'Overview' },
+            { key: 'AI_BI', label: 'Ask Your Business' },
             { key: 'INTELLIGENCE', label: 'Business Intelligence' },
             { key: 'RETENTION', label: 'Customer Insights' },
             { key: 'CUSTOMERS', label: `Customer Directory (${workspaceAnalytics?.total_customers ?? 0})` },
@@ -740,13 +742,16 @@ export const CrmDashboardView: React.FC<CrmDashboardViewProps> = ({
                 </div>
               </div>
               <div style={{ display: 'flex', gap: '0.5rem', flexWrap: 'wrap' }}>
-                <button className="btn btn-primary btn-sm" onClick={() => setActiveTab('INTELLIGENCE')}>Open Opportunity Centre</button>
+                <button className="btn btn-primary btn-sm" onClick={() => setActiveTab('AI_BI')}>Ask Your Business</button>
+                <button className="btn btn-secondary btn-sm" onClick={() => setActiveTab('INTELLIGENCE')}>Open Opportunity Centre</button>
                 <button className="btn btn-secondary btn-sm" onClick={() => setActiveTab('RETENTION')}>Open Customer Insights</button>
                 <button className="btn btn-secondary btn-sm" onClick={() => setActiveTab('QUALITY')}>Review Record Quality</button>
                 <button className="btn btn-secondary btn-sm" onClick={() => setActiveTab('CUSTOMERS')}>Open Customer Directory</button>
               </div>
             </div>
           </div>
+        ) : activeTab === 'AI_BI' ? (
+          <AiBusinessIntelligenceWorkspace />
         ) : activeTab === 'INTELLIGENCE' ? (
           <BusinessIntelligenceWorkspace />
         ) : activeTab === 'RETENTION' ? (
