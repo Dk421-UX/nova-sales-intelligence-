@@ -15,20 +15,18 @@ interface SaasLandingViewProps {
   onGetStarted: () => void;
   onSignIn: () => void;
   onAcceptInvite: () => void;
-  onOpenTenantShowcase: (slug: string) => void;
+  onOpenTenantShowcase?: (slug: string) => void;
 }
 
 export const SaasLandingView: React.FC<SaasLandingViewProps> = ({
   onGetStarted,
   onSignIn,
   onAcceptInvite,
-  onOpenTenantShowcase,
 }) => {
   const [productName, setProductName] = useState('Universal Data Intelligence Platform');
   const [productTagline, setProductTagline] = useState(
     'Bring scattered spreadsheets, customer records, and sales history into one private company workspace—so your team can trust every profile and make confident decisions.'
   );
-  const [showcases, setShowcases] = useState<Array<{ slug: string; displayName: string; businessCategory: string; tagline?: string }>>([]);
 
   useEffect(() => {
     api
@@ -36,22 +34,14 @@ export const SaasLandingView: React.FC<SaasLandingViewProps> = ({
       .then(meta => {
         if (meta.productName) setProductName(meta.productName);
         if (meta.productTagline) setProductTagline(meta.productTagline);
-        setShowcases(meta.publicShowcases || []);
       })
       .catch(() => {
-        setShowcases([
-          {
-            slug: 'nova',
-            displayName: 'NOVA Life Space',
-            businessCategory: 'real_estate',
-            tagline: 'Verified Plots, Villas & Apartments',
-          },
-        ]);
+        // Keep clean default copy; never expose any organization names
       });
   }, []);
 
   return (
-    <div style={{ minHeight: '100vh', background: '#0b0f17', color: '#e2e8f0', display: 'flex', flexDirection: 'column' }}>
+    <div style={{ minHeight: '100vh', background: '#0b0f17', color: '#e2e8f0', display: 'flex', flexDirection: 'column', overflowX: 'hidden' }}>
       {/* Public Navigation */}
       <header
         style={{
@@ -63,18 +53,8 @@ export const SaasLandingView: React.FC<SaasLandingViewProps> = ({
           borderBottom: '1px solid rgba(148, 163, 184, 0.16)',
         }}
       >
-        <div
-          className="max-w-7xl"
-          style={{
-            display: 'flex',
-            alignItems: 'center',
-            justifyContent: 'space-between',
-            padding: '0.9rem 1.5rem',
-            gap: '1rem',
-            flexWrap: 'wrap',
-          }}
-        >
-          <div style={{ display: 'flex', alignItems: 'center', gap: '0.75rem' }}>
+        <div className="max-w-7xl saas-nav-bar">
+          <div style={{ display: 'flex', alignItems: 'center', gap: '0.75rem', minWidth: 0 }}>
             <img
               src="/viyaan-ai-logo.png"
               alt="Viyaan AI"
@@ -83,20 +63,20 @@ export const SaasLandingView: React.FC<SaasLandingViewProps> = ({
                 width: 'auto',
                 borderRadius: 6,
                 objectFit: 'contain',
+                flexShrink: 0,
               }}
             />
-            <div>
-              <div style={{ fontWeight: 700, fontSize: '0.98rem', color: '#f8fafc', letterSpacing: '-0.01em' }}>
+            <div style={{ minWidth: 0 }}>
+              <div style={{ fontWeight: 700, fontSize: '0.96rem', color: '#f8fafc', letterSpacing: '-0.01em', lineHeight: 1.2 }}>
                 {productName}
               </div>
               <div style={{ fontSize: '0.72rem', color: '#94a3b8' }}>Powered by Viyaan AI</div>
             </div>
           </div>
 
-          <nav style={{ display: 'flex', alignItems: 'center', gap: '1.1rem', flexWrap: 'wrap', fontSize: '0.88rem' }}>
-            <a href="#capabilities" style={{ color: '#cbd5e1', textDecoration: 'none' }}>Capabilities</a>
-            <a href="#security" style={{ color: '#cbd5e1', textDecoration: 'none' }}>Privacy &amp; Access</a>
-            <a href="#showcases" style={{ color: '#cbd5e1', textDecoration: 'none' }}>Featured Workspaces</a>
+          <nav className="saas-nav-actions">
+            <a href="#capabilities" className="saas-nav-link">Capabilities</a>
+            <a href="#security" className="saas-nav-link">Privacy &amp; Access</a>
             <button className="btn btn-secondary btn-sm" onClick={onAcceptInvite}>
               Accept Invitation
             </button>
@@ -112,17 +92,8 @@ export const SaasLandingView: React.FC<SaasLandingViewProps> = ({
 
       <main style={{ flex: 1 }}>
         {/* Hero Section */}
-        <section
-          className="max-w-7xl"
-          style={{
-            padding: '4.5rem 1.5rem 3.5rem',
-            display: 'grid',
-            gridTemplateColumns: 'minmax(0, 1.25fr) minmax(0, 0.9fr)',
-            gap: '2.5rem',
-            alignItems: 'center',
-          }}
-        >
-          <div>
+        <section className="max-w-7xl saas-hero-grid">
+          <div style={{ minWidth: 0 }}>
             <div
               style={{
                 display: 'inline-flex',
@@ -143,8 +114,8 @@ export const SaasLandingView: React.FC<SaasLandingViewProps> = ({
             <h1
               style={{
                 margin: 0,
-                fontSize: 'clamp(2rem, 4vw, 3.1rem)',
-                lineHeight: 1.12,
+                fontSize: 'clamp(1.75rem, 4vw, 3.05rem)',
+                lineHeight: 1.14,
                 fontWeight: 800,
                 color: '#f8fafc',
                 letterSpacing: '-0.025em',
@@ -152,10 +123,10 @@ export const SaasLandingView: React.FC<SaasLandingViewProps> = ({
             >
               Turn scattered business records into one trustworthy customer directory.
             </h1>
-            <p style={{ margin: '1.25rem 0 2rem', fontSize: '1.05rem', lineHeight: 1.65, color: '#94a3b8', maxWidth: 620 }}>
+            <p style={{ margin: '1.15rem 0 1.8rem', fontSize: '1.02rem', lineHeight: 1.65, color: '#94a3b8', maxWidth: 620 }}>
               {productTagline}
             </p>
-            <div style={{ display: 'flex', gap: '0.85rem', flexWrap: 'wrap' }}>
+            <div style={{ display: 'flex', gap: '0.75rem', flexWrap: 'wrap' }}>
               <button className="btn btn-primary" onClick={onGetStarted}>
                 Create Company Workspace <ArrowRight size={16} />
               </button>
@@ -169,12 +140,13 @@ export const SaasLandingView: React.FC<SaasLandingViewProps> = ({
           <div
             className="card"
             style={{
-              padding: '1.6rem',
+              padding: '1.5rem',
               display: 'flex',
               flexDirection: 'column',
               gap: '1rem',
               background: '#111827',
               border: '1px solid rgba(148, 163, 184, 0.2)',
+              minWidth: 0,
             }}
           >
             <div style={{ fontSize: '0.78rem', fontWeight: 700, color: '#38bdf8', textTransform: 'uppercase', letterSpacing: '0.06em' }}>
@@ -182,12 +154,12 @@ export const SaasLandingView: React.FC<SaasLandingViewProps> = ({
             </div>
             {[
               {
-                title: 'One Private Space Per Company',
-                desc: 'Your company receives its own branded workspace, customer directory, settings, and team access controls.',
+                title: 'Completely Private Company Spaces',
+                desc: 'Your company receives its own branded workspace, customer directory, settings, and access controls—never visible to other companies.',
               },
               {
-                title: 'Individual Employee Accounts',
-                desc: 'Every team member signs in with their own account—start with one administrator and invite staff anytime.',
+                title: 'One Simple Login for Every Employee',
+                desc: 'Every team member signs in once with their own account—start with one administrator and invite staff anytime.',
               },
               {
                 title: 'Clean, Verified Customer Records',
@@ -206,17 +178,17 @@ export const SaasLandingView: React.FC<SaasLandingViewProps> = ({
         </section>
 
         {/* Capabilities */}
-        <section id="capabilities" style={{ borderTop: '1px solid rgba(148, 163, 184, 0.12)', padding: '3.5rem 1.5rem' }}>
+        <section id="capabilities" style={{ borderTop: '1px solid rgba(148, 163, 184, 0.12)', padding: '3rem 1.25rem' }}>
           <div className="max-w-7xl">
-            <div style={{ marginBottom: '2rem', maxWidth: 660 }}>
-              <h2 style={{ margin: 0, fontSize: '1.65rem', fontWeight: 700, color: '#f8fafc' }}>
+            <div style={{ marginBottom: '1.75rem', maxWidth: 660 }}>
+              <h2 style={{ margin: 0, fontSize: 'clamp(1.35rem, 2.5vw, 1.65rem)', fontWeight: 700, color: '#f8fafc' }}>
                 Everything your team needs to keep business records accurate
               </h2>
               <p style={{ margin: '0.5rem 0 0', fontSize: '0.95rem', color: '#94a3b8' }}>
                 Built for business owners, operations managers, and customer teams—no technical background required.
               </p>
             </div>
-            <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(260px, 1fr))', gap: '1.15rem' }}>
+            <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(240px, 1fr))', gap: '1rem' }}>
               {[
                 {
                   icon: FileSpreadsheet,
@@ -236,12 +208,12 @@ export const SaasLandingView: React.FC<SaasLandingViewProps> = ({
                 {
                   icon: Building2,
                   title: 'Industry-Ready Modules',
-                  desc: 'Enable modules tailored to your business—including real estate inventory, property layouts, and customer enquiry tracking.',
+                  desc: 'Enable modules tailored to your business—including inventory management, property layouts, and customer retention tracking.',
                 },
               ].map(card => {
                 const Icon = card.icon;
                 return (
-                  <div key={card.title} className="card" style={{ padding: '1.4rem', display: 'flex', flexDirection: 'column', gap: '0.65rem' }}>
+                  <div key={card.title} className="card" style={{ padding: '1.35rem', display: 'flex', flexDirection: 'column', gap: '0.65rem' }}>
                     <div
                       style={{
                         width: 38,
@@ -266,14 +238,14 @@ export const SaasLandingView: React.FC<SaasLandingViewProps> = ({
         </section>
 
         {/* Privacy & Security */}
-        <section id="security" style={{ borderTop: '1px solid rgba(148, 163, 184, 0.12)', padding: '3.5rem 1.5rem', background: 'rgba(15, 23, 42, 0.35)' }}>
+        <section id="security" style={{ borderTop: '1px solid rgba(148, 163, 184, 0.12)', padding: '3rem 1.25rem', background: 'rgba(15, 23, 42, 0.35)' }}>
           <div className="max-w-7xl">
-            <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(280px, 1fr))', gap: '1.25rem' }}>
+            <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(250px, 1fr))', gap: '1.1rem' }}>
               {[
                 {
                   icon: Lock,
                   title: 'Strict Company Privacy',
-                  desc: 'Every company workspace is completely separated. Staff in one company can never view or modify another company’s customers or files.',
+                  desc: 'Every company workspace is completely private. Companies never see other platform customers, logos, employees, or business records.',
                 },
                 {
                   icon: ShieldCheck,
@@ -288,7 +260,7 @@ export const SaasLandingView: React.FC<SaasLandingViewProps> = ({
               ].map(item => {
                 const Icon = item.icon;
                 return (
-                  <div key={item.title} className="card" style={{ padding: '1.35rem', display: 'flex', gap: '0.9rem', alignItems: 'flex-start' }}>
+                  <div key={item.title} className="card" style={{ padding: '1.3rem', display: 'flex', gap: '0.85rem', alignItems: 'flex-start' }}>
                     <Icon size={20} color="#34d399" style={{ flexShrink: 0, marginTop: 2 }} />
                     <div>
                       <h3 style={{ margin: 0, fontSize: '0.98rem', fontWeight: 700, color: '#f8fafc' }}>{item.title}</h3>
@@ -300,49 +272,10 @@ export const SaasLandingView: React.FC<SaasLandingViewProps> = ({
             </div>
           </div>
         </section>
-
-        {/* Featured Company Workspaces */}
-        {showcases.length > 0 && (
-          <section id="showcases" style={{ borderTop: '1px solid rgba(148, 163, 184, 0.12)', padding: '3.5rem 1.5rem' }}>
-            <div className="max-w-7xl">
-              <h2 style={{ margin: 0, fontSize: '1.45rem', fontWeight: 700, color: '#f8fafc' }}>
-                Public Company Showcases
-              </h2>
-              <p style={{ margin: '0.4rem 0 1.5rem', fontSize: '0.9rem', color: '#94a3b8' }}>
-                Explore public customer storefronts powered by independent company workspaces.
-              </p>
-              <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(280px, 1fr))', gap: '1rem' }}>
-                {showcases.map(sc => (
-                  <div
-                    key={sc.slug}
-                    className="card"
-                    style={{
-                      padding: '1.35rem',
-                      display: 'flex',
-                      justifyContent: 'space-between',
-                      alignItems: 'center',
-                      gap: '1rem',
-                    }}
-                  >
-                    <div>
-                      <div style={{ fontWeight: 700, fontSize: '1rem', color: '#f8fafc' }}>{sc.displayName}</div>
-                      <div style={{ fontSize: '0.82rem', color: '#94a3b8', marginTop: '0.2rem' }}>
-                        {sc.tagline || 'Independent Company Workspace'}
-                      </div>
-                    </div>
-                    <button className="btn btn-secondary btn-sm" onClick={() => onOpenTenantShowcase(sc.slug)}>
-                      Explore <ArrowRight size={14} />
-                    </button>
-                  </div>
-                ))}
-              </div>
-            </div>
-          </section>
-        )}
       </main>
 
       {/* Footer with Viyaan AI Attribution */}
-      <footer style={{ borderTop: '1px solid rgba(148, 163, 184, 0.14)', padding: '1.75rem 1.5rem', background: '#080c13' }}>
+      <footer style={{ borderTop: '1px solid rgba(148, 163, 184, 0.14)', padding: '1.5rem 1.25rem', background: '#080c13' }}>
         <div
           className="max-w-7xl"
           style={{

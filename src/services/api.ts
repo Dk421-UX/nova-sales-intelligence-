@@ -1079,6 +1079,20 @@ export const api = {
     );
   },
 
+  async logoutSaasSession() {
+    try {
+      await request<{ success: boolean }>(
+        '/saas/auth/logout',
+        { method: 'POST', headers: getCrmHeaders() },
+        'Failed to sign out'
+      );
+    } catch {
+      // Always clear local state even if token already expired
+    } finally {
+      this.clearWorkspaceState();
+    }
+  },
+
   // --- Stage 4.3: Record Quality, Duplicate Review, Conflicts & Merge Management ---
   async getQualityOverview() {
     return request<{ success: boolean; overview: any }>(

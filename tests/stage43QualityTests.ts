@@ -305,7 +305,31 @@ export async function runStage43QualityTests(assertFn: (cond: boolean, msg: stri
       'Remediated customer is restored to ACTIVE with its original purchase'
     );
 
-    // 4. Viyaan AI branding & business-friendly UI checks
+    // 4. Strict Company Privacy & Server-Side Session Revocation
+    const metaRes = await fetch(`${base}/api/saas/platform-meta`);
+    const metaData = await metaRes.json() as any;
+    assertFn(
+      metaRes.status === 200 &&
+        metaData.providerName === 'Viyaan AI' &&
+        Array.isArray(metaData.publicShowcases) &&
+        metaData.publicShowcases.length === 0 &&
+        !JSON.stringify(metaData).includes('Company Alpha') &&
+        !JSON.stringify(metaData).includes('NOVA'),
+      'Public platform-meta enforces strict company privacy (zero company enumeration)'
+    );
+
+    const logoutRes = await fetch(`${base}/api/saas/auth/logout`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${tokenB}` },
+    });
+    assertFn(logoutRes.status === 200, 'Server-side logout revokes active session cleanly');
+
+    const postLogoutRes = await fetch(`${base}/api/saas/workspaces`, {
+      headers: { Authorization: `Bearer ${tokenB}` },
+    });
+    assertFn(postLogoutRes.status === 401, 'Revoked session token is immediately rejected with 401');
+
+    // 5. Viyaan AI branding, privacy & responsive UI checks
     const logoExists = fs.existsSync(path.join(rootDir, 'public', 'viyaan-ai-logo.png'));
     assertFn(logoExists, 'Official Viyaan AI logo asset exists in public/viyaan-ai-logo.png');
 
@@ -313,9 +337,11 @@ export async function runStage43QualityTests(assertFn: (cond: boolean, msg: stri
     assertFn(
       landingSrc.includes('/viyaan-ai-logo.png') &&
         landingSrc.includes('Viyaan AI') &&
+        landingSrc.includes('saas-hero-grid') &&
+        !landingSrc.includes('Public Company Showcases') &&
         !landingSrc.includes('PostgreSQL') &&
         !landingSrc.includes('RLS'),
-      'Public landing view integrates Viyaan AI branding without technical jargon'
+      'Public landing view integrates Viyaan AI branding, responsive layout, zero company directory, and no technical jargon'
     );
   } finally {
     await new Promise<void>(resolve => server.close(() => resolve()));

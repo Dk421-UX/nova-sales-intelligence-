@@ -78,7 +78,7 @@ export const App: React.FC = () => {
   };
 
   const handleLogout = () => {
-    api.clearWorkspaceState();
+    void api.logoutSaasSession();
     setCurrentView('landing');
   };
 

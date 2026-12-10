@@ -181,8 +181,8 @@ export const CustomerMasterWorkspace: React.FC<CustomerMasterWorkspaceProps> = (
       )}
 
       {subTab === 'CUSTOMERS' ? (
-        <div style={{ display: 'grid', gridTemplateColumns: selectedProfile ? 'minmax(300px, 1.1fr) minmax(320px, 1fr)' : '1fr', gap: '1.25rem', alignItems: 'start' }}>
-          <div style={{ background: 'var(--bg-surface)', border: '1px solid var(--border-medium)', borderRadius: 'var(--radius-md)', padding: '1.25rem' }}>
+        <div className={`saas-customer-layout ${selectedProfile ? '' : 'single'}`}>
+          <div style={{ background: 'var(--bg-surface)', border: '1px solid var(--border-medium)', borderRadius: 'var(--radius-md)', padding: '1.15rem', minWidth: 0 }}>
             <div style={{ display: 'flex', gap: '0.6rem', marginBottom: '1rem', flexWrap: 'wrap' }}>
               <div style={{ position: 'relative', flex: 1, minWidth: 200 }}>
                 <Search size={14} style={{ position: 'absolute', left: '0.75rem', top: '50%', transform: 'translateY(-50%)', color: 'var(--text-muted)' }} />
@@ -211,7 +211,7 @@ export const CustomerMasterWorkspace: React.FC<CustomerMasterWorkspaceProps> = (
                 No customers in this organization yet. Upload a Customer or Purchase dataset in <strong>Data Intelligence</strong> or add one manually above.
               </p>
             ) : (
-              <div style={{ overflowX: 'auto' }}>
+              <div className="saas-table-wrap">
                 <table className="inventory-table" style={{ width: '100%' }}>
                   <thead>
                     <tr>

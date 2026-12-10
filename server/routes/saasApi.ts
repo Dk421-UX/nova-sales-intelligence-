@@ -4,7 +4,7 @@ import { z } from 'zod';
 import { getDb } from '../db/database.ts';
 import { isPostgresEnabled } from '../db/postgres/pool.ts';
 import { withPostgresTransaction } from '../db/postgres/transaction.ts';
-import { authenticateToken, AuthRequest, optionalAuth, requirePermission, resolveTenantContext } from '../middleware/auth.ts';
+import { authenticateToken, AuthRequest, optionalAuth, requirePermission, resolveTenantContext, revokeSessionToken } from '../middleware/auth.ts';
 import { rateLimit, validateBody } from '../middleware/security.ts';
 import {
   acceptInvitationToken,
@@ -138,71 +138,31 @@ const updateConfigSchema = z.object({
 
 export const saasRouter = Router();
 
-// Public platform metadata (universal product identity + public showcase tenants metadata, zero private org leakage)
+// Public platform metadata — STRICT COMPANY PRIVACY: never lists or enumerates companies on the platform
 saasRouter.get('/platform-meta', async (_req: Request, res: Response) => {
   try {
-    let publicShowcases: Array<{ slug: string; displayName: string; businessCategory: string; tagline?: string }> = [];
-    if (isPostgresEnabled()) {
-      publicShowcases = await withPostgresTransaction({ readOnly: true }, async db => {
-        const resRows = await db.query<any>(
-          `SELECT o.slug, o.display_name, s.business_category, s.branding
-           FROM organizations o
-           JOIN organization_settings s ON s.organization_id = o.id
-           WHERE o.status = 'ACTIVE' AND s.public_catalog_enabled = true
-           ORDER BY o.created_at ASC
-           LIMIT 10`
-        );
-        return resRows.rows.map(r => ({
-          slug: r.slug,
-          displayName: r.display_name,
-          businessCategory: r.business_category || 'real_estate',
-          tagline: r.branding?.tagline || undefined,
-        }));
-      });
-    } else {
-      const db = getDb();
-      const rows = db
-        .prepare(
-          `SELECT o.slug, o.display_name, s.business_category, s.branding
-           FROM saas_organizations o
-           JOIN saas_organization_settings s ON s.organization_id = o.id
-           WHERE o.status = 'ACTIVE' AND s.public_catalog_enabled = 1
-           ORDER BY o.created_at ASC LIMIT 10`
-        )
-        .all() as any[];
-      publicShowcases = rows.map(r => {
-        let branding: any = {};
-        try { branding = JSON.parse(r.branding || '{}'); } catch {}
-        return {
-          slug: r.slug,
-          displayName: r.display_name,
-          businessCategory: r.business_category || 'real_estate',
-          tagline: branding?.tagline,
-        };
-      });
-      if (publicShowcases.length === 0) {
-        publicShowcases = [
-          {
-            slug: 'nova',
-            displayName: 'NOVA Life Space',
-            businessCategory: 'real_estate',
-            tagline: 'Verified Plots, Villas & Apartments',
-          },
-        ];
-      }
-    }
-
     res.json({
       success: true,
       providerName: 'Viyaan AI',
       providerLogoUrl: '/viyaan-ai-logo.png',
       productName: 'Universal Data Intelligence Platform',
       productTagline: 'Bring your business records into one private company workspace—clean customer profiles, resolve duplicates, and make confident decisions.',
-      publicShowcases,
+      publicShowcases: [],
     });
   } catch (err) {
     handleSaasError(res, err, 'Failed to load platform metadata.');
   }
+});
+
+// Server-side session revocation on logout
+saasRouter.post('/auth/logout', authenticateToken, async (req: AuthRequest, res: Response) => {
+  const authHeader = req.headers['authorization'];
+  const token = authHeader && authHeader.split(' ')[1];
+  if (token) {
+    const expSec = typeof (req.user as any)?.exp === 'number' ? (req.user as any).exp : undefined;
+    revokeSessionToken(token, expSec ? expSec * 1000 : undefined);
+  }
+  res.json({ success: true, message: 'Signed out cleanly.' });
 });
 
 // Authentication & Registration

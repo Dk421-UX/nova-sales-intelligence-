@@ -25,12 +25,46 @@ export interface AuthRequest extends Request {
   tenantContext?: TenantContext;
 }
 
+// Server-side revoked session token registry (keyed by SHA-256 hash of token -> expiry epoch ms)
+const revokedTokenHashes = new Map<string, number>();
+
+function hashSessionToken(token: string): string {
+  return crypto.createHash('sha256').update(token).digest('hex');
+}
+
+export function revokeSessionToken(token: string, expiresAtMs?: number): void {
+  if (!token) return;
+  const now = Date.now();
+  // Prune expired entries opportunistically
+  if (revokedTokenHashes.size > 1000) {
+    for (const [hash, exp] of revokedTokenHashes.entries()) {
+      if (exp <= now) revokedTokenHashes.delete(hash);
+    }
+  }
+  revokedTokenHashes.set(hashSessionToken(token), expiresAtMs || now + 24 * 3600_000);
+}
+
+export function isSessionTokenRevoked(token: string): boolean {
+  const hash = hashSessionToken(token);
+  const exp = revokedTokenHashes.get(hash);
+  if (!exp) return false;
+  if (exp <= Date.now()) {
+    revokedTokenHashes.delete(hash);
+    return false;
+  }
+  return true;
+}
+
 export function authenticateToken(req: AuthRequest, res: Response, next: NextFunction) {
   const authHeader = req.headers['authorization'];
   const token = authHeader && authHeader.split(' ')[1];
 
   if (!token) {
     return res.status(401).json({ error: 'Authentication required. Please log in.' });
+  }
+
+  if (isSessionTokenRevoked(token)) {
+    return res.status(401).json({ error: 'Session has been signed out. Please sign in again.', code: 'SESSION_REVOKED' });
   }
 
   if (!config.jwtSecret) return res.status(503).json({ error: 'Authentication is not configured.' });
@@ -62,7 +96,7 @@ export function optionalAuth(req: AuthRequest, res: Response, next: NextFunction
   const authHeader = req.headers['authorization'];
   const token = authHeader && authHeader.split(' ')[1];
 
-  if (token && config.jwtSecret) {
+  if (token && config.jwtSecret && !isSessionTokenRevoked(token)) {
     jwt.verify(token, config.jwtSecret, { algorithms: ['HS256'] }, (err, decoded) => {
       if (!err && decoded && typeof decoded === 'object' && (decoded as any).id) {
         req.user = decoded as AuthenticatedUser;
