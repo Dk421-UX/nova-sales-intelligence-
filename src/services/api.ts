@@ -2304,4 +2304,164 @@ export const api = {
       'Failed to execute approval action'
     );
   },
+
+  // ==========================================
+  // STAGE 5.6 MULTI-CHANNEL EXECUTION ENGINE
+  // ==========================================
+
+  async listExecutionProviders() {
+    return request<{ success: boolean; masterKeyConfigured: boolean; supportedCatalog: any[]; configs: any[] }>(
+      '/crm/execution/providers',
+      { headers: getCrmHeaders() },
+      'Failed to load provider configurations'
+    );
+  },
+
+  async upsertExecutionProvider(payload: any) {
+    return request<{ success: boolean; config: any; validation: any }>(
+      '/crm/execution/providers',
+      {
+        method: 'PUT',
+        headers: getCrmHeaders({ 'Content-Type': 'application/json' }),
+        body: JSON.stringify(payload),
+      },
+      'Failed to save provider configuration'
+    );
+  },
+
+  async validateExecutionProvider(channelType: string) {
+    return request<{ success: boolean; configured: boolean; validation: any }>(
+      `/crm/execution/providers/${encodeURIComponent(channelType)}/validate`,
+      { method: 'POST', headers: getCrmHeaders() },
+      'Failed to validate provider configuration'
+    );
+  },
+
+  async preflightCampaignExecution(payload: { campaignId: string; providerTemplateName?: string | null; dltTemplateId?: string | null }) {
+    return request<{ success: boolean; preflight: any }>(
+      '/crm/execution/preflight',
+      {
+        method: 'POST',
+        headers: getCrmHeaders({ 'Content-Type': 'application/json' }),
+        body: JSON.stringify(payload),
+      },
+      'Failed to run execution preflight check'
+    );
+  },
+
+  async listExecutions(params?: { status?: string; limit?: number }) {
+    const qs = new URLSearchParams();
+    if (params?.status) qs.set('status', params.status);
+    if (params?.limit) qs.set('limit', String(params.limit));
+    const suffix = qs.toString() ? `?${qs.toString()}` : '';
+    return request<{ success: boolean; executions: any[] }>(
+      `/crm/execution/executions${suffix}`,
+      { headers: getCrmHeaders() },
+      'Failed to list communication executions'
+    );
+  },
+
+  async createCampaignExecution(payload: any) {
+    return request<{ success: boolean; deduplicated: boolean; execution: any; stateCounts: any; items: any[]; deliveryEvents: any[] }>(
+      '/crm/execution/executions',
+      {
+        method: 'POST',
+        headers: getCrmHeaders({ 'Content-Type': 'application/json' }),
+        body: JSON.stringify(payload),
+      },
+      'Failed to create campaign execution'
+    );
+  },
+
+  async getExecutionDetail(executionId: string) {
+    return request<{ success: boolean; execution: any; stateCounts: any; items: any[]; deliveryEvents: any[] }>(
+      `/crm/execution/executions/${encodeURIComponent(executionId)}`,
+      { headers: getCrmHeaders() },
+      'Failed to load execution detail'
+    );
+  },
+
+  async controlCampaignExecution(executionId: string, payload: { action: 'START' | 'PAUSE' | 'RESUME' | 'CANCEL'; reason?: string | null }) {
+    return request<{ success: boolean; execution: any; stateCounts: any; items: any[]; deliveryEvents: any[] }>(
+      `/crm/execution/executions/${encodeURIComponent(executionId)}/control`,
+      {
+        method: 'POST',
+        headers: getCrmHeaders({ 'Content-Type': 'application/json' }),
+        body: JSON.stringify(payload),
+      },
+      'Failed to control campaign execution'
+    );
+  },
+
+  async triggerExecutionWorkerTick(payload: { executionId?: string; batchSize?: number } = {}) {
+    return request<{ success: boolean; summary: any }>(
+      '/crm/execution/worker/tick',
+      {
+        method: 'POST',
+        headers: getCrmHeaders({ 'Content-Type': 'application/json' }),
+        body: JSON.stringify(payload),
+      },
+      'Failed to process worker batch'
+    );
+  },
+
+  async retryExecutionItem(itemId: string) {
+    return request<{ success: boolean; retried: boolean; itemId: string }>(
+      `/crm/execution/items/${encodeURIComponent(itemId)}/retry`,
+      { method: 'POST', headers: getCrmHeaders() },
+      'Failed to retry item'
+    );
+  },
+
+  async reconcileUnknownExecutionItem(itemId: string, payload: { resolution: 'MARK_DELIVERED' | 'MARK_FAILED' | 'ALLOW_RESEND' | 'CANCEL'; providerMessageId?: string | null; reason: string }) {
+    return request<{ success: boolean; reconciled: boolean; itemId: string; newState: string }>(
+      `/crm/execution/items/${encodeURIComponent(itemId)}/reconcile`,
+      {
+        method: 'POST',
+        headers: getCrmHeaders({ 'Content-Type': 'application/json' }),
+        body: JSON.stringify(payload),
+      },
+      'Failed to reconcile unknown item'
+    );
+  },
+
+  async listInboundCommunications(params?: { resolutionStatus?: string; limit?: number }) {
+    const qs = new URLSearchParams();
+    if (params?.resolutionStatus) qs.set('resolutionStatus', params.resolutionStatus);
+    if (params?.limit) qs.set('limit', String(params.limit));
+    const suffix = qs.toString() ? `?${qs.toString()}` : '';
+    return request<{ success: boolean; messages: any[] }>(
+      `/crm/execution/inbound${suffix}`,
+      { headers: getCrmHeaders() },
+      'Failed to load inbound messages'
+    );
+  },
+
+  async linkInboundCommunication(inboundId: string, customerId: string) {
+    return request<{ success: boolean; linked: boolean }>(
+      `/crm/execution/inbound/${encodeURIComponent(inboundId)}/link`,
+      {
+        method: 'POST',
+        headers: getCrmHeaders({ 'Content-Type': 'application/json' }),
+        body: JSON.stringify({ customerId }),
+      },
+      'Failed to link inbound message'
+    );
+  },
+
+  async listCommunicationSuppressions() {
+    return request<{ success: boolean; suppressions: any[] }>(
+      '/crm/execution/suppressions',
+      { headers: getCrmHeaders() },
+      'Failed to load suppression list'
+    );
+  },
+
+  async getExecutionAnalytics() {
+    return request<{ success: boolean; metrics: any; operationalHealth: any }>(
+      '/crm/execution/analytics',
+      { headers: getCrmHeaders() },
+      'Failed to load execution analytics'
+    );
+  },
 };

@@ -22,6 +22,8 @@ import { intelligenceRouter } from './routes/intelligenceApi.ts';
 import { aiBiRouter } from './routes/aiBiApi.ts';
 import { communicationRouter } from './routes/communicationApi.ts';
 import { campaignStudioRouter } from './routes/campaignStudioApi.ts';
+import { executionRouter } from './routes/executionApi.ts';
+import { webhookRouter } from './routes/webhookApi.ts';
 import { dataIntelligenceRouter } from './routes/dataIntelligenceApi.ts';
 import { aiRouter } from './routes/aiApi.ts';
 import { organizationRouter } from './routes/organizationApi.ts';
@@ -58,6 +60,10 @@ app.use(cors({
   allowedHeaders: ['Content-Type', 'Authorization', 'X-Organization-Id', 'X-Organization-Slug', 'X-Request-Id'],
   maxAge: 600
 }));
+// Mount provider webhooks BEFORE express.json() so HMAC signatures verify exact raw request bytes
+app.use('/api/webhooks/communications', webhookRouter);
+app.use('/webhooks/communications', webhookRouter);
+
 app.use(express.json({ limit: '1mb' }));
 app.use(express.urlencoded({ extended: true, limit: '1mb' }));
 
@@ -275,6 +281,9 @@ app.use('/crm/communications', communicationRouter);
 
 app.use('/api/crm/campaign-studio', campaignStudioRouter);
 app.use('/crm/campaign-studio', campaignStudioRouter);
+
+app.use('/api/crm/execution', executionRouter);
+app.use('/crm/execution', executionRouter);
 
 app.use('/api/crm/data-intelligence', dataIntelligenceRouter);
 app.use('/crm/data-intelligence', dataIntelligenceRouter);

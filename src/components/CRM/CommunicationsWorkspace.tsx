@@ -13,8 +13,10 @@ import {
   Plus,
   RefreshCw,
   Sparkles,
+  Zap,
 } from 'lucide-react';
 import { CampaignStudioWorkspace } from './CampaignStudioWorkspace.tsx';
+import { CommunicationExecutionWorkspace } from './CommunicationExecutionWorkspace.tsx';
 
 interface CommunicationsWorkspaceProps {
   organizationId?: string;
@@ -33,7 +35,7 @@ const PURPOSES = [
 
 export const CommunicationsWorkspace: React.FC<CommunicationsWorkspaceProps> = ({ organizationId, projects }) => {
   const loadEpochRef = useRef(0);
-  const [subTab, setSubTab] = useState<'STUDIO' | 'CAMPAIGNS' | 'CONSENTS' | 'TEMPLATES' | 'CHANNELS'>('STUDIO');
+  const [subTab, setSubTab] = useState<'STUDIO' | 'EXECUTION' | 'CAMPAIGNS' | 'CONSENTS' | 'TEMPLATES' | 'CHANNELS'>('STUDIO');
   const [overview, setOverview] = useState<any | null>(null);
   const [campaigns, setCampaigns] = useState<any[]>([]);
   const [selectedCampaign, setSelectedCampaign] = useState<{ campaign: any; messages: any[] } | null>(null);
@@ -271,6 +273,7 @@ export const CommunicationsWorkspace: React.FC<CommunicationsWorkspaceProps> = (
           <div style={{ display: 'flex', gap: '0.45rem', flexWrap: 'wrap' }}>
             {[
               { key: 'STUDIO', label: 'Campaign Studio', icon: Sparkles },
+              { key: 'EXECUTION', label: 'Execution Engine', icon: Zap },
               { key: 'CAMPAIGNS', label: `Quick Campaigns (${campaigns.length})`, icon: Send },
               { key: 'CONSENTS', label: 'Consent & Opt-Outs', icon: ShieldCheck },
               { key: 'TEMPLATES', label: `Templates (${templates.length})`, icon: FileText },
@@ -323,6 +326,11 @@ export const CommunicationsWorkspace: React.FC<CommunicationsWorkspaceProps> = (
       {/* SUB-TAB 0: STAGE 5.5 INTELLIGENT CAMPAIGN STUDIO */}
       {subTab === 'STUDIO' && (
         <CampaignStudioWorkspace organizationId={organizationId} projects={projects} />
+      )}
+
+      {/* SUB-TAB 0B: STAGE 5.6 MULTI-CHANNEL EXECUTION ENGINE */}
+      {subTab === 'EXECUTION' && (
+        <CommunicationExecutionWorkspace organizationId={organizationId} />
       )}
 
       {/* SUB-TAB 1: CAMPAIGNS */}

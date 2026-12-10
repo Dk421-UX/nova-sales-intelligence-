@@ -880,6 +880,10 @@ async function runSuite() {
   const { runStage55CampaignStudioTests } = await import('./stage55CampaignStudioTests.ts');
   await runStage55CampaignStudioTests(assert);
 
+  // Stage 5.6 Enterprise Multi-Channel Communication Execution Engine
+  const { runStage56ExecutionTests } = await import('./stage56ExecutionTests.ts');
+  await runStage56ExecutionTests(assert);
+
   // -------------------------------------------------------------
   // SUMMARY & CLEANUP
   // -------------------------------------------------------------

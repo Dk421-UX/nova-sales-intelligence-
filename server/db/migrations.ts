@@ -1357,4 +1357,164 @@ export function runMigrations(db: DatabaseType = getDb()) {
     insertMigration.run(23, '023_stage55_intelligent_campaign_studio', new Date().toISOString());
     console.log('[Migration] Applied: 023_stage55_intelligent_campaign_studio');
   }
+
+  // Migration 24: Stage 5.6 Enterprise Multi-Channel Communication Execution Engine
+  if (!appliedVersions.has(24)) {
+    db.exec(`
+      CREATE TABLE IF NOT EXISTS comm_provider_configs (
+        id TEXT PRIMARY KEY,
+        organization_id TEXT NOT NULL,
+        channel_type TEXT NOT NULL,
+        provider_name TEXT NOT NULL,
+        display_label TEXT NOT NULL,
+        is_enabled INTEGER NOT NULL DEFAULT 0,
+        sender_identifier TEXT,
+        sender_verified INTEGER NOT NULL DEFAULT 0,
+        business_account_id TEXT,
+        api_version TEXT,
+        endpoint_url TEXT,
+        encrypted_secret TEXT,
+        secret_key_id TEXT,
+        secret_masked_hint TEXT,
+        encrypted_webhook_secret TEXT,
+        webhook_secret_key_id TEXT,
+        webhook_secret_masked_hint TEXT,
+        capabilities_json TEXT NOT NULL DEFAULT '{}',
+        rate_limit_per_minute INTEGER NOT NULL DEFAULT 60,
+        metadata_json TEXT NOT NULL DEFAULT '{}',
+        updated_by TEXT,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        UNIQUE(organization_id, channel_type)
+      );
+
+      CREATE TABLE IF NOT EXISTS comm_executions (
+        id TEXT PRIMARY KEY,
+        organization_id TEXT NOT NULL,
+        campaign_id TEXT NOT NULL,
+        audience_snapshot_id TEXT NOT NULL,
+        approval_history_id TEXT,
+        channel_type TEXT NOT NULL,
+        provider_config_id TEXT,
+        provider_name TEXT NOT NULL,
+        status TEXT NOT NULL DEFAULT 'CREATED',
+        idempotency_key TEXT NOT NULL,
+        execution_config_snapshot TEXT NOT NULL DEFAULT '{}',
+        preflight_summary TEXT NOT NULL DEFAULT '{}',
+        total_items INTEGER NOT NULL DEFAULT 0,
+        max_attempts INTEGER NOT NULL DEFAULT 3,
+        rate_limit_per_minute INTEGER NOT NULL DEFAULT 60,
+        created_by TEXT,
+        approved_by TEXT,
+        started_by TEXT,
+        started_at TEXT,
+        paused_at TEXT,
+        completed_at TEXT,
+        cancelled_at TEXT,
+        cancel_reason TEXT,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        UNIQUE(organization_id, idempotency_key)
+      );
+
+      CREATE TABLE IF NOT EXISTS comm_execution_items (
+        id TEXT PRIMARY KEY,
+        organization_id TEXT NOT NULL,
+        execution_id TEXT NOT NULL,
+        customer_id TEXT,
+        recipient_contact TEXT NOT NULL,
+        masked_recipient TEXT NOT NULL,
+        channel_type TEXT NOT NULL,
+        provider_name TEXT NOT NULL,
+        template_version INTEGER,
+        provider_template_name TEXT,
+        rendered_subject TEXT,
+        rendered_body TEXT NOT NULL,
+        idempotency_key TEXT NOT NULL,
+        consent_revalidation_status TEXT NOT NULL DEFAULT 'PENDING',
+        dispatch_state TEXT NOT NULL DEFAULT 'PENDING',
+        attempt_count INTEGER NOT NULL DEFAULT 0,
+        max_attempts INTEGER NOT NULL DEFAULT 3,
+        claimed_by TEXT,
+        lease_expires_at TEXT,
+        next_retry_at TEXT,
+        provider_message_id TEXT,
+        provider_raw_status TEXT,
+        last_error_class TEXT,
+        last_error_code TEXT,
+        last_error_message TEXT,
+        processing_latency_ms INTEGER,
+        submitted_at TEXT,
+        delivered_at TEXT,
+        read_at TEXT,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        UNIQUE(organization_id, idempotency_key)
+      );
+
+      CREATE TABLE IF NOT EXISTS comm_delivery_events (
+        id TEXT PRIMARY KEY,
+        organization_id TEXT NOT NULL,
+        execution_id TEXT,
+        execution_item_id TEXT,
+        provider_name TEXT NOT NULL,
+        provider_event_id TEXT NOT NULL,
+        provider_message_id TEXT NOT NULL,
+        normalized_status TEXT NOT NULL,
+        raw_status TEXT NOT NULL,
+        error_code TEXT,
+        error_message TEXT,
+        event_timestamp TEXT NOT NULL,
+        processed_at TEXT NOT NULL,
+        safe_metadata TEXT NOT NULL DEFAULT '{}',
+        UNIQUE(organization_id, provider_name, provider_event_id)
+      );
+
+      CREATE TABLE IF NOT EXISTS comm_inbound_messages (
+        id TEXT PRIMARY KEY,
+        organization_id TEXT NOT NULL,
+        customer_id TEXT,
+        channel_type TEXT NOT NULL,
+        provider_name TEXT NOT NULL,
+        provider_message_id TEXT NOT NULL,
+        sender_contact TEXT NOT NULL,
+        masked_sender TEXT NOT NULL,
+        message_type TEXT NOT NULL DEFAULT 'TEXT',
+        message_text TEXT NOT NULL,
+        is_opt_out INTEGER NOT NULL DEFAULT 0,
+        opt_out_keyword TEXT,
+        resolution_status TEXT NOT NULL DEFAULT 'UNRESOLVED',
+        processing_status TEXT NOT NULL DEFAULT 'PROCESSED',
+        received_at TEXT NOT NULL,
+        created_at TEXT NOT NULL,
+        UNIQUE(organization_id, provider_name, provider_message_id)
+      );
+
+      CREATE TABLE IF NOT EXISTS comm_suppressions (
+        id TEXT PRIMARY KEY,
+        organization_id TEXT NOT NULL,
+        customer_id TEXT,
+        channel_type TEXT NOT NULL,
+        normalized_contact TEXT NOT NULL,
+        masked_contact TEXT NOT NULL,
+        reason TEXT NOT NULL,
+        source TEXT NOT NULL DEFAULT 'WEBHOOK',
+        notes TEXT,
+        created_at TEXT NOT NULL,
+        UNIQUE(organization_id, channel_type, normalized_contact)
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_sq_comm_exec_org ON comm_executions(organization_id, status, created_at);
+      CREATE INDEX IF NOT EXISTS idx_sq_comm_items_claim ON comm_execution_items(organization_id, execution_id, dispatch_state, next_retry_at);
+      CREATE INDEX IF NOT EXISTS idx_sq_comm_items_provider_msg ON comm_execution_items(provider_message_id);
+      CREATE INDEX IF NOT EXISTS idx_sq_comm_items_customer ON comm_execution_items(organization_id, customer_id, created_at);
+      CREATE INDEX IF NOT EXISTS idx_sq_comm_events_item ON comm_delivery_events(organization_id, execution_item_id, event_timestamp);
+      CREATE INDEX IF NOT EXISTS idx_sq_comm_inbound_org ON comm_inbound_messages(organization_id, resolution_status, received_at);
+      CREATE INDEX IF NOT EXISTS idx_sq_comm_suppressions_org ON comm_suppressions(organization_id, channel_type, normalized_contact);
+    `);
+
+    const insertMigration = db.prepare('INSERT INTO schema_migrations (version, name, applied_at) VALUES (?, ?, ?)');
+    insertMigration.run(24, '024_stage56_communication_execution', new Date().toISOString());
+    console.log('[Migration] Applied: 024_stage56_communication_execution');
+  }
 }

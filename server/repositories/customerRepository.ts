@@ -148,6 +148,8 @@ export const customerRepository = {
           prefRes,
           consentsRes,
           commRes,
+          execItemsRes,
+          inboundRes,
           enqRes,
         ] = await Promise.all([
           db.query<any>(
@@ -210,6 +212,21 @@ export const customerRepository = {
             [ctx.organizationId, customerId]
           ),
           db.query<any>(
+            `SELECT id, execution_id AS campaign_id, customer_id, channel_type, masked_recipient AS recipient_address,
+                    rendered_subject AS subject_text, rendered_body AS personalized_body, dispatch_state AS delivery_status,
+                    provider_message_id, submitted_at AS sent_at, created_at
+             FROM comm_execution_items WHERE organization_id = $1 AND customer_id = $2 ORDER BY created_at DESC LIMIT 30`,
+            [ctx.organizationId, customerId]
+          ).catch(() => ({ rows: [] })),
+          db.query<any>(
+            `SELECT id, NULL AS campaign_id, customer_id, channel_type, masked_sender AS recipient_address,
+                    CASE WHEN is_opt_out THEN 'Inbound Opt-Out' ELSE 'Inbound Reply' END AS subject_text,
+                    message_text AS personalized_body, 'DELIVERED' AS delivery_status,
+                    provider_message_id, message_text AS reply_text, received_at AS replied_at, received_at AS created_at
+             FROM comm_inbound_messages WHERE organization_id = $1 AND customer_id = $2 ORDER BY received_at DESC LIMIT 30`,
+            [ctx.organizationId, customerId]
+          ).catch(() => ({ rows: [] })),
+          db.query<any>(
             `SELECT e.*, p.name AS project_name
              FROM enquiries e
              LEFT JOIN projects p ON p.organization_id = e.organization_id AND p.id = e.project_id
@@ -223,6 +240,7 @@ export const customerRepository = {
           ),
         ]);
 
+        const mergedComms = [...commRes.rows, ...execItemsRes.rows, ...inboundRes.rows];
         const preferences = prefRes.rows[0] || null;
         const dataReliability = computeCustomerDataReliability({
           customer: cRes.rows[0],
@@ -239,7 +257,7 @@ export const customerRepository = {
             activities: actRes.rows,
             followups: fupRes.rows,
             lifecycleEvents: lifecycleRes.rows,
-            communications: commRes.rows,
+            communications: mergedComms,
             consents: consentsRes.rows,
           },
           timelinePagination
@@ -251,7 +269,7 @@ export const customerRepository = {
           enquiries: enqRes.rows,
           activities: actRes.rows,
           followups: fupRes.rows,
-          communications: commRes.rows,
+          communications: mergedComms,
           consents: consentsRes.rows,
           reliability: dataReliability,
         });
@@ -270,7 +288,7 @@ export const customerRepository = {
           recommendations: recRes.rows,
           preferences,
           consents: consentsRes.rows,
-          communications: commRes.rows,
+          communications: mergedComms,
           enquiries: enqRes.rows,
           dataReliability,
           relationshipTimeline,
@@ -327,7 +345,29 @@ export const customerRepository = {
     let communications: any[] = [];
     try {
       consents = db.prepare(`SELECT * FROM customer_comm_consents WHERE organization_id = ? AND customer_id = ? ORDER BY channel_type ASC`).all(ctx.organizationId, customerId) as any[];
-      communications = db.prepare(`SELECT * FROM comm_messages WHERE organization_id = ? AND customer_id = ? ORDER BY created_at DESC LIMIT 30`).all(ctx.organizationId, customerId) as any[];
+      const legacyComms = db.prepare(`SELECT * FROM comm_messages WHERE organization_id = ? AND customer_id = ? ORDER BY created_at DESC LIMIT 30`).all(ctx.organizationId, customerId) as any[];
+      let execComms: any[] = [];
+      let inboundComms: any[] = [];
+      try {
+        execComms = db
+          .prepare(
+            `SELECT id, execution_id AS campaign_id, customer_id, channel_type, masked_recipient AS recipient_address,
+                    rendered_subject AS subject_text, rendered_body AS personalized_body, dispatch_state AS delivery_status,
+                    provider_message_id, submitted_at AS sent_at, created_at
+             FROM comm_execution_items WHERE organization_id = ? AND customer_id = ? ORDER BY created_at DESC LIMIT 30`
+          )
+          .all(ctx.organizationId, customerId) as any[];
+        inboundComms = db
+          .prepare(
+            `SELECT id, NULL AS campaign_id, customer_id, channel_type, masked_sender AS recipient_address,
+                    CASE WHEN is_opt_out = 1 THEN 'Inbound Opt-Out' ELSE 'Inbound Reply' END AS subject_text,
+                    message_text AS personalized_body, 'DELIVERED' AS delivery_status,
+                    provider_message_id, message_text AS reply_text, received_at AS replied_at, received_at AS created_at
+             FROM comm_inbound_messages WHERE organization_id = ? AND customer_id = ? ORDER BY received_at DESC LIMIT 30`
+          )
+          .all(ctx.organizationId, customerId) as any[];
+      } catch {}
+      communications = [...legacyComms, ...execComms, ...inboundComms];
     } catch {}
 
     const enquiries: any[] = [];

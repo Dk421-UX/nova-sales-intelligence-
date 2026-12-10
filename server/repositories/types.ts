@@ -57,9 +57,16 @@ export async function runScopedRead<T>(
   assertScopeContext(ctx);
   if (tx) return callback(tx);
   const options: Omit<TransactionOptions, 'tenantContext'> = { readOnly: true };
-  if (ctx.source === 'public') {
+  if (ctx.source === 'public' || ctx.source === 'system') {
     return withPostgresTransaction(
-      { ...options, tenantContext: { organizationId: ctx.organizationId, source: 'public' } },
+      {
+        ...options,
+        tenantContext: {
+          organizationId: ctx.organizationId,
+          source: ctx.source,
+          requestId: 'requestId' in ctx ? ctx.requestId : undefined,
+        },
+      },
       callback
     );
   }
@@ -73,9 +80,15 @@ export async function runScopedWrite<T>(
 ): Promise<T> {
   assertScopeContext(ctx);
   if (tx) return callback(tx);
-  if (ctx.source === 'public') {
+  if (ctx.source === 'public' || ctx.source === 'system') {
     return withPostgresTransaction(
-      { tenantContext: { organizationId: ctx.organizationId, source: 'public' } },
+      {
+        tenantContext: {
+          organizationId: ctx.organizationId,
+          source: ctx.source,
+          requestId: 'requestId' in ctx ? ctx.requestId : undefined,
+        },
+      },
       callback
     );
   }
