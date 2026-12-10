@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from 'react';
-import { Copy, MailPlus, Save, Shield, Trash2, Users } from 'lucide-react';
+import { Copy, ImagePlus, MailPlus, Save, Shield, Trash2, Users } from 'lucide-react';
 import { api } from '../../services/api.ts';
 
 interface TeamSettingsWorkspaceProps {
@@ -40,10 +40,14 @@ export const TeamSettingsWorkspace: React.FC<TeamSettingsWorkspaceProps> = ({
   // Settings form
   const [displayName, setDisplayName] = useState('');
   const [businessCategory, setBusinessCategory] = useState('real_estate');
+  const [businessEmail, setBusinessEmail] = useState('');
+  const [contactPhone, setContactPhone] = useState('');
   const [country, setCountry] = useState('India');
   const [publicCatalogEnabled, setPublicCatalogEnabled] = useState(false);
   const [brandTagline, setBrandTagline] = useState('');
   const [enabledModules, setEnabledModules] = useState<string[]>([]);
+  const [logoUrl, setLogoUrl] = useState<string | null>(null);
+  const [logoBusy, setLogoBusy] = useState(false);
 
   const loadAll = async () => {
     if (!organizationId) return;
@@ -56,12 +60,26 @@ export const TeamSettingsWorkspace: React.FC<TeamSettingsWorkspaceProps> = ({
       ]);
       setDisplayName(cfgRes.organization?.displayName || '');
       setBusinessCategory(cfgRes.settings?.businessCategory || 'real_estate');
+      setBusinessEmail(cfgRes.settings?.businessEmail || '');
+      setContactPhone(cfgRes.settings?.contactPhone || '');
       setCountry(cfgRes.settings?.country || 'India');
       setPublicCatalogEnabled(Boolean(cfgRes.settings?.publicCatalogEnabled));
       setBrandTagline(String(cfgRes.settings?.branding?.tagline || ''));
       setEnabledModules(cfgRes.settings?.enabledModules || ALL_MODULES.map(m => m.key));
       setMembers(memRes.members || []);
       setInvitations(invRes.invitations || []);
+      if (cfgRes.settings?.hasLogo) {
+        const blobUrl = await api.fetchWorkspaceLogoBlobUrl(organizationId);
+        setLogoUrl(prev => {
+          if (prev) URL.revokeObjectURL(prev);
+          return blobUrl;
+        });
+      } else {
+        setLogoUrl(prev => {
+          if (prev) URL.revokeObjectURL(prev);
+          return null;
+        });
+      }
     } catch (err: any) {
       setErrorMsg(err?.message || 'Failed to load workspace administration.');
     }
@@ -109,6 +127,40 @@ export const TeamSettingsWorkspace: React.FC<TeamSettingsWorkspaceProps> = ({
     }
   };
 
+  const handleLogoUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    setLogoBusy(true);
+    setErrorMsg(null);
+    setSuccessMsg(null);
+    try {
+      await api.uploadWorkspaceLogo(organizationId, file);
+      setSuccessMsg('Company logo updated cleanly.');
+      await loadAll();
+      await onConfigUpdated();
+    } catch (err: any) {
+      setErrorMsg(err?.message || 'Failed to upload company logo.');
+    } finally {
+      setLogoBusy(false);
+    }
+  };
+
+  const handleLogoRemove = async () => {
+    setLogoBusy(true);
+    setErrorMsg(null);
+    setSuccessMsg(null);
+    try {
+      await api.deleteWorkspaceLogo(organizationId);
+      setSuccessMsg('Company logo removed.');
+      await loadAll();
+      await onConfigUpdated();
+    } catch (err: any) {
+      setErrorMsg(err?.message || 'Failed to remove company logo.');
+    } finally {
+      setLogoBusy(false);
+    }
+  };
+
   const handleSaveSettings = async (e: React.FormEvent) => {
     e.preventDefault();
     setErrorMsg(null);
@@ -117,15 +169,17 @@ export const TeamSettingsWorkspace: React.FC<TeamSettingsWorkspaceProps> = ({
       await api.updateWorkspaceConfig(organizationId, {
         displayName: displayName.trim(),
         businessCategory,
+        businessEmail: businessEmail.trim() || null,
+        contactPhone: contactPhone.trim() || null,
         country,
         publicCatalogEnabled,
         branding: { brandName: displayName.trim(), tagline: brandTagline.trim() },
         enabledModules,
       });
-      setSuccessMsg('Organization settings saved.');
+      setSuccessMsg('Company settings saved.');
       await onConfigUpdated();
     } catch (err: any) {
-      setErrorMsg(err?.message || 'Failed to save organization settings.');
+      setErrorMsg(err?.message || 'Failed to save company settings.');
     }
   };
 
@@ -264,27 +318,67 @@ export const TeamSettingsWorkspace: React.FC<TeamSettingsWorkspaceProps> = ({
         </>
       ) : (
         <form onSubmit={handleSaveSettings} style={{ background: 'var(--bg-surface)', border: '1px solid var(--border-medium)', borderRadius: 'var(--radius-md)', padding: '1.5rem', display: 'flex', flexDirection: 'column', gap: '1rem' }}>
+          {/* Company Logo Upload / Replace / Remove */}
+          <div style={{ display: 'flex', alignItems: 'center', gap: '1rem', flexWrap: 'wrap', paddingBottom: '0.9rem', borderBottom: '1px solid var(--border-subtle)' }}>
+            {logoUrl ? (
+              <img
+                src={logoUrl}
+                alt="Company logo"
+                style={{ width: 64, height: 64, objectFit: 'contain', borderRadius: 10, background: '#0f172a', border: '1px solid var(--border-medium)', padding: 4 }}
+              />
+            ) : (
+              <div style={{ width: 64, height: 64, borderRadius: 10, background: '#0f172a', border: '1px dashed var(--border-medium)', display: 'flex', alignItems: 'center', justifyContent: 'center', color: '#64748b' }}>
+                <ImagePlus size={22} />
+              </div>
+            )}
+            <div style={{ display: 'flex', flexDirection: 'column', gap: '0.4rem' }}>
+              <div style={{ fontWeight: 600, color: '#f8fafc', fontSize: '0.9rem' }}>Company Logo</div>
+              <div style={{ fontSize: '0.78rem', color: 'var(--text-muted)' }}>Stored privately for your company workspace (PNG, JPG, or WebP, max 2 MB).</div>
+              <div style={{ display: 'flex', gap: '0.5rem', flexWrap: 'wrap' }}>
+                <label className="btn btn-secondary btn-sm" style={{ cursor: 'pointer' }}>
+                  {logoBusy ? 'Uploading...' : logoUrl ? 'Replace Logo' : 'Upload Logo'}
+                  <input type="file" accept="image/png,image/jpeg,image/webp" onChange={handleLogoUpload} disabled={logoBusy} style={{ display: 'none' }} />
+                </label>
+                {logoUrl && (
+                  <button type="button" className="btn btn-secondary btn-sm" onClick={handleLogoRemove} disabled={logoBusy}>
+                    <Trash2 size={14} /> Remove Logo
+                  </button>
+                )}
+              </div>
+            </div>
+          </div>
+
           <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(220px, 1fr))', gap: '0.85rem' }}>
             <div>
-              <label style={{ display: 'block', fontSize: '0.78rem', color: 'var(--text-secondary)', marginBottom: '0.35rem' }}>Organization Name</label>
+              <label style={{ display: 'block', fontSize: '0.78rem', color: 'var(--text-secondary)', marginBottom: '0.35rem' }}>Company Name</label>
               <input type="text" required value={displayName} onChange={e => setDisplayName(e.target.value)} style={{ width: '100%' }} />
             </div>
             <div>
-              <label style={{ display: 'block', fontSize: '0.78rem', color: 'var(--text-secondary)', marginBottom: '0.35rem' }}>Business Category</label>
+              <label style={{ display: 'block', fontSize: '0.78rem', color: 'var(--text-secondary)', marginBottom: '0.35rem' }}>Industry / Business Type</label>
               <select value={businessCategory} onChange={e => setBusinessCategory(e.target.value)} style={{ width: '100%', padding: '0.5rem', background: 'var(--bg-surface-raised)', color: '#fff', border: '1px solid var(--border-medium)', borderRadius: 6 }}>
                 <option value="real_estate">Real Estate</option>
-                <option value="retail">Retail & Commerce</option>
+                <option value="retail">Retail &amp; Commerce</option>
                 <option value="financial_services">Financial Services</option>
                 <option value="healthcare">Healthcare</option>
-                <option value="general_enterprise">General Enterprise</option>
+                <option value="education">Education &amp; Training</option>
+                <option value="professional_services">Professional Services</option>
+                <option value="other">Other Business</option>
               </select>
+            </div>
+            <div>
+              <label style={{ display: 'block', fontSize: '0.78rem', color: 'var(--text-secondary)', marginBottom: '0.35rem' }}>Business Email</label>
+              <input type="email" value={businessEmail} onChange={e => setBusinessEmail(e.target.value)} placeholder="contact@company.com" style={{ width: '100%' }} />
+            </div>
+            <div>
+              <label style={{ display: 'block', fontSize: '0.78rem', color: 'var(--text-secondary)', marginBottom: '0.35rem' }}>Contact Number</label>
+              <input type="tel" value={contactPhone} onChange={e => setContactPhone(e.target.value)} placeholder="+91 98400 00000" style={{ width: '100%' }} />
             </div>
             <div>
               <label style={{ display: 'block', fontSize: '0.78rem', color: 'var(--text-secondary)', marginBottom: '0.35rem' }}>Country</label>
               <input type="text" value={country} onChange={e => setCountry(e.target.value)} style={{ width: '100%' }} />
             </div>
             <div>
-              <label style={{ display: 'block', fontSize: '0.78rem', color: 'var(--text-secondary)', marginBottom: '0.35rem' }}>Workspace Branding Tagline</label>
+              <label style={{ display: 'block', fontSize: '0.78rem', color: 'var(--text-secondary)', marginBottom: '0.35rem' }}>Company Tagline</label>
               <input type="text" value={brandTagline} onChange={e => setBrandTagline(e.target.value)} style={{ width: '100%' }} />
             </div>
           </div>

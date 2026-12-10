@@ -27,6 +27,7 @@ export const CrmDashboardView: React.FC<CrmDashboardViewProps> = ({
 }) => {
   const [organizations, setOrganizations] = useState<OrganizationSummary[]>([]);
   const [selectedOrganizationId, setSelectedOrganizationId] = useState<string>(api.getActiveOrganizationId() || '');
+  const [companyLogoUrl, setCompanyLogoUrl] = useState<string | null>(null);
   const [workspaceAnalytics, setWorkspaceAnalytics] = useState<any | null>(null);
   const [permissionError, setPermissionError] = useState<string | null>(null);
   const [projects, setProjects] = useState<Project[]>([]);
@@ -82,6 +83,25 @@ export const CrmDashboardView: React.FC<CrmDashboardViewProps> = ({
   useEffect(() => {
     initializeWorkspace();
   }, []);
+
+  useEffect(() => {
+    let active = true;
+    if (!selectedOrganizationId) {
+      setCompanyLogoUrl(null);
+      return;
+    }
+    api.fetchWorkspaceLogoBlobUrl(selectedOrganizationId).then(url => {
+      if (!active) {
+        if (url) URL.revokeObjectURL(url);
+        return;
+      }
+      setCompanyLogoUrl(prev => {
+        if (prev) URL.revokeObjectURL(prev);
+        return url;
+      });
+    });
+    return () => { active = false; };
+  }, [selectedOrganizationId]);
 
   useEffect(() => {
     if (selectedProjectId) {
@@ -468,11 +488,17 @@ export const CrmDashboardView: React.FC<CrmDashboardViewProps> = ({
         <div className="max-w-7xl">
           <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '1.5rem' }}>
             <div style={{ display: 'flex', alignItems: 'center', gap: '1.25rem', flexWrap: 'wrap' }}>
-              {(organizations.find(o => o.organizationId === selectedOrganizationId)?.slug === 'nova' || organizations.length === 0) ? (
+              {companyLogoUrl ? (
+                <img
+                  src={companyLogoUrl}
+                  alt={organizations.find(o => o.organizationId === selectedOrganizationId)?.displayName || 'Company Logo'}
+                  style={{ height: 38, width: 38, objectFit: 'contain', borderRadius: 8, background: '#0f172a', border: '1px solid rgba(148,163,184,0.25)', padding: 3 }}
+                />
+              ) : (organizations.find(o => o.organizationId === selectedOrganizationId)?.slug === 'nova' || organizations.length === 0) ? (
                 <NovaLogo height={34} showSubtitle={false} />
               ) : (
                 <div style={{ padding: '0.45rem 0.75rem', borderRadius: 8, background: '#1e293b', border: '1px solid rgba(56,189,248,0.35)', color: '#7dd3fc', fontWeight: 700, fontSize: '0.85rem' }}>
-                  {organizations.find(o => o.organizationId === selectedOrganizationId)?.slug || 'workspace'}
+                  {(organizations.find(o => o.organizationId === selectedOrganizationId)?.displayName || 'C').slice(0, 2).toUpperCase()}
                 </div>
               )}
 

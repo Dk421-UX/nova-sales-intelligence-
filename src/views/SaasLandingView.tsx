@@ -77,14 +77,11 @@ export const SaasLandingView: React.FC<SaasLandingViewProps> = ({
           <nav className="saas-nav-actions">
             <a href="#capabilities" className="saas-nav-link">Capabilities</a>
             <a href="#security" className="saas-nav-link">Privacy &amp; Access</a>
-            <button className="btn btn-secondary btn-sm" onClick={onAcceptInvite}>
-              Accept Invitation
-            </button>
             <button className="btn btn-secondary btn-sm" onClick={onSignIn}>
-              Sign In
+              Sign In to Your Account
             </button>
             <button className="btn btn-primary btn-sm" onClick={onGetStarted}>
-              Get Started <ArrowRight size={14} />
+              Create Company Workspace <ArrowRight size={14} />
             </button>
           </nav>
         </div>
@@ -127,11 +124,11 @@ export const SaasLandingView: React.FC<SaasLandingViewProps> = ({
               {productTagline}
             </p>
             <div style={{ display: 'flex', gap: '0.75rem', flexWrap: 'wrap' }}>
+              <button className="btn btn-secondary" onClick={onSignIn}>
+                Sign In to Your Account
+              </button>
               <button className="btn btn-primary" onClick={onGetStarted}>
                 Create Company Workspace <ArrowRight size={16} />
-              </button>
-              <button className="btn btn-secondary" onClick={onSignIn}>
-                Sign In to Your Company
               </button>
             </div>
           </div>

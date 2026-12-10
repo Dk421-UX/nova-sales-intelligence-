@@ -300,7 +300,7 @@ export async function registerIndividualUser(input: {
 export async function authenticateIndividualUser(input: {
   identifier: string;
   password: string;
-}): Promise<{ user: PublicSaasUser; token: string; organizations: UserOrganizationSummary[]; legacyMode?: boolean }> {
+}): Promise<{ user: PublicSaasUser; token: string; organizations: UserOrganizationSummary[]; legacyMode?: boolean; mustChangePassword?: boolean }> {
   const identifier = typeof input.identifier === 'string' ? input.identifier.trim() : '';
   const password = typeof input.password === 'string' ? input.password : '';
   if (!identifier || !password) {
@@ -310,7 +310,7 @@ export async function authenticateIndividualUser(input: {
   if (isPostgresEnabled()) {
     const userRow = await withPostgresTransaction({}, async db => {
       const res = await db.query<any>(
-        `SELECT id, auth_subject, username, email, display_name, password_hash, email_verified, is_active
+        `SELECT id, auth_subject, username, email, display_name, password_hash, email_verified, is_active, COALESCE(must_change_password, false) AS must_change_password
          FROM platform_users
          WHERE (LOWER(email) = LOWER($1) OR LOWER(username) = LOWER($1))
          LIMIT 1`,
@@ -327,7 +327,7 @@ export async function authenticateIndividualUser(input: {
       return row;
     });
 
-    const user: PublicSaasUser = {
+    const user: PublicSaasUser & { mustChangePassword?: boolean } = {
       id: userRow.id,
       authSubject: userRow.auth_subject,
       username: userRow.username,
@@ -335,15 +335,16 @@ export async function authenticateIndividualUser(input: {
       displayName: userRow.display_name || userRow.username || userRow.email || 'User',
       emailVerified: Boolean(userRow.email_verified),
       isActive: Boolean(userRow.is_active),
+      mustChangePassword: Boolean(userRow.must_change_password),
     };
     const organizations = await listUserOrganizations(user.authSubject);
-    return { user, token: signUserJwt(user, 'ADMIN'), organizations };
+    return { user, token: signUserJwt(user, 'ADMIN'), organizations, mustChangePassword: Boolean(userRow.must_change_password) };
   }
 
   const db = getDb();
   const saasRow = db
     .prepare(
-      `SELECT id, auth_subject, username, email, display_name, password_hash, email_verified, is_active
+      `SELECT id, auth_subject, username, email, display_name, password_hash, email_verified, is_active, COALESCE(must_change_password, 0) AS must_change_password
        FROM saas_users
        WHERE (LOWER(email) = LOWER(?) OR LOWER(username) = LOWER(?))
          AND password_hash <> '$legacy_delegated$'
@@ -361,7 +362,7 @@ export async function authenticateIndividualUser(input: {
     db.prepare(`UPDATE saas_users SET last_login_at = ?, updated_at = ? WHERE id = ?`)
       .run(new Date().toISOString(), new Date().toISOString(), saasRow.id);
 
-    const user: PublicSaasUser = {
+    const user: PublicSaasUser & { mustChangePassword?: boolean } = {
       id: saasRow.id,
       authSubject: saasRow.auth_subject,
       username: saasRow.username,
@@ -369,9 +370,10 @@ export async function authenticateIndividualUser(input: {
       displayName: saasRow.display_name,
       emailVerified: Boolean(saasRow.email_verified),
       isActive: true,
+      mustChangePassword: Boolean(saasRow.must_change_password),
     };
     const organizations = await listWorkspacesForSubject(user.authSubject);
-    return { user, token: signUserJwt(user, 'ADMIN'), organizations };
+    return { user, token: signUserJwt(user, 'ADMIN'), organizations, mustChangePassword: Boolean(saasRow.must_change_password) };
   }
 
   // Fallback compatibility with legacy SQLite NOVA seeded users (admin / staff)
@@ -521,8 +523,10 @@ export async function onboardCompanyWorkspace(input: {
   existingAuthSubject?: string;
   account?: { email: string; password: string; displayName: string; username?: string | null };
   companyName: string;
-  organizationSlug: string;
+  organizationSlug?: string;
   businessCategory?: string;
+  businessEmail?: string | null;
+  contactPhone?: string | null;
   country?: string;
   publicCatalogEnabled?: boolean;
 }) {
@@ -530,8 +534,23 @@ export async function onboardCompanyWorkspace(input: {
   if (!displayName || displayName.length > 150) {
     throw new TenantDomainError(400, 'INVALID_COMPANY_NAME', 'Company name must be 1-150 characters.');
   }
-  const slug = assertValidSlug(input.organizationSlug);
+  const autoSlugBase = displayName
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '-')
+    .replace(/^-+|-+$/g, '')
+    .slice(0, 42) || 'company';
+  const rawSlug =
+    typeof input.organizationSlug === 'string' && input.organizationSlug.trim()
+      ? input.organizationSlug.trim()
+      : `${autoSlugBase}-${crypto.randomBytes(3).toString('hex')}`;
+  const slug = assertValidSlug(rawSlug);
   const businessCategory = (input.businessCategory || 'real_estate').trim().slice(0, 80);
+  const businessEmail = typeof input.businessEmail === 'string' && input.businessEmail.trim()
+    ? input.businessEmail.trim().toLowerCase().slice(0, 254)
+    : (input.account?.email ? input.account.email.trim().toLowerCase() : null);
+  const contactPhone = typeof input.contactPhone === 'string' && input.contactPhone.trim()
+    ? input.contactPhone.trim().slice(0, 40)
+    : null;
   const country = (input.country || 'India').trim().slice(0, 80);
   const publicCatalogEnabled = Boolean(input.publicCatalogEnabled);
 
@@ -626,13 +645,15 @@ export async function onboardCompanyWorkspace(input: {
       await db.query(
         `INSERT INTO organization_settings (
            organization_id, branding, public_catalog_enabled, locale, timezone,
-           business_category, country, enabled_modules, custom_config
-         ) VALUES ($1, $2::jsonb, $3, 'en-IN', 'Asia/Kolkata', $4, $5, $6::jsonb, '{}'::jsonb)`,
+           business_category, business_email, contact_phone, country, enabled_modules, custom_config
+         ) VALUES ($1, $2::jsonb, $3, 'en-IN', 'Asia/Kolkata', $4, $5, $6, $7, $8::jsonb, '{}'::jsonb)`,
         [
           orgId,
-          JSON.stringify({ brandName: displayName, tagline: `${displayName} Intelligence Workspace` }),
+          JSON.stringify({ brandName: displayName, tagline: `${displayName} Workspace` }),
           publicCatalogEnabled,
           businessCategory,
+          businessEmail,
+          contactPhone,
           country,
           JSON.stringify(DEFAULT_ENABLED_MODULES),
         ]
@@ -707,13 +728,15 @@ export async function onboardCompanyWorkspace(input: {
       .run(orgId, slug, displayName, now, now);
     db.prepare(
       `INSERT INTO saas_organization_settings (
-         organization_id, branding, public_catalog_enabled, business_category, country, enabled_modules, custom_config, created_at, updated_at
-       ) VALUES (?, ?, ?, ?, ?, ?, '{}', ?, ?)`
+         organization_id, branding, public_catalog_enabled, business_category, business_email, contact_phone, country, enabled_modules, custom_config, created_at, updated_at
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, '{}', ?, ?)`
     ).run(
       orgId,
-      JSON.stringify({ brandName: displayName, tagline: `${displayName} Intelligence Workspace` }),
+      JSON.stringify({ brandName: displayName, tagline: `${displayName} Workspace` }),
       publicCatalogEnabled ? 1 : 0,
       businessCategory,
+      businessEmail,
+      contactPhone,
       country,
       JSON.stringify(DEFAULT_ENABLED_MODULES),
       now,
@@ -1145,4 +1168,99 @@ export async function acceptInvitationToken(input: {
     roleKeys,
     organizations: await listWorkspacesForSubject(input.acceptingAuthSubject),
   };
+}
+
+export async function changeUserPassword(input: {
+  authSubject: string;
+  currentPassword: string;
+  newPassword: string;
+}): Promise<{ changed: boolean; token: string }> {
+  const newPassword = assertValidPassword(input.newPassword);
+  if (!input.currentPassword) {
+    throw new TenantDomainError(400, 'CURRENT_PASSWORD_REQUIRED', 'Current password is required.');
+  }
+  if (input.currentPassword === newPassword) {
+    throw new TenantDomainError(400, 'PASSWORD_UNCHANGED', 'New password must be different from your current password.');
+  }
+  const nextHash = bcrypt.hashSync(newPassword, 10);
+
+  if (isPostgresEnabled()) {
+    const user = await withPostgresTransaction({}, async db => {
+      const res = await db.query<any>(
+        `SELECT id, auth_subject, username, email, display_name, password_hash, email_verified, is_active
+         FROM platform_users WHERE auth_subject = $1 LIMIT 1`,
+        [input.authSubject]
+      );
+      const row = res.rows[0];
+      if (!row || !row.password_hash || !bcrypt.compareSync(input.currentPassword, row.password_hash)) {
+        throw new TenantDomainError(401, 'INVALID_CURRENT_PASSWORD', 'Current password is incorrect.');
+      }
+      await db.query(
+        `UPDATE platform_users SET password_hash = $2, must_change_password = false, updated_at = now() WHERE id = $1`,
+        [row.id, nextHash]
+      );
+      return {
+        id: row.id,
+        authSubject: row.auth_subject,
+        username: row.username,
+        email: row.email || '',
+        displayName: row.display_name || 'User',
+        emailVerified: Boolean(row.email_verified),
+        isActive: Boolean(row.is_active),
+      } satisfies PublicSaasUser;
+    });
+    return { changed: true, token: signUserJwt(user, 'ADMIN') };
+  }
+
+  const db = getDb();
+  const row = db
+    .prepare(`SELECT id, auth_subject, username, email, display_name, password_hash, email_verified, is_active FROM saas_users WHERE auth_subject = ? LIMIT 1`)
+    .get(input.authSubject) as any;
+  if (!row || !row.password_hash || row.password_hash === '$legacy_delegated$' || !bcrypt.compareSync(input.currentPassword, row.password_hash)) {
+    throw new TenantDomainError(401, 'INVALID_CURRENT_PASSWORD', 'Current password is incorrect.');
+  }
+  db.prepare(`UPDATE saas_users SET password_hash = ?, must_change_password = 0, updated_at = ? WHERE id = ?`)
+    .run(nextHash, new Date().toISOString(), row.id);
+
+  const user: PublicSaasUser = {
+    id: row.id,
+    authSubject: row.auth_subject,
+    username: row.username,
+    email: row.email,
+    displayName: row.display_name,
+    emailVerified: Boolean(row.email_verified),
+    isActive: Boolean(row.is_active),
+  };
+  return { changed: true, token: signUserJwt(user, 'ADMIN') };
+}
+
+export async function getWorkspaceLogoKey(organizationId: string): Promise<string | null> {
+  if (isPostgresEnabled()) {
+    return withPostgresTransaction({ readOnly: true }, async db => {
+      const res = await db.query<{ logo_storage_key: string | null }>(
+        `SELECT logo_storage_key FROM organization_settings WHERE organization_id = $1 LIMIT 1`,
+        [organizationId]
+      );
+      return res.rows[0]?.logo_storage_key || null;
+    });
+  }
+  const row = getDb()
+    .prepare(`SELECT logo_storage_key FROM saas_organization_settings WHERE organization_id = ? LIMIT 1`)
+    .get(organizationId) as { logo_storage_key: string | null } | undefined;
+  return row?.logo_storage_key || null;
+}
+
+export async function setWorkspaceLogoKey(organizationId: string, logoStorageKey: string | null): Promise<void> {
+  if (isPostgresEnabled()) {
+    await withPostgresTransaction({}, async db => {
+      await db.query(
+        `UPDATE organization_settings SET logo_storage_key = $2, updated_at = now() WHERE organization_id = $1`,
+        [organizationId, logoStorageKey]
+      );
+    });
+    return;
+  }
+  getDb()
+    .prepare(`UPDATE saas_organization_settings SET logo_storage_key = ?, updated_at = ? WHERE organization_id = ?`)
+    .run(logoStorageKey, new Date().toISOString(), organizationId);
 }

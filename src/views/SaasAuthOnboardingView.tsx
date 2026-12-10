@@ -1,9 +1,27 @@
 import React, { useEffect, useState } from 'react';
-import { ArrowLeft, Building2, CheckCircle2, KeyRound, Mail, ShieldCheck, UserPlus } from 'lucide-react';
+import {
+  ArrowLeft,
+  Building2,
+  CheckCircle2,
+  Eye,
+  EyeOff,
+  ImagePlus,
+  KeyRound,
+  Mail,
+  ShieldCheck,
+  Trash2,
+} from 'lucide-react';
 import { api } from '../services/api.ts';
 import { OrganizationSummary } from '../types/models.ts';
 
-export type AuthFlowMode = 'login' | 'register' | 'onboarding' | 'invite' | 'forgot' | 'workspace-select';
+export type AuthFlowMode =
+  | 'login'
+  | 'register'
+  | 'onboarding'
+  | 'invite'
+  | 'forgot'
+  | 'force-change-password'
+  | 'workspace-select';
 
 interface SaasAuthOnboardingViewProps {
   initialMode: AuthFlowMode;
@@ -27,24 +45,31 @@ export const SaasAuthOnboardingView: React.FC<SaasAuthOnboardingViewProps> = ({
   const [identifier, setIdentifier] = useState('');
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
+  const [confirmPassword, setConfirmPassword] = useState('');
+  const [showPassword, setShowPassword] = useState(false);
   const [displayName, setDisplayName] = useState('');
 
-  // Company Onboarding fields
+  // Company Registration fields
   const [companyName, setCompanyName] = useState('');
-  const [organizationSlug, setOrganizationSlug] = useState('');
   const [businessCategory, setBusinessCategory] = useState('real_estate');
+  const [businessEmail, setBusinessEmail] = useState('');
+  const [contactPhone, setContactPhone] = useState('');
   const [country, setCountry] = useState('India');
-  const [publicCatalogEnabled, setPublicCatalogEnabled] = useState(false);
+  const [logoFile, setLogoFile] = useState<File | null>(null);
+  const [logoPreviewUrl, setLogoPreviewUrl] = useState<string | null>(null);
 
   // Invitation fields
   const [inviteToken, setInviteToken] = useState(initialInviteToken);
   const [inspectedInvite, setInspectedInvite] = useState<any | null>(null);
 
-  // Password reset fields
+  // Password recovery & first-login password change fields
   const [resetToken, setResetToken] = useState('');
+  const [currentPasswordForChange, setCurrentPasswordForChange] = useState('');
   const [newPassword, setNewPassword] = useState('');
+  const [confirmNewPassword, setConfirmNewPassword] = useState('');
+  const [pendingOrganizations, setPendingOrganizations] = useState<OrganizationSummary[]>([]);
 
-  // Multi-org selection
+  // Multi-org selection (authorized companies only)
   const [workspaces, setWorkspaces] = useState<OrganizationSummary[]>([]);
 
   const isSignedIn = Boolean(localStorage.getItem('nova_auth_token'));
@@ -62,6 +87,12 @@ export const SaasAuthOnboardingView: React.FC<SaasAuthOnboardingViewProps> = ({
     }
   }, [mode]);
 
+  useEffect(() => {
+    return () => {
+      if (logoPreviewUrl) URL.revokeObjectURL(logoPreviewUrl);
+    };
+  }, [logoPreviewUrl]);
+
   const routeAfterAuth = (orgs: OrganizationSummary[]) => {
     const activeOrgs = (orgs || []).filter(o => o.membershipStatus === 'ACTIVE' && o.organizationStatus === 'ACTIVE');
     setWorkspaces(activeOrgs);
@@ -73,12 +104,43 @@ export const SaasAuthOnboardingView: React.FC<SaasAuthOnboardingViewProps> = ({
     setMode('workspace-select');
   };
 
+  const handleSelectLogo = (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    if (!['image/png', 'image/jpeg', 'image/webp'].includes(file.type)) {
+      setErrorMsg('Please select a PNG, JPG, or WebP image for your company logo.');
+      return;
+    }
+    if (file.size > 2 * 1024 * 1024) {
+      setErrorMsg('Company logo must be 2 MB or smaller.');
+      return;
+    }
+    setErrorMsg(null);
+    if (logoPreviewUrl) URL.revokeObjectURL(logoPreviewUrl);
+    setLogoFile(file);
+    setLogoPreviewUrl(URL.createObjectURL(file));
+  };
+
+  const handleRemoveLogo = () => {
+    if (logoPreviewUrl) URL.revokeObjectURL(logoPreviewUrl);
+    setLogoFile(null);
+    setLogoPreviewUrl(null);
+  };
+
   const handleLogin = async (e: React.FormEvent) => {
     e.preventDefault();
     setIsLoading(true);
     setErrorMsg(null);
+    setInfoMsg(null);
     try {
-      const res = await api.loginSaasUser(identifier.trim(), password);
+      const res: any = await api.loginSaasUser(identifier.trim(), password);
+      if (res.mustChangePassword) {
+        setCurrentPasswordForChange(password);
+        setPendingOrganizations(res.organizations || []);
+        setInfoMsg('For your account security, please set a new personal password before entering your workspace.');
+        setMode('force-change-password');
+        return;
+      }
       if (inviteToken) {
         const accepted = await api.acceptInvitation(inviteToken);
         api.setActiveOrganizationId(accepted.organizationId);
@@ -87,7 +149,32 @@ export const SaasAuthOnboardingView: React.FC<SaasAuthOnboardingViewProps> = ({
       }
       routeAfterAuth(res.organizations || []);
     } catch (err: any) {
-      setErrorMsg(err?.message || 'Invalid credentials.');
+      setErrorMsg(err?.message || 'Invalid email or password.');
+    } finally {
+      setIsLoading(false);
+    }
+  };
+
+  const handleForceChangePassword = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setErrorMsg(null);
+    if (newPassword.length < 8) {
+      setErrorMsg('New password must be at least 8 characters.');
+      return;
+    }
+    if (newPassword !== confirmNewPassword) {
+      setErrorMsg('New password and confirmation do not match.');
+      return;
+    }
+    setIsLoading(true);
+    try {
+      await api.changePassword(currentPasswordForChange, newPassword);
+      setCurrentPasswordForChange('');
+      setNewPassword('');
+      setConfirmNewPassword('');
+      routeAfterAuth(pendingOrganizations);
+    } catch (err: any) {
+      setErrorMsg(err?.message || 'Unable to update password.');
     } finally {
       setIsLoading(false);
     }
@@ -95,8 +182,12 @@ export const SaasAuthOnboardingView: React.FC<SaasAuthOnboardingViewProps> = ({
 
   const handleRegister = async (e: React.FormEvent) => {
     e.preventDefault();
-    setIsLoading(true);
     setErrorMsg(null);
+    if (password !== confirmPassword) {
+      setErrorMsg('Passwords do not match.');
+      return;
+    }
+    setIsLoading(true);
     try {
       await api.registerSaasUser({ email: email.trim(), password, displayName: displayName.trim() });
       if (inviteToken) {
@@ -105,7 +196,7 @@ export const SaasAuthOnboardingView: React.FC<SaasAuthOnboardingViewProps> = ({
         onAuthenticatedWorkspace(accepted.organizationId, accepted.organizations || []);
         return;
       }
-      setInfoMsg('Individual account created. Create your organization workspace or accept a team invitation.');
+      setInfoMsg('Account created. Complete your company details below.');
       setMode('onboarding');
     } catch (err: any) {
       setErrorMsg(err?.message || 'Registration failed.');
@@ -116,45 +207,64 @@ export const SaasAuthOnboardingView: React.FC<SaasAuthOnboardingViewProps> = ({
 
   const handleOnboarding = async (e: React.FormEvent) => {
     e.preventDefault();
-    setIsLoading(true);
     setErrorMsg(null);
-    try {
-      const slug = organizationSlug.trim() || companyName.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '');
-      const payload: any = {
-        companyName: companyName.trim(),
-        organizationSlug: slug,
-        businessCategory,
-        country,
-        publicCatalogEnabled,
-      };
-      if (!isSignedIn) {
-        payload.account = {
-          email: email.trim(),
-          password,
-          displayName: displayName.trim(),
-        };
+    if (!isSignedIn) {
+      if (password.length < 8) {
+        setErrorMsg('Administrator password must be at least 8 characters.');
+        return;
       }
-      const res = await api.onboardCompany(payload);
-      api.setActiveOrganizationId(res.organization.id);
-      onAuthenticatedWorkspace(res.organization.id, res.organizations || []);
+      if (password !== confirmPassword) {
+        setErrorMsg('Password and Confirm Password do not match.');
+        return;
+      }
+    }
+    setIsLoading(true);
+    try {
+      const res = await api.onboardCompany({
+        companyName: companyName.trim(),
+        businessCategory,
+        businessEmail: businessEmail.trim() || undefined,
+        contactPhone: contactPhone.trim() || undefined,
+        country: country.trim() || 'India',
+        publicCatalogEnabled: false,
+        account: isSignedIn
+          ? undefined
+          : {
+              email: email.trim(),
+              password,
+              displayName: displayName.trim(),
+            },
+      });
+      const orgId = res.organization?.id || res.organizations?.[0]?.organizationId;
+      if (orgId && logoFile) {
+        try {
+          await api.uploadWorkspaceLogo(orgId, logoFile);
+        } catch {
+          // Logo can also be uploaded anytime in Company Settings
+        }
+      }
+      if (orgId) {
+        api.setActiveOrganizationId(orgId);
+        onAuthenticatedWorkspace(orgId, res.organizations || []);
+      }
     } catch (err: any) {
-      setErrorMsg(err?.message || 'Organization onboarding failed.');
+      setErrorMsg(err?.message || 'Unable to create company workspace.');
     } finally {
       setIsLoading(false);
     }
   };
 
-  const handleInspectInvite = async (tokenStr: string) => {
-    if (!tokenStr.trim()) return;
+  const handleInspectInvite = async (tokenVal: string) => {
+    if (!tokenVal.trim()) return;
     setIsLoading(true);
     setErrorMsg(null);
     try {
-      const res = await api.inspectInvitation(tokenStr.trim());
+      const res = await api.inspectInvitation(tokenVal.trim());
       setInspectedInvite(res.invitation);
-      setEmail(res.invitation.email || '');
+      if (res.invitation?.email) setEmail(res.invitation.email);
     } catch (err: any) {
       setInspectedInvite(null);
-      setErrorMsg(err?.message || 'Invitation token could not be verified.');
+      setErrorMsg(err?.message || 'Invitation is invalid or expired.');
     } finally {
       setIsLoading(false);
     }
@@ -164,11 +274,11 @@ export const SaasAuthOnboardingView: React.FC<SaasAuthOnboardingViewProps> = ({
     setIsLoading(true);
     setErrorMsg(null);
     try {
-      const res = await api.acceptInvitation(inviteToken.trim());
-      api.setActiveOrganizationId(res.organizationId);
-      onAuthenticatedWorkspace(res.organizationId, res.organizations || []);
+      const accepted = await api.acceptInvitation(inviteToken.trim());
+      api.setActiveOrganizationId(accepted.organizationId);
+      onAuthenticatedWorkspace(accepted.organizationId, accepted.organizations || []);
     } catch (err: any) {
-      setErrorMsg(err?.message || 'Could not accept invitation.');
+      setErrorMsg(err?.message || 'Unable to accept invitation.');
     } finally {
       setIsLoading(false);
     }
@@ -182,12 +292,12 @@ export const SaasAuthOnboardingView: React.FC<SaasAuthOnboardingViewProps> = ({
       const res = await api.forgotPassword(email.trim());
       if (res.resetToken) {
         setResetToken(res.resetToken);
-        setInfoMsg('Password reset token issued for local/dev verification. Enter your new password below.');
+        setInfoMsg('Password reset code generated for verification. Enter your new password below.');
       } else {
-        setInfoMsg('If an active account exists for that email, a password reset link has been generated.');
+        setInfoMsg('If an account exists for that email, password recovery instructions have been sent.');
       }
     } catch (err: any) {
-      setErrorMsg(err?.message || 'Password reset request failed.');
+      setErrorMsg(err?.message || 'Password recovery request failed.');
     } finally {
       setIsLoading(false);
     }
@@ -195,11 +305,17 @@ export const SaasAuthOnboardingView: React.FC<SaasAuthOnboardingViewProps> = ({
 
   const handleCompleteReset = async (e: React.FormEvent) => {
     e.preventDefault();
-    setIsLoading(true);
     setErrorMsg(null);
+    if (newPassword.length < 8) {
+      setErrorMsg('New password must be at least 8 characters.');
+      return;
+    }
+    setIsLoading(true);
     try {
       await api.resetPassword(resetToken.trim(), newPassword);
       setInfoMsg('Password updated cleanly. You can now sign in.');
+      setResetToken('');
+      setNewPassword('');
       setMode('login');
     } catch (err: any) {
       setErrorMsg(err?.message || 'Password reset failed.');
@@ -209,14 +325,14 @@ export const SaasAuthOnboardingView: React.FC<SaasAuthOnboardingViewProps> = ({
   };
 
   return (
-    <div style={{ minHeight: '100vh', background: '#0b0f17', color: '#e2e8f0', padding: '2rem 1.25rem', display: 'flex', flexDirection: 'column', alignItems: 'center' }}>
-      <div style={{ width: '100%', maxWidth: 520 }}>
-        <button className="btn btn-secondary btn-sm" onClick={onBackToLanding} style={{ marginBottom: '1.5rem', display: 'inline-flex', alignItems: 'center', gap: '0.4rem' }}>
-          <ArrowLeft size={14} /> Back to Platform Home
+    <div style={{ minHeight: '100vh', background: '#0b0f17', color: '#e2e8f0', padding: '1.5rem 1rem', display: 'flex', flexDirection: 'column', alignItems: 'center' }}>
+      <div style={{ width: '100%', maxWidth: mode === 'onboarding' ? 620 : 480 }}>
+        <button className="btn btn-secondary btn-sm" onClick={onBackToLanding} style={{ marginBottom: '1.25rem', display: 'inline-flex', alignItems: 'center', gap: '0.4rem' }}>
+          <ArrowLeft size={14} /> Back to Home
         </button>
 
-        <div style={{ background: '#111827', border: '1px solid rgba(148, 163, 184, 0.2)', borderRadius: 12, padding: '2rem' }}>
-          <div style={{ marginBottom: '1.5rem' }}>
+        <div style={{ background: '#111827', border: '1px solid rgba(148, 163, 184, 0.2)', borderRadius: 12, padding: 'clamp(1.25rem, 3vw, 2rem)' }}>
+          <div style={{ marginBottom: '1.35rem' }}>
             <div style={{ display: 'flex', alignItems: 'center', gap: '0.65rem', marginBottom: '0.75rem' }}>
               <img src="/viyaan-ai-logo.png" alt="Viyaan AI" style={{ height: 30, width: 'auto', borderRadius: 5 }} />
               <div>
@@ -226,234 +342,410 @@ export const SaasAuthOnboardingView: React.FC<SaasAuthOnboardingViewProps> = ({
                 <div style={{ fontSize: '0.72rem', color: '#94a3b8' }}>Powered by Viyaan AI</div>
               </div>
             </div>
-            <h2 style={{ margin: '0.25rem 0 0.35rem', color: '#f8fafc', fontSize: '1.45rem' }}>
+            <h2 style={{ margin: '0.2rem 0 0.3rem', color: '#f8fafc', fontSize: '1.4rem' }}>
               {mode === 'login' && 'Sign In to Your Account'}
               {mode === 'register' && 'Create Your Account'}
               {mode === 'onboarding' && 'Create Company Workspace'}
               {mode === 'invite' && 'Accept Team Invitation'}
               {mode === 'forgot' && 'Password Recovery'}
+              {mode === 'force-change-password' && 'Set Your New Password'}
               {mode === 'workspace-select' && 'Select Company Workspace'}
             </h2>
+            <p style={{ margin: 0, fontSize: '0.86rem', color: '#94a3b8' }}>
+              {mode === 'login' && 'Sign in with your individual account to open your private company workspace.'}
+              {mode === 'onboarding' && 'Register your company and administrator account in one step.'}
+              {mode === 'force-change-password' && 'Your account requires a personal password update before continuing.'}
+              {mode === 'workspace-select' && 'Choose the authorized company workspace you want to open.'}
+            </p>
           </div>
 
           {errorMsg && (
-            <div role="alert" style={{ padding: '0.75rem 0.95rem', marginBottom: '1rem', borderRadius: 8, background: 'rgba(239, 68, 68, 0.14)', border: '1px solid rgba(239, 68, 68, 0.35)', color: '#fca5a5', fontSize: '0.86rem' }}>
+            <div style={{ marginBottom: '1rem', padding: '0.75rem 0.9rem', borderRadius: 8, background: 'rgba(239, 68, 68, 0.12)', border: '1px solid rgba(239, 68, 68, 0.35)', color: '#fca5a5', fontSize: '0.85rem' }}>
               {errorMsg}
             </div>
           )}
-
           {infoMsg && (
-            <div role="status" style={{ padding: '0.75rem 0.95rem', marginBottom: '1rem', borderRadius: 8, background: 'rgba(16, 185, 129, 0.14)', border: '1px solid rgba(16, 185, 129, 0.35)', color: '#6ee7b7', fontSize: '0.86rem' }}>
+            <div style={{ marginBottom: '1rem', padding: '0.75rem 0.9rem', borderRadius: 8, background: 'rgba(16, 185, 129, 0.12)', border: '1px solid rgba(16, 185, 129, 0.35)', color: '#6ee7b7', fontSize: '0.85rem' }}>
               {infoMsg}
             </div>
           )}
 
+          {/* SIGN IN */}
           {mode === 'login' && (
-            <form onSubmit={handleLogin} style={{ display: 'flex', flexDirection: 'column', gap: '1rem' }}>
-              <div>
-                <label style={{ display: 'block', fontSize: '0.8rem', marginBottom: '0.35rem', color: '#cbd5e1' }}>Email or Username</label>
-                <input type="text" required value={identifier} onChange={e => setIdentifier(e.target.value)} placeholder="name@company.com or username" style={{ width: '100%' }} />
-              </div>
-              <div>
-                <label style={{ display: 'block', fontSize: '0.8rem', marginBottom: '0.35rem', color: '#cbd5e1' }}>Password</label>
-                <input type="password" required value={password} onChange={e => setPassword(e.target.value)} placeholder="Enter password" style={{ width: '100%' }} />
-              </div>
-              <button type="submit" className="btn btn-primary" disabled={isLoading} style={{ width: '100%', padding: '0.8rem', fontWeight: 700 }}>
-                {isLoading ? 'Signing in...' : 'Sign In'}
-              </button>
-              <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: '0.82rem', marginTop: '0.4rem', flexWrap: 'wrap', gap: '0.5rem' }}>
-                <button type="button" className="nav-link" onClick={() => { setErrorMsg(null); setMode('onboarding'); }}>Create Company Workspace</button>
-                <button type="button" className="nav-link" onClick={() => { setErrorMsg(null); setMode('forgot'); }}>Forgot password?</button>
-              </div>
-            </form>
-          )}
-
-          {mode === 'register' && (
-            <form onSubmit={handleRegister} style={{ display: 'flex', flexDirection: 'column', gap: '1rem' }}>
-              <div>
-                <label style={{ display: 'block', fontSize: '0.8rem', marginBottom: '0.35rem', color: '#cbd5e1' }}>Full Name</label>
-                <input type="text" required value={displayName} onChange={e => setDisplayName(e.target.value)} placeholder="Jane Doe" style={{ width: '100%' }} />
-              </div>
-              <div>
-                <label style={{ display: 'block', fontSize: '0.8rem', marginBottom: '0.35rem', color: '#cbd5e1' }}>Work Email</label>
-                <input type="email" required value={email} onChange={e => setEmail(e.target.value)} placeholder="jane@company.com" style={{ width: '100%' }} />
-              </div>
-              <div>
-                <label style={{ display: 'block', fontSize: '0.8rem', marginBottom: '0.35rem', color: '#cbd5e1' }}>Password (min 8 characters)</label>
-                <input type="password" required minLength={8} value={password} onChange={e => setPassword(e.target.value)} placeholder="Create strong password" style={{ width: '100%' }} />
-              </div>
-              <button type="submit" className="btn btn-primary" disabled={isLoading} style={{ width: '100%', padding: '0.8rem', fontWeight: 700 }}>
-                <UserPlus size={15} /> {isLoading ? 'Creating Account...' : 'Create Account'}
-              </button>
-              <button type="button" className="nav-link" onClick={() => setMode('login')} style={{ fontSize: '0.82rem' }}>Already have an account? Sign In</button>
-            </form>
-          )}
-
-          {mode === 'onboarding' && (
-            <form onSubmit={handleOnboarding} style={{ display: 'flex', flexDirection: 'column', gap: '0.95rem' }}>
-              {!isSignedIn && (
-                <>
-                  <div style={{ fontSize: '0.75rem', fontWeight: 700, color: '#94a3b8', textTransform: 'uppercase' }}>1. Initial Administrator Account</div>
-                  <input type="text" required value={displayName} onChange={e => setDisplayName(e.target.value)} placeholder="Administrator Full Name" style={{ width: '100%' }} />
-                  <input type="email" required value={email} onChange={e => setEmail(e.target.value)} placeholder="Work Email (name@company.com)" style={{ width: '100%' }} />
-                  <input type="password" required minLength={8} value={password} onChange={e => setPassword(e.target.value)} placeholder="Individual Password (min 8 chars)" style={{ width: '100%' }} />
-                </>
-              )}
-
-              <div style={{ fontSize: '0.75rem', fontWeight: 700, color: '#94a3b8', textTransform: 'uppercase', marginTop: '0.25rem' }}>
-                {isSignedIn ? 'Organization Details' : '2. Organization Workspace'}
-              </div>
-              <input
-                type="text"
-                required
-                value={companyName}
-                onChange={e => {
-                  setCompanyName(e.target.value);
-                  if (!organizationSlug) {
-                    setOrganizationSlug(e.target.value.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, ''));
-                  }
-                }}
-                placeholder="Company Name (e.g. Horizon Realty Group)"
-                style={{ width: '100%' }}
-              />
-              <input
-                type="text"
-                required
-                value={organizationSlug}
-                onChange={e => setOrganizationSlug(e.target.value.toLowerCase().replace(/[^a-z0-9-]/g, ''))}
-                placeholder="Workspace Identifier / Slug (e.g. horizon-realty)"
-                style={{ width: '100%' }}
-              />
-              <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '0.75rem' }}>
-                <select value={businessCategory} onChange={e => setBusinessCategory(e.target.value)} style={{ width: '100%', padding: '0.55rem', background: '#0f172a', color: '#fff', border: '1px solid rgba(148,163,184,0.25)', borderRadius: 6 }}>
-                  <option value="real_estate">Real Estate & Property</option>
-                  <option value="retail">Retail & Commerce</option>
-                  <option value="financial_services">Financial Services</option>
-                  <option value="healthcare">Healthcare</option>
-                  <option value="general_enterprise">General Enterprise</option>
-                </select>
-                <input type="text" value={country} onChange={e => setCountry(e.target.value)} placeholder="Country" style={{ width: '100%' }} />
-              </div>
-
-              <label style={{ display: 'flex', alignItems: 'center', gap: '0.45rem', fontSize: '0.82rem', color: '#cbd5e1', cursor: 'pointer' }}>
-                <input type="checkbox" checked={publicCatalogEnabled} onChange={e => setPublicCatalogEnabled(e.target.checked)} />
-                Enable optional public catalog storefront for this organization
+            <form onSubmit={handleLogin} style={{ display: 'flex', flexDirection: 'column', gap: '0.95rem' }}>
+              <label style={{ display: 'flex', flexDirection: 'column', gap: '0.35rem', fontSize: '0.84rem', color: '#cbd5e1' }}>
+                Email Address
+                <input
+                  type="text"
+                  required
+                  autoComplete="username"
+                  value={identifier}
+                  onChange={e => setIdentifier(e.target.value)}
+                  placeholder="name@company.com"
+                />
               </label>
 
-              <button type="submit" className="btn btn-primary" disabled={isLoading} style={{ width: '100%', padding: '0.85rem', fontWeight: 700 }}>
-                <Building2 size={15} /> {isLoading ? 'Provisioning Workspace...' : 'Create Organization & Launch Workspace'}
+              <label style={{ display: 'flex', flexDirection: 'column', gap: '0.35rem', fontSize: '0.84rem', color: '#cbd5e1' }}>
+                Password
+                <div style={{ position: 'relative' }}>
+                  <input
+                    type={showPassword ? 'text' : 'password'}
+                    required
+                    autoComplete="current-password"
+                    value={password}
+                    onChange={e => setPassword(e.target.value)}
+                    placeholder="Enter your password"
+                    style={{ paddingRight: '2.75rem' }}
+                  />
+                  <button
+                    type="button"
+                    aria-label={showPassword ? 'Hide password' : 'Show password'}
+                    onClick={() => setShowPassword(v => !v)}
+                    style={{
+                      position: 'absolute',
+                      right: '0.65rem',
+                      top: '50%',
+                      transform: 'translateY(-50%)',
+                      color: '#94a3b8',
+                      padding: '0.25rem',
+                    }}
+                  >
+                    {showPassword ? <EyeOff size={16} /> : <Eye size={16} />}
+                  </button>
+                </div>
+              </label>
+
+              <button type="submit" className="btn btn-primary" disabled={isLoading}>
+                {isLoading ? 'Signing in...' : 'Sign In'}
               </button>
-              {!isSignedIn && (
-                <button type="button" className="nav-link" onClick={() => setMode('login')} style={{ fontSize: '0.82rem' }}>
-                  Already have an account? Sign In
+
+              <div style={{ display: 'flex', justifyContent: 'space-between', flexWrap: 'wrap', gap: '0.6rem', fontSize: '0.82rem', paddingTop: '0.35rem' }}>
+                <button type="button" style={{ color: '#38bdf8' }} onClick={() => { setErrorMsg(null); setMode('forgot'); }}>
+                  Forgot Password?
                 </button>
-              )}
+                <button type="button" style={{ color: '#cbd5e1' }} onClick={() => { setErrorMsg(null); setMode('onboarding'); }}>
+                  Create Company Workspace
+                </button>
+              </div>
+              <div style={{ textAlign: 'center', fontSize: '0.78rem', color: '#64748b', borderTop: '1px solid rgba(148,163,184,0.12)', paddingTop: '0.75rem' }}>
+                Joining an existing company?{' '}
+                <button type="button" style={{ color: '#38bdf8' }} onClick={() => { setErrorMsg(null); setMode('invite'); }}>
+                  Accept a team invitation
+                </button>
+              </div>
             </form>
           )}
 
-          {mode === 'invite' && (
-            <div style={{ display: 'flex', flexDirection: 'column', gap: '1rem' }}>
-              <div>
-                <label style={{ display: 'block', fontSize: '0.8rem', marginBottom: '0.35rem', color: '#cbd5e1' }}>Invitation Token</label>
-                <div style={{ display: 'flex', gap: '0.5rem' }}>
-                  <input type="text" value={inviteToken} onChange={e => setInviteToken(e.target.value)} placeholder="Paste invitation token" style={{ flex: 1 }} />
-                  <button type="button" className="btn btn-secondary btn-sm" onClick={() => handleInspectInvite(inviteToken)}>Verify</button>
+          {/* FIRST-LOGIN PASSWORD CHANGE */}
+          {mode === 'force-change-password' && (
+            <form onSubmit={handleForceChangePassword} style={{ display: 'flex', flexDirection: 'column', gap: '0.95rem' }}>
+              <label style={{ display: 'flex', flexDirection: 'column', gap: '0.35rem', fontSize: '0.84rem', color: '#cbd5e1' }}>
+                New Password (minimum 8 characters)
+                <input
+                  type={showPassword ? 'text' : 'password'}
+                  required
+                  minLength={8}
+                  value={newPassword}
+                  onChange={e => setNewPassword(e.target.value)}
+                  placeholder="Choose a strong personal password"
+                />
+              </label>
+              <label style={{ display: 'flex', flexDirection: 'column', gap: '0.35rem', fontSize: '0.84rem', color: '#cbd5e1' }}>
+                Confirm New Password
+                <input
+                  type={showPassword ? 'text' : 'password'}
+                  required
+                  minLength={8}
+                  value={confirmNewPassword}
+                  onChange={e => setConfirmNewPassword(e.target.value)}
+                  placeholder="Re-enter your new password"
+                />
+              </label>
+              <label style={{ display: 'inline-flex', alignItems: 'center', gap: '0.45rem', fontSize: '0.8rem', color: '#94a3b8' }}>
+                <input type="checkbox" checked={showPassword} onChange={e => setShowPassword(e.target.checked)} style={{ width: 'auto' }} />
+                Show password
+              </label>
+              <button type="submit" className="btn btn-primary" disabled={isLoading}>
+                <KeyRound size={15} /> {isLoading ? 'Updating...' : 'Update Password & Continue'}
+              </button>
+            </form>
+          )}
+
+          {/* NEW COMPANY REGISTRATION */}
+          {mode === 'onboarding' && (
+            <form onSubmit={handleOnboarding} style={{ display: 'flex', flexDirection: 'column', gap: '1.1rem' }}>
+              <div style={{ display: 'flex', flexDirection: 'column', gap: '0.8rem', paddingBottom: '0.9rem', borderBottom: '1px solid rgba(148,163,184,0.15)' }}>
+                <div style={{ fontSize: '0.78rem', fontWeight: 700, color: '#38bdf8', textTransform: 'uppercase', letterSpacing: '0.05em' }}>
+                  1. Company Information
+                </div>
+                <label style={{ display: 'flex', flexDirection: 'column', gap: '0.3rem', fontSize: '0.84rem', color: '#cbd5e1' }}>
+                  Company Name *
+                  <input type="text" required value={companyName} onChange={e => setCompanyName(e.target.value)} placeholder="e.g. Horizon Realty Group" />
+                </label>
+
+                <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(200px, 1fr))', gap: '0.75rem' }}>
+                  <label style={{ display: 'flex', flexDirection: 'column', gap: '0.3rem', fontSize: '0.84rem', color: '#cbd5e1' }}>
+                    Industry / Business Type *
+                    <select value={businessCategory} onChange={e => setBusinessCategory(e.target.value)}>
+                      <option value="real_estate">Real Estate &amp; Property</option>
+                      <option value="retail">Retail &amp; Commerce</option>
+                      <option value="healthcare">Healthcare &amp; Clinics</option>
+                      <option value="education">Education &amp; Training</option>
+                      <option value="financial_services">Financial Services</option>
+                      <option value="professional_services">Professional Services</option>
+                      <option value="other">Other Business</option>
+                    </select>
+                  </label>
+                  <label style={{ display: 'flex', flexDirection: 'column', gap: '0.3rem', fontSize: '0.84rem', color: '#cbd5e1' }}>
+                    Country
+                    <input type="text" value={country} onChange={e => setCountry(e.target.value)} placeholder="India" />
+                  </label>
+                </div>
+
+                <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(200px, 1fr))', gap: '0.75rem' }}>
+                  <label style={{ display: 'flex', flexDirection: 'column', gap: '0.3rem', fontSize: '0.84rem', color: '#cbd5e1' }}>
+                    Business Email *
+                    <input type="email" required value={businessEmail} onChange={e => setBusinessEmail(e.target.value)} placeholder="contact@yourcompany.com" />
+                  </label>
+                  <label style={{ display: 'flex', flexDirection: 'column', gap: '0.3rem', fontSize: '0.84rem', color: '#cbd5e1' }}>
+                    Contact Number *
+                    <input type="tel" required value={contactPhone} onChange={e => setContactPhone(e.target.value)} placeholder="+91 98400 00000" />
+                  </label>
+                </div>
+
+                {/* Optional Company Logo Upload */}
+                <div style={{ display: 'flex', flexDirection: 'column', gap: '0.45rem' }}>
+                  <span style={{ fontSize: '0.84rem', color: '#cbd5e1' }}>Company Logo (Optional — PNG, JPG, or WebP, max 2 MB)</span>
+                  <div style={{ display: 'flex', alignItems: 'center', gap: '0.85rem', flexWrap: 'wrap' }}>
+                    {logoPreviewUrl ? (
+                      <img
+                        src={logoPreviewUrl}
+                        alt="Company logo preview"
+                        style={{ width: 56, height: 56, objectFit: 'contain', borderRadius: 8, background: '#0f172a', border: '1px solid rgba(148,163,184,0.25)', padding: 4 }}
+                      />
+                    ) : (
+                      <div style={{ width: 56, height: 56, borderRadius: 8, background: '#0f172a', border: '1px dashed rgba(148,163,184,0.35)', display: 'flex', alignItems: 'center', justifyContent: 'center', color: '#64748b' }}>
+                        <ImagePlus size={20} />
+                      </div>
+                    )}
+                    <label className="btn btn-secondary btn-sm" style={{ cursor: 'pointer' }}>
+                      {logoFile ? 'Replace Logo' : 'Upload Logo'}
+                      <input type="file" accept="image/png,image/jpeg,image/webp" onChange={handleSelectLogo} style={{ display: 'none' }} />
+                    </label>
+                    {logoFile && (
+                      <button type="button" className="btn btn-secondary btn-sm" onClick={handleRemoveLogo}>
+                        <Trash2 size={14} /> Remove
+                      </button>
+                    )}
+                  </div>
                 </div>
               </div>
 
-              {inspectedInvite && (
-                <div style={{ background: '#0f172a', border: '1px solid rgba(56, 189, 248, 0.3)', borderRadius: 8, padding: '1rem', fontSize: '0.86rem' }}>
-                  <div style={{ fontWeight: 700, color: '#f8fafc', marginBottom: '0.35rem' }}>
-                    {inspectedInvite.organizationName || inspectedInvite.organizationId}
+              {!isSignedIn && (
+                <div style={{ display: 'flex', flexDirection: 'column', gap: '0.8rem' }}>
+                  <div style={{ fontSize: '0.78rem', fontWeight: 700, color: '#38bdf8', textTransform: 'uppercase', letterSpacing: '0.05em' }}>
+                    2. Administrator Account
                   </div>
-                  <div style={{ color: '#94a3b8' }}>Invited Email: <strong>{inspectedInvite.email}</strong></div>
-                  <div style={{ color: '#94a3b8' }}>Assigned Roles: <strong>{(inspectedInvite.roleKeys || []).join(', ')}</strong></div>
-                  <div style={{ color: '#94a3b8' }}>Status: <strong>{inspectedInvite.status}</strong></div>
+                  <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(200px, 1fr))', gap: '0.75rem' }}>
+                    <label style={{ display: 'flex', flexDirection: 'column', gap: '0.3rem', fontSize: '0.84rem', color: '#cbd5e1' }}>
+                      Full Name *
+                      <input type="text" required value={displayName} onChange={e => setDisplayName(e.target.value)} placeholder="Your full name" />
+                    </label>
+                    <label style={{ display: 'flex', flexDirection: 'column', gap: '0.3rem', fontSize: '0.84rem', color: '#cbd5e1' }}>
+                      Administrator Email *
+                      <input type="email" required value={email} onChange={e => setEmail(e.target.value)} placeholder="admin@yourcompany.com" />
+                    </label>
+                  </div>
+                  <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(200px, 1fr))', gap: '0.75rem' }}>
+                    <label style={{ display: 'flex', flexDirection: 'column', gap: '0.3rem', fontSize: '0.84rem', color: '#cbd5e1' }}>
+                      Password (min. 8 characters) *
+                      <input
+                        type={showPassword ? 'text' : 'password'}
+                        required
+                        minLength={8}
+                        value={password}
+                        onChange={e => setPassword(e.target.value)}
+                        placeholder="Create a strong password"
+                      />
+                    </label>
+                    <label style={{ display: 'flex', flexDirection: 'column', gap: '0.3rem', fontSize: '0.84rem', color: '#cbd5e1' }}>
+                      Confirm Password *
+                      <input
+                        type={showPassword ? 'text' : 'password'}
+                        required
+                        minLength={8}
+                        value={confirmPassword}
+                        onChange={e => setConfirmPassword(e.target.value)}
+                        placeholder="Re-enter password"
+                      />
+                    </label>
+                  </div>
+                  <label style={{ display: 'inline-flex', alignItems: 'center', gap: '0.45rem', fontSize: '0.8rem', color: '#94a3b8' }}>
+                    <input type="checkbox" checked={showPassword} onChange={e => setShowPassword(e.target.checked)} style={{ width: 'auto' }} />
+                    Show passwords
+                  </label>
+                </div>
+              )}
 
-                  {inspectedInvite.status === 'PENDING' && (
-                    <div style={{ marginTop: '0.9rem', display: 'flex', gap: '0.5rem', flexWrap: 'wrap' }}>
-                      {isSignedIn ? (
-                        <button className="btn btn-primary btn-sm" onClick={handleAcceptInviteSignedIn} disabled={isLoading}>
-                          <CheckCircle2 size={14} /> Accept Invitation as Current Account
+              <button type="submit" className="btn btn-primary" disabled={isLoading}>
+                <Building2 size={16} /> {isLoading ? 'Creating Workspace...' : 'Create Company Workspace'}
+              </button>
+
+              <div style={{ textAlign: 'center', fontSize: '0.82rem', color: '#94a3b8' }}>
+                Already have an account?{' '}
+                <button type="button" style={{ color: '#38bdf8' }} onClick={() => { setErrorMsg(null); setMode('login'); }}>
+                  Sign In to Your Account
+                </button>
+              </div>
+            </form>
+          )}
+
+          {/* INDIVIDUAL ACCOUNT REGISTRATION (for invited users) */}
+          {mode === 'register' && (
+            <form onSubmit={handleRegister} style={{ display: 'flex', flexDirection: 'column', gap: '0.9rem' }}>
+              <label style={{ display: 'flex', flexDirection: 'column', gap: '0.3rem', fontSize: '0.84rem', color: '#cbd5e1' }}>
+                Full Name *
+                <input type="text" required value={displayName} onChange={e => setDisplayName(e.target.value)} placeholder="Your full name" />
+              </label>
+              <label style={{ display: 'flex', flexDirection: 'column', gap: '0.3rem', fontSize: '0.84rem', color: '#cbd5e1' }}>
+                Email Address *
+                <input type="email" required value={email} onChange={e => setEmail(e.target.value)} placeholder="name@company.com" />
+              </label>
+              <label style={{ display: 'flex', flexDirection: 'column', gap: '0.3rem', fontSize: '0.84rem', color: '#cbd5e1' }}>
+                Password *
+                <input type={showPassword ? 'text' : 'password'} required minLength={8} value={password} onChange={e => setPassword(e.target.value)} />
+              </label>
+              <label style={{ display: 'flex', flexDirection: 'column', gap: '0.3rem', fontSize: '0.84rem', color: '#cbd5e1' }}>
+                Confirm Password *
+                <input type={showPassword ? 'text' : 'password'} required minLength={8} value={confirmPassword} onChange={e => setConfirmPassword(e.target.value)} />
+              </label>
+              <button type="submit" className="btn btn-primary" disabled={isLoading}>
+                {isLoading ? 'Creating Account...' : 'Create Account & Continue'}
+              </button>
+            </form>
+          )}
+
+          {/* TEAM INVITATION ACCEPTANCE */}
+          {mode === 'invite' && (
+            <div style={{ display: 'flex', flexDirection: 'column', gap: '0.95rem' }}>
+              <label style={{ display: 'flex', flexDirection: 'column', gap: '0.3rem', fontSize: '0.84rem', color: '#cbd5e1' }}>
+                Invitation Token
+                <input
+                  type="text"
+                  value={inviteToken}
+                  onChange={e => setInviteToken(e.target.value)}
+                  placeholder="Paste the invitation code from your administrator"
+                />
+              </label>
+              <button type="button" className="btn btn-secondary btn-sm" onClick={() => handleInspectInvite(inviteToken)} disabled={isLoading}>
+                Verify Invitation
+              </button>
+
+              {inspectedInvite && (
+                <div style={{ padding: '0.9rem', borderRadius: 8, background: 'rgba(16,185,129,0.1)', border: '1px solid rgba(16,185,129,0.3)', fontSize: '0.85rem' }}>
+                  <div style={{ fontWeight: 700, color: '#6ee7b7', marginBottom: '0.25rem' }}>
+                    <CheckCircle2 size={14} style={{ display: 'inline', marginRight: 5 }} />
+                    Invited to {inspectedInvite.organizationName}
+                  </div>
+                  <div style={{ color: '#cbd5e1' }}>
+                    Assigned Email: <strong>{inspectedInvite.email}</strong>
+                  </div>
+                  <div style={{ display: 'flex', gap: '0.6rem', marginTop: '0.85rem', flexWrap: 'wrap' }}>
+                    {isSignedIn ? (
+                      <button type="button" className="btn btn-primary btn-sm" onClick={handleAcceptInviteSignedIn} disabled={isLoading}>
+                        Accept &amp; Open Workspace
+                      </button>
+                    ) : (
+                      <>
+                        <button type="button" className="btn btn-primary btn-sm" onClick={() => setMode('register')}>
+                          Create Account to Join
                         </button>
-                      ) : (
-                        <>
-                          <button className="btn btn-primary btn-sm" onClick={() => setMode('register')}>Create Account & Accept</button>
-                          <button className="btn btn-secondary btn-sm" onClick={() => setMode('login')}>Sign In & Accept</button>
-                        </>
-                      )}
-                    </div>
-                  )}
+                        <button type="button" className="btn btn-secondary btn-sm" onClick={() => setMode('login')}>
+                          Sign In to Join
+                        </button>
+                      </>
+                    )}
+                  </div>
                 </div>
               )}
             </div>
           )}
 
+          {/* FORGOT PASSWORD */}
           {mode === 'forgot' && (
             <div style={{ display: 'flex', flexDirection: 'column', gap: '1rem' }}>
-              <form onSubmit={handleForgotPassword} style={{ display: 'flex', flexDirection: 'column', gap: '0.8rem' }}>
-                <input type="email" required value={email} onChange={e => setEmail(e.target.value)} placeholder="Registered account email" style={{ width: '100%' }} />
-                <button type="submit" className="btn btn-secondary" disabled={isLoading}>
-                  <Mail size={14} /> Request Password Reset Token
-                </button>
-              </form>
-              <form onSubmit={handleCompleteReset} style={{ display: 'flex', flexDirection: 'column', gap: '0.8rem', borderTop: '1px solid rgba(148,163,184,0.16)', paddingTop: '1rem' }}>
-                <input type="text" required value={resetToken} onChange={e => setResetToken(e.target.value)} placeholder="Reset token" style={{ width: '100%' }} />
-                <input type="password" required minLength={8} value={newPassword} onChange={e => setNewPassword(e.target.value)} placeholder="New password (min 8 chars)" style={{ width: '100%' }} />
-                <button type="submit" className="btn btn-primary" disabled={isLoading}>
-                  <KeyRound size={14} /> Update Password
-                </button>
-              </form>
+              {!resetToken ? (
+                <form onSubmit={handleForgotPassword} style={{ display: 'flex', flexDirection: 'column', gap: '0.85rem' }}>
+                  <label style={{ display: 'flex', flexDirection: 'column', gap: '0.3rem', fontSize: '0.84rem', color: '#cbd5e1' }}>
+                    Account Email Address
+                    <input type="email" required value={email} onChange={e => setEmail(e.target.value)} placeholder="name@company.com" />
+                  </label>
+                  <button type="submit" className="btn btn-primary" disabled={isLoading}>
+                    <Mail size={15} /> {isLoading ? 'Sending...' : 'Request Password Reset'}
+                  </button>
+                </form>
+              ) : (
+                <form onSubmit={handleCompleteReset} style={{ display: 'flex', flexDirection: 'column', gap: '0.85rem' }}>
+                  <label style={{ display: 'flex', flexDirection: 'column', gap: '0.3rem', fontSize: '0.84rem', color: '#cbd5e1' }}>
+                    Reset Code
+                    <input type="text" required value={resetToken} onChange={e => setResetToken(e.target.value)} />
+                  </label>
+                  <label style={{ display: 'flex', flexDirection: 'column', gap: '0.3rem', fontSize: '0.84rem', color: '#cbd5e1' }}>
+                    New Password (min. 8 characters)
+                    <input type="password" required minLength={8} value={newPassword} onChange={e => setNewPassword(e.target.value)} />
+                  </label>
+                  <button type="submit" className="btn btn-primary" disabled={isLoading}>
+                    <KeyRound size={15} /> Update Password
+                  </button>
+                </form>
+              )}
+              <button type="button" style={{ color: '#38bdf8', fontSize: '0.82rem', alignSelf: 'flex-start' }} onClick={() => setMode('login')}>
+                Back to Sign In
+              </button>
             </div>
           )}
 
+          {/* AUTHORIZED COMPANY SELECTOR (ONLY COMPANIES THIS USER BELONGS TO) */}
           {mode === 'workspace-select' && (
             <div style={{ display: 'flex', flexDirection: 'column', gap: '0.85rem' }}>
               {workspaces.length === 0 ? (
-                <p style={{ color: '#94a3b8', fontSize: '0.88rem', margin: 0 }}>
-                  You do not belong to an active organization workspace yet. Create a new company workspace or accept a team invitation.
-                </p>
+                <div style={{ fontSize: '0.88rem', color: '#94a3b8' }}>
+                  Your account does not belong to an active company workspace yet.
+                  <div style={{ display: 'flex', gap: '0.6rem', marginTop: '0.9rem', flexWrap: 'wrap' }}>
+                    <button className="btn btn-primary btn-sm" onClick={() => setMode('onboarding')}>Create Company Workspace</button>
+                    <button className="btn btn-secondary btn-sm" onClick={() => setMode('invite')}>Accept Invitation</button>
+                  </div>
+                </div>
               ) : (
-                workspaces.map(org => (
+                workspaces.map(ws => (
                   <button
-                    key={org.organizationId}
+                    key={ws.organizationId}
                     type="button"
+                    className="card"
                     onClick={() => {
-                      api.setActiveOrganizationId(org.organizationId);
-                      onAuthenticatedWorkspace(org.organizationId, workspaces);
+                      api.setActiveOrganizationId(ws.organizationId);
+                      onAuthenticatedWorkspace(ws.organizationId, workspaces);
                     }}
                     style={{
+                      padding: '1rem 1.15rem',
                       textAlign: 'left',
-                      background: '#0f172a',
-                      border: '1px solid rgba(148, 163, 184, 0.25)',
-                      borderRadius: 8,
-                      padding: '0.9rem 1rem',
-                      color: '#f8fafc',
-                      cursor: 'pointer',
                       display: 'flex',
                       justifyContent: 'space-between',
                       alignItems: 'center',
+                      gap: '0.75rem',
+                      width: '100%',
                     }}
                   >
                     <div>
-                      <div style={{ fontWeight: 700 }}>{org.displayName}</div>
-                      <div style={{ fontSize: '0.78rem', color: '#94a3b8' }}>
-                        {org.slug} • Roles: {(org.roleKeys || []).join(', ')}
+                      <div style={{ fontWeight: 700, color: '#f8fafc', fontSize: '0.96rem' }}>{ws.displayName}</div>
+                      <div style={{ fontSize: '0.78rem', color: '#94a3b8', marginTop: 2 }}>
+                        Access: {(ws.roleKeys || []).join(', ') || 'Member'}
                       </div>
                     </div>
-                    <ShieldCheck size={16} color="#38bdf8" />
+                    <ShieldCheck size={18} color="#34d399" />
                   </button>
                 ))
               )}
-
-              <div style={{ display: 'flex', gap: '0.6rem', marginTop: '0.5rem', flexWrap: 'wrap' }}>
-                <button className="btn btn-primary btn-sm" onClick={() => setMode('onboarding')}>
-                  + Create New Organization
-                </button>
-                <button className="btn btn-secondary btn-sm" onClick={() => setMode('invite')}>
-                  Accept Invitation
-                </button>
-              </div>
             </div>
           )}
         </div>

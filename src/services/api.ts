@@ -850,10 +850,26 @@ export const api = {
     );
   },
 
+  async changePassword(currentPassword: string, newPassword: string) {
+    const data = await request<{ success: boolean; changed: boolean; token: string }>(
+      '/saas/auth/change-password',
+      {
+        method: 'POST',
+        headers: getCrmHeaders({ 'Content-Type': 'application/json' }),
+        body: JSON.stringify({ currentPassword, newPassword }),
+      },
+      'Failed to update password'
+    );
+    if (data.token) localStorage.setItem(AUTH_TOKEN_KEY, data.token);
+    return data;
+  },
+
   async onboardCompany(payload: {
     companyName: string;
-    organizationSlug: string;
+    organizationSlug?: string;
     businessCategory?: string;
+    businessEmail?: string;
+    contactPhone?: string;
     country?: string;
     publicCatalogEnabled?: boolean;
     account?: { email: string; password: string; displayName: string; username?: string };
@@ -865,11 +881,49 @@ export const api = {
         headers: getCrmHeaders({ 'Content-Type': 'application/json' }),
         body: JSON.stringify(payload),
       },
-      'Company onboarding failed'
+      'Company registration failed'
     );
     if (data.token) localStorage.setItem(AUTH_TOKEN_KEY, data.token);
     if (data.organization?.id) localStorage.setItem(ACTIVE_ORG_KEY, data.organization.id);
     return data;
+  },
+
+  async uploadWorkspaceLogo(organizationId: string, file: File) {
+    const fd = new FormData();
+    fd.append('logo', file);
+    return request<{ success: boolean; hasLogo: boolean; mimeType: string; sizeBytes: number }>(
+      `/saas/workspaces/${encodeURIComponent(organizationId)}/logo`,
+      {
+        method: 'POST',
+        headers: getCrmHeaders(),
+        body: fd,
+      },
+      'Failed to upload company logo'
+    );
+  },
+
+  async deleteWorkspaceLogo(organizationId: string) {
+    return request<{ success: boolean; hasLogo: boolean }>(
+      `/saas/workspaces/${encodeURIComponent(organizationId)}/logo`,
+      {
+        method: 'DELETE',
+        headers: getCrmHeaders(),
+      },
+      'Failed to remove company logo'
+    );
+  },
+
+  async fetchWorkspaceLogoBlobUrl(organizationId: string): Promise<string | null> {
+    try {
+      const res = await fetch(`${API_BASE}/saas/workspaces/${encodeURIComponent(organizationId)}/logo`, {
+        headers: getCrmHeaders(),
+      });
+      if (!res.ok) return null;
+      const blob = await res.blob();
+      return URL.createObjectURL(blob);
+    } catch {
+      return null;
+    }
   },
 
   async getSaasWorkspaces(): Promise<OrganizationSummary[]> {

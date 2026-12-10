@@ -248,3 +248,108 @@ export async function deleteTenantImportObject(organizationId: string, storageKe
   }
   return deleted;
 }
+
+// =========================================================================
+// PRIVATE ORGANIZATION-ISOLATED COMPANY LOGO STORAGE
+// =========================================================================
+export const MAX_LOGO_FILE_BYTES = 2 * 1024 * 1024; // 2MB
+
+export function detectValidLogoImageType(buffer: Buffer): { ext: '.png' | '.jpg' | '.webp'; mimeType: 'image/png' | 'image/jpeg' | 'image/webp' } | null {
+  if (!buffer || buffer.length < 12) return null;
+  // PNG: 89 50 4E 47 0D 0A 1A 0A
+  if (
+    buffer[0] === 0x89 &&
+    buffer[1] === 0x50 &&
+    buffer[2] === 0x4e &&
+    buffer[3] === 0x47
+  ) {
+    return { ext: '.png', mimeType: 'image/png' };
+  }
+  // JPEG: FF D8 FF
+  if (buffer[0] === 0xff && buffer[1] === 0xd8 && buffer[2] === 0xff) {
+    return { ext: '.jpg', mimeType: 'image/jpeg' };
+  }
+  // WEBP: RIFF....WEBP
+  if (
+    buffer.subarray(0, 4).toString('ascii') === 'RIFF' &&
+    buffer.subarray(8, 12).toString('ascii') === 'WEBP'
+  ) {
+    return { ext: '.webp', mimeType: 'image/webp' };
+  }
+  return null;
+}
+
+export function assertLogoKeyBelongsToOrganization(organizationId: string, storageKey: string): string {
+  const normalizedKey = String(storageKey || '').replace(/\\/g, '/').trim();
+  if (
+    !normalizedKey ||
+    normalizedKey.startsWith('/') ||
+    normalizedKey.includes('\0') ||
+    normalizedKey.split('/').some(seg => seg === '..' || seg === '.')
+  ) {
+    throw new Error('Invalid logo storage key.');
+  }
+  const safeOrg = sanitizeSegment(organizationId);
+  const expectedPrefix = `org/${safeOrg}/logos/`;
+  if (!normalizedKey.startsWith(expectedPrefix)) {
+    throw new Error('Cross-company logo access denied: logo does not belong to active company.');
+  }
+  return normalizedKey;
+}
+
+export async function putTenantLogoObject(input: {
+  organizationId: string;
+  buffer: Buffer;
+}): Promise<StoredObjectDescriptor> {
+  if (!input.buffer || input.buffer.length === 0) {
+    throw new Error('Logo image file is empty.');
+  }
+  if (input.buffer.length > MAX_LOGO_FILE_BYTES) {
+    throw new Error('Logo image exceeds maximum size of 2 MB.');
+  }
+  const detected = detectValidLogoImageType(input.buffer);
+  if (!detected) {
+    throw new Error('Invalid logo format. Only PNG, JPG, and WebP images are supported.');
+  }
+
+  const safeOrg = sanitizeSegment(input.organizationId);
+  const storageKey = `org/${safeOrg}/logos/logo-${crypto.randomUUID()}${detected.ext}`;
+  const sha256 = crypto.createHash('sha256').update(input.buffer).digest('hex');
+
+  const fullPath = resolveLocalPrivatePath(storageKey);
+  fs.mkdirSync(path.dirname(fullPath), { recursive: true });
+  fs.writeFileSync(fullPath, input.buffer);
+
+  return {
+    provider: 'local-private',
+    bucket: PRIVATE_IMPORTS_BUCKET,
+    storageKey,
+    sizeBytes: input.buffer.length,
+    sha256,
+    mimeType: detected.mimeType,
+  };
+}
+
+export async function getTenantLogoObject(organizationId: string, storageKey: string): Promise<{ buffer: Buffer; mimeType: string }> {
+  const safeKey = assertLogoKeyBelongsToOrganization(organizationId, storageKey);
+  const fullPath = resolveLocalPrivatePath(safeKey);
+  if (!fs.existsSync(fullPath)) {
+    throw new Error('Company logo not found.');
+  }
+  const buffer = fs.readFileSync(fullPath);
+  const detected = detectValidLogoImageType(buffer);
+  return {
+    buffer,
+    mimeType: detected?.mimeType || 'image/png',
+  };
+}
+
+export async function deleteTenantLogoObject(organizationId: string, storageKey: string): Promise<boolean> {
+  const safeKey = assertLogoKeyBelongsToOrganization(organizationId, storageKey);
+  const fullPath = resolveLocalPrivatePath(safeKey);
+  if (fs.existsSync(fullPath)) {
+    fs.unlinkSync(fullPath);
+    return true;
+  }
+  return false;
+}

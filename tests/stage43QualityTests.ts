@@ -305,7 +305,7 @@ export async function runStage43QualityTests(assertFn: (cond: boolean, msg: stri
       'Remediated customer is restored to ACTIVE with its original purchase'
     );
 
-    // 4. Strict Company Privacy & Server-Side Session Revocation
+    // 4. Strict Company Privacy, Private Logo Isolation & First-Login Password Change
     const metaRes = await fetch(`${base}/api/saas/platform-meta`);
     const metaData = await metaRes.json() as any;
     assertFn(
@@ -318,6 +318,66 @@ export async function runStage43QualityTests(assertFn: (cond: boolean, msg: stri
       'Public platform-meta enforces strict company privacy (zero company enumeration)'
     );
 
+    // Company logo upload (valid 1x1 PNG) + spoofed file rejection + cross-company 403 + delete
+    const validPngBytes = Buffer.from([
+      0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a,
+      0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44, 0x52,
+    ]);
+    const logoFd = new FormData();
+    logoFd.append('logo', new Blob([validPngBytes], { type: 'image/png' }), 'company-logo.png');
+    const logoUpRes = await fetch(`${base}/api/saas/workspaces/${orgAId}/logo`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${tokenA}`, 'X-Organization-Id': orgAId },
+      body: logoFd,
+    });
+    assertFn(logoUpRes.status === 201, 'Valid PNG company logo uploads cleanly to private company storage');
+
+    const badLogoFd = new FormData();
+    badLogoFd.append('logo', new Blob([Buffer.from('<svg onload=alert(1)></svg>')], { type: 'image/png' }), 'spoof.png');
+    const badLogoRes = await fetch(`${base}/api/saas/workspaces/${orgAId}/logo`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${tokenA}`, 'X-Organization-Id': orgAId },
+      body: badLogoFd,
+    });
+    assertFn(badLogoRes.status === 400, 'Spoofed non-PNG/SVG logo upload is rejected with 400');
+
+    const logoGetOwn = await fetch(`${base}/api/saas/workspaces/${orgAId}/logo`, {
+      headers: { Authorization: `Bearer ${tokenA}`, 'X-Organization-Id': orgAId },
+    });
+    assertFn(logoGetOwn.status === 200 && logoGetOwn.headers.get('content-type')?.includes('image/png') === true, 'Authorized company member retrieves private company logo');
+
+    const logoGetCross = await fetch(`${base}/api/saas/workspaces/${orgAId}/logo`, {
+      headers: { Authorization: `Bearer ${tokenB}`, 'X-Organization-Id': orgAId },
+    });
+    assertFn(logoGetCross.status === 403, 'Cross-company logo access is rejected with 403');
+
+    const logoDelRes = await fetch(`${base}/api/saas/workspaces/${orgAId}/logo`, {
+      method: 'DELETE',
+      headers: { Authorization: `Bearer ${tokenA}`, 'X-Organization-Id': orgAId },
+    });
+    assertFn(logoDelRes.status === 200, 'Company administrator can remove company logo cleanly');
+
+    // First-login / voluntary password change revokes previous session and accepts new password
+    const chgPwdRes = await fetch(`${base}/api/saas/auth/change-password`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${tokenA}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ currentPassword: 'StrongPassword123!', newPassword: 'UpdatedPassword456!' }),
+    });
+    assertFn(chgPwdRes.status === 200, 'Authenticated password change succeeds and issues fresh token');
+
+    const oldTokenCheck = await fetch(`${base}/api/saas/workspaces`, {
+      headers: { Authorization: `Bearer ${tokenA}` },
+    });
+    assertFn(oldTokenCheck.status === 401, 'Old session token is immediately revoked after password change');
+
+    const newPwdLogin = await fetch(`${base}/api/saas/auth/login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ identifier: `qownerA.${suffix}@company-a.test`, password: 'UpdatedPassword456!' }),
+    });
+    assertFn(newPwdLogin.status === 200, 'Login succeeds with updated password');
+
+    // Server-side logout revocation
     const logoutRes = await fetch(`${base}/api/saas/auth/logout`, {
       method: 'POST',
       headers: { Authorization: `Bearer ${tokenB}` },
@@ -329,7 +389,7 @@ export async function runStage43QualityTests(assertFn: (cond: boolean, msg: stri
     });
     assertFn(postLogoutRes.status === 401, 'Revoked session token is immediately rejected with 401');
 
-    // 5. Viyaan AI branding, privacy & responsive UI checks
+    // 5. Viyaan AI branding, two-action landing, privacy & responsive UI checks
     const logoExists = fs.existsSync(path.join(rootDir, 'public', 'viyaan-ai-logo.png'));
     assertFn(logoExists, 'Official Viyaan AI logo asset exists in public/viyaan-ai-logo.png');
 
@@ -337,11 +397,13 @@ export async function runStage43QualityTests(assertFn: (cond: boolean, msg: stri
     assertFn(
       landingSrc.includes('/viyaan-ai-logo.png') &&
         landingSrc.includes('Viyaan AI') &&
+        landingSrc.includes('Sign In to Your Account') &&
+        landingSrc.includes('Create Company Workspace') &&
         landingSrc.includes('saas-hero-grid') &&
         !landingSrc.includes('Public Company Showcases') &&
         !landingSrc.includes('PostgreSQL') &&
         !landingSrc.includes('RLS'),
-      'Public landing view integrates Viyaan AI branding, responsive layout, zero company directory, and no technical jargon'
+      'Public landing view shows the two main actions with Viyaan AI branding, responsive layout, zero company directory, and no technical jargon'
     );
   } finally {
     await new Promise<void>(resolve => server.close(() => resolve()));

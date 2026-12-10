@@ -1,5 +1,6 @@
 import crypto from 'crypto';
 import { NextFunction, Request, Response, Router } from 'express';
+import multer from 'multer';
 import { z } from 'zod';
 import { getDb } from '../db/database.ts';
 import { isPostgresEnabled } from '../db/postgres/pool.ts';
@@ -7,12 +8,21 @@ import { withPostgresTransaction } from '../db/postgres/transaction.ts';
 import { authenticateToken, AuthRequest, optionalAuth, requirePermission, resolveTenantContext, revokeSessionToken } from '../middleware/auth.ts';
 import { rateLimit, validateBody } from '../middleware/security.ts';
 import {
+  deleteTenantLogoObject,
+  getTenantLogoObject,
+  MAX_LOGO_FILE_BYTES,
+  putTenantLogoObject,
+} from '../services/storage/objectStorage.ts';
+import {
   acceptInvitationToken,
   authenticateIndividualUser,
+  changeUserPassword,
   completePasswordReset,
   createInvitationToken,
   DEFAULT_ENABLED_MODULES,
+  getWorkspaceLogoKey,
   initiatePasswordReset,
+  setWorkspaceLogoKey,
   inspectInvitationByToken,
   listOrganizationInvitations,
   listWorkspacesForSubject,
@@ -108,12 +118,24 @@ const loginSchema = z.object({
 
 const onboardingSchema = z.object({
   companyName: z.string().trim().min(1).max(150),
-  organizationSlug: z.string().trim().min(2).max(63),
+  organizationSlug: z.string().trim().min(2).max(63).optional(),
   businessCategory: z.string().trim().max(80).optional(),
+  businessEmail: z.string().trim().email().max(254).nullable().optional(),
+  contactPhone: z.string().trim().max(40).nullable().optional(),
   country: z.string().trim().max(80).optional(),
   publicCatalogEnabled: z.boolean().optional(),
   account: registerSchema.optional(),
 }).strict();
+
+const changePasswordSchema = z.object({
+  currentPassword: z.string().min(1).max(256),
+  newPassword: z.string().min(8).max(256),
+}).strict();
+
+const logoUpload = multer({
+  storage: multer.memoryStorage(),
+  limits: { fileSize: MAX_LOGO_FILE_BYTES, files: 1 },
+});
 
 const inviteSchema = z.object({
   email: z.string().trim().email().max(254),
@@ -130,6 +152,8 @@ const updateConfigSchema = z.object({
   branding: z.record(z.string(), z.unknown()).optional(),
   publicCatalogEnabled: z.boolean().optional(),
   businessCategory: z.string().trim().min(1).max(80).optional(),
+  businessEmail: z.string().trim().email().max(254).nullable().optional(),
+  contactPhone: z.string().trim().max(40).nullable().optional(),
   country: z.string().trim().min(1).max(80).optional(),
   enabledModules: z.array(z.string().trim().min(1).max(60)).max(20).optional(),
   locale: z.string().trim().min(2).max(32).optional(),
@@ -163,6 +187,26 @@ saasRouter.post('/auth/logout', authenticateToken, async (req: AuthRequest, res:
     revokeSessionToken(token, expSec ? expSec * 1000 : undefined);
   }
   res.json({ success: true, message: 'Signed out cleanly.' });
+});
+
+// First-login or voluntary authenticated password change (revokes prior token and issues fresh session)
+saasRouter.post('/auth/change-password', authenticateToken, validateBody(changePasswordSchema), async (req: AuthRequest, res: Response) => {
+  try {
+    const result = await changeUserPassword({
+      authSubject: req.user!.id,
+      currentPassword: req.body.currentPassword,
+      newPassword: req.body.newPassword,
+    });
+    const authHeader = req.headers['authorization'];
+    const oldToken = authHeader && authHeader.split(' ')[1];
+    if (oldToken) {
+      const expSec = typeof (req.user as any)?.exp === 'number' ? (req.user as any).exp : undefined;
+      revokeSessionToken(oldToken, expSec ? expSec * 1000 : undefined);
+    }
+    res.json({ success: true, ...result });
+  } catch (err) {
+    handleSaasError(res, err, 'Failed to update password.');
+  }
 });
 
 // Authentication & Registration
@@ -281,6 +325,9 @@ saasRouter.get('/workspaces/:organizationId/config', authenticateToken, withSaas
           locale: data.settings?.locale || 'en-IN',
           timezone: data.settings?.timezone || 'Asia/Kolkata',
           businessCategory: data.settings?.business_category || 'real_estate',
+          businessEmail: data.settings?.business_email || '',
+          contactPhone: data.settings?.contact_phone || '',
+          hasLogo: Boolean(data.settings?.logo_storage_key),
           country: data.settings?.country || 'India',
           enabledModules: data.settings?.enabled_modules || DEFAULT_ENABLED_MODULES,
         },
@@ -300,6 +347,9 @@ saasRouter.get('/workspaces/:organizationId/config', authenticateToken, withSaas
         locale: settings?.locale || 'en-IN',
         timezone: settings?.timezone || 'Asia/Kolkata',
         businessCategory: settings?.business_category || 'real_estate',
+        businessEmail: settings?.business_email || '',
+        contactPhone: settings?.contact_phone || '',
+        hasLogo: Boolean(settings?.logo_storage_key),
         country: settings?.country || 'India',
         enabledModules: JSON.parse(settings?.enabled_modules || JSON.stringify(DEFAULT_ENABLED_MODULES)),
       },
@@ -321,18 +371,28 @@ saasRouter.patch('/workspaces/:organizationId/config', authenticateToken, withSa
         locale: req.body.locale,
         timezone: req.body.timezone,
       });
-      if (req.body.businessCategory !== undefined || req.body.country !== undefined || req.body.enabledModules !== undefined) {
+      if (
+        req.body.businessCategory !== undefined ||
+        req.body.businessEmail !== undefined ||
+        req.body.contactPhone !== undefined ||
+        req.body.country !== undefined ||
+        req.body.enabledModules !== undefined
+      ) {
         await withPostgresTransaction({}, async db => {
           await db.query(
             `UPDATE organization_settings
              SET business_category = COALESCE($2, business_category),
-                 country = COALESCE($3, country),
-                 enabled_modules = COALESCE($4::jsonb, enabled_modules),
+                 business_email = COALESCE($3, business_email),
+                 contact_phone = COALESCE($4, contact_phone),
+                 country = COALESCE($5, country),
+                 enabled_modules = COALESCE($6::jsonb, enabled_modules),
                  updated_at = now()
              WHERE organization_id = $1`,
             [
               orgId,
               req.body.businessCategory ?? null,
+              req.body.businessEmail ?? null,
+              req.body.contactPhone ?? null,
               req.body.country ?? null,
               req.body.enabledModules ? JSON.stringify(req.body.enabledModules) : null,
             ]
@@ -351,18 +411,95 @@ saasRouter.patch('/workspaces/:organizationId/config', authenticateToken, withSa
     const nextBranding = req.body.branding !== undefined ? req.body.branding : JSON.parse(existing?.branding || '{}');
     const nextPublic = req.body.publicCatalogEnabled !== undefined ? (req.body.publicCatalogEnabled ? 1 : 0) : existing?.public_catalog_enabled;
     const nextCat = req.body.businessCategory ?? existing?.business_category ?? 'real_estate';
+    const nextBusinessEmail = req.body.businessEmail !== undefined ? req.body.businessEmail : (existing?.business_email ?? null);
+    const nextContactPhone = req.body.contactPhone !== undefined ? req.body.contactPhone : (existing?.contact_phone ?? null);
     const nextCountry = req.body.country ?? existing?.country ?? 'India';
     const nextModules = req.body.enabledModules !== undefined ? req.body.enabledModules : JSON.parse(existing?.enabled_modules || JSON.stringify(DEFAULT_ENABLED_MODULES));
     db.prepare(
       `UPDATE saas_organization_settings
-       SET branding = ?, public_catalog_enabled = ?, business_category = ?, country = ?, enabled_modules = ?, updated_at = ?
+       SET branding = ?, public_catalog_enabled = ?, business_category = ?, business_email = ?, contact_phone = ?, country = ?, enabled_modules = ?, updated_at = ?
        WHERE organization_id = ?`
-    ).run(JSON.stringify(nextBranding), nextPublic, nextCat, nextCountry, JSON.stringify(nextModules), now, orgId);
+    ).run(JSON.stringify(nextBranding), nextPublic, nextCat, nextBusinessEmail, nextContactPhone, nextCountry, JSON.stringify(nextModules), now, orgId);
     return res.json({ success: true });
   } catch (err) {
     handleSaasError(res, err, 'Failed to update workspace configuration.');
   }
 });
+
+// Private, Organization-Isolated Company Logo Upload / Fetch / Delete
+saasRouter.post(
+  '/workspaces/:organizationId/logo',
+  authenticateToken,
+  withSaasTenant('org:manage'),
+  logoUpload.single('logo'),
+  async (req: AuthRequest, res: Response) => {
+    try {
+      const orgId = req.tenantContext!.organizationId;
+      if (!req.file?.buffer) {
+        return res.status(400).json({ error: 'Logo image file is required.', code: 'LOGO_REQUIRED' });
+      }
+      const previousKey = await getWorkspaceLogoKey(orgId);
+      const stored = await putTenantLogoObject({ organizationId: orgId, buffer: req.file.buffer });
+      await setWorkspaceLogoKey(orgId, stored.storageKey);
+      if (previousKey && previousKey !== stored.storageKey) {
+        try {
+          await deleteTenantLogoObject(orgId, previousKey);
+        } catch {
+          // Best-effort cleanup of replaced logo
+        }
+      }
+      res.status(201).json({ success: true, hasLogo: true, mimeType: stored.mimeType, sizeBytes: stored.sizeBytes });
+    } catch (err: any) {
+      const message = err instanceof Error ? err.message : 'Failed to upload company logo.';
+      const status = message.includes('Invalid logo') || message.includes('exceeds') || message.includes('empty') ? 400 : 500;
+      res.status(status).json({ error: message });
+    }
+  }
+);
+
+saasRouter.get(
+  '/workspaces/:organizationId/logo',
+  authenticateToken,
+  withSaasTenant('org:read'),
+  async (req: AuthRequest, res: Response) => {
+    try {
+      const orgId = req.tenantContext!.organizationId;
+      const key = await getWorkspaceLogoKey(orgId);
+      if (!key) {
+        return res.status(404).json({ error: 'No custom logo configured for this company.' });
+      }
+      const obj = await getTenantLogoObject(orgId, key);
+      res.setHeader('Content-Type', obj.mimeType);
+      res.setHeader('Cache-Control', 'private, max-age=300');
+      res.send(obj.buffer);
+    } catch (err: any) {
+      res.status(404).json({ error: err instanceof Error ? err.message : 'Company logo not found.' });
+    }
+  }
+);
+
+saasRouter.delete(
+  '/workspaces/:organizationId/logo',
+  authenticateToken,
+  withSaasTenant('org:manage'),
+  async (req: AuthRequest, res: Response) => {
+    try {
+      const orgId = req.tenantContext!.organizationId;
+      const key = await getWorkspaceLogoKey(orgId);
+      if (key) {
+        try {
+          await deleteTenantLogoObject(orgId, key);
+        } catch {
+          // Best-effort delete
+        }
+      }
+      await setWorkspaceLogoKey(orgId, null);
+      res.json({ success: true, hasLogo: false });
+    } catch (err) {
+      handleSaasError(res, err, 'Failed to remove company logo.');
+    }
+  }
+);
 
 // Employee Invitations Lifecycle
 saasRouter.get('/invitations/inspect', async (req: Request, res: Response) => {

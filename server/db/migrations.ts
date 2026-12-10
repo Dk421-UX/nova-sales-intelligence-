@@ -581,4 +581,33 @@ export function runMigrations(db: DatabaseType = getDb()) {
     insertMigration.run(12, '012_stage43_data_quality_entity_resolution', new Date().toISOString());
     console.log('[Migration] Applied: 012_stage43_data_quality_entity_resolution');
   }
+
+  // Migration 13: Stage 4.3B Company Profile Contact Fields, Private Logo Storage Key & First-Login Password Change
+  if (!appliedVersions.has(13)) {
+    try {
+      const userCols = db.prepare(`PRAGMA table_info(saas_users)`).all() as Array<{ name: string }>;
+      const userColNames = new Set(userCols.map(c => c.name));
+      if (!userColNames.has('must_change_password')) {
+        db.exec(`ALTER TABLE saas_users ADD COLUMN must_change_password INTEGER NOT NULL DEFAULT 0`);
+      }
+
+      const settingsCols = db.prepare(`PRAGMA table_info(saas_organization_settings)`).all() as Array<{ name: string }>;
+      const settingsColNames = new Set(settingsCols.map(c => c.name));
+      if (!settingsColNames.has('business_email')) {
+        db.exec(`ALTER TABLE saas_organization_settings ADD COLUMN business_email TEXT`);
+      }
+      if (!settingsColNames.has('contact_phone')) {
+        db.exec(`ALTER TABLE saas_organization_settings ADD COLUMN contact_phone TEXT`);
+      }
+      if (!settingsColNames.has('logo_storage_key')) {
+        db.exec(`ALTER TABLE saas_organization_settings ADD COLUMN logo_storage_key TEXT`);
+      }
+    } catch (e: any) {
+      console.warn('[Migration 13 Warning]:', e?.message || e);
+    }
+
+    const insertMigration = db.prepare('INSERT INTO schema_migrations (version, name, applied_at) VALUES (?, ?, ?)');
+    insertMigration.run(13, '013_stage43_company_profile_and_first_login', new Date().toISOString());
+    console.log('[Migration] Applied: 013_stage43_company_profile_and_first_login');
+  }
 }
