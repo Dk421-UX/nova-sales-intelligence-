@@ -13,7 +13,9 @@ export const publicRouter = Router();
 
 interface PublicRequest extends Request {
   publicContext?: PublicContext;
+  sqlitePublicOrgId?: string;
   publicWorkspace?: {
+    slug: string;
     displayName: string;
     branding: Record<string, unknown>;
     locale: string;
@@ -22,20 +24,70 @@ interface PublicRequest extends Request {
 }
 
 async function resolvePublicWorkspace(req: PublicRequest, res: Response, next: NextFunction) {
-  if (!isPostgresEnabled()) return next();
-  try {
-    const slugHeader = typeof req.headers['x-organization-slug'] === 'string' ? req.headers['x-organization-slug'].trim() : '';
-    const slugQuery = typeof req.query.workspace === 'string'
-      ? req.query.workspace.trim()
-      : (typeof req.query.organizationSlug === 'string' ? req.query.organizationSlug.trim() : '');
-    const requestedSlug = slugHeader || slugQuery;
+  const slugHeader = typeof req.headers['x-organization-slug'] === 'string' ? req.headers['x-organization-slug'].trim() : '';
+  const slugQuery = typeof req.query.workspace === 'string'
+    ? req.query.workspace.trim()
+    : (typeof req.query.organizationSlug === 'string' ? req.query.organizationSlug.trim() : '');
+  const requestedSlug = slugHeader || slugQuery;
 
+  if (!isPostgresEnabled()) {
+    try {
+      const db = getDb();
+      const hasSaasOrgs = db
+        .prepare(`SELECT name FROM sqlite_master WHERE type='table' AND name='saas_organizations'`)
+        .get();
+      if (hasSaasOrgs) {
+        const orgRow = requestedSlug
+          ? (db
+              .prepare(
+                `SELECT o.id, o.slug, o.display_name, s.branding, s.public_catalog_enabled
+                 FROM saas_organizations o
+                 LEFT JOIN saas_organization_settings s ON s.organization_id = o.id
+                 WHERE LOWER(o.slug) = LOWER(?) AND o.status = 'ACTIVE'
+                 LIMIT 1`
+              )
+              .get(requestedSlug) as any)
+          : (db
+              .prepare(
+                `SELECT o.id, o.slug, o.display_name, s.branding, s.public_catalog_enabled
+                 FROM saas_organizations o
+                 LEFT JOIN saas_organization_settings s ON s.organization_id = o.id
+                 WHERE o.status = 'ACTIVE' AND COALESCE(s.public_catalog_enabled, 1) = 1
+                 ORDER BY CASE WHEN LOWER(o.slug) = 'nova' THEN 0 ELSE 1 END, o.created_at ASC
+                 LIMIT 1`
+              )
+              .get() as any);
+
+        if (requestedSlug && (!orgRow || orgRow.public_catalog_enabled === 0)) {
+          return res.status(404).json({ success: false, error: 'Public storefront not found or disabled.', code: 'PUBLIC_WORKSPACE_NOT_FOUND' });
+        }
+        if (orgRow) {
+          req.sqlitePublicOrgId = orgRow.id;
+          let parsedBranding: Record<string, unknown> = {};
+          try { parsedBranding = orgRow.branding ? JSON.parse(orgRow.branding) : {}; } catch {}
+          req.publicWorkspace = {
+            slug: orgRow.slug,
+            displayName: orgRow.display_name,
+            branding: parsedBranding,
+            locale: 'en-IN',
+            timezone: 'Asia/Kolkata',
+          };
+        }
+      }
+    } catch {
+      // Legacy test DB without saas tables continues cleanly
+    }
+    return next();
+  }
+
+  try {
     const workspace = requestedSlug
       ? await publicWorkspaceRepository.resolvePublicWorkspaceBySlug(requestedSlug)
       : await publicWorkspaceRepository.resolveDefaultPublicWorkspace();
 
     req.publicContext = workspace.context;
     req.publicWorkspace = {
+      slug: requestedSlug || 'nova',
       displayName: workspace.displayName,
       branding: workspace.branding,
       locale: workspace.locale,
@@ -53,25 +105,39 @@ async function resolvePublicWorkspace(req: PublicRequest, res: Response, next: N
 
 publicRouter.use(resolvePublicWorkspace);
 
-// 1. Get all published projects
+// 0. Public storefront brand metadata (safe public fields only; zero employee/private data)
+publicRouter.get('/storefront', (req: PublicRequest, res: Response) => {
+  res.json({
+    success: true,
+    storefront: req.publicWorkspace || {
+      slug: 'nova',
+      displayName: 'NOVA Life Space',
+      branding: {},
+      locale: 'en-IN',
+      timezone: 'Asia/Kolkata',
+    },
+  });
+});
+
+// 1. Get all published projects (strictly scoped to active public tenant)
 publicRouter.get('/projects', async (req: PublicRequest, res: Response) => {
   try {
     const projects = req.publicContext
       ? await tenantDomainService.listProjects(req.publicContext, false)
-      : getAllProjects(false);
+      : getAllProjects(false, req.sqlitePublicOrgId);
     res.json({ success: true, projects });
   } catch (err: any) {
     res.status(err?.statusCode || 500).json({ success: false, error: err.message || 'Failed to fetch projects.' });
   }
 });
 
-// 2. Get project details by slug
+// 2. Get project details by slug (strictly scoped to active public tenant)
 publicRouter.get('/projects/:slug', async (req: PublicRequest, res: Response) => {
   try {
     const slug = req.params.slug as string;
     const project = req.publicContext
       ? await tenantDomainService.getProjectBySlug(req.publicContext, slug, false)
-      : getProjectBySlug(slug, false);
+      : getProjectBySlug(slug, false, req.sqlitePublicOrgId);
     if (!project) {
       return res.status(404).json({ success: false, error: `Project '${slug}' not found or not published.` });
     }
@@ -91,7 +157,7 @@ publicRouter.get('/projects/:slug/layout', async (req: PublicRequest, res: Respo
       const layout = await tenantDomainService.getActiveLayout(req.publicContext, project.id);
       return res.json({ success: true, layout });
     }
-    const project = getProjectBySlug(slug, false);
+    const project = getProjectBySlug(slug, false, req.sqlitePublicOrgId);
     if (!project) {
       return res.status(404).json({ success: false, error: `Project '${slug}' not found.` });
     }
@@ -114,7 +180,7 @@ publicRouter.get('/projects/:slug/layout-analysis', async (req: PublicRequest, r
       const analysis = await tenantDomainService.getLayoutAnalysis(req.publicContext, project.id);
       return res.json({ success: true, analysis });
     }
-    const project = getProjectBySlug(slug, false);
+    const project = getProjectBySlug(slug, false, req.sqlitePublicOrgId);
     if (!project) {
       return res.status(404).json({ success: false, error: `Project '${slug}' not found.` });
     }
@@ -135,7 +201,7 @@ publicRouter.get('/projects/:slug/buildings', async (req: PublicRequest, res: Re
       const buildings = await tenantDomainService.getProjectBuildings(req.publicContext, project.id);
       return res.json({ success: true, buildings });
     }
-    const project = getProjectBySlug(slug, false);
+    const project = getProjectBySlug(slug, false, req.sqlitePublicOrgId);
     if (!project) {
       return res.status(404).json({ success: false, error: `Project '${slug}' not found.` });
     }
@@ -150,6 +216,7 @@ publicRouter.get('/projects/:slug/buildings', async (req: PublicRequest, res: Re
 publicRouter.get('/properties', async (req: PublicRequest, res: Response) => {
   try {
     const filter = {
+      organizationId: req.sqlitePublicOrgId,
       projectSlug: req.query.project_slug ? String(req.query.project_slug) : undefined,
       projectId: req.query.projectId ? String(req.query.projectId) : undefined,
       status: req.query.status ? String(req.query.status) : undefined,

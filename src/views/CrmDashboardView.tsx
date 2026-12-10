@@ -9,6 +9,7 @@ import { CustomerMasterWorkspace } from '../components/CRM/CustomerMasterWorkspa
 import { CustomerRetentionWorkspace } from '../components/CRM/CustomerRetentionWorkspace.tsx';
 import { BusinessIntelligenceWorkspace } from '../components/CRM/BusinessIntelligenceWorkspace.tsx';
 import { AiBusinessIntelligenceWorkspace } from '../components/CRM/AiBusinessIntelligenceWorkspace.tsx';
+import { TenantPlotExplorerWorkspace } from '../components/CRM/TenantPlotExplorerWorkspace.tsx';
 import { RecordQualityWorkspace } from '../components/CRM/RecordQualityWorkspace.tsx';
 import { TeamSettingsWorkspace } from '../components/CRM/TeamSettingsWorkspace.tsx';
 import { LayoutMapperTool } from '../components/CRM/LayoutMapperTool.tsx';
@@ -42,6 +43,7 @@ export const CrmDashboardView: React.FC<CrmDashboardViewProps> = ({
     routeOrganizationId || api.getActiveOrganizationId() || ''
   );
   const [companyLogoUrl, setCompanyLogoUrl] = useState<string | null>(null);
+  const [workspaceConfig, setWorkspaceConfig] = useState<any | null>(null);
   const [workspaceAnalytics, setWorkspaceAnalytics] = useState<any | null>(null);
   const [permissionError, setPermissionError] = useState<string | null>(null);
   const [projects, setProjects] = useState<Project[]>([]);
@@ -152,6 +154,21 @@ export const CrmDashboardView: React.FC<CrmDashboardViewProps> = ({
     }
   }, [selectedProjectId, projects]);
 
+  const loadWorkspaceConfig = async (orgId: string, epoch = loadEpochRef.current) => {
+    if (!orgId) {
+      setWorkspaceConfig(null);
+      return;
+    }
+    try {
+      const cfg = await api.getWorkspaceConfig(orgId);
+      if (epoch !== loadEpochRef.current) return;
+      setWorkspaceConfig(cfg || null);
+    } catch {
+      if (epoch !== loadEpochRef.current) return;
+      setWorkspaceConfig(null);
+    }
+  };
+
   const loadAnalytics = async (epoch = loadEpochRef.current) => {
     try {
       const res = await api.getWorkspaceAnalytics();
@@ -204,9 +221,11 @@ export const CrmDashboardView: React.FC<CrmDashboardViewProps> = ({
         onRouteChange?.(activeOrg.organizationId, routeSection || activeTab, routeProjectId || undefined, true);
       }
 
+      const resolvedOrgId = orgs.length > 0 ? (orgs.find(o => o.organizationId === (routeOrganizationId || api.getActiveOrganizationId())) || orgs[0]).organizationId : selectedOrganizationId;
       const [projectsOk] = await Promise.all([
         loadProjects(epoch),
         loadAnalytics(epoch),
+        loadWorkspaceConfig(resolvedOrgId, epoch),
       ]);
 
       if (epoch !== loadEpochRef.current) return;
@@ -248,6 +267,7 @@ export const CrmDashboardView: React.FC<CrmDashboardViewProps> = ({
     setProjectHealth(null);
     setLayoutAnalysis(null);
     setAllLayouts([]);
+    setWorkspaceConfig(null);
     setWorkspaceAnalytics(null);
     setAnalyticsWarning(null);
     setLoadError(null);
@@ -262,6 +282,7 @@ export const CrmDashboardView: React.FC<CrmDashboardViewProps> = ({
       const [projectsOk] = await Promise.all([
         loadProjects(epoch),
         loadAnalytics(epoch),
+        loadWorkspaceConfig(orgId, epoch),
       ]);
       if (epoch !== loadEpochRef.current) return;
       setWorkspaceStatus(projectsOk ? 'ready' : 'error');
@@ -649,9 +670,11 @@ export const CrmDashboardView: React.FC<CrmDashboardViewProps> = ({
               )}
 
               <div>
-                <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem' }}>
+                <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem', flexWrap: 'wrap' }}>
                   <span style={{ fontSize: '0.72rem', color: 'var(--brand-gold)', fontWeight: 600, textTransform: 'uppercase', letterSpacing: '0.05em' }}>
-                    Company Workspace
+                    {workspaceConfig?.applicationProfile?.plotExplorerEnabled
+                      ? workspaceConfig.applicationProfile.applicationName
+                      : 'Company Workspace'}
                   </span>
                   <span style={{ display: 'inline-flex', alignItems: 'center', gap: '0.3rem', fontSize: '0.7rem', color: '#94a3b8', padding: '0.1rem 0.45rem', borderRadius: 999, background: 'rgba(148,163,184,0.1)' }}>
                     <img src="/viyaan-ai-logo.png" alt="Viyaan AI" style={{ height: 13, width: 'auto', borderRadius: 2 }} />
@@ -668,7 +691,7 @@ export const CrmDashboardView: React.FC<CrmDashboardViewProps> = ({
                   Workspaces
                 </button>
               )}
-              {onOpenPublicShowcase && (
+              {onOpenPublicShowcase && workspaceConfig?.settings?.publicCatalogEnabled !== false && (
                 <button
                   className="btn btn-secondary btn-sm"
                   onClick={() => onOpenPublicShowcase(organizations.find(o => o.organizationId === selectedOrganizationId)?.slug || 'nova')}
@@ -897,6 +920,9 @@ export const CrmDashboardView: React.FC<CrmDashboardViewProps> = ({
         <div style={{ display: 'flex', gap: '0.45rem', marginBottom: '1.5rem', borderBottom: '1px solid var(--border-subtle)', paddingBottom: '0.6rem', flexWrap: 'wrap' }}>
           {[
             { key: 'OVERVIEW', label: 'Overview' },
+            ...(workspaceConfig?.applicationProfile?.plotExplorerEnabled
+              ? [{ key: 'PLOT_EXPLORER', label: workspaceConfig.applicationProfile.isNovaTenant ? 'NOVA Plot Explorer' : 'Plot Explorer' }]
+              : []),
             { key: 'AI_BI', label: 'Ask Your Business' },
             { key: 'INTELLIGENCE', label: 'Business Intelligence' },
             { key: 'RETENTION', label: 'Customer Insights' },
@@ -979,6 +1005,11 @@ export const CrmDashboardView: React.FC<CrmDashboardViewProps> = ({
                 </div>
               </div>
               <div style={{ display: 'flex', gap: '0.5rem', flexWrap: 'wrap' }}>
+                {workspaceConfig?.applicationProfile?.plotExplorerEnabled && (
+                  <button className="btn btn-outline-gold btn-sm" onClick={() => handleTabChange('PLOT_EXPLORER')}>
+                    {workspaceConfig.applicationProfile.isNovaTenant ? 'Open NOVA Plot Explorer' : 'Open Plot Explorer'}
+                  </button>
+                )}
                 <button className="btn btn-primary btn-sm" onClick={() => handleTabChange('AI_BI')}>Ask Your Business</button>
                 <button className="btn btn-secondary btn-sm" onClick={() => handleTabChange('INTELLIGENCE')}>Open Opportunity Centre</button>
                 <button className="btn btn-secondary btn-sm" onClick={() => handleTabChange('RETENTION')}>Open Customer Insights</button>
@@ -987,6 +1018,29 @@ export const CrmDashboardView: React.FC<CrmDashboardViewProps> = ({
               </div>
             </div>
           </div>
+        ) : activeTab === 'PLOT_EXPLORER' ? (
+          <TenantPlotExplorerWorkspace
+            key={`explorer-${selectedOrganizationId}`}
+            applicationName={workspaceConfig?.applicationProfile?.applicationName || 'Plot Explorer'}
+            organizationDisplayName={organizations.find(o => o.organizationId === selectedOrganizationId)?.displayName || 'Company Workspace'}
+            projects={projects}
+            currentProject={currentProject}
+            properties={properties}
+            layout={layout}
+            buildings={buildings}
+            publicStorefrontSlug={organizations.find(o => o.organizationId === selectedOrganizationId)?.slug}
+            publicStorefrontEnabled={workspaceConfig?.settings?.publicCatalogEnabled !== false}
+            onSelectProject={handleProjectSelect}
+            onOpenCreateProject={() => setIsCreateProjectOpen(true)}
+            onOpenInventoryManagement={() => handleTabChange('INVENTORY')}
+            onOpenLayoutManager={() => {
+              if (currentProject) {
+                setLayoutUploadName(`${currentProject.name} Official Layout`);
+                setIsLayoutModalOpen(true);
+              }
+            }}
+            onOpenPublicStorefront={onOpenPublicShowcase}
+          />
         ) : activeTab === 'AI_BI' ? (
           <AiBusinessIntelligenceWorkspace key={`aibi-${selectedOrganizationId}`} />
         ) : activeTab === 'INTELLIGENCE' ? (

@@ -1,8 +1,11 @@
 import express from 'express';
 import { Server } from 'http';
+import fs from 'fs';
+import path from 'path';
 import Database from 'better-sqlite3';
 import { runMigrations } from '../server/db/migrations.ts';
 import { saasRouter } from '../server/routes/saasApi.ts';
+import { publicRouter } from '../server/routes/publicApi.ts';
 import { crmRouter } from '../server/routes/crmApi.ts';
 import { customerRouter } from '../server/routes/customerApi.ts';
 import { intelligenceRouter } from '../server/routes/intelligenceApi.ts';
@@ -19,6 +22,7 @@ export async function runMultiTenantProjectIsolationTests(assertFn: (cond: boole
   const rOrgSection = parseAppLocation({ pathname: '/workspaces/org_viyaan/customers', search: '' });
   const rOrgInvProj = parseAppLocation({ pathname: '/workspaces/org_viyaan/inventory', search: '?project=proj_123' });
   const rOrgAiBi = parseAppLocation({ pathname: '/workspaces/org_viyaan/ask-business', search: '' });
+  const rOrgExplorer = parseAppLocation({ pathname: '/workspaces/org_nova/plot-explorer', search: '' });
   const rShowcaseProj = parseAppLocation({ pathname: '/showcase/nova/projects/nova-diya-gardens', search: '' });
 
   assertFn(rLanding.view === 'landing', 'Root path "/" resolves to public landing page');
@@ -34,6 +38,15 @@ export async function runMultiTenantProjectIsolationTests(assertFn: (cond: boole
   assertFn(
     rOrgAiBi.view === 'crm' && rOrgAiBi.section === 'AI_BI',
     'Stage 4.7 Ask Your Business URL resolves cleanly to AI_BI section'
+  );
+  assertFn(
+    rOrgExplorer.view === 'crm' && rOrgExplorer.section === 'PLOT_EXPLORER',
+    'Tenant Plot Explorer URL resolves cleanly to PLOT_EXPLORER section'
+  );
+  const headerSource = fs.readFileSync(path.resolve(process.cwd(), 'src/components/Header.tsx'), 'utf-8');
+  assertFn(
+    !headerSource.includes('Nova Staff CRM') && !headerSource.includes('Staff Login'),
+    'Public storefront Header.tsx contains zero Staff CRM or Staff Login buttons'
   );
   assertFn(
     rShowcaseProj.view === 'project' &&
@@ -52,6 +65,7 @@ export async function runMultiTenantProjectIsolationTests(assertFn: (cond: boole
   // ------------------------------------------------------------------
   const app = express();
   app.use(express.json());
+  app.use('/api/public', publicRouter);
   app.use('/api/saas', saasRouter);
   app.use('/api/crm', crmRouter);
   app.use('/api/crm/customers', customerRouter);
@@ -232,6 +246,42 @@ export async function runMultiTenantProjectIsolationTests(assertFn: (cond: boole
     assertFn(
       spoofProjects.status === 403 && spoofCustomers.status === 403 && spoofOpps.status === 403,
       'Spoofing another organization X-Organization-Id header is rejected with 403 across projects, customers, and opportunities'
+    );
+
+    // 2f. Organization applicationProfile & module entitlement separation (non-NOVA org does not inherit NOVA Plot Explorer)
+    const retailRes = (await (
+      await fetch(`${base}/api/saas/onboarding`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          companyName: `Retail Co ${suffix}`,
+          businessCategory: 'retail',
+          account: {
+            displayName: 'Retail Owner',
+            email: `owner.retail.${suffix}@retail.test`,
+            password: 'StrongPassword123!',
+          },
+        }),
+      })
+    ).json()) as any;
+    const retailCfg = (await (
+      await fetch(`${base}/api/saas/workspaces/${retailRes.organization.id}/config`, {
+        headers: { Authorization: `Bearer ${retailRes.token}`, 'X-Organization-Id': retailRes.organization.id },
+      })
+    ).json()) as any;
+    assertFn(
+      retailCfg.applicationProfile?.plotExplorerEnabled === false &&
+        retailCfg.applicationProfile?.isNovaTenant === false &&
+        !String(retailCfg.applicationProfile?.applicationName || '').includes('NOVA'),
+      'Non-real-estate organization does not inherit NOVA Plot Explorer or NOVA branding'
+    );
+
+    // Public storefront endpoint resolves safe brand metadata and rejects nonexistent private slugs
+    const sfDefault = (await (await fetch(`${base}/api/public/storefront`)).json()) as any;
+    const sfMissing = await fetch(`${base}/api/public/storefront?workspace=nonexistent-private-org-xyz`);
+    assertFn(
+      sfDefault.success === true && Boolean(sfDefault.storefront?.displayName) && sfMissing.status === 404,
+      'Public storefront metadata endpoint resolves safe storefront brand and rejects unknown workspaces (404)'
     );
 
     // ------------------------------------------------------------------

@@ -2,6 +2,7 @@ import { AuthFlowMode } from '../views/SaasAuthOnboardingView.tsx';
 
 export type WorkspaceSectionKey =
   | 'OVERVIEW'
+  | 'PLOT_EXPLORER'
   | 'AI_BI'
   | 'INTELLIGENCE'
   | 'RETENTION'
@@ -17,6 +18,7 @@ export type WorkspaceSectionKey =
 
 export const SECTION_TO_SLUG: Record<WorkspaceSectionKey, string> = {
   OVERVIEW: 'overview',
+  PLOT_EXPLORER: 'plot-explorer',
   AI_BI: 'ask-business',
   INTELLIGENCE: 'intelligence',
   RETENTION: 'insights',

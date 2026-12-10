@@ -936,7 +936,7 @@ export const api = {
   },
 
   async getWorkspaceConfig(organizationId: string) {
-    return request<{ success: boolean; organization: any; settings: any; tenantContext: any }>(
+    return request<{ success: boolean; organization: any; settings: any; applicationProfile?: any; tenantContext: any }>(
       `/saas/workspaces/${encodeURIComponent(organizationId)}/config`,
       { headers: getCrmHeaders() },
       'Failed to load workspace settings'

@@ -108,26 +108,7 @@ export const App: React.FC = () => {
     window.scrollTo({ top: 0, behavior: 'smooth' });
   };
 
-  const handleNavigateFromNovaHeader = (view: 'home' | 'crm' | 'login', projectSlug?: string) => {
-    if (view === 'login') {
-      go({ view: 'auth', authMode: 'login' });
-      return;
-    }
-    if (view === 'crm') {
-      const hasToken = Boolean(localStorage.getItem('nova_auth_token'));
-      if (!hasToken) {
-        go({ view: 'auth', authMode: 'login' });
-        return;
-      }
-      const activeOrg = api.getActiveOrganizationId();
-      if (activeOrg) {
-        go({ view: 'crm', organizationId: activeOrg, section: 'OVERVIEW' });
-      } else {
-        go({ view: 'workspaces' });
-      }
-      window.scrollTo({ top: 0, behavior: 'smooth' });
-      return;
-    }
+  const handleNavigateFromPublicHeader = (view: 'home', projectSlug?: string) => {
     const showcaseSlug = route.view === 'home' || route.view === 'project' ? route.showcaseSlug : 'nova';
     if (projectSlug) {
       go({ view: 'project', showcaseSlug, projectSlug });
@@ -223,13 +204,14 @@ export const App: React.FC = () => {
     <div className="app-container">
       <Header
         currentView={route.view === 'project' ? 'project' : 'home'}
-        onNavigate={handleNavigateFromNovaHeader}
+        tenantSlug={route.showcaseSlug}
+        onNavigate={handleNavigateFromPublicHeader}
         onOpenAi={() => setIsAiOpen(true)}
       />
 
       <main className="main-content">
-        <div className="max-w-7xl" style={{ paddingTop: '0.75rem', display: 'flex', justifyContent: 'flex-end', gap: '0.5rem' }}>
-          {isSignedIn ? (
+        {isSignedIn && (
+          <div className="max-w-7xl" style={{ paddingTop: '0.75rem', display: 'flex', justifyContent: 'flex-end', gap: '0.5rem' }}>
             <button
               className="btn btn-secondary btn-sm"
               onClick={() => {
@@ -241,18 +223,10 @@ export const App: React.FC = () => {
               }}
               style={{ fontSize: '0.76rem' }}
             >
-              ← Back to Company Workspace
+              ← Return to Company Workspace
             </button>
-          ) : (
-            <button
-              className="btn btn-secondary btn-sm"
-              onClick={() => go({ view: 'landing' })}
-              style={{ fontSize: '0.76rem' }}
-            >
-              ← Back to Viyaan AI Platform
-            </button>
-          )}
-        </div>
+          </div>
+        )}
 
         {route.view === 'home' && (
           <CustomerHomeView
@@ -273,7 +247,7 @@ export const App: React.FC = () => {
         )}
       </main>
 
-      <Footer />
+      <Footer tenantSlug={route.showcaseSlug} />
 
       <AskNovaAI
         isOpen={isAiOpen}

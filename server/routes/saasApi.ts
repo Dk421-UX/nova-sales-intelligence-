@@ -301,6 +301,26 @@ saasRouter.get('/workspaces', authenticateToken, async (req: AuthRequest, res: R
   }
 });
 
+function buildApplicationProfile(org: { slug: string; display_name: string }, settings: { businessCategory: string; enabledModules: string[]; publicCatalogEnabled: boolean }) {
+  const isNova = String(org.slug || '').toLowerCase() === 'nova';
+  const isRealEstateTenant = String(settings.businessCategory || '').toLowerCase() === 'real_estate';
+  const enabledModules = Array.isArray(settings.enabledModules) ? settings.enabledModules : [];
+  const plotExplorerEnabled = isNova || enabledModules.includes('plot_explorer');
+  const applicationName = isNova
+    ? 'NOVA Plot Explorer'
+    : plotExplorerEnabled
+      ? `${org.display_name} Plot Explorer`
+      : `${org.display_name} Workspace`;
+  return {
+    isNovaTenant: isNova,
+    isRealEstateTenant,
+    plotExplorerEnabled,
+    applicationName,
+    publicStorefrontEnabled: Boolean(settings.publicCatalogEnabled),
+    publicStorefrontSlug: org.slug,
+  };
+}
+
 // Layer B Organization Configuration Read/Update
 saasRouter.get('/workspaces/:organizationId/config', authenticateToken, withSaasTenant('org:read'), async (req: AuthRequest, res: Response) => {
   try {
@@ -311,6 +331,18 @@ saasRouter.get('/workspaces/:organizationId/config', authenticateToken, withSaas
         const sRes = await db.query<any>(`SELECT * FROM organization_settings WHERE organization_id = $1`, [orgId]);
         return { org: oRes.rows[0], settings: sRes.rows[0] };
       });
+      const resolvedSettings = {
+        branding: data.settings?.branding || {},
+        publicCatalogEnabled: Boolean(data.settings?.public_catalog_enabled),
+        locale: data.settings?.locale || 'en-IN',
+        timezone: data.settings?.timezone || 'Asia/Kolkata',
+        businessCategory: data.settings?.business_category || 'real_estate',
+        businessEmail: data.settings?.business_email || '',
+        contactPhone: data.settings?.contact_phone || '',
+        hasLogo: Boolean(data.settings?.logo_storage_key),
+        country: data.settings?.country || 'India',
+        enabledModules: data.settings?.enabled_modules || DEFAULT_ENABLED_MODULES,
+      };
       return res.json({
         success: true,
         organization: {
@@ -319,18 +351,8 @@ saasRouter.get('/workspaces/:organizationId/config', authenticateToken, withSaas
           displayName: data.org.display_name,
           status: data.org.status,
         },
-        settings: {
-          branding: data.settings?.branding || {},
-          publicCatalogEnabled: Boolean(data.settings?.public_catalog_enabled),
-          locale: data.settings?.locale || 'en-IN',
-          timezone: data.settings?.timezone || 'Asia/Kolkata',
-          businessCategory: data.settings?.business_category || 'real_estate',
-          businessEmail: data.settings?.business_email || '',
-          contactPhone: data.settings?.contact_phone || '',
-          hasLogo: Boolean(data.settings?.logo_storage_key),
-          country: data.settings?.country || 'India',
-          enabledModules: data.settings?.enabled_modules || DEFAULT_ENABLED_MODULES,
-        },
+        settings: resolvedSettings,
+        applicationProfile: buildApplicationProfile(data.org, resolvedSettings),
         tenantContext: req.tenantContext,
       });
     }
@@ -338,21 +360,23 @@ saasRouter.get('/workspaces/:organizationId/config', authenticateToken, withSaas
     const db = getDb();
     const org = db.prepare(`SELECT * FROM saas_organizations WHERE id = ?`).get(orgId) as any;
     const settings = db.prepare(`SELECT * FROM saas_organization_settings WHERE organization_id = ?`).get(orgId) as any;
+    const resolvedSettings = {
+      branding: JSON.parse(settings?.branding || '{}'),
+      publicCatalogEnabled: Boolean(settings?.public_catalog_enabled),
+      locale: settings?.locale || 'en-IN',
+      timezone: settings?.timezone || 'Asia/Kolkata',
+      businessCategory: settings?.business_category || 'real_estate',
+      businessEmail: settings?.business_email || '',
+      contactPhone: settings?.contact_phone || '',
+      hasLogo: Boolean(settings?.logo_storage_key),
+      country: settings?.country || 'India',
+      enabledModules: JSON.parse(settings?.enabled_modules || JSON.stringify(DEFAULT_ENABLED_MODULES)),
+    };
     res.json({
       success: true,
       organization: { id: org.id, slug: org.slug, displayName: org.display_name, status: org.status },
-      settings: {
-        branding: JSON.parse(settings?.branding || '{}'),
-        publicCatalogEnabled: Boolean(settings?.public_catalog_enabled),
-        locale: settings?.locale || 'en-IN',
-        timezone: settings?.timezone || 'Asia/Kolkata',
-        businessCategory: settings?.business_category || 'real_estate',
-        businessEmail: settings?.business_email || '',
-        contactPhone: settings?.contact_phone || '',
-        hasLogo: Boolean(settings?.logo_storage_key),
-        country: settings?.country || 'India',
-        enabledModules: JSON.parse(settings?.enabled_modules || JSON.stringify(DEFAULT_ENABLED_MODULES)),
-      },
+      settings: resolvedSettings,
+      applicationProfile: buildApplicationProfile(org, resolvedSettings),
       tenantContext: req.tenantContext,
     });
   } catch (err) {
