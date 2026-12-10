@@ -33,6 +33,40 @@ const reviewOpportunitySchema = z.object({
   reviewNotes: z.string().max(1000).optional(),
 }).strict();
 
+const updateMatchingConfigSchema = z.object({
+  weights: z.object({
+    budget: z.number().finite().min(0).max(100).optional(),
+    area: z.number().finite().min(0).max(100).optional(),
+    location: z.number().finite().min(0).max(100).optional(),
+    facing: z.number().finite().min(0).max(100).optional(),
+    propertyType: z.number().finite().min(0).max(100).optional(),
+    otherPreferences: z.number().finite().min(0).max(100).optional(),
+  }).strict().optional(),
+  freshHours: z.number().int().min(1).max(8760).optional(),
+  agingHours: z.number().int().min(1).max(17520).optional(),
+  excludeStaleInventory: z.boolean().optional(),
+}).strict();
+
+const runMatchingSchema = z.object({
+  customerId: z.string().trim().min(1).max(160),
+  projectScopeId: z.string().trim().max(160).nullable().optional(),
+  saveHistory: z.boolean().optional(),
+  overrides: z.object({
+    maxBudgetHard: z.number().finite().positive().nullable().optional(),
+    minAreaSqftHard: z.number().finite().positive().nullable().optional(),
+    requiredProjectId: z.string().trim().max(160).nullable().optional(),
+    mandatoryPropertyType: z.string().trim().max(60).nullable().optional(),
+    preferredFacing: z.string().trim().max(40).nullable().optional(),
+    preferredCities: z.array(z.string().trim().min(1).max(80)).max(10).optional(),
+    excludeStaleInventory: z.boolean().optional(),
+  }).strict().optional(),
+}).strict();
+
+const comparePropertiesSchema = z.object({
+  propertyIds: z.array(z.string().trim().min(1).max(160)).min(2).max(5),
+  customerId: z.string().trim().max(160).nullable().optional(),
+}).strict();
+
 export const intelligenceRouter = Router();
 
 intelligenceRouter.get('/overview', authenticateToken, withSaasTenant('org:read'), async (req: AuthRequest, res: Response) => {
@@ -126,5 +160,86 @@ intelligenceRouter.patch('/opportunities/:opportunityId', authenticateToken, wit
     res.json({ success: true, opportunity });
   } catch (err) {
     handleIntelError(res, err, 'Failed to save opportunity review.');
+  }
+});
+
+// =========================================================================
+// Stage 5.4: Real-Estate Property Intelligence, Matching & Comparison
+// =========================================================================
+
+intelligenceRouter.get('/matching/config', authenticateToken, withSaasTenant('org:read'), async (req: AuthRequest, res: Response) => {
+  try {
+    const config = await intelligenceRepository.getMatchingConfig(req.tenantContext!);
+    res.json({ success: true, config });
+  } catch (err) {
+    handleIntelError(res, err, 'Failed to load property matching configuration.');
+  }
+});
+
+intelligenceRouter.patch('/matching/config', authenticateToken, withSaasTenant('org:manage'), validateBody(updateMatchingConfigSchema), async (req: AuthRequest, res: Response) => {
+  try {
+    const config = await intelligenceRepository.updateMatchingConfig(req.tenantContext!, req.body);
+    res.json({ success: true, config });
+  } catch (err) {
+    handleIntelError(res, err, 'Failed to update property matching configuration.');
+  }
+});
+
+intelligenceRouter.post('/matching/run', authenticateToken, withSaasTenant('properties:read'), validateBody(runMatchingSchema), async (req: AuthRequest, res: Response) => {
+  try {
+    // Independent customer/project AND property permissions are verified inside runCustomerPropertyMatching
+    const data = await intelligenceRepository.runCustomerPropertyMatching(req.tenantContext!, {
+      customerId: req.body.customerId,
+      projectScopeId: req.body.projectScopeId ?? null,
+      overrides: req.body.overrides,
+      saveHistory: req.body.saveHistory,
+    });
+    res.status(201).json({ success: true, ...data });
+  } catch (err) {
+    handleIntelError(res, err, 'Failed to execute customer-to-property matching.');
+  }
+});
+
+intelligenceRouter.get('/matching/history', authenticateToken, withSaasTenant('properties:read'), async (req: AuthRequest, res: Response) => {
+  try {
+    const runs = await intelligenceRepository.listMatchingRuns(req.tenantContext!, {
+      customerId: typeof req.query.customerId === 'string' ? req.query.customerId : undefined,
+      limit: req.query.limit ? Number(req.query.limit) : undefined,
+    });
+    res.json({ success: true, runs });
+  } catch (err) {
+    handleIntelError(res, err, 'Failed to load matching history.');
+  }
+});
+
+intelligenceRouter.post('/properties/compare', authenticateToken, withSaasTenant('properties:read'), validateBody(comparePropertiesSchema), async (req: AuthRequest, res: Response) => {
+  try {
+    const comparison = await intelligenceRepository.compareProperties(req.tenantContext!, {
+      propertyIds: req.body.propertyIds,
+      customerId: req.body.customerId ?? null,
+    });
+    res.json({ success: true, comparison });
+  } catch (err) {
+    handleIntelError(res, err, 'Failed to compare properties.');
+  }
+});
+
+intelligenceRouter.get('/properties/assessed', authenticateToken, withSaasTenant('properties:read'), async (req: AuthRequest, res: Response) => {
+  try {
+    const data = await intelligenceRepository.queryAssessedProperties(req.tenantContext!, {
+      projectId: typeof req.query.projectId === 'string' ? req.query.projectId : null,
+      maxPrice: req.query.maxPrice ? Number(req.query.maxPrice) : null,
+      minPrice: req.query.minPrice ? Number(req.query.minPrice) : null,
+      minAreaSqft: req.query.minAreaSqft ? Number(req.query.minAreaSqft) : null,
+      maxAreaSqft: req.query.maxAreaSqft ? Number(req.query.maxAreaSqft) : null,
+      facing: typeof req.query.facing === 'string' ? req.query.facing : null,
+      city: typeof req.query.city === 'string' ? req.query.city : null,
+      propertyType: typeof req.query.propertyType === 'string' ? req.query.propertyType : null,
+      onlyConfirmedAvailable: req.query.onlyConfirmedAvailable === 'true',
+      limit: req.query.limit ? Number(req.query.limit) : undefined,
+    });
+    res.json({ success: true, ...data });
+  } catch (err) {
+    handleIntelError(res, err, 'Failed to query assessed properties.');
   }
 });

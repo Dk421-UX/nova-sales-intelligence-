@@ -2,6 +2,8 @@ import crypto from 'crypto';
 import { getDb } from '../db/database.ts';
 import { isPostgresEnabled } from '../db/postgres/pool.ts';
 import {
+  AskAssistantContext,
+  EvidenceReference,
   GroundedBiAnswer,
   answerBusinessQuestion,
   chunkDocumentText,
@@ -291,7 +293,7 @@ export const aiBiRepository = {
 
   async askAndPersist(
     ctx: ScopeContext,
-    input: { question: string; conversationId?: string | null; fetchImpl?: typeof fetch }
+    input: { question: string; conversationId?: string | null; context?: AskAssistantContext; fetchImpl?: typeof fetch }
   ): Promise<{ conversationId: string; result: GroundedBiAnswer }> {
     assertStaffContext(ctx);
     const userId = getActorId(ctx);
@@ -301,12 +303,17 @@ export const aiBiRepository = {
     ]);
 
     let conversationContext = '';
+    let previousEvidenceReferences: EvidenceReference[] = [];
     if (input.conversationId) {
       const existing = await this.getUserConversation(ctx, input.conversationId);
       conversationContext = existing.messages
         .slice(-4)
         .map((m: any) => `${m.role}: ${String(m.content).slice(0, 240)}`)
         .join('\n');
+      const lastAssistant = [...existing.messages].reverse().find((m: any) => m.role === 'assistant');
+      if (lastAssistant) {
+        previousEvidenceReferences = parseJsonSafe<EvidenceReference[]>(lastAssistant.evidence_references, []);
+      }
     }
 
     const result = await answerBusinessQuestion({
@@ -315,6 +322,8 @@ export const aiBiRepository = {
       settings,
       knowledgeDocs,
       conversationContext,
+      previousEvidenceReferences,
+      context: input.context,
       fetchImpl: input.fetchImpl,
     });
 

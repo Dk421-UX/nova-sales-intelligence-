@@ -4,7 +4,14 @@ import { qualityRepository } from '../../repositories/qualityRepository.ts';
 import { communicationRepository } from '../../repositories/communicationRepository.ts';
 import { retentionRepository } from '../../repositories/retentionRepository.ts';
 import { ScopeContext } from '../../repositories/types.ts';
+import { TenantDomainError } from '../tenant/types.ts';
 import { OrganizationAiSettings, synthesizeWithConfiguredProvider } from './providerLayer.ts';
+
+export interface AskAssistantContext {
+  customerId?: string | null;
+  projectId?: string | null;
+  propertyIds?: string[];
+}
 
 export type GroundedAnswerType =
   | 'VERIFIED_FACT'
@@ -148,6 +155,87 @@ export function rankRelevantChunks(
   return scored.slice(0, limit).map(s => s.chunk);
 }
 
+function parseCurrencyAmountInr(rawNum: string, unit?: string): number | null {
+  const n = Number(String(rawNum || '').replace(/,/g, ''));
+  if (!Number.isFinite(n) || n <= 0) return null;
+  const u = (unit || '').toLowerCase();
+  if (u.startsWith('cr')) return Math.round(n * 10_000_000);
+  if (u.startsWith('lakh') || u === 'l' || u === 'lac' || u === 'lacs') return Math.round(n * 100_000);
+  if (u === 'k') return Math.round(n * 1_000);
+  return Math.round(n);
+}
+
+function parseNaturalLanguageRealEstateFilters(question: string): {
+  maxPrice: number | null;
+  minPrice: number | null;
+  minAreaSqft: number | null;
+  maxAreaSqft: number | null;
+  facing: string | null;
+  missingAttribute: 'price' | 'area_sqft' | 'facing' | null;
+  asksAvailableOnly: boolean;
+  hasSpecificFilter: boolean;
+} {
+  const q = question.toLowerCase();
+  let maxPrice: number | null = null;
+  let minPrice: number | null = null;
+  let minAreaSqft: number | null = null;
+  let maxAreaSqft: number | null = null;
+  let facing: string | null = null;
+  let missingAttribute: 'price' | 'area_sqft' | 'facing' | null = null;
+
+  const maxBudgetMatch = q.match(
+    /(?:below|under|less\s+than|up\s*to|within|max(?:imum)?\s*(?:budget|price)?(?:\s*of)?)\s*(?:₹|rs\.?|inr)?\s*([\d,]+(?:\.\d+)?)\s*(lakhs?|lacs?|crores?|cr|k)?\b/i
+  );
+  if (maxBudgetMatch) {
+    maxPrice = parseCurrencyAmountInr(maxBudgetMatch[1], maxBudgetMatch[2]);
+  }
+
+  const minBudgetMatch = q.match(
+    /(?:above|over|more\s+than|at\s+least|min(?:imum)?\s*(?:budget|price)?(?:\s*of)?)\s*(?:₹|rs\.?|inr)\s*([\d,]+(?:\.\d+)?)\s*(lakhs?|lacs?|crores?|cr|k)?\b/i
+  );
+  if (minBudgetMatch) {
+    minPrice = parseCurrencyAmountInr(minBudgetMatch[1], minBudgetMatch[2]);
+  }
+
+  const minAreaMatch = q.match(
+    /(?:more\s+than|above|over|at\s+least|min(?:imum)?|>=?)\s*([\d,]+(?:\.\d+)?)\s*(?:sq\.?\s*ft\.?|sqft|square\s*feet)/i
+  );
+  if (minAreaMatch) {
+    const val = Number(minAreaMatch[1].replace(/,/g, ''));
+    if (Number.isFinite(val) && val > 0) minAreaSqft = val;
+  }
+
+  const maxAreaMatch = q.match(
+    /(?:below|under|less\s+than|up\s*to|max(?:imum)?|<=?)\s*([\d,]+(?:\.\d+)?)\s*(?:sq\.?\s*ft\.?|sqft|square\s*feet)/i
+  );
+  if (maxAreaMatch) {
+    const val = Number(maxAreaMatch[1].replace(/,/g, ''));
+    if (Number.isFinite(val) && val > 0) maxAreaSqft = val;
+  }
+
+  const facingMatch = q.match(/\b(north-?east|north-?west|south-?east|south-?west|north|south|east|west)\s*[-]?\s*facing\b/i)
+    || q.match(/\bfacing\s*(?:is|=|:)?\s*(north-?east|north-?west|south-?east|south-?west|north|south|east|west)\b/i);
+  if (facingMatch) {
+    facing = facingMatch[1].replace(/\s+/g, '-').toUpperCase();
+  }
+
+  if (/\b(missing|without|no|blank|empty)\s+(?:a\s+)?facing\b/i.test(q) || /\bfacing\s+(?:is\s+)?missing\b/i.test(q)) {
+    missingAttribute = 'facing';
+  } else if (/\b(missing|without|no|blank|empty)\s+(?:a\s+)?price\b/i.test(q) || /\bprice\s+(?:is\s+)?missing\b/i.test(q)) {
+    missingAttribute = 'price';
+  } else if (/\b(missing|without|no|blank|empty)\s+(?:an?\s+)?(area|size|sq\.?\s*ft)/i.test(q)) {
+    missingAttribute = 'area_sqft';
+  }
+
+  const asksAvailableOnly = !missingAttribute && (
+    /\bavailable\b/i.test(q) || maxPrice !== null || minAreaSqft !== null || facing !== null
+  );
+  const hasSpecificFilter =
+    maxPrice !== null || minPrice !== null || minAreaSqft !== null || maxAreaSqft !== null || facing !== null || missingAttribute !== null;
+
+  return { maxPrice, minPrice, minAreaSqft, maxAreaSqft, facing, missingAttribute, asksAvailableOnly, hasSpecificFilter };
+}
+
 /**
  * Evidence-Grounded Universal Business Intelligence Orchestrator.
  * Executes ONLY allowlisted, tenant-scoped read-only repository operations.
@@ -158,10 +246,14 @@ export async function answerBusinessQuestion(input: {
   settings: OrganizationAiSettings;
   knowledgeDocs: Array<{ id: string; title: string; version: number; is_stale: boolean; chunks: string[]; updated_at?: string }>;
   conversationContext?: string;
+  previousEvidenceReferences?: EvidenceReference[];
+  context?: AskAssistantContext;
   fetchImpl?: typeof fetch;
 }): Promise<GroundedBiAnswer> {
   const { ctx, question, settings, knowledgeDocs } = input;
   const trimmedQ = question.trim();
+  const askContext = input.context || {};
+  const prevRefs = input.previousEvidenceReferences || [];
 
   // 1. Prompt Injection & Safety Guard
   const guard = detectPromptInjection(trimmedQ);
@@ -182,8 +274,17 @@ export async function answerBusinessQuestion(input: {
   }
 
   const q = trimmedQ.toLowerCase();
-  const isOpportunityQ = /\b(opportunit\w*|recommend\w*|next action|upsell|cross-sell|outreach|conflict\w*)\b/.test(q);
-  const isInventoryQ = /\b(inventory|project\w*|plot\w*|apartment\w*|unit\w*|propert(?:y|ies)|available|booked|sold|incomplete|price\w*|status history)\b/.test(q);
+  const nlFilters = parseNaturalLanguageRealEstateFilters(trimmedQ);
+  const isFollowUpCompareQ =
+    /\b(why\s+is\s+(the\s+)?(first|top|1st|#1)\s+(one|plot|property|option|match)\s+better|compare\s+(the\s+)?(top|first|these|selected)|difference\s+between\s+(the\s+)?(first|top|1st)|better\s+than\s+(the\s+)?(second|2nd|#2))\b/.test(q) ||
+    ((askContext.propertyIds?.length ?? 0) >= 2 && /\b(compare|better|difference|versus|vs\.?)\b/.test(q));
+  const isPropertyMatchingQ =
+    /\b(match\w*|best\s+(available\s+)?(plot|propert|unit|option)|suitable\s+(plot|propert|unit)|fit\w*\s+this\s+customer|for\s+this\s+customer|recommend\s+(a\s+)?(plot|propert|unit))\b/.test(q);
+  const isSpecificCustomerContextQ =
+    Boolean(askContext.customerId) &&
+    /\b(this\s+customer|customer\s+preference|customer\s+budget|customer\s+summary|what\s+does\s+this\s+customer|selected\s+customer)\b/.test(q);
+  const isOpportunityQ = /\b(opportunit\w*|next action|upsell|cross-sell|outreach|conflict\w*)\b/.test(q) && !isPropertyMatchingQ;
+  const isInventoryQ = /\b(inventory|project\w*|plot\w*|apartment\w*|unit\w*|propert(?:y|ies)|available|booked|sold|incomplete|price\w*|status history|facing|sq\.?\s*ft|sqft|lakh\w*|crore\w*)\b/.test(q);
   const isQualityQ = /\b(duplicate\w*|quality|clean\w*|merge\w*|invalid|missing contact|data gap\w*)\b/.test(q);
   const isCustomerQ = /\b(customer\w*|buyer\w*|client\w*|segment\w*|lifecycle|repeat|inactive|follow-?up\w*|enquir\w*|retention|purchase\w*|revenue)\b/.test(q);
   const isDocQ = /\b(polic(?:y|ies)|document\w*|note\w*|faq\w*|guideline\w*|brochure\w*|process\w*|rule\w*)\b/.test(q);
@@ -201,7 +302,266 @@ export async function answerBusinessQuestion(input: {
   const matchedChunks = rankRelevantChunks(trimmedQ, knowledgeDocs, 3);
 
   // Route to allowlisted tenant-scoped read-only repositories
-  if (isCommQ) {
+  if (isFollowUpCompareQ) {
+    executedOperations.push('contextual_property_comparison');
+    const explicitIds = (askContext.propertyIds || []).filter(Boolean);
+    const prevPropIds = prevRefs.filter(r => r.sourceType === 'PROPERTY').map(r => r.sourceId);
+    const targetIds = explicitIds.length >= 2 ? explicitIds.slice(0, 5) : prevPropIds.slice(0, 3);
+
+    if (targetIds.length < 2) {
+      return {
+        answer:
+          'I need at least two referenced properties to compare. Please select properties in context or first run a plot search or customer match, then ask me to compare the top results.',
+        answerType: 'INSUFFICIENT_DATA',
+        evidenceReferences: [],
+        calculationExplanation: 'Contextual comparison requires at least 2 previously referenced or explicitly selected property IDs.',
+        evidenceStrength: 'INSUFFICIENT',
+        evidenceStrengthReason: 'No prior ranked property set or explicit property selection was available to resolve the follow-up reference.',
+        limitations: ['Follow-up references like "the first one" are never guessed without a verified prior result set.'],
+        suggestedNextAction: 'Ask "Find the best available plots for this customer" or "Show available plots below 30 lakh" first, then ask "Why is the first one better?".',
+        executedOperations,
+        providerUsed: 'deterministic_engine',
+      };
+    }
+
+    // Revalidate tenant ownership and independent permissions on every referenced property & optional customer
+    const resolvedCustomerId =
+      askContext.customerId || prevRefs.find(r => r.sourceType === 'CUSTOMER')?.sourceId || null;
+    const cmp = await intelligenceRepository.compareProperties(ctx, {
+      propertyIds: targetIds,
+      customerId: resolvedCustomerId,
+    });
+    const [first, second, ...rest] = cmp.items;
+    answerType = 'DERIVED_CALCULATION';
+    calculationExplanation = `Revalidated ${cmp.comparedCount} organization-scoped properties via comparePropertiesDeterministically${askContext.customerId ? ' with customer preference context' : ''}.`;
+
+    const fmtPrice = (p: number | null) => (p !== null ? `₹${p.toLocaleString()}` : 'missing price');
+    const fmtArea = (a: number | null) => (a !== null ? `${a.toLocaleString()} sq.ft.` : 'missing area');
+    const fmtPpsf = (v: number | null) => (v !== null ? `₹${v.toLocaleString()}/sq.ft.` : 'N/A');
+
+    summaryParts.push(
+      `Comparison of #1 (${first.projectName} — Unit ${first.propertyNumber}) vs #2 (${second.projectName} — Unit ${second.propertyNumber}):`
+    );
+    if (first.customerMatchScore !== null || second.customerMatchScore !== null) {
+      summaryParts.push(
+        `• Deterministic Compatibility Ranking Aid: #1 scored ${first.customerMatchScore ?? 'N/A'}/100 (matched: ${first.matchedPreferences.join(', ') || 'none'}) vs #2 scored ${second.customerMatchScore ?? 'N/A'}/100 (matched: ${second.matchedPreferences.join(', ') || 'none'}). Note: compatibility scores are ranking aids, not purchase probabilities.`
+      );
+    }
+    summaryParts.push(
+      `• Price & Rate: #1 is ${fmtPrice(first.price)} (${fmtPpsf(first.pricePerSqft)}) vs #2 at ${fmtPrice(second.price)} (${fmtPpsf(second.pricePerSqft)}).`
+    );
+    summaryParts.push(
+      `• Area & Facing: #1 is ${fmtArea(first.areaSqft)} (facing: ${first.facing || 'missing'}) vs #2 at ${fmtArea(second.areaSqft)} (facing: ${second.facing || 'missing'}).`
+    );
+    summaryParts.push(
+      `• Availability & Freshness: #1 is ${first.availabilityStatus} (${first.freshness.tier}) vs #2 is ${second.availabilityStatus} (${second.freshness.tier}).`
+    );
+    for (const item of [first, second, ...rest]) {
+      if (item.missingAttributes.length > 0) {
+        limitations.push(`Unit ${item.propertyNumber} is missing: ${item.missingAttributes.join(', ')}.`);
+      }
+      evidenceReferences.push({
+        sourceType: 'PROPERTY',
+        sourceId: item.propertyId,
+        label: `${item.projectName} — Unit ${item.propertyNumber} (${item.availabilityStatus}, ${fmtPrice(item.price)})`,
+        timestamp: item.freshness.lastVerifiedInventoryAt || item.freshness.sourceImportTimestamp || item.freshness.recordUpdatedAt,
+        organizationScoped: true,
+      });
+    }
+    suggestedNextAction = 'Open Business Intelligence → Plot Matching to inspect full 6-dimension breakdowns or save a matching run.';
+  } else if (isPropertyMatchingQ) {
+    if (!askContext.customerId) {
+      return {
+        answer:
+          'Please select a customer in the Assistant Context bar (or open Customer Plot Matching) so I can run deterministic, tenant-scoped matching against that customer’s recorded preferences.',
+        answerType: 'INSUFFICIENT_DATA',
+        evidenceReferences: [],
+        calculationExplanation: 'Customer-to-property matching requires an explicitly selected customerId belonging to the active organization.',
+        evidenceStrength: 'INSUFFICIENT',
+        evidenceStrengthReason: 'No customer was selected in request context.',
+        limitations: ['The assistant never guesses a customer identity when matching properties.'],
+        suggestedNextAction: 'Choose a customer in the Context selector above and ask again.',
+        executedOperations: ['customer_property_matching_context_check'],
+        providerUsed: 'deterministic_engine',
+      };
+    }
+
+    executedOperations.push('customer_property_matching_engine');
+    const overrides = {
+      maxBudgetHard: nlFilters.maxPrice,
+      minAreaSqftHard: nlFilters.minAreaSqft,
+      preferredFacing: nlFilters.facing,
+    };
+    const matchOut = await intelligenceRepository.runCustomerPropertyMatching(ctx, {
+      customerId: askContext.customerId,
+      projectScopeId: askContext.projectId || null,
+      overrides,
+      saveHistory: false,
+    });
+    const res = matchOut.result;
+
+    if (res.matchedCount === 0) {
+      return {
+        answer: `No confirmed available properties matched all hard criteria for ${matchOut.customerName} (${res.excludedCount} candidate(s) were excluded due to unavailability, conflicts, or constraint violations).`,
+        answerType: 'INSUFFICIENT_DATA',
+        evidenceReferences: [
+          {
+            sourceType: 'CUSTOMER',
+            sourceId: askContext.customerId,
+            label: `Customer: ${matchOut.customerName}`,
+            organizationScoped: true,
+          },
+        ],
+        calculationExplanation: `Ran ${res.algorithmVersion} (config v${res.configVersion}) across ${res.candidateCount} properties: 0 eligible matches, ${res.excludedCount} excluded.`,
+        evidenceStrength: 'MODERATE_PARTIAL',
+        evidenceStrengthReason: 'Inventory was evaluated deterministically, but no available property met all constraints.',
+        limitations: [
+          res.preferenceStatus === 'NO_EXPLICIT_PREFERENCES'
+            ? 'Customer has no explicitly recorded preferences yet.'
+            : 'Relax hard budget/area filters or verify inventory availability to inspect more candidates.',
+        ],
+        suggestedNextAction: 'Review excluded properties and reasons in Business Intelligence → Plot Matching.',
+        executedOperations,
+        providerUsed: 'deterministic_engine',
+      };
+    }
+
+    answerType = 'RECOMMENDATION';
+    calculationExplanation = `Executed deterministic matching (${res.algorithmVersion}, config v${res.configVersion}) for customer ${matchOut.customerName} across ${res.candidateCount} properties: ${res.matchedCount} eligible available match(es), ${res.excludedCount} excluded.`;
+    summaryParts.push(
+      `Top available property matches for ${matchOut.customerName} (${res.matchedCount} eligible, ${res.excludedCount} excluded; ${res.rankingDisclaimer}):`
+    );
+    if (res.preferenceStatus === 'NO_EXPLICIT_PREFERENCES') {
+      limitations.push('This customer has no explicitly recorded preferences yet; ranking reflects inventory completeness only.');
+    }
+    for (const m of res.matches.slice(0, 5)) {
+      const p = m.property;
+      summaryParts.push(
+        `• #${m.rank} ${p.projectName} — Unit ${p.propertyNumber} | Score: ${m.compatibilityScore}/100 | Price: ${p.price !== null ? `₹${p.price.toLocaleString()}` : 'Missing'} | Area: ${p.areaSqft !== null ? `${p.areaSqft} sq.ft.` : 'Missing'} | Facing: ${p.facing || 'Missing'} | Freshness: ${p.freshness.tier} | Matched: ${m.matchedPreferences.join(', ') || 'None'}${m.missingInformation.length ? ` | Gaps: ${m.missingInformation.slice(0, 2).join('; ')}` : ''}`
+      );
+      evidenceReferences.push({
+        sourceType: 'PROPERTY',
+        sourceId: p.propertyId,
+        label: `#${m.rank} ${p.projectName} — Unit ${p.propertyNumber} (Score ${m.compatibilityScore}/100, ${p.availabilityStatus})`,
+        timestamp: p.freshness.lastVerifiedInventoryAt || p.freshness.sourceImportTimestamp || p.freshness.recordUpdatedAt,
+        organizationScoped: true,
+      });
+    }
+    evidenceReferences.push({
+      sourceType: 'CUSTOMER',
+      sourceId: askContext.customerId,
+      label: `Customer: ${matchOut.customerName} (${res.preferenceStatus})`,
+      organizationScoped: true,
+    });
+    if (res.inventoryFreshnessSummary.staleCount > 0 || res.inventoryFreshnessSummary.unknownCount > 0) {
+      limitations.push(
+        `Inventory freshness notice: ${res.inventoryFreshnessSummary.staleCount} stale and ${res.inventoryFreshnessSummary.unknownCount} unknown-freshness record(s) exist in scope.`
+      );
+    }
+    suggestedNextAction = 'Ask "Why is the first one better?" to compare the top two matches, or save an auditable run in Business Intelligence → Plot Matching.';
+  } else if (isSpecificCustomerContextQ && askContext.customerId) {
+    executedOperations.push('customer_360_context_lookup');
+    // Independent check: projects:read + org:read required for customer access
+    if (ctx.source === 'staff' && !(ctx.permissions || []).includes('projects:read')) {
+      throw new TenantDomainError(403, 'PERMISSION_DENIED', "Independent authorization failed: missing 'projects:read' permission.");
+    }
+    const c360 = await customerRepository.getCustomer360(ctx, askContext.customerId);
+    if (!c360) {
+      throw new TenantDomainError(404, 'CUSTOMER_NOT_FOUND', 'Customer not found in this organization.');
+    }
+    const pref = c360.preferences;
+    answerType = 'VERIFIED_FACT';
+    calculationExplanation = `Loaded organization-scoped Customer 360 for ${c360.customer.customer_name} (${c360.purchases.length} purchases, ${pref ? 'explicit preferences recorded' : 'no explicit preferences recorded'}).`;
+    summaryParts.push(
+      `Customer ${c360.customer.customer_name} (${c360.customer.city || 'City unspecified'}) — Status: ${c360.customer.customer_status}, Purchases recorded: ${c360.purchases.length}, Inactivity classification: ${c360.inactivityState.classification}.`
+    );
+    if (pref) {
+      summaryParts.push(
+        `Recorded preferences (${pref.verification_status || 'UNVERIFIED'}): Budget ${pref.budget_min ? `₹${Number(pref.budget_min).toLocaleString()}` : 'unspecified'}–${pref.budget_max ? `₹${Number(pref.budget_max).toLocaleString()}` : 'unspecified'}, Area ${pref.preferred_area_min_sqft || 'unspecified'}–${pref.preferred_area_max_sqft || 'unspecified'} sq.ft., Facing: ${pref.preferred_facing || 'unspecified'}, Cities: ${(pref.preferred_cities || []).join(', ') || 'unspecified'}.`
+      );
+    } else {
+      summaryParts.push('No explicit property preferences have been recorded for this customer yet.');
+      limitations.push('Record explicit customer preferences in Customer Directory before relying on preference-weighted matching.');
+    }
+    evidenceReferences.push({
+      sourceType: 'CUSTOMER',
+      sourceId: c360.customer.id,
+      label: `Customer 360: ${c360.customer.customer_name}`,
+      organizationScoped: true,
+    });
+    suggestedNextAction = 'Ask "Find the best available plots for this customer" to run deterministic property matching.';
+  } else if (isInventoryQ && (nlFilters.hasSpecificFilter || Boolean(askContext.projectId))) {
+    executedOperations.push('real_estate_property_filter_query');
+    const qRes = await intelligenceRepository.queryAssessedProperties(ctx, {
+      projectId: askContext.projectId || null,
+      maxPrice: nlFilters.maxPrice,
+      minPrice: nlFilters.minPrice,
+      minAreaSqft: nlFilters.minAreaSqft,
+      maxAreaSqft: nlFilters.maxAreaSqft,
+      facing: nlFilters.facing,
+      missingAttribute: nlFilters.missingAttribute,
+      onlyConfirmedAvailable: nlFilters.asksAvailableOnly,
+      limit: 10,
+    });
+
+    if (qRes.totalEvaluated === 0) {
+      return {
+        answer: 'No active properties are recorded in your company workspace (or selected project) yet.',
+        answerType: 'INSUFFICIENT_DATA',
+        evidenceReferences: [],
+        calculationExplanation: 'Queried organization-scoped properties via queryAssessedProperties (0 active records).',
+        evidenceStrength: 'INSUFFICIENT',
+        evidenceStrengthReason: 'No active inventory records found in scope.',
+        limitations: ['Import or add properties before querying inventory filters.'],
+        suggestedNextAction: 'Import property inventory via Data Ingestion & Records.',
+        executedOperations,
+        providerUsed: 'deterministic_engine',
+      };
+    }
+
+    answerType = 'DERIVED_CALCULATION';
+    const filterDescParts: string[] = [];
+    if (nlFilters.asksAvailableOnly) filterDescParts.push('confirmed AVAILABLE only');
+    if (nlFilters.maxPrice !== null) filterDescParts.push(`price ≤ ₹${nlFilters.maxPrice.toLocaleString()}`);
+    if (nlFilters.minPrice !== null) filterDescParts.push(`price ≥ ₹${nlFilters.minPrice.toLocaleString()}`);
+    if (nlFilters.minAreaSqft !== null) filterDescParts.push(`area ≥ ${nlFilters.minAreaSqft.toLocaleString()} sq.ft.`);
+    if (nlFilters.maxAreaSqft !== null) filterDescParts.push(`area ≤ ${nlFilters.maxAreaSqft.toLocaleString()} sq.ft.`);
+    if (nlFilters.facing) filterDescParts.push(`facing = ${nlFilters.facing}`);
+    if (nlFilters.missingAttribute) filterDescParts.push(`missing ${nlFilters.missingAttribute}`);
+    if (askContext.projectId) filterDescParts.push(`projectId = ${askContext.projectId}`);
+
+    calculationExplanation = `Evaluated ${qRes.totalEvaluated} active properties using allowlisted filters [${filterDescParts.join(', ') || 'project scope'}]; matched ${qRes.matchedTotal} property record(s).`;
+    summaryParts.push(
+      `Found ${qRes.matchedTotal} matching property record(s) out of ${qRes.totalEvaluated} active units (${filterDescParts.join(', ') || 'project scope'}).`
+    );
+    if (qRes.matchedTotal === 0) {
+      limitations.push(
+        `No units matched all criteria. Note: ${qRes.missingPriceCount} unit(s) are missing price, ${qRes.missingAreaCount} missing area, and ${qRes.missingFacingCount} missing facing.`
+      );
+    } else {
+      for (const p of qRes.items.slice(0, 6)) {
+        summaryParts.push(
+          `• ${p.projectName} — Unit ${p.propertyNumber}: ${p.availabilityStatus} | Price: ${p.price !== null ? `₹${p.price.toLocaleString()}` : 'Missing'} | Area: ${p.areaSqft !== null ? `${p.areaSqft} sq.ft.` : 'Missing'} | Facing: ${p.facing || 'Missing'} | Freshness: ${p.freshness.tier}`
+        );
+        evidenceReferences.push({
+          sourceType: 'PROPERTY',
+          sourceId: p.propertyId,
+          label: `${p.projectName} — Unit ${p.propertyNumber} (${p.availabilityStatus}, ${p.price !== null ? `₹${p.price.toLocaleString()}` : 'price missing'})`,
+          timestamp: p.freshness.lastVerifiedInventoryAt || p.freshness.sourceImportTimestamp || p.freshness.recordUpdatedAt,
+          organizationScoped: true,
+        });
+      }
+    }
+    if (qRes.conflictingCount > 0) {
+      limitations.push(`${qRes.conflictingCount} unit(s) have active purchase/availability conflicts and are excluded from confirmed available results.`);
+    }
+    if (qRes.freshnessSummary.staleCount > 0 || qRes.freshnessSummary.unknownCount > 0) {
+      limitations.push(`Freshness notice: ${qRes.freshnessSummary.staleCount} stale and ${qRes.freshnessSummary.unknownCount} unknown-freshness inventory record(s).`);
+    }
+    suggestedNextAction = qRes.matchedTotal >= 2
+      ? 'Ask "Compare the top two" to inspect price/sq.ft., area, facing, and freshness side by side.'
+      : 'Review full property inventory in Business Intelligence → Inventory Explorer.';
+  } else if (isCommQ) {
     executedOperations.push('communications_and_campaigns_summary');
     const commOv = await communicationRepository.getOverview(ctx);
     const s = commOv.stats;

@@ -9,10 +9,41 @@ import {
   discoverBusinessOpportunities,
   getDefaultIntelligenceLabels,
 } from '../services/intelligence/inventoryAndOpportunityEngine.ts';
+import {
+  CustomerMatchingInput,
+  DEFAULT_MATCHING_CONFIG,
+  MatchingConstraintOverrides,
+  OrganizationMatchingConfig,
+  PropertyIntelligenceInput,
+  PropertyMatchingExecutionResult,
+  assessPropertyIntelligence,
+  comparePropertiesDeterministically,
+  matchCustomerToProperties,
+  normalizeWeights,
+} from '../services/intelligence/realEstateMatchingEngine.ts';
 import { TenantDomainError } from '../services/tenant/types.ts';
 import { auditRepository } from './auditRepository.ts';
+import { customerRepository } from './customerRepository.ts';
 import { retentionRepository } from './retentionRepository.ts';
 import { assertStaffContext, runScopedRead, runScopedWrite, ScopeContext } from './types.ts';
+
+function assertIndependentPermissions(
+  ctx: ScopeContext,
+  required: Array<'org:read' | 'projects:read' | 'properties:read'>
+): void {
+  assertStaffContext(ctx);
+  if (ctx.source !== 'staff') return;
+  const perms = new Set(ctx.permissions || []);
+  for (const perm of required) {
+    if (!perms.has(perm)) {
+      throw new TenantDomainError(
+        403,
+        'PERMISSION_DENIED',
+        `Independent authorization failed: missing '${perm}' permission.`
+      );
+    }
+  }
+}
 
 function parseJsonSafe<T>(val: unknown, fallback: T): T {
   if (val === null || val === undefined) return fallback;
@@ -584,5 +615,695 @@ export const intelligenceRepository = {
       .map(c => ({ id: c.id, customerName: c.customerName, lifecycleStage: c.lifecycleStage, city: c.city }));
 
     return { item, history, linkedCustomers };
+  },
+
+  // =========================================================================
+  // Stage 5.4: Real-Estate Property Intelligence, Matching & Reproducible History
+  // =========================================================================
+
+  async getMatchingConfig(ctx: ScopeContext): Promise<OrganizationMatchingConfig> {
+    assertStaffContext(ctx);
+    if (isPostgresEnabled()) {
+      return runScopedRead(ctx, async db => {
+        const res = await db.query<any>(
+          `SELECT * FROM organization_matching_configs WHERE organization_id = $1`,
+          [ctx.organizationId]
+        );
+        const r = res.rows[0];
+        if (!r) return { ...DEFAULT_MATCHING_CONFIG, weights: { ...DEFAULT_MATCHING_CONFIG.weights } };
+        return {
+          configVersion: Number(r.config_version || 1),
+          weights: normalizeWeights(parseJsonSafe(r.weights, DEFAULT_MATCHING_CONFIG.weights)),
+          freshHours: Number(r.fresh_hours || DEFAULT_MATCHING_CONFIG.freshHours),
+          agingHours: Number(r.aging_hours || DEFAULT_MATCHING_CONFIG.agingHours),
+          excludeStaleInventory: Boolean(r.exclude_stale_inventory),
+        };
+      });
+    }
+
+    const r = getDb()
+      .prepare(`SELECT * FROM organization_matching_configs WHERE organization_id = ?`)
+      .get(ctx.organizationId) as any;
+    if (!r) return { ...DEFAULT_MATCHING_CONFIG, weights: { ...DEFAULT_MATCHING_CONFIG.weights } };
+    return {
+      configVersion: Number(r.config_version || 1),
+      weights: normalizeWeights(parseJsonSafe(r.weights, DEFAULT_MATCHING_CONFIG.weights)),
+      freshHours: Number(r.fresh_hours || DEFAULT_MATCHING_CONFIG.freshHours),
+      agingHours: Number(r.aging_hours || DEFAULT_MATCHING_CONFIG.agingHours),
+      excludeStaleInventory: Boolean(r.exclude_stale_inventory),
+    };
+  },
+
+  async updateMatchingConfig(
+    ctx: ScopeContext,
+    patch: Partial<Omit<OrganizationMatchingConfig, 'configVersion'>>
+  ): Promise<OrganizationMatchingConfig> {
+    assertStaffContext(ctx);
+    const cur = await this.getMatchingConfig(ctx);
+    const freshHours = Math.max(1, Math.min(8760, Math.round(Number(patch.freshHours ?? cur.freshHours))));
+    const agingHours = Math.max(freshHours, Math.min(17520, Math.round(Number(patch.agingHours ?? cur.agingHours))));
+    const weights = normalizeWeights(patch.weights ? { ...cur.weights, ...patch.weights } : cur.weights);
+    const excludeStaleInventory =
+      patch.excludeStaleInventory !== undefined ? Boolean(patch.excludeStaleInventory) : cur.excludeStaleInventory;
+    const nextVersion = cur.configVersion + 1;
+    const now = new Date().toISOString();
+    const actor = 'userId' in ctx && ctx.userId ? ctx.userId : 'system';
+
+    if (isPostgresEnabled()) {
+      await runScopedWrite(ctx, async db => {
+        await db.query(
+          `INSERT INTO organization_matching_configs (
+             organization_id, config_version, weights, fresh_hours, aging_hours, exclude_stale_inventory, updated_by, created_at, updated_at
+           ) VALUES ($1, $2, $3::jsonb, $4, $5, $6, $7, $8::timestamptz, $8::timestamptz)
+           ON CONFLICT (organization_id) DO UPDATE SET
+             config_version = EXCLUDED.config_version,
+             weights = EXCLUDED.weights,
+             fresh_hours = EXCLUDED.fresh_hours,
+             aging_hours = EXCLUDED.aging_hours,
+             exclude_stale_inventory = EXCLUDED.exclude_stale_inventory,
+             updated_by = EXCLUDED.updated_by,
+             updated_at = EXCLUDED.updated_at`,
+          [ctx.organizationId, nextVersion, JSON.stringify(weights), freshHours, agingHours, excludeStaleInventory, actor, now]
+        );
+        await recordIntelAudit(
+          ctx,
+          { entityId: ctx.organizationId, action: 'MATCHING_CONFIG_UPDATED', newValues: { configVersion: nextVersion, weights, freshHours, agingHours, excludeStaleInventory } },
+          db
+        );
+      });
+    } else {
+      getDb()
+        .prepare(
+          `INSERT INTO organization_matching_configs (
+             organization_id, config_version, weights, fresh_hours, aging_hours, exclude_stale_inventory, updated_by, created_at, updated_at
+           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+           ON CONFLICT(organization_id) DO UPDATE SET
+             config_version = excluded.config_version,
+             weights = excluded.weights,
+             fresh_hours = excluded.fresh_hours,
+             aging_hours = excluded.aging_hours,
+             exclude_stale_inventory = excluded.exclude_stale_inventory,
+             updated_by = excluded.updated_by,
+             updated_at = excluded.updated_at`
+        )
+        .run(
+          ctx.organizationId,
+          nextVersion,
+          JSON.stringify(weights),
+          freshHours,
+          agingHours,
+          excludeStaleInventory ? 1 : 0,
+          actor,
+          now,
+          now
+        );
+      await recordIntelAudit(ctx, {
+        entityId: ctx.organizationId,
+        action: 'MATCHING_CONFIG_UPDATED',
+        newValues: { configVersion: nextVersion, weights, freshHours, agingHours, excludeStaleInventory },
+      });
+    }
+
+    return {
+      configVersion: nextVersion,
+      weights,
+      freshHours,
+      agingHours,
+      excludeStaleInventory,
+    };
+  },
+
+  async loadPropertyIntelligenceInputs(
+    ctx: ScopeContext,
+    projectScopeId?: string | null
+  ): Promise<PropertyIntelligenceInput[]> {
+    assertIndependentPermissions(ctx, ['properties:read']);
+
+    if (isPostgresEnabled()) {
+      return runScopedRead(ctx, async db => {
+        const propClauses = ['pr.organization_id = $1', 'pr.is_archived = false', 'pr.is_superseded = false'];
+        const propParams: unknown[] = [ctx.organizationId];
+        if (projectScopeId) {
+          propParams.push(projectScopeId);
+          propClauses.push(`pr.project_id = $${propParams.length}`);
+        }
+
+        const [propRes, purchRes, impRes, histRes] = await Promise.all([
+          db.query<any>(
+            `SELECT pr.id, pr.project_id, pr.property_number, pr.property_type, pr.status,
+                    pr.area_sqft, pr.facing, pr.price, pr.section_or_phase, pr.unit_type,
+                    pr.is_archived, pr.updated_at,
+                    p.name AS project_name, p.location AS project_location, p.city AS project_city
+             FROM properties pr
+             JOIN projects p ON p.organization_id = pr.organization_id AND p.id = pr.project_id
+             WHERE ${propClauses.join(' AND ')}
+             ORDER BY p.name ASC, pr.property_number ASC`,
+            propParams
+          ),
+          db.query<any>(
+            `SELECT DISTINCT property_id FROM customer_purchases
+             WHERE organization_id = $1 AND property_id IS NOT NULL AND UPPER(COALESCE(transaction_status, '')) <> 'CANCELLED'`,
+            [ctx.organizationId]
+          ),
+          db.query<any>(
+            `SELECT detected_project_id AS project_id, MAX(created_at) AS latest_import_at
+             FROM imports
+             WHERE organization_id = $1 AND detected_project_id IS NOT NULL
+             GROUP BY detected_project_id`,
+            [ctx.organizationId]
+          ),
+          db.query<any>(
+            `SELECT property_id, MAX(occurred_at) AS latest_verified_at
+             FROM inventory_status_history
+             WHERE organization_id = $1
+             GROUP BY property_id`,
+            [ctx.organizationId]
+          ),
+        ]);
+
+        const purchasedIds = new Set<string>(purchRes.rows.map(r => String(r.property_id)));
+        const importMap = new Map<string, string>();
+        for (const r of impRes.rows) {
+          if (r.project_id && r.latest_import_at) importMap.set(String(r.project_id), new Date(r.latest_import_at).toISOString());
+        }
+        const verifiedMap = new Map<string, string>();
+        for (const r of histRes.rows) {
+          if (r.property_id && r.latest_verified_at) verifiedMap.set(String(r.property_id), new Date(r.latest_verified_at).toISOString());
+        }
+
+        return propRes.rows.map(r => ({
+          id: String(r.id),
+          projectId: String(r.project_id),
+          projectName: String(r.project_name || ''),
+          projectLocation: String(r.project_location || ''),
+          projectCity: String(r.project_city || ''),
+          propertyNumber: String(r.property_number || ''),
+          propertyType: String(r.property_type || 'PLOT'),
+          status: r.status || null,
+          areaSqft: r.area_sqft !== null && r.area_sqft !== undefined ? Number(r.area_sqft) : null,
+          facing: r.facing || null,
+          price: r.price !== null && r.price !== undefined ? Number(r.price) : null,
+          sectionOrPhase: r.section_or_phase || null,
+          unitType: r.unit_type || null,
+          isArchived: Boolean(r.is_archived),
+          recordUpdatedAt: r.updated_at ? new Date(r.updated_at).toISOString() : null,
+          sourceImportTimestamp: importMap.get(String(r.project_id)) || null,
+          lastVerifiedInventoryAt: verifiedMap.get(String(r.id)) || null,
+          hasActivePurchaseConflict: purchasedIds.has(String(r.id)),
+        }));
+      });
+    }
+
+    const db = getDb();
+    const propClauses = ['pr.organization_id = ?', 'COALESCE(pr.is_archived, 0) = 0', 'COALESCE(pr.is_superseded, 0) = 0'];
+    const propParams: unknown[] = [ctx.organizationId];
+    if (projectScopeId) {
+      propClauses.push('pr.project_id = ?');
+      propParams.push(projectScopeId);
+    }
+
+    const propRows = db
+      .prepare(
+        `SELECT pr.id, pr.project_id, pr.property_number, pr.property_type, pr.status,
+                pr.area_sqft, pr.facing, pr.price, pr.section_or_phase, pr.unit_type,
+                pr.is_archived, pr.updated_at,
+                p.name AS project_name, p.location AS project_location, p.city AS project_city
+         FROM properties pr
+         JOIN projects p ON p.id = pr.project_id AND p.organization_id = pr.organization_id
+         WHERE ${propClauses.join(' AND ')}
+         ORDER BY p.name ASC, pr.property_number ASC`
+      )
+      .all(...propParams) as any[];
+
+    const purchasedIds = new Set<string>();
+    try {
+      const purchRows = db
+        .prepare(
+          `SELECT DISTINCT property_id FROM customer_purchases
+           WHERE organization_id = ? AND property_id IS NOT NULL AND UPPER(COALESCE(transaction_status, '')) <> 'CANCELLED'`
+        )
+        .all(ctx.organizationId) as any[];
+      for (const r of purchRows) purchasedIds.add(String(r.property_id));
+    } catch {}
+
+    const importMap = new Map<string, string>();
+    try {
+      const impRows = db
+        .prepare(
+          `SELECT detected_project_id AS project_id, MAX(created_at) AS latest_import_at
+           FROM imports
+           WHERE organization_id = ? AND detected_project_id IS NOT NULL
+           GROUP BY detected_project_id`
+        )
+        .all(ctx.organizationId) as any[];
+      for (const r of impRows) {
+        if (r.project_id && r.latest_import_at) importMap.set(String(r.project_id), String(r.latest_import_at));
+      }
+    } catch {}
+
+    const verifiedMap = new Map<string, string>();
+    try {
+      const histRows = db
+        .prepare(
+          `SELECT property_id, MAX(occurred_at) AS latest_verified_at
+           FROM inventory_status_history
+           WHERE organization_id = ?
+           GROUP BY property_id`
+        )
+        .all(ctx.organizationId) as any[];
+      for (const r of histRows) {
+        if (r.property_id && r.latest_verified_at) verifiedMap.set(String(r.property_id), String(r.latest_verified_at));
+      }
+    } catch {}
+
+    return propRows.map(r => ({
+      id: String(r.id),
+      projectId: String(r.project_id),
+      projectName: String(r.project_name || ''),
+      projectLocation: String(r.project_location || ''),
+      projectCity: String(r.project_city || ''),
+      propertyNumber: String(r.property_number || ''),
+      propertyType: String(r.property_type || 'PLOT'),
+      status: r.status || null,
+      areaSqft: r.area_sqft !== null && r.area_sqft !== undefined ? Number(r.area_sqft) : null,
+      facing: r.facing || null,
+      price: r.price !== null && r.price !== undefined ? Number(r.price) : null,
+      sectionOrPhase: r.section_or_phase || null,
+      unitType: r.unit_type || null,
+      isArchived: Boolean(r.is_archived),
+      recordUpdatedAt: r.updated_at ? String(r.updated_at) : null,
+      sourceImportTimestamp: importMap.get(String(r.project_id)) || null,
+      lastVerifiedInventoryAt: verifiedMap.get(String(r.id)) || null,
+      hasActivePurchaseConflict: purchasedIds.has(String(r.id)),
+    }));
+  },
+
+  async queryAssessedProperties(
+    ctx: ScopeContext,
+    filters: {
+      projectId?: string | null;
+      maxPrice?: number | null;
+      minPrice?: number | null;
+      minAreaSqft?: number | null;
+      maxAreaSqft?: number | null;
+      facing?: string | null;
+      city?: string | null;
+      propertyType?: string | null;
+      missingAttribute?: 'price' | 'area_sqft' | 'facing' | null;
+      onlyConfirmedAvailable?: boolean;
+      limit?: number;
+    } = {}
+  ) {
+    assertIndependentPermissions(ctx, ['properties:read']);
+    const [cfg, rawProps] = await Promise.all([
+      this.getMatchingConfig(ctx),
+      this.loadPropertyIntelligenceInputs(ctx, filters.projectId),
+    ]);
+    const assessed = rawProps.map(p => assessPropertyIntelligence(p, cfg));
+
+    let filtered = assessed;
+    if (filters.onlyConfirmedAvailable) {
+      filtered = filtered.filter(p => p.confirmedAvailable);
+    }
+    if (filters.maxPrice !== null && filters.maxPrice !== undefined) {
+      filtered = filtered.filter(p => p.price !== null && p.price <= filters.maxPrice!);
+    }
+    if (filters.minPrice !== null && filters.minPrice !== undefined) {
+      filtered = filtered.filter(p => p.price !== null && p.price >= filters.minPrice!);
+    }
+    if (filters.minAreaSqft !== null && filters.minAreaSqft !== undefined) {
+      filtered = filtered.filter(p => p.areaSqft !== null && p.areaSqft >= filters.minAreaSqft!);
+    }
+    if (filters.maxAreaSqft !== null && filters.maxAreaSqft !== undefined) {
+      filtered = filtered.filter(p => p.areaSqft !== null && p.areaSqft <= filters.maxAreaSqft!);
+    }
+    if (filters.facing) {
+      const f = filters.facing.trim().toLowerCase();
+      filtered = filtered.filter(p => (p.facing || '').toLowerCase().includes(f));
+    }
+    if (filters.city) {
+      const c = filters.city.trim().toLowerCase();
+      filtered = filtered.filter(p => p.projectCity.toLowerCase().includes(c) || p.projectLocation.toLowerCase().includes(c));
+    }
+    if (filters.propertyType) {
+      const t = filters.propertyType.trim().toUpperCase();
+      filtered = filtered.filter(p => p.propertyType.toUpperCase() === t);
+    }
+    if (filters.missingAttribute) {
+      filtered = filtered.filter(p => p.reliability.missingAttributes.includes(filters.missingAttribute!));
+    }
+
+    const freshnessSummary = {
+      freshCount: assessed.filter(a => a.freshness.tier === 'FRESH').length,
+      agingCount: assessed.filter(a => a.freshness.tier === 'AGING').length,
+      staleCount: assessed.filter(a => a.freshness.tier === 'STALE').length,
+      unknownCount: assessed.filter(a => a.freshness.tier === 'UNKNOWN').length,
+    };
+
+    const limit = Math.max(1, Math.min(200, filters.limit || 50));
+    return {
+      totalEvaluated: assessed.length,
+      matchedTotal: filtered.length,
+      freshnessSummary,
+      missingPriceCount: assessed.filter(a => a.price === null).length,
+      missingAreaCount: assessed.filter(a => a.areaSqft === null).length,
+      missingFacingCount: assessed.filter(a => !a.facing).length,
+      conflictingCount: assessed.filter(a => a.reliability.conflicting).length,
+      items: filtered.slice(0, limit),
+    };
+  },
+
+  async runCustomerPropertyMatching(
+    ctx: ScopeContext,
+    input: {
+      customerId: string;
+      projectScopeId?: string | null;
+      overrides?: MatchingConstraintOverrides;
+      saveHistory?: boolean;
+    }
+  ): Promise<{
+    runId: string | null;
+    savedAt: string;
+    customerName: string;
+    result: PropertyMatchingExecutionResult;
+  }> {
+    // Independent authorization: customer/project read AND property read are both verified
+    assertIndependentPermissions(ctx, ['org:read', 'projects:read', 'properties:read']);
+
+    const [c360, cfg, propInputs] = await Promise.all([
+      customerRepository.getCustomer360(ctx, input.customerId),
+      this.getMatchingConfig(ctx),
+      this.loadPropertyIntelligenceInputs(ctx, input.projectScopeId),
+    ]);
+
+    if (!c360) {
+      throw new TenantDomainError(404, 'CUSTOMER_NOT_FOUND', 'Customer not found in this organization.');
+    }
+
+    const prefRow = c360.preferences;
+    const customerInput: CustomerMatchingInput = {
+      customerId: c360.customer.id,
+      customerName: c360.customer.customer_name,
+      explicitPreferences: prefRow
+        ? {
+            preferredCities: parseJsonSafe<string[]>(prefRow.preferred_cities, []),
+            preferredCategories: parseJsonSafe<string[]>(prefRow.preferred_categories, []),
+            budgetMin: prefRow.budget_min !== null && prefRow.budget_min !== undefined ? Number(prefRow.budget_min) : null,
+            budgetMax: prefRow.budget_max !== null && prefRow.budget_max !== undefined ? Number(prefRow.budget_max) : null,
+            preferredAreaMinSqft:
+              prefRow.preferred_area_min_sqft !== null && prefRow.preferred_area_min_sqft !== undefined
+                ? Number(prefRow.preferred_area_min_sqft)
+                : null,
+            preferredAreaMaxSqft:
+              prefRow.preferred_area_max_sqft !== null && prefRow.preferred_area_max_sqft !== undefined
+                ? Number(prefRow.preferred_area_max_sqft)
+                : null,
+            preferredFacing: prefRow.preferred_facing || null,
+            customPreferences: parseJsonSafe<Record<string, unknown>>(prefRow.custom_preferences, {}),
+            verificationStatus: prefRow.verification_status || undefined,
+            preferenceSource: prefRow.preference_source || undefined,
+          }
+        : null,
+      historicalPurchases: (c360.purchases || []).map((p: any) => ({
+        id: String(p.id),
+        projectId: p.project_id || null,
+        projectName: p.project_name || p.project_name_raw || null,
+        amount: p.amount !== null && p.amount !== undefined ? Number(p.amount) : null,
+      })),
+    };
+
+    const result = matchCustomerToProperties({
+      customer: customerInput,
+      properties: propInputs,
+      config: cfg,
+      overrides: input.overrides,
+    });
+
+    const savedAt = new Date().toISOString();
+    let runId: string | null = null;
+
+    if (input.saveHistory !== false) {
+      runId = `mrun_${crypto.randomUUID().slice(0, 12)}`;
+      const actor = 'userId' in ctx && ctx.userId ? ctx.userId : 'system';
+      // Store compact, reproducible, non-PII snapshot so historical decisions remain auditable
+      // even when current inventory or org scoring weights change later.
+      const resultsSnapshot = result.matches.slice(0, 30).map(m => ({
+        rank: m.rank,
+        propertyId: m.property.propertyId,
+        projectId: m.property.projectId,
+        projectName: m.property.projectName,
+        propertyNumber: m.property.propertyNumber,
+        availabilityStatus: m.property.availabilityStatus,
+        price: m.property.price,
+        areaSqft: m.property.areaSqft,
+        pricePerSqft: m.property.pricePerSqft,
+        facing: m.property.facing,
+        freshness: {
+          tier: m.property.freshness.tier,
+          sourceImportTimestamp: m.property.freshness.sourceImportTimestamp,
+          lastVerifiedInventoryAt: m.property.freshness.lastVerifiedInventoryAt,
+          recordUpdatedAt: m.property.freshness.recordUpdatedAt,
+        },
+        compatibilityScore: m.compatibilityScore,
+        dimensions: m.dimensions,
+        matchedPreferences: m.matchedPreferences,
+        unmatchedPreferences: m.unmatchedPreferences,
+        missingInformation: m.missingInformation,
+      }));
+      const exclusionsSnapshot = result.excluded.slice(0, 50);
+
+      if (isPostgresEnabled()) {
+        await runScopedWrite(ctx, async db => {
+          await db.query(
+            `INSERT INTO property_matching_runs (
+               id, organization_id, customer_id, project_scope_id, algorithm_version, config_version,
+               weights_snapshot, constraints_snapshot, inventory_freshness_summary,
+               candidate_count, matched_count, excluded_count,
+               results_snapshot, exclusions_snapshot, initiated_by, created_at
+             ) VALUES (
+               $1, $2, $3, $4, $5, $6,
+               $7::jsonb, $8::jsonb, $9::jsonb,
+               $10, $11, $12,
+               $13::jsonb, $14::jsonb, $15, $16::timestamptz
+             )`,
+            [
+              runId,
+              ctx.organizationId,
+              input.customerId,
+              input.projectScopeId || null,
+              result.algorithmVersion,
+              result.configVersion,
+              JSON.stringify(result.weightsNormalized),
+              JSON.stringify(input.overrides || {}),
+              JSON.stringify(result.inventoryFreshnessSummary),
+              result.candidateCount,
+              result.matchedCount,
+              result.excludedCount,
+              JSON.stringify(resultsSnapshot),
+              JSON.stringify(exclusionsSnapshot),
+              actor,
+              savedAt,
+            ]
+          );
+          await recordIntelAudit(
+            ctx,
+            {
+              entityId: runId!,
+              projectId: input.projectScopeId || null,
+              action: 'PROPERTY_MATCHING_RUN',
+              newValues: {
+                customerId: input.customerId,
+                algorithmVersion: result.algorithmVersion,
+                configVersion: result.configVersion,
+                matchedCount: result.matchedCount,
+                excludedCount: result.excludedCount,
+              },
+            },
+            db
+          );
+        });
+      } else {
+        getDb()
+          .prepare(
+            `INSERT INTO property_matching_runs (
+               id, organization_id, customer_id, project_scope_id, algorithm_version, config_version,
+               weights_snapshot, constraints_snapshot, inventory_freshness_summary,
+               candidate_count, matched_count, excluded_count,
+               results_snapshot, exclusions_snapshot, initiated_by, created_at
+             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+          )
+          .run(
+            runId,
+            ctx.organizationId,
+            input.customerId,
+            input.projectScopeId || null,
+            result.algorithmVersion,
+            result.configVersion,
+            JSON.stringify(result.weightsNormalized),
+            JSON.stringify(input.overrides || {}),
+            JSON.stringify(result.inventoryFreshnessSummary),
+            result.candidateCount,
+            result.matchedCount,
+            result.excludedCount,
+            JSON.stringify(resultsSnapshot),
+            JSON.stringify(exclusionsSnapshot),
+            actor,
+            savedAt
+          );
+        await recordIntelAudit(ctx, {
+          entityId: runId,
+          projectId: input.projectScopeId || null,
+          action: 'PROPERTY_MATCHING_RUN',
+          newValues: {
+            customerId: input.customerId,
+            algorithmVersion: result.algorithmVersion,
+            configVersion: result.configVersion,
+            matchedCount: result.matchedCount,
+            excludedCount: result.excludedCount,
+          },
+        });
+      }
+    }
+
+    return {
+      runId,
+      savedAt,
+      customerName: c360.customer.customer_name,
+      result,
+    };
+  },
+
+  async listMatchingRuns(
+    ctx: ScopeContext,
+    filters: { customerId?: string; limit?: number } = {}
+  ) {
+    assertIndependentPermissions(ctx, ['org:read', 'projects:read', 'properties:read']);
+    const limit = Math.max(1, Math.min(100, filters.limit || 25));
+
+    if (isPostgresEnabled()) {
+      return runScopedRead(ctx, async db => {
+        const clauses = ['organization_id = $1'];
+        const params: unknown[] = [ctx.organizationId];
+        if (filters.customerId) {
+          params.push(filters.customerId);
+          clauses.push(`customer_id = $${params.length}`);
+        }
+        params.push(limit);
+        const res = await db.query<any>(
+          `SELECT * FROM property_matching_runs
+           WHERE ${clauses.join(' AND ')}
+           ORDER BY created_at DESC LIMIT $${params.length}`,
+          params
+        );
+        return res.rows.map(r => ({
+          ...r,
+          weights_snapshot: parseJsonSafe(r.weights_snapshot, {}),
+          constraints_snapshot: parseJsonSafe(r.constraints_snapshot, {}),
+          inventory_freshness_summary: parseJsonSafe(r.inventory_freshness_summary, {}),
+          results_snapshot: parseJsonSafe(r.results_snapshot, []),
+          exclusions_snapshot: parseJsonSafe(r.exclusions_snapshot, []),
+        }));
+      });
+    }
+
+    const db = getDb();
+    const clauses = ['organization_id = ?'];
+    const params: unknown[] = [ctx.organizationId];
+    if (filters.customerId) {
+      clauses.push('customer_id = ?');
+      params.push(filters.customerId);
+    }
+    params.push(limit);
+    return (
+      db
+        .prepare(
+          `SELECT * FROM property_matching_runs
+           WHERE ${clauses.join(' AND ')}
+           ORDER BY created_at DESC LIMIT ?`
+        )
+        .all(...params) as any[]
+    ).map(r => ({
+      ...r,
+      weights_snapshot: parseJsonSafe(r.weights_snapshot, {}),
+      constraints_snapshot: parseJsonSafe(r.constraints_snapshot, {}),
+      inventory_freshness_summary: parseJsonSafe(r.inventory_freshness_summary, {}),
+      results_snapshot: parseJsonSafe(r.results_snapshot, []),
+      exclusions_snapshot: parseJsonSafe(r.exclusions_snapshot, []),
+    }));
+  },
+
+  async compareProperties(
+    ctx: ScopeContext,
+    input: { propertyIds: string[]; customerId?: string | null }
+  ) {
+    assertIndependentPermissions(
+      ctx,
+      input.customerId ? ['org:read', 'projects:read', 'properties:read'] : ['properties:read']
+    );
+
+    const uniqueIds = Array.from(new Set(input.propertyIds.map(id => id.trim()).filter(Boolean))).slice(0, 5);
+    if (uniqueIds.length < 2) {
+      throw new TenantDomainError(400, 'INVALID_COMPARISON', 'Select at least 2 properties to compare.');
+    }
+
+    const [cfg, allProps] = await Promise.all([
+      this.getMatchingConfig(ctx),
+      this.loadPropertyIntelligenceInputs(ctx),
+    ]);
+
+    const propById = new Map(allProps.map(p => [p.id, p]));
+    const selected: PropertyIntelligenceInput[] = [];
+    for (const id of uniqueIds) {
+      const found = propById.get(id);
+      if (!found) {
+        throw new TenantDomainError(404, 'PROPERTY_NOT_FOUND', `Property '${id}' not found in this organization.`);
+      }
+      selected.push(found);
+    }
+
+    let customerInput: CustomerMatchingInput | null = null;
+    if (input.customerId) {
+      const c360 = await customerRepository.getCustomer360(ctx, input.customerId);
+      if (!c360) {
+        throw new TenantDomainError(404, 'CUSTOMER_NOT_FOUND', 'Customer not found in this organization.');
+      }
+      const prefRow = c360.preferences;
+      customerInput = {
+        customerId: c360.customer.id,
+        customerName: c360.customer.customer_name,
+        explicitPreferences: prefRow
+          ? {
+              preferredCities: parseJsonSafe<string[]>(prefRow.preferred_cities, []),
+              preferredCategories: parseJsonSafe<string[]>(prefRow.preferred_categories, []),
+              budgetMin: prefRow.budget_min !== null && prefRow.budget_min !== undefined ? Number(prefRow.budget_min) : null,
+              budgetMax: prefRow.budget_max !== null && prefRow.budget_max !== undefined ? Number(prefRow.budget_max) : null,
+              preferredAreaMinSqft:
+                prefRow.preferred_area_min_sqft !== null && prefRow.preferred_area_min_sqft !== undefined
+                  ? Number(prefRow.preferred_area_min_sqft)
+                  : null,
+              preferredAreaMaxSqft:
+                prefRow.preferred_area_max_sqft !== null && prefRow.preferred_area_max_sqft !== undefined
+                  ? Number(prefRow.preferred_area_max_sqft)
+                  : null,
+              preferredFacing: prefRow.preferred_facing || null,
+              customPreferences: parseJsonSafe<Record<string, unknown>>(prefRow.custom_preferences, {}),
+              verificationStatus: prefRow.verification_status || undefined,
+              preferenceSource: prefRow.preference_source || undefined,
+            }
+          : null,
+        historicalPurchases: (c360.purchases || []).map((p: any) => ({
+          id: String(p.id),
+          projectId: p.project_id || null,
+          projectName: p.project_name || p.project_name_raw || null,
+          amount: p.amount !== null && p.amount !== undefined ? Number(p.amount) : null,
+        })),
+      };
+    }
+
+    return comparePropertiesDeterministically({
+      properties: selected,
+      customer: customerInput,
+      config: cfg,
+    });
   },
 };

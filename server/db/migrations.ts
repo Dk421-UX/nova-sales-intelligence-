@@ -1207,4 +1207,46 @@ export function runMigrations(db: DatabaseType = getDb()) {
     insertMigration.run(21, '021_stage53_customer_360_intelligence', new Date().toISOString());
     console.log('[Migration] Applied: 021_stage53_customer_360_intelligence');
   }
+
+  // Migration 22: Stage 5.4 Real-Estate Matching Configurations & Reproducible Matching Runs
+  if (!appliedVersions.has(22)) {
+    db.exec(`
+      CREATE TABLE IF NOT EXISTS organization_matching_configs (
+        organization_id TEXT PRIMARY KEY,
+        config_version INTEGER NOT NULL DEFAULT 1,
+        weights TEXT NOT NULL DEFAULT '{"budget":30,"area":25,"location":20,"facing":10,"propertyType":10,"otherPreferences":5}',
+        fresh_hours INTEGER NOT NULL DEFAULT 24,
+        aging_hours INTEGER NOT NULL DEFAULT 168,
+        exclude_stale_inventory INTEGER NOT NULL DEFAULT 0,
+        updated_by TEXT,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS property_matching_runs (
+        id TEXT PRIMARY KEY,
+        organization_id TEXT NOT NULL,
+        customer_id TEXT NOT NULL,
+        project_scope_id TEXT,
+        algorithm_version TEXT NOT NULL DEFAULT 'stage54-v1.0',
+        config_version INTEGER NOT NULL DEFAULT 1,
+        weights_snapshot TEXT NOT NULL DEFAULT '{}',
+        constraints_snapshot TEXT NOT NULL DEFAULT '{}',
+        inventory_freshness_summary TEXT NOT NULL DEFAULT '{}',
+        candidate_count INTEGER NOT NULL DEFAULT 0,
+        matched_count INTEGER NOT NULL DEFAULT 0,
+        excluded_count INTEGER NOT NULL DEFAULT 0,
+        results_snapshot TEXT NOT NULL DEFAULT '[]',
+        exclusions_snapshot TEXT NOT NULL DEFAULT '[]',
+        initiated_by TEXT,
+        created_at TEXT NOT NULL
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_sq_matching_runs_org_customer ON property_matching_runs(organization_id, customer_id, created_at);
+    `);
+
+    const insertMigration = db.prepare('INSERT INTO schema_migrations (version, name, applied_at) VALUES (?, ?, ?)');
+    insertMigration.run(22, '022_stage54_realestate_matching', new Date().toISOString());
+    console.log('[Migration] Applied: 022_stage54_realestate_matching');
+  }
 }

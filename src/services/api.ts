@@ -1613,7 +1613,11 @@ export const api = {
     );
   },
 
-  async askAiBi(payload: { question: string; conversationId?: string }) {
+  async askAiBi(payload: {
+    question: string;
+    conversationId?: string;
+    context?: { customerId?: string | null; projectId?: string | null; propertyIds?: string[] };
+  }) {
     return request<{
       success: boolean;
       conversationId: string;
@@ -2003,6 +2007,91 @@ export const api = {
         body: JSON.stringify(payload),
       },
       'Failed to save customer preferences'
+    );
+  },
+
+  // ==========================================
+  // STAGE 5.4 REAL-ESTATE MATCHING & COMPARISON
+  // ==========================================
+
+  async getMatchingConfig() {
+    return request<{ success: boolean; config: any }>(
+      '/crm/intelligence/matching/config',
+      { headers: getCrmHeaders() },
+      'Failed to load property matching configuration'
+    );
+  },
+
+  async updateMatchingConfig(payload: {
+    weights?: {
+      budget?: number;
+      area?: number;
+      location?: number;
+      facing?: number;
+      propertyType?: number;
+      otherPreferences?: number;
+    };
+    freshHours?: number;
+    agingHours?: number;
+    excludeStaleInventory?: boolean;
+  }) {
+    return request<{ success: boolean; config: any }>(
+      '/crm/intelligence/matching/config',
+      {
+        method: 'PATCH',
+        headers: getCrmHeaders({ 'Content-Type': 'application/json' }),
+        body: JSON.stringify(payload),
+      },
+      'Failed to update matching configuration'
+    );
+  },
+
+  async runPropertyMatching(payload: {
+    customerId: string;
+    projectScopeId?: string | null;
+    saveHistory?: boolean;
+    overrides?: {
+      maxBudgetHard?: number | null;
+      minAreaSqftHard?: number | null;
+      requiredProjectId?: string | null;
+      mandatoryPropertyType?: string | null;
+      preferredFacing?: string | null;
+      preferredCities?: string[];
+      excludeStaleInventory?: boolean;
+    };
+  }) {
+    return request<{ success: boolean; runId: string | null; savedAt: string; customerName: string; result: any }>(
+      '/crm/intelligence/matching/run',
+      {
+        method: 'POST',
+        headers: getCrmHeaders({ 'Content-Type': 'application/json' }),
+        body: JSON.stringify(payload),
+      },
+      'Failed to run customer-to-property matching'
+    );
+  },
+
+  async listMatchingHistory(params?: { customerId?: string; limit?: number }) {
+    const qs = new URLSearchParams();
+    if (params?.customerId) qs.set('customerId', params.customerId);
+    if (params?.limit) qs.set('limit', String(params.limit));
+    const suffix = qs.toString() ? `?${qs.toString()}` : '';
+    return request<{ success: boolean; runs: any[] }>(
+      `/crm/intelligence/matching/history${suffix}`,
+      { headers: getCrmHeaders() },
+      'Failed to load matching history'
+    );
+  },
+
+  async compareIntelligenceProperties(payload: { propertyIds: string[]; customerId?: string | null }) {
+    return request<{ success: boolean; comparison: any }>(
+      '/crm/intelligence/properties/compare',
+      {
+        method: 'POST',
+        headers: getCrmHeaders({ 'Content-Type': 'application/json' }),
+        body: JSON.stringify(payload),
+      },
+      'Failed to compare selected properties'
     );
   },
 };

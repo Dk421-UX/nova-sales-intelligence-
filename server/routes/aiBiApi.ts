@@ -17,6 +17,11 @@ function handleAiBiError(res: Response, err: unknown, fallback = 'AI Business In
 const askBiSchema = z.object({
   question: z.string().trim().min(2).max(2000),
   conversationId: z.string().trim().max(120).nullable().optional(),
+  context: z.object({
+    customerId: z.string().trim().max(160).nullable().optional(),
+    projectId: z.string().trim().max(160).nullable().optional(),
+    propertyIds: z.array(z.string().trim().min(1).max(160)).max(5).optional(),
+  }).strict().optional(),
 }).strict();
 
 const updateAiConfigSchema = z.object({
@@ -66,6 +71,7 @@ aiBiRouter.post(
       const data = await aiBiRepository.askAndPersist(req.tenantContext!, {
         question: req.body.question,
         conversationId: req.body.conversationId || null,
+        context: req.body.context,
       });
       res.json({ success: true, conversationId: data.conversationId, ...data.result });
     } catch (err) {

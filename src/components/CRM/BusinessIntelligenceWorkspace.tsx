@@ -9,12 +9,14 @@ import {
   Layers,
   RefreshCw,
   Search,
+  SlidersHorizontal,
   Sparkles,
   X,
 } from 'lucide-react';
 import { api } from '../../services/api.ts';
+import { RealEstateMatchingPanel } from './RealEstateMatchingPanel.tsx';
 
-type BiSubTab = 'dashboard' | 'inventory_overview' | 'projects' | 'explorer' | 'opportunities';
+type BiSubTab = 'dashboard' | 'inventory_overview' | 'projects' | 'explorer' | 'matching' | 'opportunities';
 
 const PRIO_STYLE: Record<string, { color: string; bg: string }> = {
   HIGH: { color: '#f87171', bg: 'rgba(248,113,113,0.14)' },
@@ -200,6 +202,7 @@ export const BusinessIntelligenceWorkspace: React.FC = () => {
           { id: 'inventory_overview', label: `${inventoryLabel} Overview`, icon: Layers },
           { id: 'projects', label: `${projectLabel} Intelligence (${projectSummaries.length})`, icon: Building2 },
           { id: 'explorer', label: `${inventoryLabel} Explorer (${inventoryTotal})`, icon: Search },
+          { id: 'matching', label: `${inventoryLabel} Matching`, icon: SlidersHorizontal },
           { id: 'opportunities', label: `Opportunity Centre (${openOpps.length})`, icon: Compass },
         ].map(t => {
           const Icon = t.icon;
@@ -521,6 +524,11 @@ export const BusinessIntelligenceWorkspace: React.FC = () => {
               )}
             </div>
           )}
+          {/* D2. STAGE 5.4 DETERMINISTIC PROPERTY MATCHING & COMPARISON */}
+          {subTab === 'matching' && (
+            <RealEstateMatchingPanel projectSummaries={projectSummaries} inventoryLabel={inventoryLabel} />
+          )}
+
         </>
       )}
     </div>

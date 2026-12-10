@@ -1063,7 +1063,11 @@ export const CrmDashboardView: React.FC<CrmDashboardViewProps> = ({
         ) : activeTab === 'COMMUNICATIONS' ? (
           <CommunicationsWorkspace key={`comm-${selectedOrganizationId}`} organizationId={selectedOrganizationId} projects={projects} />
         ) : activeTab === 'AI_BI' ? (
-          <AiBusinessIntelligenceWorkspace key={`aibi-${selectedOrganizationId}`} />
+          <AiBusinessIntelligenceWorkspace
+            key={`aibi-${selectedOrganizationId}`}
+            organizationId={selectedOrganizationId}
+            projects={projects}
+          />
         ) : activeTab === 'INTELLIGENCE' ? (
           <BusinessIntelligenceWorkspace key={`intel-${selectedOrganizationId}`} />
         ) : activeTab === 'RETENTION' ? (

@@ -872,6 +872,10 @@ async function runSuite() {
   const { runStage53Customer360Tests } = await import('./stage53Customer360Tests.ts');
   await runStage53Customer360Tests(assert);
 
+  // Stage 5.4 Real-Estate Intelligence, Plot Matching & Groq-Powered Ask Assistant
+  const { runStage54RealEstateMatchingTests } = await import('./stage54RealEstateMatchingTests.ts');
+  await runStage54RealEstateMatchingTests(assert);
+
   // -------------------------------------------------------------
   // SUMMARY & CLEANUP
   // -------------------------------------------------------------

@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { api } from '../../services/api.ts';
 import {
   Sparkles,
@@ -48,10 +48,11 @@ interface ChatTurn {
 const QUICK_PROMPTS = [
   'Give me a complete business summary across customers, inventory, and opportunities',
   'How many available, booked, and sold inventory items do we have?',
+  'Show available plots below 30 lakh',
+  'Which plots have missing facing information?',
+  'Find the best available plots for this customer',
+  'Why is the first one better?',
   'Which customers need follow-up or attention right now?',
-  'What business opportunities should our team review next?',
-  'What record quality issues or duplicate customer alerts are open?',
-  'Summarize our company policies from knowledge documents',
 ];
 
 const ANSWER_TYPE_LABELS: Record<string, { label: string; color: string; bg: string }> = {
@@ -72,8 +73,17 @@ const STRENGTH_LABELS: Record<string, { label: string; color: string }> = {
   INSUFFICIENT: { label: 'No Supporting Records', color: '#f87171' },
 };
 
-export const AiBusinessIntelligenceWorkspace: React.FC = () => {
+interface AiBusinessIntelligenceWorkspaceProps {
+  organizationId?: string;
+  projects?: Array<{ id: string; name: string; city?: string }>;
+}
+
+export const AiBusinessIntelligenceWorkspace: React.FC<AiBusinessIntelligenceWorkspaceProps> = ({
+  organizationId,
+  projects = [],
+}) => {
   const [subTab, setSubTab] = useState<'ASK' | 'INSIGHTS' | 'DOCUMENTS' | 'HISTORY' | 'SETTINGS'>('ASK');
+  const loadEpochRef = useRef(0);
 
   // Ask state
   const [question, setQuestion] = useState('');
@@ -81,6 +91,11 @@ export const AiBusinessIntelligenceWorkspace: React.FC = () => {
   const [turns, setTurns] = useState<ChatTurn[]>([]);
   const [isAsking, setIsAsking] = useState(false);
   const [askError, setAskError] = useState<string | null>(null);
+
+  // Stage 5.4: Validated context pickers
+  const [customers, setCustomers] = useState<any[]>([]);
+  const [contextCustomerId, setContextCustomerId] = useState<string>('');
+  const [contextProjectId, setContextProjectId] = useState<string>('');
 
   // Insights state
   const [insights, setInsights] = useState<any | null>(null);
@@ -105,11 +120,27 @@ export const AiBusinessIntelligenceWorkspace: React.FC = () => {
   const [configMessage, setConfigMessage] = useState<string | null>(null);
 
   useEffect(() => {
+    const epoch = ++loadEpochRef.current;
+    setActiveConversationId(null);
+    setTurns([]);
+    setAskError(null);
+    setContextCustomerId('');
+    setContextProjectId('');
+    setCustomers([]);
+
     loadInsights();
     loadConversations();
     loadDocuments();
     loadConfig();
-  }, []);
+    api
+      .listCustomers()
+      .then(res => {
+        if (loadEpochRef.current === epoch) setCustomers(res.customers || []);
+      })
+      .catch(() => {
+        if (loadEpochRef.current === epoch) setCustomers([]);
+      });
+  }, [organizationId]);
 
   const loadInsights = async () => {
     setLoadingInsights(true);
@@ -172,9 +203,17 @@ export const AiBusinessIntelligenceWorkspace: React.FC = () => {
     if (!promptText) setQuestion('');
 
     try {
+      const ctxPayload =
+        contextCustomerId || contextProjectId
+          ? {
+              customerId: contextCustomerId || null,
+              projectId: contextProjectId || null,
+            }
+          : undefined;
       const res = await api.askAiBi({
         question: q,
         conversationId: activeConversationId || undefined,
+        context: ctxPayload,
       });
       setActiveConversationId(res.conversationId);
       setTurns(prev => [
@@ -218,13 +257,25 @@ export const AiBusinessIntelligenceWorkspace: React.FC = () => {
             ? {
                 answer: m.content,
                 answerType: m.answer_type || 'DERIVED_CALCULATION',
-                evidenceReferences: Array.isArray(m.evidence_json) ? m.evidence_json : [],
+                evidenceReferences: Array.isArray(m.evidence_references)
+                  ? m.evidence_references
+                  : Array.isArray(m.evidence_json)
+                    ? m.evidence_json
+                    : [],
                 calculationExplanation: m.calculation_explanation || '',
                 evidenceStrength: m.evidence_strength || 'MODERATE',
-                limitations: Array.isArray(m.limitations_json) ? m.limitations_json : [],
-                suggestedNextAction: m.suggested_next_action || null,
-                executedOperations: Array.isArray(m.executed_operations_json) ? m.executed_operations_json : [],
-                providerUsed: m.provider_used || 'deterministic_only',
+                limitations: Array.isArray(m.limitations)
+                  ? m.limitations
+                  : Array.isArray(m.limitations_json)
+                    ? m.limitations_json
+                    : [],
+                suggestedNextAction: m.suggested_action || m.suggested_next_action || null,
+                executedOperations: Array.isArray(m.executed_operations)
+                  ? m.executed_operations
+                  : Array.isArray(m.executed_operations_json)
+                    ? m.executed_operations_json
+                    : [],
+                providerUsed: m.provider_used || 'deterministic_engine',
               }
             : null,
         createdAt: m.created_at,
@@ -379,6 +430,45 @@ export const AiBusinessIntelligenceWorkspace: React.FC = () => {
                   + New Conversation
                 </button>
               )}
+            </div>
+            {/* Optional Context Pickers (server-revalidated) */}
+            <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(210px, 1fr))', gap: '0.6rem', marginBottom: '0.75rem' }}>
+              <div>
+                <label style={{ display: 'block', fontSize: '0.72rem', color: 'var(--text-muted)', marginBottom: '0.2rem' }}>
+                  Customer Context (Optional)
+                </label>
+                <select
+                  aria-label="Assistant Customer Context"
+                  value={contextCustomerId}
+                  onChange={e => setContextCustomerId(e.target.value)}
+                  style={{ width: '100%' }}
+                >
+                  <option value="">All Customers (Workspace-Wide)</option>
+                  {customers.map(c => (
+                    <option key={c.id} value={c.id}>
+                      {c.customer_name} {c.city ? `(${c.city})` : ''}
+                    </option>
+                  ))}
+                </select>
+              </div>
+              <div>
+                <label style={{ display: 'block', fontSize: '0.72rem', color: 'var(--text-muted)', marginBottom: '0.2rem' }}>
+                  Project Context (Optional)
+                </label>
+                <select
+                  aria-label="Assistant Project Context"
+                  value={contextProjectId}
+                  onChange={e => setContextProjectId(e.target.value)}
+                  style={{ width: '100%' }}
+                >
+                  <option value="">All Projects</option>
+                  {projects.map(p => (
+                    <option key={p.id} value={p.id}>
+                      {p.name} {p.city ? `(${p.city})` : ''}
+                    </option>
+                  ))}
+                </select>
+              </div>
             </div>
             <div style={{ display: 'flex', flexWrap: 'wrap', gap: '0.5rem' }}>
               {QUICK_PROMPTS.map(prompt => (
