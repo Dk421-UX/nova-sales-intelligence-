@@ -1449,4 +1449,99 @@ export const api = {
       'Failed to log activity'
     );
   },
+
+  // --- Stages 4.5 + 4.6: Universal Inventory Intelligence & Business Opportunity Engine ---
+  async getIntelligenceOverview() {
+    return request<{ success: boolean; overview: any }>(
+      '/crm/intelligence/overview',
+      { headers: getCrmHeaders() },
+      'Failed to load business intelligence overview'
+    );
+  },
+
+  async updateIntelligenceLabels(payload: { industryType?: string; projectLabel?: string; inventoryLabel?: string; unitLabel?: string }) {
+    return request<{ success: boolean; labels: any }>(
+      '/crm/intelligence/labels',
+      {
+        method: 'PATCH',
+        headers: getCrmHeaders({ 'Content-Type': 'application/json' }),
+        body: JSON.stringify(payload),
+      },
+      'Failed to update terminology labels'
+    );
+  },
+
+  async searchIntelligenceInventory(filters?: { projectId?: string; status?: string; completeness?: string; q?: string; limit?: number; offset?: number }) {
+    const params = new URLSearchParams();
+    if (filters?.projectId) params.set('projectId', filters.projectId);
+    if (filters?.status) params.set('status', filters.status);
+    if (filters?.completeness) params.set('completeness', filters.completeness);
+    if (filters?.q) params.set('q', filters.q);
+    if (filters?.limit) params.set('limit', String(filters.limit));
+    if (filters?.offset) params.set('offset', String(filters.offset));
+    const qs = params.toString();
+    return request<{ success: boolean; total: number; items: any[] }>(
+      `/crm/intelligence/inventory${qs ? `?${qs}` : ''}`,
+      { headers: getCrmHeaders() },
+      'Failed to search inventory'
+    );
+  },
+
+  async getIntelligenceInventoryDetail(propertyId: string) {
+    return request<{ success: boolean; item: any; history: any[]; linkedCustomers: any[] }>(
+      `/crm/intelligence/inventory/${encodeURIComponent(propertyId)}`,
+      { headers: getCrmHeaders() },
+      'Failed to load inventory details'
+    );
+  },
+
+  async updateIntelligenceInventoryStatus(
+    propertyId: string,
+    payload: { newStatus: string; newPrice?: number | null; reason?: string }
+  ) {
+    return request<{ success: boolean; historyEntry: any }>(
+      `/crm/intelligence/inventory/${encodeURIComponent(propertyId)}/status`,
+      {
+        method: 'POST',
+        headers: getCrmHeaders({ 'Content-Type': 'application/json' }),
+        body: JSON.stringify(payload),
+      },
+      'Failed to update inventory status'
+    );
+  },
+
+  async discoverBusinessOpportunities() {
+    return request<{ success: boolean; summary: any }>(
+      '/crm/intelligence/opportunities/discover',
+      { method: 'POST', headers: getCrmHeaders() },
+      'Failed to discover business opportunities'
+    );
+  },
+
+  async listBusinessOpportunities(filters?: { status?: string; priority?: string }) {
+    const params = new URLSearchParams();
+    if (filters?.status) params.set('status', filters.status);
+    if (filters?.priority) params.set('priority', filters.priority);
+    const qs = params.toString();
+    return request<{ success: boolean; opportunities: any[] }>(
+      `/crm/intelligence/opportunities${qs ? `?${qs}` : ''}`,
+      { headers: getCrmHeaders() },
+      'Failed to load business opportunities'
+    );
+  },
+
+  async reviewBusinessOpportunity(
+    opportunityId: string,
+    payload: { status: 'NEW' | 'REVIEWED' | 'ACTIONED' | 'DISMISSED'; reviewNotes?: string }
+  ) {
+    return request<{ success: boolean; opportunity: any }>(
+      `/crm/intelligence/opportunities/${encodeURIComponent(opportunityId)}`,
+      {
+        method: 'PATCH',
+        headers: getCrmHeaders({ 'Content-Type': 'application/json' }),
+        body: JSON.stringify(payload),
+      },
+      'Failed to save opportunity review'
+    );
+  },
 };

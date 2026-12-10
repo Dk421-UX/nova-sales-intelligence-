@@ -730,4 +730,81 @@ export function runMigrations(db: DatabaseType = getDb()) {
     insertMigration.run(14, '014_stage44_customer_retention_intelligence', new Date().toISOString());
     console.log('[Migration] Applied: 014_stage44_customer_retention_intelligence');
   }
+
+  // Migration 15: Stages 4.5 + 4.6 Inventory Intelligence & Business Opportunity Engine
+  if (!appliedVersions.has(15)) {
+    try {
+      const projCols = db.prepare(`PRAGMA table_info(projects)`).all() as Array<{ name: string }>;
+      if (!projCols.some(c => c.name === 'organization_id')) {
+        db.exec(`ALTER TABLE projects ADD COLUMN organization_id TEXT NOT NULL DEFAULT '00000000-0000-4000-8000-000000000001'`);
+      }
+      const propCols = db.prepare(`PRAGMA table_info(properties)`).all() as Array<{ name: string }>;
+      if (!propCols.some(c => c.name === 'organization_id')) {
+        db.exec(`ALTER TABLE properties ADD COLUMN organization_id TEXT NOT NULL DEFAULT '00000000-0000-4000-8000-000000000001'`);
+      }
+
+      db.exec(`
+        CREATE TABLE IF NOT EXISTS organization_intelligence_labels (
+          organization_id TEXT PRIMARY KEY,
+          industry_type TEXT NOT NULL DEFAULT 'real_estate',
+          project_label TEXT NOT NULL DEFAULT 'Project',
+          inventory_label TEXT NOT NULL DEFAULT 'Property',
+          unit_label TEXT NOT NULL DEFAULT 'Unit',
+          created_at TEXT NOT NULL,
+          updated_at TEXT NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS inventory_status_history (
+          id TEXT PRIMARY KEY,
+          organization_id TEXT NOT NULL,
+          project_id TEXT NOT NULL,
+          property_id TEXT NOT NULL,
+          previous_status TEXT,
+          new_status TEXT NOT NULL,
+          previous_price REAL,
+          new_price REAL,
+          previous_owner_customer_id TEXT,
+          new_owner_customer_id TEXT,
+          change_source TEXT NOT NULL DEFAULT 'MANUAL',
+          reason TEXT,
+          recorded_by TEXT,
+          occurred_at TEXT NOT NULL,
+          created_at TEXT NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS business_opportunities (
+          id TEXT PRIMARY KEY,
+          organization_id TEXT NOT NULL,
+          opportunity_key TEXT NOT NULL,
+          opportunity_type TEXT NOT NULL,
+          priority TEXT NOT NULL DEFAULT 'MEDIUM',
+          title TEXT NOT NULL,
+          explanation TEXT NOT NULL,
+          customer_id TEXT,
+          project_id TEXT,
+          property_id TEXT,
+          supporting_evidence TEXT NOT NULL DEFAULT '{}',
+          source_records TEXT NOT NULL DEFAULT '[]',
+          evidence_strength TEXT NOT NULL DEFAULT 'VERIFIED_FACT',
+          recommended_action TEXT NOT NULL,
+          status TEXT NOT NULL DEFAULT 'NEW',
+          reviewed_by TEXT,
+          reviewed_at TEXT,
+          review_notes TEXT,
+          created_at TEXT NOT NULL,
+          updated_at TEXT NOT NULL,
+          UNIQUE(organization_id, opportunity_key)
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_sq_inv_history_org ON inventory_status_history(organization_id, property_id, occurred_at);
+        CREATE INDEX IF NOT EXISTS idx_sq_business_opps_org ON business_opportunities(organization_id, status, priority);
+      `);
+    } catch (e: any) {
+      console.warn('[Migration 15 Warning]:', e?.message || e);
+    }
+
+    const insertMigration = db.prepare('INSERT INTO schema_migrations (version, name, applied_at) VALUES (?, ?, ?)');
+    insertMigration.run(15, '015_stage45_46_inventory_and_opportunity_intelligence', new Date().toISOString());
+    console.log('[Migration] Applied: 015_stage45_46_inventory_and_opportunity_intelligence');
+  }
 }

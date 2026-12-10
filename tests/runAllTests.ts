@@ -844,6 +844,10 @@ async function runSuite() {
   const { runStage44RetentionTests } = await import('./stage44RetentionTests.ts');
   await runStage44RetentionTests(assert);
 
+  // Stages 4.5 + 4.6 Universal Inventory Intelligence & Business Opportunity Engine
+  const { runStage4546IntelligenceTests } = await import('./stage4546IntelligenceTests.ts');
+  await runStage4546IntelligenceTests(assert);
+
   // -------------------------------------------------------------
   // SUMMARY & CLEANUP
   // -------------------------------------------------------------
