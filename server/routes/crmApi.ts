@@ -15,11 +15,15 @@ import {
 import fs from 'fs';
 import path from 'path';
 import {
+  assertSqliteProjectOwnership,
   getAllProjects, getProjectById, createProject, updateProject, deleteProject, reconfigureProjectType,
   getProjectVersions, getProjectHealth, getProjectLayout, getProjectLayouts, uploadProjectLayout, publishLayout, deleteLayout,
   clearProjectInventory
 } from '../services/projectService.ts';
-import { getProperties, createProperty, updateProperty, stageStatusUpdate, archiveProperty, savePropertyGeometry } from '../services/propertyService.ts';
+import {
+  assertSqlitePropertyOwnership,
+  getProperties, createProperty, updateProperty, stageStatusUpdate, archiveProperty, savePropertyGeometry
+} from '../services/propertyService.ts';
 import { getPendingDrafts, publishProjectDrafts, discardDraftChanges } from '../services/publishService.ts';
 import { parseExcelSheets, generateImportPreview, applyImport, inspectSheetStructure } from '../services/excelService.ts';
 import { getAuditLogs } from '../services/auditService.ts';
@@ -47,8 +51,74 @@ function withCrmTenant(
     if (isPostgresEnabled()) {
       return resolveTenantContext(req, res, () => requirePermission(permission)(req, res, next));
     }
+
+    if (!req.user?.id) {
+      return res.status(401).json({ error: 'Authentication required. Please log in.' });
+    }
+
+    // Multi-tenant SaaS enforcement in SQLite mode:
+    // If X-Organization-Id is supplied OR the authenticated user belongs to SaaS workspaces,
+    // verify active membership & permission server-side and attach immutable TenantContext.
+    const headerOrgId = String(req.headers['x-organization-id'] || '').trim();
+    const db = getDb();
+    let userMemberships: any[] = [];
+    try {
+      userMemberships = db
+        .prepare(
+          `SELECT m.*, o.status AS org_status
+           FROM saas_memberships m
+           JOIN saas_organizations o ON o.id = m.organization_id
+           WHERE m.user_id = ?`
+        )
+        .all(req.user.id) as any[];
+    } catch {
+      userMemberships = [];
+    }
+
+    if (headerOrgId || userMemberships.length > 0) {
+      let targetOrgId = headerOrgId;
+      if (!targetOrgId) {
+        const activeMemberships = userMemberships.filter(m => m.status === 'ACTIVE' && m.org_status === 'ACTIVE');
+        if (activeMemberships.length === 1) {
+          targetOrgId = activeMemberships[0].organization_id;
+        } else {
+          return res.status(400).json({ error: 'Organization selection is required.', code: 'ORGANIZATION_REQUIRED' });
+        }
+      }
+
+      const mem = userMemberships.find(m => m.organization_id === targetOrgId);
+      if (!mem || mem.status !== 'ACTIVE' || mem.org_status !== 'ACTIVE') {
+        return res.status(403).json({
+          error: 'Access to this organization workspace is denied.',
+          code: 'ORGANIZATION_ACCESS_DENIED',
+        });
+      }
+
+      const roleKeys: string[] = JSON.parse(mem.role_keys || '[]');
+      const permissions: string[] = JSON.parse(mem.permissions || '[]');
+      if (permission && !permissions.includes(permission) && !roleKeys.includes('OWNER')) {
+        return res.status(403).json({ error: `Missing permission '${permission}'.`, code: 'PERMISSION_DENIED' });
+      }
+
+      req.tenantContext = Object.freeze({
+        organizationId: targetOrgId,
+        membershipId: mem.id,
+        membershipVersion: Number(mem.version || 1),
+        userId: mem.user_id,
+        roleKeys: Object.freeze(roleKeys),
+        permissions: Object.freeze(permissions as PermissionKey[]),
+        source: 'staff',
+        requestId: `req_${Date.now().toString(36)}`,
+      });
+      return next();
+    }
+
     return requireRole(legacyRoles)(req, res, next);
   };
+}
+
+function usePgTenant(req: AuthRequest): boolean {
+  return isPostgresEnabled() && Boolean(req.tenantContext);
 }
 
 function handleCrmError(res: Response, err: any, fallbackMessage: string, defaultStatus = 500) {
@@ -135,9 +205,9 @@ crmRouter.get('/auth/me', authenticateToken, async (req: AuthRequest, res: Respo
 
 crmRouter.get('/projects', authenticateToken, withCrmTenant('projects:read'), async (req: AuthRequest, res: Response) => {
   try {
-    const projects = req.tenantContext
-      ? await tenantDomainService.listProjects(req.tenantContext, true)
-      : getAllProjects();
+    const projects = usePgTenant(req)
+      ? await tenantDomainService.listProjects(req.tenantContext!, true)
+      : getAllProjects(true, req.tenantContext?.organizationId);
     res.json({ success: true, projects });
   } catch (err: any) {
     handleCrmError(res, err, 'Failed to fetch projects.');
@@ -146,9 +216,9 @@ crmRouter.get('/projects', authenticateToken, withCrmTenant('projects:read'), as
 
 crmRouter.post('/projects', authenticateToken, withCrmTenant('projects:write'), validateBody(projectSchema), async (req: AuthRequest, res: Response) => {
   try {
-    const newProject = req.tenantContext
-      ? await tenantDomainService.createProject(req.tenantContext, req.body)
-      : createProject(req.body, req.user!.id, req.user!.role);
+    const newProject = usePgTenant(req)
+      ? await tenantDomainService.createProject(req.tenantContext!, req.body)
+      : createProject(req.body, req.user!.id, req.user!.role, req.tenantContext?.organizationId);
     res.status(201).json({ success: true, project: newProject, message: `Project '${newProject?.name}' created successfully.` });
   } catch (err: any) {
     handleCrmError(res, err, 'Failed to create project.', 400);
@@ -158,9 +228,9 @@ crmRouter.post('/projects', authenticateToken, withCrmTenant('projects:write'), 
 crmRouter.get('/projects/:id', authenticateToken, withCrmTenant('projects:read'), async (req: AuthRequest, res: Response) => {
   try {
     const projectId = req.params.id as string;
-    const project = req.tenantContext
-      ? await tenantDomainService.getProjectById(req.tenantContext, projectId, true)
-      : getProjectById(projectId);
+    const project = usePgTenant(req)
+      ? await tenantDomainService.getProjectById(req.tenantContext!, projectId, true)
+      : getProjectById(projectId, true, req.tenantContext?.organizationId);
     if (!project) return res.status(404).json({ error: 'Project not found.' });
     res.json({ success: true, project });
   } catch (err: any) {
@@ -171,8 +241,9 @@ crmRouter.get('/projects/:id', authenticateToken, withCrmTenant('projects:read')
 crmRouter.put('/projects/:id', authenticateToken, withCrmTenant('projects:write'), validateBody(projectSchema.partial()), async (req: AuthRequest, res: Response) => {
   try {
     const projectId = req.params.id as string;
-    const updated = req.tenantContext
-      ? await tenantDomainService.updateProject(req.tenantContext, projectId, req.body)
+    if (!usePgTenant(req)) assertSqliteProjectOwnership(projectId, req.tenantContext?.organizationId);
+    const updated = usePgTenant(req)
+      ? await tenantDomainService.updateProject(req.tenantContext!, projectId, req.body)
       : updateProject(projectId, req.body, req.user!.id, req.user!.role);
     res.json({ success: true, project: updated });
   } catch (err: any) {
@@ -183,8 +254,9 @@ crmRouter.put('/projects/:id', authenticateToken, withCrmTenant('projects:write'
 crmRouter.delete('/projects/:id', authenticateToken, withCrmTenant('projects:write', ['ADMIN']), async (req: AuthRequest, res: Response) => {
   try {
     const projectId = req.params.id as string;
-    const result = req.tenantContext
-      ? await tenantDomainService.deleteProject(req.tenantContext, projectId)
+    if (!usePgTenant(req)) assertSqliteProjectOwnership(projectId, req.tenantContext?.organizationId);
+    const result = usePgTenant(req)
+      ? await tenantDomainService.deleteProject(req.tenantContext!, projectId)
       : deleteProject(projectId, req.user!.id, req.user!.role);
     res.json({ ...result });
   } catch (err: any) {
@@ -203,8 +275,9 @@ const handleReconfigureProject = async (req: AuthRequest, res: Response) => {
     }
 
     const projectId = req.params.id as string;
-    const updated = req.tenantContext
-      ? await tenantDomainService.reconfigureProjectType(req.tenantContext, projectId, newType, String(reason))
+    if (!usePgTenant(req)) assertSqliteProjectOwnership(projectId, req.tenantContext?.organizationId);
+    const updated = usePgTenant(req)
+      ? await tenantDomainService.reconfigureProjectType(req.tenantContext!, projectId, newType, String(reason))
       : reconfigureProjectType(projectId, newType, String(reason), req.user!.id, req.user!.role);
     res.json({ success: true, project: updated, message: `Project successfully reconfigured to ${newType}.` });
   } catch (err: any) {
@@ -218,8 +291,9 @@ crmRouter.post('/projects/:id/reconfigure', authenticateToken, withCrmTenant('pr
 crmRouter.get('/projects/:id/health', authenticateToken, withCrmTenant('projects:read'), async (req: AuthRequest, res: Response) => {
   try {
     const projectId = req.params.id as string;
-    const health = req.tenantContext
-      ? await tenantDomainService.getProjectHealth(req.tenantContext, projectId)
+    if (!usePgTenant(req)) assertSqliteProjectOwnership(projectId, req.tenantContext?.organizationId);
+    const health = usePgTenant(req)
+      ? await tenantDomainService.getProjectHealth(req.tenantContext!, projectId)
       : getProjectHealth(projectId);
     res.json({ success: true, health });
   } catch (err: any) {
@@ -230,8 +304,9 @@ crmRouter.get('/projects/:id/health', authenticateToken, withCrmTenant('projects
 crmRouter.get('/projects/:id/versions', authenticateToken, withCrmTenant('projects:read'), async (req: AuthRequest, res: Response) => {
   try {
     const projectId = req.params.id as string;
-    const versions = req.tenantContext
-      ? await tenantDomainService.getProjectVersions(req.tenantContext, projectId)
+    if (!usePgTenant(req)) assertSqliteProjectOwnership(projectId, req.tenantContext?.organizationId);
+    const versions = usePgTenant(req)
+      ? await tenantDomainService.getProjectVersions(req.tenantContext!, projectId)
       : getProjectVersions(projectId);
     res.json({ success: true, versions });
   } catch (err: any) {
@@ -242,8 +317,9 @@ crmRouter.get('/projects/:id/versions', authenticateToken, withCrmTenant('projec
 crmRouter.get('/projects/:id/layout-analysis', authenticateToken, withCrmTenant('projects:read'), async (req: AuthRequest, res: Response) => {
   try {
     const projectId = req.params.id as string;
-    const analysis = req.tenantContext
-      ? await tenantDomainService.getLayoutAnalysis(req.tenantContext, projectId)
+    if (!usePgTenant(req)) assertSqliteProjectOwnership(projectId, req.tenantContext?.organizationId);
+    const analysis = usePgTenant(req)
+      ? await tenantDomainService.getLayoutAnalysis(req.tenantContext!, projectId)
       : layoutAnalysisService.getLayoutAnalysis(projectId);
     res.json({ success: true, analysis });
   } catch (err: any) {
@@ -254,8 +330,9 @@ crmRouter.get('/projects/:id/layout-analysis', authenticateToken, withCrmTenant(
 crmRouter.post('/projects/:id/layout-analysis/approve', authenticateToken, withCrmTenant('projects:write'), async (req: AuthRequest, res: Response) => {
   try {
     const projectId = req.params.id as string;
-    const updated = req.tenantContext
-      ? await tenantDomainService.approveLayoutAnalysis(req.tenantContext, projectId, req.body || {})
+    if (!usePgTenant(req)) assertSqliteProjectOwnership(projectId, req.tenantContext?.organizationId);
+    const updated = usePgTenant(req)
+      ? await tenantDomainService.approveLayoutAnalysis(req.tenantContext!, projectId, req.body || {})
       : layoutAnalysisService.approveLayoutAnalysis(projectId, req.body, req.user!.id);
     res.json({ success: true, analysis: updated, message: 'Layout analysis approved successfully.' });
   } catch (err: any) {
@@ -266,8 +343,9 @@ crmRouter.post('/projects/:id/layout-analysis/approve', authenticateToken, withC
 crmRouter.post('/projects/:slug/sync-official', authenticateToken, withCrmTenant('projects:write'), async (req: AuthRequest, res: Response) => {
   try {
     const slug = req.params.slug as string;
-    const result = req.tenantContext
-      ? await tenantDomainService.syncOfficialProjectContent(req.tenantContext, slug)
+    if (!usePgTenant(req)) assertSqliteProjectOwnership(slug, req.tenantContext?.organizationId);
+    const result = usePgTenant(req)
+      ? await tenantDomainService.syncOfficialProjectContent(req.tenantContext!, slug)
       : officialWebsiteService.syncProjectContent(slug, req.user!.id, req.user!.role);
     res.json(result);
   } catch (err: any) {
@@ -282,8 +360,9 @@ crmRouter.post('/projects/:slug/sync-official', authenticateToken, withCrmTenant
 crmRouter.get('/projects/:id/layouts', authenticateToken, withCrmTenant('projects:read'), async (req: AuthRequest, res: Response) => {
   try {
     const projectId = req.params.id as string;
-    const layouts = req.tenantContext
-      ? await tenantDomainService.getProjectLayouts(req.tenantContext, projectId)
+    if (!usePgTenant(req)) assertSqliteProjectOwnership(projectId, req.tenantContext?.organizationId);
+    const layouts = usePgTenant(req)
+      ? await tenantDomainService.getProjectLayouts(req.tenantContext!, projectId)
       : getProjectLayouts(projectId);
     res.json({ success: true, layouts });
   } catch (err: any) {
@@ -360,9 +439,9 @@ crmRouter.post('/projects/:id/layout', rateLimit('upload', Number(process.env.UP
       }
     };
 
-    const layout = req.tenantContext
-      ? await tenantDomainService.uploadProjectLayout(req.tenantContext, projectId, layoutPayload)
-      : uploadProjectLayout(projectId, layoutPayload, req.user!.id, req.user!.role);
+    const layout = usePgTenant(req)
+      ? await tenantDomainService.uploadProjectLayout(req.tenantContext!, projectId, layoutPayload)
+      : (assertSqliteProjectOwnership(projectId, req.tenantContext?.organizationId), uploadProjectLayout(projectId, layoutPayload, req.user!.id, req.user!.role));
 
     const msg = targetStatus === 'DRAFT'
       ? 'Layout draft uploaded successfully. It is saved in CRM drafts and not yet visible to customers.'
@@ -378,8 +457,9 @@ crmRouter.post('/projects/:id/layouts/:layoutId/publish', authenticateToken, wit
   try {
     const projectId = req.params.id as string;
     const layoutId = req.params.layoutId as string;
-    const layout = req.tenantContext
-      ? await tenantDomainService.publishLayout(req.tenantContext, projectId, layoutId)
+    if (!usePgTenant(req)) assertSqliteProjectOwnership(projectId, req.tenantContext?.organizationId);
+    const layout = usePgTenant(req)
+      ? await tenantDomainService.publishLayout(req.tenantContext!, projectId, layoutId)
       : publishLayout(layoutId, req.user!.id, req.user!.role);
     res.json({ success: true, layout, message: 'Layout version published successfully.' });
   } catch (err: any) {
@@ -391,8 +471,9 @@ crmRouter.delete('/projects/:id/layouts/:layoutId', authenticateToken, withCrmTe
   try {
     const projectId = req.params.id as string;
     const layoutId = req.params.layoutId as string;
-    const result = req.tenantContext
-      ? await tenantDomainService.deleteLayout(req.tenantContext, projectId, layoutId)
+    if (!usePgTenant(req)) assertSqliteProjectOwnership(projectId, req.tenantContext?.organizationId);
+    const result = usePgTenant(req)
+      ? await tenantDomainService.deleteLayout(req.tenantContext!, projectId, layoutId)
       : deleteLayout(layoutId, req.user!.id, req.user!.role);
     res.json({ ...result });
   } catch (err: any) {
@@ -403,14 +484,15 @@ crmRouter.delete('/projects/:id/layouts/:layoutId', authenticateToken, withCrmTe
 crmRouter.delete('/projects/:id/layout', authenticateToken, withCrmTenant('projects:write'), async (req: AuthRequest, res: Response) => {
   try {
     const projectId = req.params.id as string;
-    if (req.tenantContext) {
-      const current = await tenantDomainService.getActiveLayout(req.tenantContext, projectId);
+    if (usePgTenant(req)) {
+      const current = await tenantDomainService.getActiveLayout(req.tenantContext!, projectId);
       if (current) {
-        await tenantDomainService.deleteLayout(req.tenantContext, projectId, current.id);
+        await tenantDomainService.deleteLayout(req.tenantContext!, projectId, current.id);
         return res.json({ success: true, message: 'Official layout deleted successfully. Customers will now see layout unavailable.' });
       }
       return res.json({ success: true, message: 'No active layout was found to delete.' });
     }
+    assertSqliteProjectOwnership(projectId, req.tenantContext?.organizationId);
     const current = getProjectLayout(projectId);
     if (current) {
       deleteLayout(current.id, req.user!.id, req.user!.role);
@@ -430,6 +512,7 @@ crmRouter.delete('/projects/:id/layout', authenticateToken, withCrmTenant('proje
 crmRouter.get('/properties', authenticateToken, withCrmTenant('properties:read'), async (req: AuthRequest, res: Response) => {
   try {
     const filter = {
+      organizationId: req.tenantContext?.organizationId,
       projectId: req.query.projectId ? String(req.query.projectId) : undefined,
       status: req.query.status ? String(req.query.status) : undefined,
       facing: req.query.facing ? String(req.query.facing) : undefined,
@@ -447,8 +530,8 @@ crmRouter.get('/properties', authenticateToken, withCrmTenant('properties:read')
       offset: req.query.offset ? parseInt(String(req.query.offset), 10) : 0,
     };
 
-    const result = req.tenantContext
-      ? await tenantDomainService.listProperties(req.tenantContext, filter)
+    const result = usePgTenant(req)
+      ? await tenantDomainService.listProperties(req.tenantContext!, filter)
       : getProperties(filter);
     res.json({ success: true, total: result.total, properties: result.properties });
   } catch (err: any) {
@@ -458,9 +541,9 @@ crmRouter.get('/properties', authenticateToken, withCrmTenant('properties:read')
 
 crmRouter.post('/properties', authenticateToken, withCrmTenant('properties:write'), validateBody(propertySchema), async (req: AuthRequest, res: Response) => {
   try {
-    const property = req.tenantContext
-      ? await tenantDomainService.createProperty(req.tenantContext, req.body)
-      : createProperty(req.body, req.user!.id, req.user!.role);
+    const property = usePgTenant(req)
+      ? await tenantDomainService.createProperty(req.tenantContext!, req.body)
+      : createProperty(req.body, req.user!.id, req.user!.role, req.tenantContext?.organizationId);
     res.json({ success: true, property });
   } catch (err: any) {
     handleCrmError(res, err, 'Failed to create property.', 400);
@@ -471,8 +554,9 @@ crmRouter.put('/properties/:id', authenticateToken, withCrmTenant('properties:wr
   try {
     const isDraft = req.query.draft === 'true';
     const propertyId = req.params.id as string;
-    const property = req.tenantContext
-      ? await tenantDomainService.updateProperty(req.tenantContext, propertyId, req.body, isDraft)
+    if (!usePgTenant(req)) assertSqlitePropertyOwnership(propertyId, req.tenantContext?.organizationId);
+    const property = usePgTenant(req)
+      ? await tenantDomainService.updateProperty(req.tenantContext!, propertyId, req.body, isDraft)
       : updateProperty(propertyId, req.body, req.user!.id, req.user!.role, isDraft);
     res.json({ success: true, property });
   } catch (err: any) {
@@ -485,8 +569,9 @@ crmRouter.post('/properties/:id/stage-status', authenticateToken, withCrmTenant(
     const { status } = req.body;
     if (!status) return res.status(400).json({ error: 'Status is required.' });
     const propertyId = req.params.id as string;
-    const property = req.tenantContext
-      ? await tenantDomainService.stageStatusUpdate(req.tenantContext, propertyId, status)
+    if (!usePgTenant(req)) assertSqlitePropertyOwnership(propertyId, req.tenantContext?.organizationId);
+    const property = usePgTenant(req)
+      ? await tenantDomainService.stageStatusUpdate(req.tenantContext!, propertyId, status)
       : stageStatusUpdate(propertyId, status, req.user!.id, req.user!.role);
     res.json({ success: true, property, message: 'Status staged in draft mode. Click Publish when ready to update customer view.' });
   } catch (err: any) {
@@ -498,9 +583,10 @@ crmRouter.post('/properties/:id/archive', authenticateToken, withCrmTenant('prop
   try {
     const { reason } = req.body;
     const propertyId = req.params.id as string;
-    if (req.tenantContext) {
-      await tenantDomainService.archiveProperty(req.tenantContext, propertyId, reason || 'Archived by CRM Staff');
+    if (usePgTenant(req)) {
+      await tenantDomainService.archiveProperty(req.tenantContext!, propertyId, reason || 'Archived by CRM Staff');
     } else {
+      assertSqlitePropertyOwnership(propertyId, req.tenantContext?.organizationId);
       archiveProperty(propertyId, reason || 'Archived by CRM Staff', req.user!.id, req.user!.role);
     }
     res.json({ success: true, message: 'Property archived safely.' });
@@ -516,8 +602,9 @@ crmRouter.post('/properties/:id/geometry', authenticateToken, withCrmTenant('pro
       return res.status(400).json({ error: 'layoutId and geometryData are required.' });
     }
     const propertyId = req.params.id as string;
-    const result = req.tenantContext
-      ? await tenantDomainService.savePropertyGeometry(req.tenantContext, propertyId, layoutId, geometryData)
+    if (!usePgTenant(req)) assertSqlitePropertyOwnership(propertyId, req.tenantContext?.organizationId);
+    const result = usePgTenant(req)
+      ? await tenantDomainService.savePropertyGeometry(req.tenantContext!, propertyId, layoutId, geometryData)
       : savePropertyGeometry(propertyId, layoutId, geometryData, req.user!.id, req.user!.role);
     res.json({ success: true, result });
   } catch (err: any) {
@@ -532,9 +619,16 @@ crmRouter.post('/properties/:id/geometry', authenticateToken, withCrmTenant('pro
 crmRouter.get('/drafts', authenticateToken, withCrmTenant('properties:read'), async (req: AuthRequest, res: Response) => {
   try {
     const projectId = req.query.projectId ? String(req.query.projectId) : undefined;
-    const drafts = req.tenantContext
-      ? await tenantDomainService.getPendingDrafts(req.tenantContext, projectId)
+    if (!usePgTenant(req) && projectId) assertSqliteProjectOwnership(projectId, req.tenantContext?.organizationId);
+    let drafts = usePgTenant(req)
+      ? await tenantDomainService.getPendingDrafts(req.tenantContext!, projectId)
       : getPendingDrafts(projectId);
+    if (!usePgTenant(req) && req.tenantContext?.organizationId && !projectId) {
+      const orgProjectIds = new Set(
+        (getDb().prepare('SELECT id FROM projects WHERE organization_id = ?').all(req.tenantContext.organizationId) as any[]).map(r => r.id)
+      );
+      drafts = drafts.filter((d: any) => orgProjectIds.has(d.project_id));
+    }
     res.json({ success: true, count: drafts.length, drafts });
   } catch (err: any) {
     handleCrmError(res, err, 'Failed to fetch drafts.');
@@ -545,8 +639,9 @@ crmRouter.post('/publish', authenticateToken, withCrmTenant('drafts:publish'), a
   try {
     const { projectId } = req.body;
     if (!projectId) return res.status(400).json({ error: 'projectId is required.' });
-    const result = req.tenantContext
-      ? await tenantDomainService.publishProjectDrafts(req.tenantContext, projectId)
+    if (!usePgTenant(req)) assertSqliteProjectOwnership(projectId, req.tenantContext?.organizationId);
+    const result = usePgTenant(req)
+      ? await tenantDomainService.publishProjectDrafts(req.tenantContext!, projectId)
       : publishProjectDrafts(projectId, req.user!.id, req.user!.role);
     res.json({ success: true, ...result });
   } catch (err: any) {
@@ -558,8 +653,9 @@ crmRouter.post('/discard-drafts', authenticateToken, withCrmTenant('drafts:publi
   try {
     const { projectId } = req.body;
     if (!projectId) return res.status(400).json({ error: 'projectId is required.' });
-    const result = req.tenantContext
-      ? await tenantDomainService.discardDraftChanges(req.tenantContext, projectId)
+    if (!usePgTenant(req)) assertSqliteProjectOwnership(projectId, req.tenantContext?.organizationId);
+    const result = usePgTenant(req)
+      ? await tenantDomainService.discardDraftChanges(req.tenantContext!, projectId)
       : discardDraftChanges(projectId, req.user!.id, req.user!.role);
     res.json({ success: true, ...result, message: 'All draft changes discarded.' });
   } catch (err: any) {
@@ -598,8 +694,9 @@ crmRouter.post('/excel/preview', rateLimit('upload', Number(process.env.UPLOAD_R
       }
     }
 
-    const preview = req.tenantContext
-      ? await tenantDomainService.generateImportPreview(req.tenantContext, req.file.buffer, req.file.originalname, projectId, sheetName, parsedCustomMapping)
+    if (!usePgTenant(req)) assertSqliteProjectOwnership(projectId, req.tenantContext?.organizationId);
+    const preview = usePgTenant(req)
+      ? await tenantDomainService.generateImportPreview(req.tenantContext!, req.file.buffer, req.file.originalname, projectId, sheetName, parsedCustomMapping)
       : generateImportPreview(req.file.buffer, req.file.originalname, projectId, sheetName, req.user!.id, parsedCustomMapping);
     res.json({ success: true, preview });
   } catch (err: any) {
@@ -637,8 +734,15 @@ crmRouter.post('/excel/apply', authenticateToken, withCrmTenant('imports:apply')
   try {
     const { importId, skipInvalid, rowActions } = req.body;
     if (!importId) return res.status(400).json({ error: 'importId is required.' });
-    const result = req.tenantContext
-      ? await tenantDomainService.applyImport(req.tenantContext, importId, {
+    if (!usePgTenant(req) && req.tenantContext?.organizationId) {
+      const imp = getDb().prepare('SELECT detected_project_id FROM imports WHERE id = ?').get(importId) as any;
+      if (!imp) return res.status(404).json({ error: 'Import batch not found.' });
+      if (imp.detected_project_id) {
+        assertSqliteProjectOwnership(imp.detected_project_id, req.tenantContext.organizationId);
+      }
+    }
+    const result = usePgTenant(req)
+      ? await tenantDomainService.applyImport(req.tenantContext!, importId, {
           skipInvalid: Boolean(skipInvalid),
           rowActions: rowActions || undefined,
         })
@@ -659,11 +763,12 @@ crmRouter.post('/excel/apply', authenticateToken, withCrmTenant('imports:apply')
 crmRouter.get('/audit-logs', authenticateToken, withCrmTenant('audit:read'), async (req: AuthRequest, res: Response) => {
   try {
     const projectId = req.query.projectId ? String(req.query.projectId) : undefined;
+    if (!usePgTenant(req) && projectId) assertSqliteProjectOwnership(projectId, req.tenantContext?.organizationId);
     const limit = req.query.limit ? parseInt(String(req.query.limit), 10) : 50;
     const offset = req.query.offset ? parseInt(String(req.query.offset), 10) : 0;
-    const logs = req.tenantContext
-      ? await tenantDomainService.listAuditLogs(req.tenantContext, projectId, limit, offset)
-      : getAuditLogs(projectId, limit, offset);
+    const logs = usePgTenant(req)
+      ? await tenantDomainService.listAuditLogs(req.tenantContext!, projectId, limit, offset)
+      : getAuditLogs(projectId, limit, offset, req.tenantContext?.organizationId);
     res.json({ success: true, logs });
   } catch (err: any) {
     handleCrmError(res, err, 'Failed to fetch audit logs.');
@@ -674,8 +779,9 @@ crmRouter.post('/projects/:id/clear-inventory', authenticateToken, withCrmTenant
   try {
     const { confirmation } = req.body;
     const projectId = Array.isArray(req.params.id) ? req.params.id[0] : req.params.id;
-    const result = req.tenantContext
-      ? await tenantDomainService.clearProjectInventory(req.tenantContext, projectId, confirmation)
+    if (!usePgTenant(req)) assertSqliteProjectOwnership(projectId, req.tenantContext?.organizationId);
+    const result = usePgTenant(req)
+      ? await tenantDomainService.clearProjectInventory(req.tenantContext!, projectId, confirmation)
       : await clearProjectInventory(projectId, req.user!.id, req.user!.role, confirmation);
     res.json(result);
   } catch (err: any) {

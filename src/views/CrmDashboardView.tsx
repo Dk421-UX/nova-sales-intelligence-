@@ -15,31 +15,42 @@ import { LayoutMapperTool } from '../components/CRM/LayoutMapperTool.tsx';
 import { PublishBar } from '../components/CRM/PublishBar.tsx';
 import { AuditLogViewer } from '../components/CRM/AuditLogViewer.tsx';
 import { NovaLogo } from '../components/NovaLogo.tsx';
-import { Layers, Building as BuildingIcon, FileSpreadsheet, RefreshCw, LogOut, CheckCircle2, AlertTriangle, ShieldCheck, Settings, PlusCircle, Trash2 } from 'lucide-react';
+import { WorkspaceSectionKey } from '../utils/appRouter.ts';
+import { Layers, Building as BuildingIcon, FileSpreadsheet, RefreshCw, LogOut, CheckCircle2, AlertTriangle, ShieldCheck, Settings, PlusCircle, Trash2, ArrowLeft, ChevronRight } from 'lucide-react';
 
 interface CrmDashboardViewProps {
+  routeOrganizationId?: string;
+  routeSection?: WorkspaceSectionKey;
+  routeProjectId?: string;
+  onRouteChange?: (organizationId: string, section: WorkspaceSectionKey, projectId?: string, replace?: boolean) => void;
   onLogout: () => void;
   onOpenPublicShowcase?: (slug: string) => void;
   onOpenWorkspaceSelector?: () => void;
 }
 
 export const CrmDashboardView: React.FC<CrmDashboardViewProps> = ({
+  routeOrganizationId,
+  routeSection,
+  routeProjectId,
+  onRouteChange,
   onLogout,
   onOpenPublicShowcase,
   onOpenWorkspaceSelector,
 }) => {
   const [organizations, setOrganizations] = useState<OrganizationSummary[]>([]);
-  const [selectedOrganizationId, setSelectedOrganizationId] = useState<string>(api.getActiveOrganizationId() || '');
+  const [selectedOrganizationId, setSelectedOrganizationId] = useState<string>(
+    routeOrganizationId || api.getActiveOrganizationId() || ''
+  );
   const [companyLogoUrl, setCompanyLogoUrl] = useState<string | null>(null);
   const [workspaceAnalytics, setWorkspaceAnalytics] = useState<any | null>(null);
   const [permissionError, setPermissionError] = useState<string | null>(null);
   const [projects, setProjects] = useState<Project[]>([]);
-  const [selectedProjectId, setSelectedProjectId] = useState<string>('');
+  const [selectedProjectId, setSelectedProjectId] = useState<string>(routeProjectId || '');
   const [properties, setProperties] = useState<Property[]>([]);
   const [layout, setLayout] = useState<LayoutPlan | null>(null);
   const [buildings, setBuildings] = useState<Building[]>([]);
   const [draftCount, setDraftCount] = useState<number>(0);
-  const [activeTab, setActiveTab] = useState<'OVERVIEW' | 'AI_BI' | 'INTELLIGENCE' | 'RETENTION' | 'INGESTION' | 'QUALITY' | 'CUSTOMERS' | 'PURCHASES' | 'INVENTORY' | 'HEALTH' | 'TEAM' | 'SETTINGS' | 'AUDIT'>('OVERVIEW');
+  const [activeTab, setActiveTab] = useState<WorkspaceSectionKey>(routeSection || 'OVERVIEW');
   const [projectHealth, setProjectHealth] = useState<any>(null);
   const [layoutAnalysis, setLayoutAnalysis] = useState<any>(null);
 
@@ -87,6 +98,31 @@ export const CrmDashboardView: React.FC<CrmDashboardViewProps> = ({
     initializeWorkspace();
   }, []);
 
+  // Sync URL route changes (Browser Back / Forward / deep link) into workspace state
+  useEffect(() => {
+    if (routeSection && routeSection !== activeTab) {
+      setActiveTab(routeSection);
+    }
+  }, [routeSection]);
+
+  useEffect(() => {
+    if (routeProjectId !== undefined && routeProjectId !== selectedProjectId) {
+      setSelectedProjectId(routeProjectId);
+    }
+  }, [routeProjectId]);
+
+  useEffect(() => {
+    if (routeOrganizationId && routeOrganizationId !== selectedOrganizationId && organizations.length > 0) {
+      const allowed = organizations.some(o => o.organizationId === routeOrganizationId);
+      if (allowed) {
+        void handleOrganizationChange(routeOrganizationId, false);
+      } else {
+        setPermissionError('You do not have access to the requested company workspace.');
+        onOpenWorkspaceSelector?.();
+      }
+    }
+  }, [routeOrganizationId, organizations]);
+
   useEffect(() => {
     let active = true;
     if (!selectedOrganizationId) {
@@ -126,10 +162,16 @@ export const CrmDashboardView: React.FC<CrmDashboardViewProps> = ({
       const orgs = await api.getSaasWorkspaces().catch(() => api.getOrganizations());
       setOrganizations(orgs);
       if (orgs.length > 0) {
-        const stored = api.getActiveOrganizationId();
-        const activeOrg = orgs.find(o => o.organizationId === stored) || orgs[0];
+        const requested = routeOrganizationId || api.getActiveOrganizationId();
+        const activeOrg = orgs.find(o => o.organizationId === requested) || orgs[0];
+        if (routeOrganizationId && !orgs.some(o => o.organizationId === routeOrganizationId)) {
+          setPermissionError('You do not have access to the requested company workspace.');
+          onOpenWorkspaceSelector?.();
+          return;
+        }
         api.setActiveOrganizationId(activeOrg.organizationId);
         setSelectedOrganizationId(activeOrg.organizationId);
+        onRouteChange?.(activeOrg.organizationId, routeSection || activeTab, routeProjectId || undefined, true);
       }
     } catch {
       // Legacy SQLite mode without SaaS membership; continue cleanly
@@ -137,7 +179,21 @@ export const CrmDashboardView: React.FC<CrmDashboardViewProps> = ({
     await Promise.all([loadProjects(), loadAnalytics()]);
   };
 
-  const handleOrganizationChange = async (orgId: string) => {
+  const handleTabChange = (nextTab: WorkspaceSectionKey) => {
+    setActiveTab(nextTab);
+    if (selectedOrganizationId) {
+      onRouteChange?.(selectedOrganizationId, nextTab, selectedProjectId || undefined, false);
+    }
+  };
+
+  const handleProjectSelect = (nextProjectId: string) => {
+    setSelectedProjectId(nextProjectId);
+    if (selectedOrganizationId) {
+      onRouteChange?.(selectedOrganizationId, activeTab, nextProjectId || undefined, false);
+    }
+  };
+
+  const handleOrganizationChange = async (orgId: string, pushUrl = true) => {
     setProjects([]);
     setSelectedProjectId('');
     setProperties([]);
@@ -152,6 +208,10 @@ export const CrmDashboardView: React.FC<CrmDashboardViewProps> = ({
     setPermissionError(null);
     setSelectedOrganizationId(orgId);
     api.setActiveOrganizationId(orgId || null);
+    if (pushUrl && orgId) {
+      onRouteChange?.(orgId, 'OVERVIEW', undefined, false);
+      setActiveTab('OVERVIEW');
+    }
     await Promise.all([loadProjects(), loadAnalytics()]);
   };
 
@@ -162,9 +222,19 @@ export const CrmDashboardView: React.FC<CrmDashboardViewProps> = ({
       const projList = await api.getCrmProjects();
       setProjects(projList || []);
       if (projList && projList.length > 0) {
-        setSelectedProjectId(prev => (prev && projList.some(p => p.id === prev) ? prev : projList[0].id));
+        setSelectedProjectId(prev => {
+          if (routeProjectId && projList.some(p => p.id === routeProjectId)) return routeProjectId;
+          if (prev && projList.some(p => p.id === prev)) return prev;
+          return projList[0].id;
+        });
       } else {
-        setLoadError('No projects found in CRM database.');
+        setSelectedProjectId('');
+        setProperties([]);
+        setLayout(null);
+        setBuildings([]);
+        setProjectHealth(null);
+        setLayoutAnalysis(null);
+        setAllLayouts([]);
       }
     } catch (err: any) {
       console.error('Failed to load CRM projects:', err);
@@ -563,25 +633,32 @@ export const CrmDashboardView: React.FC<CrmDashboardViewProps> = ({
               )}
 
               {/* Project Switcher Dropdown & Add Button */}
-              <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem' }}>
-                <select
-                  value={selectedProjectId}
-                  onChange={e => setSelectedProjectId(e.target.value)}
-                  style={{
-                    padding: '0.65rem 1.25rem',
-                    fontSize: '0.95rem',
-                    fontWeight: 600,
-                    background: 'var(--bg-surface-raised)',
-                    borderColor: 'var(--border-medium)',
-                    color: '#fff'
-                  }}
-                >
-                  {projects.map(p => (
-                    <option key={p.id} value={p.id}>
-                      {p.name} ({p.project_type}) • {p.city}
-                    </option>
-                  ))}
-                </select>
+              <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem', flexWrap: 'wrap' }}>
+                {projects.length > 0 ? (
+                  <select
+                    aria-label="Active Project"
+                    value={selectedProjectId}
+                    onChange={e => handleProjectSelect(e.target.value)}
+                    style={{
+                      padding: '0.65rem 1.25rem',
+                      fontSize: '0.95rem',
+                      fontWeight: 600,
+                      background: 'var(--bg-surface-raised)',
+                      borderColor: 'var(--border-medium)',
+                      color: '#fff'
+                    }}
+                  >
+                    {projects.map(p => (
+                      <option key={p.id} value={p.id}>
+                        {p.name} ({p.project_type}) • {p.city}
+                      </option>
+                    ))}
+                  </select>
+                ) : (
+                  <span style={{ fontSize: '0.84rem', color: 'var(--text-muted)', padding: '0.45rem 0.75rem', background: 'var(--bg-surface-raised)', borderRadius: 'var(--radius-sm)', border: '1px solid var(--border-subtle)' }}>
+                    No projects yet in this workspace
+                  </span>
+                )}
 
                 <button
                   className="btn btn-outline-gold btn-sm"
@@ -687,6 +764,62 @@ export const CrmDashboardView: React.FC<CrmDashboardViewProps> = ({
 
       {/* Main CRM Content Area */}
       <div className="max-w-7xl" style={{ width: '100%' }}>
+        {/* Breadcrumb & Back Navigation Bar */}
+        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: '0.6rem', marginBottom: '0.85rem', padding: '0.55rem 0.85rem', background: 'var(--bg-surface)', borderRadius: 'var(--radius-sm)', border: '1px solid var(--border-subtle)' }}>
+          <div style={{ display: 'flex', alignItems: 'center', gap: '0.4rem', flexWrap: 'wrap', fontSize: '0.82rem', color: 'var(--text-muted)' }}>
+            {onOpenWorkspaceSelector && (
+              <>
+                <button
+                  type="button"
+                  onClick={onOpenWorkspaceSelector}
+                  style={{ background: 'none', border: 'none', padding: 0, color: 'var(--brand-gold)', cursor: 'pointer', fontWeight: 600, fontSize: '0.82rem' }}
+                >
+                  Workspaces
+                </button>
+                <ChevronRight size={14} />
+              </>
+            )}
+            <button
+              type="button"
+              onClick={() => handleTabChange('OVERVIEW')}
+              style={{ background: 'none', border: 'none', padding: 0, color: '#fff', cursor: 'pointer', fontWeight: 600, fontSize: '0.82rem' }}
+            >
+              {organizations.find(o => o.organizationId === selectedOrganizationId)?.displayName || 'Company Workspace'}
+            </button>
+            {activeTab !== 'OVERVIEW' && (
+              <>
+                <ChevronRight size={14} />
+                <span style={{ color: 'var(--brand-gold)', fontWeight: 600 }}>
+                  {activeTab.replace('_', ' ')}
+                </span>
+              </>
+            )}
+            {(activeTab === 'INVENTORY' || activeTab === 'HEALTH') && currentProject && (
+              <>
+                <ChevronRight size={14} />
+                <span style={{ color: 'var(--text-secondary)' }}>{currentProject.name}</span>
+              </>
+            )}
+          </div>
+
+          {activeTab !== 'OVERVIEW' && (
+            <button
+              type="button"
+              className="btn btn-secondary btn-sm"
+              onClick={() => {
+                if (window.history.length > 1) {
+                  window.history.back();
+                } else {
+                  handleTabChange('OVERVIEW');
+                }
+              }}
+              style={{ display: 'inline-flex', alignItems: 'center', gap: '0.35rem', fontSize: '0.78rem' }}
+            >
+              <ArrowLeft size={14} /> Back
+            </button>
+          )}
+        </div>
+
         {/* Navigation Tabs */}
         <div style={{ display: 'flex', gap: '0.45rem', marginBottom: '1.5rem', borderBottom: '1px solid var(--border-subtle)', paddingBottom: '0.6rem', flexWrap: 'wrap' }}>
           {[
@@ -707,7 +840,7 @@ export const CrmDashboardView: React.FC<CrmDashboardViewProps> = ({
             <button
               key={t.key}
               className={`btn btn-sm ${activeTab === t.key ? 'btn-primary' : 'btn-secondary'}`}
-              onClick={() => setActiveTab(t.key as any)}
+              onClick={() => handleTabChange(t.key as WorkspaceSectionKey)}
             >
               {t.label}
             </button>
@@ -742,30 +875,30 @@ export const CrmDashboardView: React.FC<CrmDashboardViewProps> = ({
                 </div>
               </div>
               <div style={{ display: 'flex', gap: '0.5rem', flexWrap: 'wrap' }}>
-                <button className="btn btn-primary btn-sm" onClick={() => setActiveTab('AI_BI')}>Ask Your Business</button>
-                <button className="btn btn-secondary btn-sm" onClick={() => setActiveTab('INTELLIGENCE')}>Open Opportunity Centre</button>
-                <button className="btn btn-secondary btn-sm" onClick={() => setActiveTab('RETENTION')}>Open Customer Insights</button>
-                <button className="btn btn-secondary btn-sm" onClick={() => setActiveTab('QUALITY')}>Review Record Quality</button>
-                <button className="btn btn-secondary btn-sm" onClick={() => setActiveTab('CUSTOMERS')}>Open Customer Directory</button>
+                <button className="btn btn-primary btn-sm" onClick={() => handleTabChange('AI_BI')}>Ask Your Business</button>
+                <button className="btn btn-secondary btn-sm" onClick={() => handleTabChange('INTELLIGENCE')}>Open Opportunity Centre</button>
+                <button className="btn btn-secondary btn-sm" onClick={() => handleTabChange('RETENTION')}>Open Customer Insights</button>
+                <button className="btn btn-secondary btn-sm" onClick={() => handleTabChange('QUALITY')}>Review Record Quality</button>
+                <button className="btn btn-secondary btn-sm" onClick={() => handleTabChange('CUSTOMERS')}>Open Customer Directory</button>
               </div>
             </div>
           </div>
         ) : activeTab === 'AI_BI' ? (
-          <AiBusinessIntelligenceWorkspace />
+          <AiBusinessIntelligenceWorkspace key={`aibi-${selectedOrganizationId}`} />
         ) : activeTab === 'INTELLIGENCE' ? (
-          <BusinessIntelligenceWorkspace />
+          <BusinessIntelligenceWorkspace key={`intel-${selectedOrganizationId}`} />
         ) : activeTab === 'RETENTION' ? (
-          <CustomerRetentionWorkspace organizationId={selectedOrganizationId} />
+          <CustomerRetentionWorkspace key={`ret-${selectedOrganizationId}`} organizationId={selectedOrganizationId} />
         ) : activeTab === 'QUALITY' ? (
-          <RecordQualityWorkspace />
+          <RecordQualityWorkspace key={`qual-${selectedOrganizationId}`} />
         ) : activeTab === 'CUSTOMERS' ? (
-          <CustomerMasterWorkspace organizationId={selectedOrganizationId} projects={projects} initialSubTab="CUSTOMERS" />
+          <CustomerMasterWorkspace key={`cust-${selectedOrganizationId}`} organizationId={selectedOrganizationId} projects={projects} initialSubTab="CUSTOMERS" />
         ) : activeTab === 'PURCHASES' ? (
-          <CustomerMasterWorkspace organizationId={selectedOrganizationId} projects={projects} initialSubTab="PURCHASES" />
+          <CustomerMasterWorkspace key={`purch-${selectedOrganizationId}`} organizationId={selectedOrganizationId} projects={projects} initialSubTab="PURCHASES" />
         ) : activeTab === 'TEAM' ? (
-          <TeamSettingsWorkspace organizationId={selectedOrganizationId} initialView="TEAM" onConfigUpdated={initializeWorkspace} />
+          <TeamSettingsWorkspace key={`team-${selectedOrganizationId}`} organizationId={selectedOrganizationId} initialView="TEAM" onConfigUpdated={initializeWorkspace} />
         ) : activeTab === 'SETTINGS' ? (
-          <TeamSettingsWorkspace organizationId={selectedOrganizationId} initialView="SETTINGS" onConfigUpdated={initializeWorkspace} />
+          <TeamSettingsWorkspace key={`set-${selectedOrganizationId}`} organizationId={selectedOrganizationId} initialView="SETTINGS" onConfigUpdated={initializeWorkspace} />
         ) : activeTab === 'INVENTORY' ? (
           currentProject ? (
             <InventoryTable
@@ -793,6 +926,7 @@ export const CrmDashboardView: React.FC<CrmDashboardViewProps> = ({
           )
         ) : activeTab === 'INGESTION' ? (
           <UniversalIngestionWorkspace
+            key={`ing-${selectedOrganizationId}`}
             organizationId={selectedOrganizationId}
             projects={projects}
             currentProjectId={currentProject?.id || ''}

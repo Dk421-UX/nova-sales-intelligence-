@@ -852,6 +852,10 @@ async function runSuite() {
   const { runStage47AiBiTests } = await import('./stage47AiBiTests.ts');
   await runStage47AiBiTests(assert);
 
+  // Critical Multi-Tenant Project Isolation & Workspace Routing Regression Suite
+  const { runMultiTenantProjectIsolationTests } = await import('./multiTenantProjectIsolationTests.ts');
+  await runMultiTenantProjectIsolationTests(assert);
+
   // -------------------------------------------------------------
   // SUMMARY & CLEANUP
   // -------------------------------------------------------------

@@ -69,17 +69,22 @@ export function recordAuditLog(entry: AuditLogEntry) {
   }
 }
 
-export function getAuditLogs(projectId?: string, limit = 50, offset = 0) {
+export function getAuditLogs(projectId?: string, limit = 50, offset = 0, organizationId?: string) {
   const db = getDb();
-  let query = 'SELECT * FROM audit_logs';
+  const conditions: string[] = [];
   const params: any[] = [];
 
+  if (organizationId) {
+    conditions.push('(organization_id = ? OR project_id IN (SELECT id FROM projects WHERE organization_id = ?))');
+    params.push(organizationId, organizationId);
+  }
   if (projectId) {
-    query += ' WHERE project_id = ?';
+    conditions.push('project_id = ?');
     params.push(projectId);
   }
 
-  query += ' ORDER BY created_at DESC LIMIT ? OFFSET ?';
+  const whereClause = conditions.length > 0 ? ` WHERE ${conditions.join(' AND ')}` : '';
+  const query = `SELECT * FROM audit_logs${whereClause} ORDER BY created_at DESC LIMIT ? OFFSET ?`;
   params.push(limit, offset);
 
   const rows = db.prepare(query).all(...params) as any[];

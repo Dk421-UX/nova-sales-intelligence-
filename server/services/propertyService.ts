@@ -1,6 +1,24 @@
 import { getDb } from '../db/database.ts';
 import { recordAuditLog } from './auditService.ts';
 import { syncEntityToSupabase, deleteEntityFromSupabase, syncBatchToSupabase } from '../db/supabaseSync.ts';
+import { TenantDomainError } from './tenant/types.ts';
+
+export function assertSqlitePropertyOwnership(propertyId: string, organizationId?: string): void {
+  if (!organizationId) return;
+  const db = getDb();
+  const row = db
+    .prepare(
+      `SELECT p.id
+       FROM properties p
+       JOIN projects pr ON pr.id = p.project_id
+       WHERE p.id = ? AND (p.organization_id = ? OR pr.organization_id = ?)
+       LIMIT 1`
+    )
+    .get(propertyId, organizationId, organizationId) as any;
+  if (!row) {
+    throw new TenantDomainError(404, 'PROPERTY_NOT_FOUND', 'Property not found.');
+  }
+}
 
 // In-Memory Safe Read-Only Cache for Published Properties
 interface CacheEntry {
@@ -15,6 +33,7 @@ export function invalidatePropertyCache(): void {
 }
 
 export interface PropertyFilter {
+  organizationId?: string;
   projectId?: string;
   projectSlug?: string;
   status?: string;
@@ -109,9 +128,16 @@ export function getProperties(filter: PropertyFilter): { properties: PropertyDto
     conditions.push('p.is_published = 1');
   }
 
+  if (filter.organizationId) {
+    conditions.push('(p.organization_id = ? OR pr.organization_id = ?)');
+    params.push(filter.organizationId, filter.organizationId);
+  }
+
   // Resolve project slug to project_id if provided
   if (filter.projectSlug && !filter.projectId) {
-    const projRow = db.prepare('SELECT id FROM projects WHERE slug = ?').get(filter.projectSlug) as any;
+    const projRow = filter.organizationId
+      ? (db.prepare('SELECT id FROM projects WHERE slug = ? AND organization_id = ?').get(filter.projectSlug, filter.organizationId) as any)
+      : (db.prepare('SELECT id FROM projects WHERE slug = ?').get(filter.projectSlug) as any);
     if (projRow) {
       conditions.push('p.project_id = ?');
       params.push(projRow.id);
@@ -176,6 +202,7 @@ export function getProperties(filter: PropertyFilter): { properties: PropertyDto
   const countRow = db.prepare(`
     SELECT COUNT(*) as count
     FROM properties p
+    JOIN projects pr ON p.project_id = pr.id
     ${whereSql}
   `).get(...params) as any;
   const total = countRow?.count || 0;
@@ -361,9 +388,16 @@ export function getPropertyById(id: string, includeDrafts = false): PropertyDto 
   };
 }
 
-export function createProperty(data: any, userId: string, userRole: string): PropertyDto {
+export function createProperty(data: any, userId: string, userRole: string, organizationId?: string): PropertyDto {
   const db = getDb();
   const now = new Date().toISOString();
+
+  if (organizationId) {
+    const projOwner = db.prepare('SELECT id FROM projects WHERE id = ? AND organization_id = ?').get(data.project_id, organizationId) as any;
+    if (!projOwner) {
+      throw new TenantDomainError(404, 'PROJECT_NOT_FOUND', 'Project not found.');
+    }
+  }
 
   // Validate uniqueness
   const duplicate = db.prepare(`
@@ -377,29 +411,55 @@ export function createProperty(data: any, userId: string, userRole: string): Pro
 
   const id = `prop_${data.project_id.replace('proj_', '')}_${data.property_number.replace(/[^a-zA-Z0-9]/g, '_')}_${Date.now()}`;
 
-  db.prepare(`
-    INSERT INTO properties (
-      id, project_id, property_type, property_number, status, draft_status, section_or_phase, facing,
-      area_sqft, price, price_display, building_id, floor_id, unit_type, plinth_area_sqft,
-      common_area_sqft, saleable_area_sqft, carpet_area_sqft, uds_sqft, share_type,
-      is_published, is_archived, is_superseded, has_pending_changes,
-      source_document, source_sheet, source_row, last_verified_at, created_at, updated_at, published_at
-    ) VALUES (
-      ?, ?, ?, ?, ?, ?, ?, ?,
-      ?, ?, ?, ?, ?, ?, ?,
-      ?, ?, ?, ?, ?,
-      1, 0, 0, 0,
-      ?, ?, ?, ?, ?, ?, ?
-    )
-  `).run(
-    id, data.project_id, data.property_type, data.property_number, data.status || 'AVAILABLE', null,
-    data.section_or_phase || null, data.facing || null, data.area_sqft || null, data.price || null,
-    data.price ? `Rs. ${Number(data.price).toLocaleString('en-IN')}` : null,
-    data.building_id || null, data.floor_id || null, data.unit_type || null, data.plinth_area_sqft || null,
-    data.common_area_sqft || null, data.saleable_area_sqft || null, data.carpet_area_sqft || null,
-    data.uds_sqft || null, data.share_type || null,
-    'Manual CRM Entry', 'CRM Staff Interface', null, now, now, now, now
-  );
+  if (organizationId) {
+    db.prepare(`
+      INSERT INTO properties (
+        id, organization_id, project_id, property_type, property_number, status, draft_status, section_or_phase, facing,
+        area_sqft, price, price_display, building_id, floor_id, unit_type, plinth_area_sqft,
+        common_area_sqft, saleable_area_sqft, carpet_area_sqft, uds_sqft, share_type,
+        is_published, is_archived, is_superseded, has_pending_changes,
+        source_document, source_sheet, source_row, last_verified_at, created_at, updated_at, published_at
+      ) VALUES (
+        ?, ?, ?, ?, ?, ?, ?, ?, ?,
+        ?, ?, ?, ?, ?, ?, ?,
+        ?, ?, ?, ?, ?,
+        1, 0, 0, 0,
+        ?, ?, ?, ?, ?, ?, ?
+      )
+    `).run(
+      id, organizationId, data.project_id, data.property_type, data.property_number, data.status || 'AVAILABLE', null,
+      data.section_or_phase || null, data.facing || null, data.area_sqft || null, data.price || null,
+      data.price ? `Rs. ${Number(data.price).toLocaleString('en-IN')}` : null,
+      data.building_id || null, data.floor_id || null, data.unit_type || null, data.plinth_area_sqft || null,
+      data.common_area_sqft || null, data.saleable_area_sqft || null, data.carpet_area_sqft || null,
+      data.uds_sqft || null, data.share_type || null,
+      'Manual CRM Entry', 'CRM Staff Interface', null, now, now, now, now
+    );
+  } else {
+    db.prepare(`
+      INSERT INTO properties (
+        id, project_id, property_type, property_number, status, draft_status, section_or_phase, facing,
+        area_sqft, price, price_display, building_id, floor_id, unit_type, plinth_area_sqft,
+        common_area_sqft, saleable_area_sqft, carpet_area_sqft, uds_sqft, share_type,
+        is_published, is_archived, is_superseded, has_pending_changes,
+        source_document, source_sheet, source_row, last_verified_at, created_at, updated_at, published_at
+      ) VALUES (
+        ?, ?, ?, ?, ?, ?, ?, ?,
+        ?, ?, ?, ?, ?, ?, ?,
+        ?, ?, ?, ?, ?,
+        1, 0, 0, 0,
+        ?, ?, ?, ?, ?, ?, ?
+      )
+    `).run(
+      id, data.project_id, data.property_type, data.property_number, data.status || 'AVAILABLE', null,
+      data.section_or_phase || null, data.facing || null, data.area_sqft || null, data.price || null,
+      data.price ? `Rs. ${Number(data.price).toLocaleString('en-IN')}` : null,
+      data.building_id || null, data.floor_id || null, data.unit_type || null, data.plinth_area_sqft || null,
+      data.common_area_sqft || null, data.saleable_area_sqft || null, data.carpet_area_sqft || null,
+      data.uds_sqft || null, data.share_type || null,
+      'Manual CRM Entry', 'CRM Staff Interface', null, now, now, now, now
+    );
+  }
 
   recordAuditLog({
     entity_type: 'PROPERTY',
