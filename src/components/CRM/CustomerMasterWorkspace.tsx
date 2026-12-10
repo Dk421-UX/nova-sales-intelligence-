@@ -144,10 +144,10 @@ export const CustomerMasterWorkspace: React.FC<CustomerMasterWorkspaceProps> = (
       <div style={{ background: 'var(--bg-surface)', border: '1px solid var(--border-medium)', borderRadius: 'var(--radius-md)', padding: '1.25rem 1.5rem', display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '1rem' }}>
         <div>
           <span style={{ fontSize: '0.72rem', color: 'var(--brand-gold)', fontWeight: 700, textTransform: 'uppercase', letterSpacing: '0.06em' }}>
-            Customer Master & Purchase Intelligence
+            Customer Directory &amp; Purchases
           </span>
           <h3 style={{ margin: '0.2rem 0 0', fontSize: '1.25rem', color: '#fff' }}>
-            Organization Customer 360 Directory & Transaction Provenance
+            Company Customer Profiles &amp; Purchase History
           </h3>
         </div>
 

@@ -860,6 +860,10 @@ async function runSuite() {
   const { runNovaOperatingSystemTests } = await import('./novaOperatingSystemTests.ts');
   await runNovaOperatingSystemTests(assert);
 
+  // Stage 5.1 Security Hardening, Private File Auth, Last-Owner Protection & Public Website
+  const { runStage51SecurityWebsiteTests } = await import('./stage51SecurityWebsiteTests.ts');
+  await runStage51SecurityWebsiteTests(assert);
+
   // -------------------------------------------------------------
   // SUMMARY & CLEANUP
   // -------------------------------------------------------------

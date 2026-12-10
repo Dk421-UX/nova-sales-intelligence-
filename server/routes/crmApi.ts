@@ -26,7 +26,8 @@ import {
 } from '../services/propertyService.ts';
 import { getPendingDrafts, publishProjectDrafts, discardDraftChanges } from '../services/publishService.ts';
 import { parseExcelSheets, generateImportPreview, applyImport, inspectSheetStructure } from '../services/excelService.ts';
-import { getAuditLogs } from '../services/auditService.ts';
+import { getAuditLogs, recordAuditLog } from '../services/auditService.ts';
+import { extractLayoutFilenameFromUrl, resolveSafeFilePath } from '../services/storage/fileSecurity.ts';
 import { officialWebsiteService } from '../services/officialWebsiteService.ts';
 import { layoutAnalysisService } from '../services/layoutAnalysisService.ts';
 import { uploadLayoutToStorage } from '../services/storageService.ts';
@@ -62,15 +63,21 @@ function withCrmTenant(
     const headerOrgId = String(req.headers['x-organization-id'] || '').trim();
     const db = getDb();
     let userMemberships: any[] = [];
+    let hasSaasTables = false;
     try {
-      userMemberships = db
-        .prepare(
-          `SELECT m.*, o.status AS org_status
-           FROM saas_memberships m
-           JOIN saas_organizations o ON o.id = m.organization_id
-           WHERE m.user_id = ?`
-        )
-        .all(req.user.id) as any[];
+      hasSaasTables = Boolean(
+        db.prepare(`SELECT name FROM sqlite_master WHERE type='table' AND name='saas_organizations'`).get()
+      );
+      if (hasSaasTables) {
+        userMemberships = db
+          .prepare(
+            `SELECT m.*, o.status AS org_status, o.slug AS org_slug
+             FROM saas_memberships m
+             JOIN saas_organizations o ON o.id = m.organization_id
+             WHERE m.user_id = ?`
+          )
+          .all(req.user.id) as any[];
+      }
     } catch {
       userMemberships = [];
     }
@@ -107,6 +114,31 @@ function withCrmTenant(
         userId: mem.user_id,
         roleKeys: Object.freeze(roleKeys),
         permissions: Object.freeze(permissions as PermissionKey[]),
+        source: 'staff',
+        requestId: `req_${Date.now().toString(36)}`,
+      });
+      return next();
+    }
+
+    // Stage 5.1A Security Hardening:
+    // Never allow unverified legacy fallback when multi-tenant SaaS tables exist and a user has no active membership.
+    // Only allow explicit legacy compatibility for verified legacy `users` rows mapped to the NOVA pilot workspace in local/test SQLite mode.
+    if (hasSaasTables) {
+      const legacyUser = db.prepare(`SELECT id, role, is_active FROM users WHERE id = ? AND is_active = 1 LIMIT 1`).get(req.user.id) as any;
+      const novaOrg = db.prepare(`SELECT id FROM saas_organizations WHERE slug = 'nova' AND status = 'ACTIVE' LIMIT 1`).get() as any;
+      if (!legacyUser || !novaOrg || !legacyRoles.includes(legacyUser.role)) {
+        return res.status(403).json({
+          error: 'Active organization membership is required to access workspace resources.',
+          code: 'ORGANIZATION_ACCESS_DENIED',
+        });
+      }
+      req.tenantContext = Object.freeze({
+        organizationId: novaOrg.id,
+        membershipId: `legacy_${legacyUser.id}`,
+        membershipVersion: 1,
+        userId: legacyUser.id,
+        roleKeys: Object.freeze([legacyUser.role === 'ADMIN' ? 'ADMIN' : 'INVENTORY_EDITOR']),
+        permissions: Object.freeze([permission]),
         source: 'staff',
         requestId: `req_${Date.now().toString(36)}`,
       });
@@ -343,7 +375,31 @@ crmRouter.post('/projects/:id/layout-analysis/approve', authenticateToken, withC
 crmRouter.post('/projects/:slug/sync-official', authenticateToken, withCrmTenant('projects:write'), async (req: AuthRequest, res: Response) => {
   try {
     const slug = req.params.slug as string;
-    if (!usePgTenant(req)) assertSqliteProjectOwnership(slug, req.tenantContext?.organizationId);
+    if (!usePgTenant(req)) {
+      assertSqliteProjectOwnership(slug, req.tenantContext?.organizationId);
+      // Stage 5.1A: Restrict NOVA official website scraper strictly to NOVA or orgs with configured officialWebsiteUrl
+      if (req.tenantContext?.organizationId) {
+        const orgRow = getDb()
+          .prepare(
+            `SELECT o.slug, s.custom_config
+             FROM saas_organizations o
+             LEFT JOIN saas_organization_settings s ON s.organization_id = o.id
+             WHERE o.id = ? LIMIT 1`
+          )
+          .get(req.tenantContext.organizationId) as any;
+        let hasOfficialUrl = false;
+        try {
+          const cfg = orgRow?.custom_config ? JSON.parse(orgRow.custom_config) : {};
+          hasOfficialUrl = Boolean(cfg?.officialWebsiteUrl);
+        } catch {}
+        if (orgRow && orgRow.slug !== 'nova' && !hasOfficialUrl) {
+          return res.status(403).json({
+            error: 'Official website sync is not configured for this organization.',
+            code: 'OFFICIAL_SYNC_NOT_ENABLED',
+          });
+        }
+      }
+    }
     const result = usePgTenant(req)
       ? await tenantDomainService.syncOfficialProjectContent(req.tenantContext!, slug)
       : officialWebsiteService.syncProjectContent(slug, req.user!.id, req.user!.role);
@@ -367,6 +423,57 @@ crmRouter.get('/projects/:id/layouts', authenticateToken, withCrmTenant('project
     res.json({ success: true, layouts });
   } catch (err: any) {
     handleCrmError(res, err, 'Failed to fetch project layouts.');
+  }
+});
+
+// Stage 5.1A: Authenticated, tenant-scoped private layout file delivery (blocks unauthenticated & cross-tenant access + path traversal)
+crmRouter.get('/projects/:id/layouts/:layoutId/file', authenticateToken, withCrmTenant('projects:read'), async (req: AuthRequest, res: Response) => {
+  try {
+    const projectId = String(req.params.id || '');
+    const layoutId = String(req.params.layoutId || '');
+    if (!usePgTenant(req)) assertSqliteProjectOwnership(projectId, req.tenantContext?.organizationId);
+
+    const layouts = usePgTenant(req)
+      ? await tenantDomainService.getProjectLayouts(req.tenantContext!, projectId)
+      : getProjectLayouts(projectId);
+    const layout = layouts.find((l: any) => l.id === layoutId);
+    if (!layout) {
+      return res.status(404).json({ error: 'Layout not found in this organization project.', code: 'LAYOUT_NOT_FOUND' });
+    }
+
+    const filename = extractLayoutFilenameFromUrl(layout.image_url);
+    if (!filename) {
+      return res.status(404).json({ error: 'Layout has no local file attachment.', code: 'LAYOUT_FILE_NOT_FOUND' });
+    }
+
+    const persistentLayoutsDir = path.join(config.uploadsDir, 'layouts');
+    const publicLayoutsDir = path.join(process.cwd(), 'public', 'layouts');
+    const resolved = resolveSafeFilePath(persistentLayoutsDir, filename) || resolveSafeFilePath(publicLayoutsDir, filename);
+    if (!resolved) {
+      return res.status(404).json({ error: 'Layout file not found on storage.', code: 'LAYOUT_FILE_MISSING' });
+    }
+
+    if (!usePgTenant(req)) {
+      try {
+        recordAuditLog({
+          entity_type: 'LAYOUT',
+          entity_id: layoutId,
+          project_id: projectId,
+          action: 'PRIVATE_LAYOUT_ACCESSED',
+          performed_by: req.user!.id,
+          user_role: req.user!.role,
+          organization_id: req.tenantContext?.organizationId,
+          new_values: { filename: resolved.filename },
+        });
+      } catch {}
+    }
+
+    res.setHeader('Content-Type', resolved.mimeType);
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Cache-Control', 'private, max-age=300');
+    return res.sendFile(resolved.safePath);
+  } catch (err: any) {
+    handleCrmError(res, err, 'Failed to stream authorized layout file.');
   }
 });
 
@@ -407,14 +514,18 @@ crmRouter.post('/projects/:id/layout', rateLimit('upload', Number(process.env.UP
         const publicLayoutsDir = path.join(process.cwd(), 'public', 'layouts');
 
         if (!fs.existsSync(persistentLayoutsDir)) fs.mkdirSync(persistentLayoutsDir, { recursive: true });
-        if (!fs.existsSync(publicLayoutsDir)) fs.mkdirSync(publicLayoutsDir, { recursive: true });
 
         const safeFilename = `${projectId.replace(/[^a-zA-Z0-9]/g, '_')}_layout_${Date.now()}${ext}`;
         const persistentPath = path.join(persistentLayoutsDir, safeFilename);
-        const publicPath = path.join(publicLayoutsDir, safeFilename);
-
         fs.writeFileSync(persistentPath, req.file.buffer);
-        try { fs.writeFileSync(publicPath, req.file.buffer); } catch (e) {}
+
+        // Stage 5.1A: Only copy PUBLISHED layouts to public/layouts; DRAFT layouts remain strictly private in uploadsDir
+        const isDraftUpload = status === 'DRAFT' || isDraft === 'true' || isDraft === true;
+        if (!isDraftUpload) {
+          if (!fs.existsSync(publicLayoutsDir)) fs.mkdirSync(publicLayoutsDir, { recursive: true });
+          const publicPath = path.join(publicLayoutsDir, safeFilename);
+          try { fs.writeFileSync(publicPath, req.file.buffer); } catch (e) {}
+        }
         imageUrl = `/layouts/${safeFilename}`;
 
         if (config.nodeEnv === 'production') {

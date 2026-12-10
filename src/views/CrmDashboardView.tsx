@@ -964,19 +964,35 @@ export const CrmDashboardView: React.FC<CrmDashboardViewProps> = ({
         {activeTab === 'OVERVIEW' ? (
           <div style={{ display: 'flex', flexDirection: 'column', gap: '1.25rem' }}>
             {projects.length === 0 && (
-              <div style={{ background: 'var(--bg-surface)', border: '1px solid rgba(212, 175, 55, 0.35)', borderRadius: 'var(--radius-md)', padding: '1.25rem', display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '1rem' }}>
-                <div>
-                  <h4 style={{ margin: '0 0 0.3rem', color: '#fff' }}>Welcome to your private company workspace</h4>
-                  <div style={{ fontSize: '0.85rem', color: 'var(--text-secondary)' }}>
-                    No projects have been created in this organization yet. Create your first project or import business records to get started.
+              <div style={{ background: 'var(--bg-surface)', border: '1px solid rgba(212, 175, 55, 0.35)', borderRadius: 'var(--radius-md)', padding: '1.25rem', display: 'flex', flexDirection: 'column', gap: '1rem' }}>
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '1rem' }}>
+                  <div>
+                    <h4 style={{ margin: '0 0 0.3rem', color: '#fff' }}>Welcome to your private company workspace</h4>
+                    <div style={{ fontSize: '0.85rem', color: 'var(--text-secondary)' }}>
+                      No projects have been created in this organization yet. Follow these steps to configure your workspace and load real business data.
+                    </div>
+                  </div>
+                  <div style={{ display: 'flex', gap: '0.5rem', flexWrap: 'wrap' }}>
+                    <button className="btn btn-primary btn-sm" onClick={() => setIsCreateProjectOpen(true)}>
+                      + Create First Project
+                    </button>
+                    <button className="btn btn-secondary btn-sm" onClick={() => handleTabChange('INGESTION')}>
+                      Import Business Records
+                    </button>
                   </div>
                 </div>
-                <div style={{ display: 'flex', gap: '0.5rem', flexWrap: 'wrap' }}>
-                  <button className="btn btn-primary btn-sm" onClick={() => setIsCreateProjectOpen(true)}>
-                    + Create First Project
+                <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(210px, 1fr))', gap: '0.75rem' }}>
+                  <button type="button" onClick={() => handleTabChange('SETTINGS')} style={{ textAlign: 'left', padding: '0.75rem 0.9rem', borderRadius: 8, background: 'var(--bg-surface-raised)', border: '1px solid var(--border-subtle)', color: '#e2e8f0', cursor: 'pointer' }}>
+                    <div style={{ fontSize: '0.72rem', fontWeight: 700, color: 'var(--brand-gold)' }}>STEP 1 · BRANDING &amp; MODULES</div>
+                    <div style={{ fontSize: '0.84rem', fontWeight: 600, marginTop: 2 }}>Review Company Settings</div>
                   </button>
-                  <button className="btn btn-secondary btn-sm" onClick={() => handleTabChange('INGESTION')}>
-                    Import Business Records
+                  <button type="button" onClick={() => handleTabChange('INGESTION')} style={{ textAlign: 'left', padding: '0.75rem 0.9rem', borderRadius: 8, background: 'var(--bg-surface-raised)', border: '1px solid var(--border-subtle)', color: '#e2e8f0', cursor: 'pointer' }}>
+                    <div style={{ fontSize: '0.72rem', fontWeight: 700, color: 'var(--brand-gold)' }}>STEP 2 · BUSINESS DATA</div>
+                    <div style={{ fontSize: '0.84rem', fontWeight: 600, marginTop: 2 }}>Import Excel / CSV Spreadsheets</div>
+                  </button>
+                  <button type="button" onClick={() => handleTabChange('TEAM')} style={{ textAlign: 'left', padding: '0.75rem 0.9rem', borderRadius: 8, background: 'var(--bg-surface-raised)', border: '1px solid var(--border-subtle)', color: '#e2e8f0', cursor: 'pointer' }}>
+                    <div style={{ fontSize: '0.72rem', fontWeight: 700, color: 'var(--brand-gold)' }}>STEP 3 · TEAM ACCESS</div>
+                    <div style={{ fontSize: '0.84rem', fontWeight: 600, marginTop: 2 }}>Invite Employees &amp; Assign Roles</div>
                   </button>
                 </div>
               </div>
@@ -1045,7 +1061,7 @@ export const CrmDashboardView: React.FC<CrmDashboardViewProps> = ({
             onOpenPublicStorefront={onOpenPublicShowcase}
           />
         ) : activeTab === 'COMMUNICATIONS' ? (
-          <CommunicationsWorkspace key={`comm-${selectedOrganizationId}`} projects={projects} />
+          <CommunicationsWorkspace key={`comm-${selectedOrganizationId}`} organizationId={selectedOrganizationId} projects={projects} />
         ) : activeTab === 'AI_BI' ? (
           <AiBusinessIntelligenceWorkspace key={`aibi-${selectedOrganizationId}`} />
         ) : activeTab === 'INTELLIGENCE' ? (

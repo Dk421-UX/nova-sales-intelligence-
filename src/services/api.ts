@@ -955,6 +955,25 @@ export const api = {
     );
   },
 
+  async submitPublicContact(payload: {
+    fullName: string;
+    workEmail: string;
+    companyName: string;
+    industry?: string;
+    message: string;
+    website?: string;
+  }) {
+    return request<{ success: boolean; referenceId: string; message: string }>(
+      '/saas/contact',
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+      },
+      'Failed to submit contact request'
+    );
+  },
+
   async inspectInvitation(token: string) {
     return request<{ success: boolean; invitation: any }>(
       `/saas/invitations/inspect?token=${encodeURIComponent(token)}`,

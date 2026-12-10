@@ -645,6 +645,30 @@ saasRouter.patch(
       }
       const db = getDb();
       const now = new Date().toISOString();
+      // Stage 5.1D: Never allow suspending or revoking the last active OWNER in SQLite mode
+      if (req.body.status !== 'ACTIVE') {
+        const targetMem = db
+          .prepare(`SELECT id, role_keys, status FROM saas_memberships WHERE organization_id = ? AND id = ? LIMIT 1`)
+          .get(orgId, membershipId) as any;
+        if (!targetMem) {
+          return res.status(404).json({ error: 'Membership not found in this organization.', code: 'MEMBERSHIP_NOT_FOUND' });
+        }
+        const targetRoles: string[] = JSON.parse(targetMem.role_keys || '[]');
+        if (targetRoles.includes('OWNER') && targetMem.status === 'ACTIVE') {
+          const allActive = db
+            .prepare(`SELECT id, role_keys FROM saas_memberships WHERE organization_id = ? AND status = 'ACTIVE'`)
+            .all(orgId) as any[];
+          const activeOwners = allActive.filter(m => {
+            try { return (JSON.parse(m.role_keys || '[]') as string[]).includes('OWNER'); } catch { return false; }
+          });
+          if (activeOwners.length <= 1) {
+            return res.status(409).json({
+              error: 'Cannot suspend or revoke the last active organization owner. Assign another owner first.',
+              code: 'LAST_OWNER_PROTECTED',
+            });
+          }
+        }
+      }
       db.prepare(
         `UPDATE saas_memberships SET status = ?, revoked_at = ?, version = version + 1, updated_at = ?
          WHERE organization_id = ? AND id = ?`
@@ -652,6 +676,47 @@ saasRouter.patch(
       res.json({ success: true });
     } catch (err) {
       handleSaasError(res, err, 'Failed to update membership status.');
+    }
+  }
+);
+
+// Stage 5.1B: Validated, rate-limited, honeypot-protected public contact enquiry endpoint
+const publicContactSchema = z.object({
+  fullName: z.string().trim().min(2).max(120),
+  workEmail: z.string().trim().email().max(254),
+  companyName: z.string().trim().min(2).max(150),
+  industry: z.string().trim().min(2).max(80).optional(),
+  message: z.string().trim().min(10).max(2000),
+  website: z.string().max(200).optional(), // honeypot field — must stay empty for human submissions
+}).strict();
+
+saasRouter.post(
+  '/contact',
+  rateLimit('public_contact', 5, 15 * 60_000),
+  validateBody(publicContactSchema),
+  async (req: Request, res: Response) => {
+    try {
+      // Silently accept honeypot bot submissions without processing
+      if (req.body.website && String(req.body.website).trim().length > 0) {
+        return res.status(200).json({
+          success: true,
+          referenceId: `inq_ack_${Date.now().toString(36)}`,
+          message: 'Thank you. Your enquiry has been received by the Viyaan AI team.',
+        });
+      }
+      const referenceId = `inq_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
+      console.info('[Viyaan AI Public Contact]', {
+        referenceId,
+        companyName: req.body.companyName,
+        industry: req.body.industry || 'unspecified',
+      });
+      return res.status(201).json({
+        success: true,
+        referenceId,
+        message: 'Thank you for contacting Viyaan AI. Your request has been recorded for review.',
+      });
+    } catch (err) {
+      handleSaasError(res, err, 'Unable to submit contact request right now.');
     }
   }
 );

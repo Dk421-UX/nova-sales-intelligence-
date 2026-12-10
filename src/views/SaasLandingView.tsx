@@ -1,10 +1,14 @@
 import React, { useEffect, useState } from 'react';
 import {
   ArrowRight,
+  BookOpen,
   Building2,
   CheckCircle2,
   FileSpreadsheet,
   Lock,
+  Mail,
+  MessageSquare,
+  Send,
   ShieldCheck,
   Sparkles,
   Users,
@@ -27,6 +31,47 @@ export const SaasLandingView: React.FC<SaasLandingViewProps> = ({
   const [productTagline, setProductTagline] = useState(
     'Bring scattered spreadsheets, customer records, and sales history into one private company workspace—so your team can trust every profile and make confident decisions.'
   );
+  const [activeDocTopic, setActiveDocTopic] = useState<'getting-started' | 'onboarding' | 'workspace' | 'data' | 'security' | 'integrations'>('getting-started');
+  const [contactName, setContactName] = useState('');
+  const [contactEmail, setContactEmail] = useState('');
+  const [contactCompany, setContactCompany] = useState('');
+  const [contactIndustry, setContactIndustry] = useState('Real Estate');
+  const [contactMessage, setContactMessage] = useState('');
+  const [contactWebsite, setContactWebsite] = useState(''); // honeypot
+  const [contactBusy, setContactBusy] = useState(false);
+  const [contactSuccess, setContactSuccess] = useState<string | null>(null);
+  const [contactError, setContactError] = useState<string | null>(null);
+
+  const handleContactSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setContactError(null);
+    setContactSuccess(null);
+    if (contactName.trim().length < 2 || !contactEmail.includes('@') || contactCompany.trim().length < 2 || contactMessage.trim().length < 10) {
+      setContactError('Please complete your name, work email, company name, and a short message (at least 10 characters).');
+      return;
+    }
+    setContactBusy(true);
+    try {
+      const res = await api.submitPublicContact({
+        fullName: contactName.trim(),
+        workEmail: contactEmail.trim(),
+        companyName: contactCompany.trim(),
+        industry: contactIndustry,
+        message: contactMessage.trim(),
+        website: contactWebsite,
+      });
+      setContactSuccess(`${res.message} Reference: ${res.referenceId}`);
+      setContactName('');
+      setContactEmail('');
+      setContactCompany('');
+      setContactMessage('');
+      setContactWebsite('');
+    } catch (err: any) {
+      setContactError(err?.message || 'Could not submit your enquiry. Please try again.');
+    } finally {
+      setContactBusy(false);
+    }
+  };
 
   useEffect(() => {
     api
@@ -74,9 +119,12 @@ export const SaasLandingView: React.FC<SaasLandingViewProps> = ({
             </div>
           </div>
 
-          <nav className="saas-nav-actions">
-            <a href="#capabilities" className="saas-nav-link">Capabilities</a>
-            <a href="#security" className="saas-nav-link">Privacy &amp; Access</a>
+          <nav className="saas-nav-actions" aria-label="Primary Navigation">
+            <a href="#capabilities" className="saas-nav-link">Platform</a>
+            <a href="#solutions" className="saas-nav-link">Solutions</a>
+            <a href="#pricing" className="saas-nav-link">Pricing</a>
+            <a href="#docs" className="saas-nav-link">Docs</a>
+            <a href="#contact" className="saas-nav-link">Contact</a>
             <button className="btn btn-secondary btn-sm" onClick={onSignIn}>
               Sign In to Your Account
             </button>
@@ -234,9 +282,185 @@ export const SaasLandingView: React.FC<SaasLandingViewProps> = ({
           </div>
         </section>
 
-        {/* Privacy & Security */}
-        <section id="security" style={{ borderTop: '1px solid rgba(148, 163, 184, 0.12)', padding: '3rem 1.25rem', background: 'rgba(15, 23, 42, 0.35)' }}>
+        {/* Industry Solutions */}
+        <section id="solutions" aria-labelledby="solutions-heading" style={{ borderTop: '1px solid rgba(148, 163, 184, 0.12)', padding: '3rem 1.25rem' }}>
           <div className="max-w-7xl">
+            <div style={{ marginBottom: '1.75rem', maxWidth: 720 }}>
+              <span style={{ fontSize: '0.75rem', fontWeight: 700, color: '#38bdf8', textTransform: 'uppercase', letterSpacing: '0.06em' }}>
+                Universal Core + Configurable Industry Modules
+              </span>
+              <h2 id="solutions-heading" style={{ margin: '0.35rem 0 0', fontSize: 'clamp(1.35rem, 2.5vw, 1.65rem)', fontWeight: 700, color: '#f8fafc' }}>
+                Industry Solutions Built on One Reusable Intelligence Engine
+              </h2>
+              <p style={{ margin: '0.5rem 0 0', fontSize: '0.94rem', color: '#94a3b8', lineHeight: 1.6 }}>
+                Every company receives the same secure universal core—organization management, Excel/CSV ingestion, Customer 360, retention insights, evidence-grounded AI analytics, and consent-first communications—paired with industry modules as needed.
+              </p>
+            </div>
+            <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(250px, 1fr))', gap: '1rem' }}>
+              {[
+                {
+                  industry: 'Real Estate & Property Developers',
+                  status: 'Pilot Module Available',
+                  statusColor: '#34d399',
+                  problem: 'Project availability, plot dimensions, buyer records, and enquiries scattered across spreadsheets.',
+                  capabilities: 'Project & inventory explorer, interactive layout viewing, Customer 360, retention follow-ups, and consented campaign drafts.',
+                },
+                {
+                  industry: 'Retail & Commerce',
+                  status: 'Universal Core Ready',
+                  statusColor: '#38bdf8',
+                  problem: 'Disconnected customer lists, repeat purchase tracking, and duplicate contact entries.',
+                  capabilities: 'Universal spreadsheet ingestion, duplicate resolution, configurable catalog terminology, and purchase history tracking.',
+                },
+                {
+                  industry: 'Education & Training',
+                  status: 'Universal Core Ready',
+                  statusColor: '#38bdf8',
+                  problem: 'Enquiries, admissions follow-ups, and alumni contact records stored across multiple sheets.',
+                  capabilities: 'Unified contact directory, configurable lifecycle stages, follow-up queues, and consent-verified announcements.',
+                },
+                {
+                  industry: 'Professional Services',
+                  status: 'Universal Core Ready',
+                  statusColor: '#38bdf8',
+                  problem: 'Client engagement history and team account ownership spread across ad-hoc files.',
+                  capabilities: 'Role-based private workspaces, client activity timelines, data quality checks, and evidence-grounded AI summaries.',
+                },
+              ].map(sol => (
+                <div key={sol.industry} className="card" style={{ padding: '1.3rem', display: 'flex', flexDirection: 'column', gap: '0.55rem' }}>
+                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '0.5rem', flexWrap: 'wrap' }}>
+                    <h3 style={{ margin: 0, fontSize: '1rem', fontWeight: 700, color: '#f8fafc' }}>{sol.industry}</h3>
+                    <span style={{ fontSize: '0.7rem', fontWeight: 700, padding: '0.18rem 0.5rem', borderRadius: 999, border: `1px solid ${sol.statusColor}`, color: sol.statusColor }}>
+                      {sol.status}
+                    </span>
+                  </div>
+                  <p style={{ margin: 0, fontSize: '0.83rem', color: '#94a3b8', lineHeight: 1.5 }}>
+                    <strong style={{ color: '#cbd5e1' }}>Challenge:</strong> {sol.problem}
+                  </p>
+                  <p style={{ margin: 0, fontSize: '0.83rem', color: '#94a3b8', lineHeight: 1.5 }}>
+                    <strong style={{ color: '#cbd5e1' }}>Available Workflow:</strong> {sol.capabilities}
+                  </p>
+                </div>
+              ))}
+            </div>
+          </div>
+        </section>
+
+        {/* Transparent Pricing / Contact for Pricing */}
+        <section id="pricing" aria-labelledby="pricing-heading" style={{ borderTop: '1px solid rgba(148, 163, 184, 0.12)', padding: '3rem 1.25rem', background: 'rgba(15, 23, 42, 0.28)' }}>
+          <div className="max-w-7xl">
+            <div style={{ marginBottom: '1.5rem', maxWidth: 720 }}>
+              <span style={{ fontSize: '0.75rem', fontWeight: 700, color: '#38bdf8', textTransform: 'uppercase', letterSpacing: '0.06em' }}>
+                Transparent Commercial Model
+              </span>
+              <h2 id="pricing-heading" style={{ margin: '0.35rem 0 0', fontSize: 'clamp(1.35rem, 2.5vw, 1.65rem)', fontWeight: 700, color: '#f8fafc' }}>
+                Workspace Plans Tailored to Your Organization
+              </h2>
+              <p style={{ margin: '0.5rem 0 0', fontSize: '0.94rem', color: '#94a3b8', lineHeight: 1.6 }}>
+                Commercial pricing is configured per organization based on team size, enabled industry modules, and optional third-party provider usage. No hidden fees or unverified unlimited claims.
+              </p>
+            </div>
+            <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(260px, 1fr))', gap: '1rem' }}>
+              <div className="card" style={{ padding: '1.4rem', display: 'flex', flexDirection: 'column', gap: '0.75rem' }}>
+                <div style={{ fontSize: '0.8rem', fontWeight: 700, color: '#38bdf8' }}>INCLUDED PLATFORM CORE</div>
+                <h3 style={{ margin: 0, fontSize: '1.1rem', color: '#f8fafc' }}>Private Company Workspace</h3>
+                <ul style={{ margin: 0, paddingLeft: '1.15rem', color: '#94a3b8', fontSize: '0.85rem', lineHeight: 1.7 }}>
+                  <li>Isolated company workspace &amp; custom branding</li>
+                  <li>Role-based team access &amp; invitations</li>
+                  <li>Excel/CSV ingestion, duplicate review &amp; Customer 360</li>
+                  <li>Deterministic retention, opportunity &amp; BI analytics</li>
+                </ul>
+                <button className="btn btn-primary btn-sm" onClick={onGetStarted} style={{ marginTop: 'auto', alignSelf: 'flex-start' }}>
+                  Create Company Workspace <ArrowRight size={14} />
+                </button>
+              </div>
+              <div className="card" style={{ padding: '1.4rem', display: 'flex', flexDirection: 'column', gap: '0.75rem' }}>
+                <div style={{ fontSize: '0.8rem', fontWeight: 700, color: '#fbbf24' }}>OPTIONAL USAGE-BASED INTEGRATIONS</div>
+                <h3 style={{ margin: 0, fontSize: '1.1rem', color: '#f8fafc' }}>External Channels &amp; Cloud AI</h3>
+                <ul style={{ margin: 0, paddingLeft: '1.15rem', color: '#94a3b8', fontSize: '0.85rem', lineHeight: 1.7 }}>
+                  <li>Official Meta WhatsApp Business Platform (billed by Meta per conversation)</li>
+                  <li>Transactional Email / SMTP relay (provider usage limits apply)</li>
+                  <li>Optional external LLM API synthesis (deterministic engine works without paid AI)</li>
+                  <li>Dedicated industry modules &amp; onboarding assistance</li>
+                </ul>
+                <a href="#contact" className="btn btn-secondary btn-sm" style={{ marginTop: 'auto', alignSelf: 'flex-start', textDecoration: 'none' }}>
+                  Contact for Commercial Pricing
+                </a>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        {/* Documentation Entry Point */}
+        <section id="docs" aria-labelledby="docs-heading" style={{ borderTop: '1px solid rgba(148, 163, 184, 0.12)', padding: '3rem 1.25rem' }}>
+          <div className="max-w-7xl">
+            <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem', color: '#38bdf8', fontSize: '0.78rem', fontWeight: 700, textTransform: 'uppercase', letterSpacing: '0.06em' }}>
+              <BookOpen size={15} /> Platform Documentation
+            </div>
+            <h2 id="docs-heading" style={{ margin: '0.35rem 0 1rem', fontSize: 'clamp(1.35rem, 2.5vw, 1.65rem)', fontWeight: 700, color: '#f8fafc' }}>
+              How Viyaan AI Works Today
+            </h2>
+            <div style={{ display: 'flex', gap: '0.5rem', flexWrap: 'wrap', marginBottom: '1rem' }} role="tablist" aria-label="Documentation topics">
+              {[
+                { key: 'getting-started', label: 'Getting Started' },
+                { key: 'onboarding', label: 'Organization Onboarding' },
+                { key: 'workspace', label: 'Workspace Usage' },
+                { key: 'data', label: 'Data Management' },
+                { key: 'security', label: 'Security & Privacy' },
+                { key: 'integrations', label: 'Integrations' },
+              ].map(t => (
+                <button
+                  key={t.key}
+                  role="tab"
+                  aria-selected={activeDocTopic === t.key}
+                  className={`btn btn-sm ${activeDocTopic === t.key ? 'btn-primary' : 'btn-secondary'}`}
+                  onClick={() => setActiveDocTopic(t.key as any)}
+                >
+                  {t.label}
+                </button>
+              ))}
+            </div>
+            <div className="card" style={{ padding: '1.35rem', color: '#cbd5e1', fontSize: '0.88rem', lineHeight: 1.65 }}>
+              {activeDocTopic === 'getting-started' && (
+                <div>
+                  <strong style={{ color: '#fff' }}>1. Create or Sign In to Your Workspace:</strong> Click <em>Create Company Workspace</em> to register your company and first administrator account atomically, or click <em>Sign In</em> if your administrator already invited you. Every user sees only organizations they are authorized to access.
+                </div>
+              )}
+              {activeDocTopic === 'onboarding' && (
+                <div>
+                  <strong style={{ color: '#fff' }}>2. Guided Company Setup:</strong> Configure your company name, industry category, optional logo, business email, and contact number. Once created, invite team members with role-specific access (Owner, Admin, Sales, Inventory Editor, Analyst, Viewer) from <em>Team Access</em>.
+                </div>
+              )}
+              {activeDocTopic === 'workspace' && (
+                <div>
+                  <strong style={{ color: '#fff' }}>3. Private Workspace Navigation:</strong> Switch between Overview, Customer Directory, Customer Insights, Business Intelligence, Data Ingestion, Record Quality, Communications Centre, Ask Your Business, and industry-enabled modules. All URLs support browser Back/Forward and deep-link refresh.
+                </div>
+              )}
+              {activeDocTopic === 'data' && (
+                <div>
+                  <strong style={{ color: '#fff' }}>4. Safe Spreadsheet Ingestion &amp; Quality:</strong> Upload <code>.xlsx</code>, <code>.xls</code>, or <code>.csv</code> files, preview column mappings and validation issues before committing, resolve duplicate profiles side by side, and preserve original source values with provenance tracking.
+                </div>
+              )}
+              {activeDocTopic === 'security' && (
+                <div>
+                  <strong style={{ color: '#fff' }}>5. Company Privacy &amp; Access Controls:</strong> Every request verifies the signed-in employee's active company membership and role permissions on the server. Each company's records remain strictly isolated from other companies, and private uploaded files are never served publicly.
+                </div>
+              )}
+              {activeDocTopic === 'integrations' && (
+                <div>
+                  <strong style={{ color: '#fff' }}>6. Official Channel &amp; AI Adapters:</strong> Connect official Meta WhatsApp Business Platform credentials, Email/SMTP relay settings, or an optional OpenAI-compatible/local AI provider when ready. All core business intelligence works deterministically without requiring paid AI or messaging subscriptions.
+                </div>
+              )}
+            </div>
+          </div>
+        </section>
+
+        {/* Privacy & Security */}
+        <section id="security" aria-labelledby="security-heading" style={{ borderTop: '1px solid rgba(148, 163, 184, 0.12)', padding: '3rem 1.25rem', background: 'rgba(15, 23, 42, 0.35)' }}>
+          <div className="max-w-7xl">
+            <h2 id="security-heading" style={{ margin: '0 0 1.25rem', fontSize: 'clamp(1.3rem, 2.3vw, 1.55rem)', fontWeight: 700, color: '#f8fafc' }}>
+              Built for Company Privacy &amp; Governance
+            </h2>
             <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(250px, 1fr))', gap: '1.1rem' }}>
               {[
                 {
@@ -267,6 +491,85 @@ export const SaasLandingView: React.FC<SaasLandingViewProps> = ({
                 );
               })}
             </div>
+          </div>
+        </section>
+
+        {/* Contact Section */}
+        <section id="contact" aria-labelledby="contact-heading" style={{ borderTop: '1px solid rgba(148, 163, 184, 0.12)', padding: '3rem 1.25rem' }}>
+          <div className="max-w-7xl" style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(290px, 1fr))', gap: '1.75rem', alignItems: 'start' }}>
+            <div>
+              <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem', color: '#38bdf8', fontSize: '0.78rem', fontWeight: 700, textTransform: 'uppercase', letterSpacing: '0.06em' }}>
+                <Mail size={15} /> Contact Viyaan AI
+              </div>
+              <h2 id="contact-heading" style={{ margin: '0.35rem 0 0.75rem', fontSize: 'clamp(1.35rem, 2.5vw, 1.65rem)', fontWeight: 700, color: '#f8fafc' }}>
+                Talk to Our Team About Onboarding or Pricing
+              </h2>
+              <p style={{ margin: 0, fontSize: '0.92rem', color: '#94a3b8', lineHeight: 1.65 }}>
+                Share your company name, industry, and operational needs. We will follow up regarding workspace setup, industry modules, or commercial licensing.
+              </p>
+              <div style={{ marginTop: '1.25rem', display: 'flex', flexDirection: 'column', gap: '0.6rem', fontSize: '0.84rem', color: '#94a3b8' }}>
+                <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem' }}>
+                  <MessageSquare size={15} color="#34d399" /> Rate-limited, privacy-respecting enquiry form
+                </div>
+                <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem' }}>
+                  <ShieldCheck size={15} color="#34d399" /> Already have an invite link?{' '}
+                  <button type="button" onClick={onAcceptInvite} style={{ background: 'none', border: 'none', color: '#38bdf8', cursor: 'pointer', padding: 0, textDecoration: 'underline', fontSize: 'inherit' }}>
+                    Accept Team Invitation
+                  </button>
+                </div>
+              </div>
+            </div>
+
+            <form onSubmit={handleContactSubmit} className="card" style={{ padding: '1.35rem', display: 'flex', flexDirection: 'column', gap: '0.85rem' }} aria-label="Contact Viyaan AI form">
+              {contactSuccess && (
+                <div role="status" style={{ padding: '0.7rem 0.9rem', borderRadius: 8, background: 'rgba(16, 185, 129, 0.12)', border: '1px solid rgba(16, 185, 129, 0.35)', color: '#6ee7b7', fontSize: '0.84rem' }}>
+                  {contactSuccess}
+                </div>
+              )}
+              {contactError && (
+                <div role="alert" style={{ padding: '0.7rem 0.9rem', borderRadius: 8, background: 'rgba(239, 68, 68, 0.12)', border: '1px solid rgba(239, 68, 68, 0.35)', color: '#fca5a5', fontSize: '0.84rem' }}>
+                  {contactError}
+                </div>
+              )}
+              <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(180px, 1fr))', gap: '0.75rem' }}>
+                <div>
+                  <label htmlFor="contact-name" style={{ display: 'block', fontSize: '0.78rem', color: '#cbd5e1', marginBottom: 4 }}>Full Name *</label>
+                  <input id="contact-name" type="text" required value={contactName} onChange={e => setContactName(e.target.value)} placeholder="Your name" style={{ width: '100%' }} />
+                </div>
+                <div>
+                  <label htmlFor="contact-email" style={{ display: 'block', fontSize: '0.78rem', color: '#cbd5e1', marginBottom: 4 }}>Work Email *</label>
+                  <input id="contact-email" type="email" required value={contactEmail} onChange={e => setContactEmail(e.target.value)} placeholder="you@company.com" style={{ width: '100%' }} />
+                </div>
+              </div>
+              <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(180px, 1fr))', gap: '0.75rem' }}>
+                <div>
+                  <label htmlFor="contact-company" style={{ display: 'block', fontSize: '0.78rem', color: '#cbd5e1', marginBottom: 4 }}>Company Name *</label>
+                  <input id="contact-company" type="text" required value={contactCompany} onChange={e => setContactCompany(e.target.value)} placeholder="Company name" style={{ width: '100%' }} />
+                </div>
+                <div>
+                  <label htmlFor="contact-industry" style={{ display: 'block', fontSize: '0.78rem', color: '#cbd5e1', marginBottom: 4 }}>Industry</label>
+                  <select id="contact-industry" value={contactIndustry} onChange={e => setContactIndustry(e.target.value)} style={{ width: '100%' }}>
+                    <option value="Real Estate">Real Estate</option>
+                    <option value="Retail & Commerce">Retail &amp; Commerce</option>
+                    <option value="Education">Education</option>
+                    <option value="Professional Services">Professional Services</option>
+                    <option value="Other">Other</option>
+                  </select>
+                </div>
+              </div>
+              {/* Honeypot anti-spam field hidden from humans */}
+              <div style={{ position: 'absolute', left: '-9999px', width: 1, height: 1, overflow: 'hidden' }} aria-hidden="true">
+                <label htmlFor="contact-website">Website</label>
+                <input id="contact-website" type="text" tabIndex={-1} autoComplete="off" value={contactWebsite} onChange={e => setContactWebsite(e.target.value)} />
+              </div>
+              <div>
+                <label htmlFor="contact-message" style={{ display: 'block', fontSize: '0.78rem', color: '#cbd5e1', marginBottom: 4 }}>How can we help? *</label>
+                <textarea id="contact-message" rows={3} required value={contactMessage} onChange={e => setContactMessage(e.target.value)} placeholder="Tell us about your team size, data workflows, or module requirements..." style={{ width: '100%', resize: 'vertical' }} />
+              </div>
+              <button type="submit" className="btn btn-primary" disabled={contactBusy} style={{ alignSelf: 'flex-start', display: 'inline-flex', alignItems: 'center', gap: '0.4rem' }}>
+                <Send size={14} /> {contactBusy ? 'Submitting...' : 'Send Enquiry'}
+              </button>
+            </form>
           </div>
         </section>
       </main>

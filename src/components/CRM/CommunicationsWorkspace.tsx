@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { api } from '../../services/api.ts';
 import { Project } from '../../types/models.ts';
 import {
@@ -15,6 +15,7 @@ import {
 } from 'lucide-react';
 
 interface CommunicationsWorkspaceProps {
+  organizationId?: string;
   projects: Project[];
 }
 
@@ -28,7 +29,8 @@ const PURPOSES = [
   { value: 'FEEDBACK_REQUEST', label: 'Customer Feedback Request' },
 ];
 
-export const CommunicationsWorkspace: React.FC<CommunicationsWorkspaceProps> = ({ projects }) => {
+export const CommunicationsWorkspace: React.FC<CommunicationsWorkspaceProps> = ({ organizationId, projects }) => {
+  const loadEpochRef = useRef(0);
   const [subTab, setSubTab] = useState<'CAMPAIGNS' | 'CONSENTS' | 'TEMPLATES' | 'CHANNELS'>('CAMPAIGNS');
   const [overview, setOverview] = useState<any | null>(null);
   const [campaigns, setCampaigns] = useState<any[]>([]);
@@ -60,33 +62,51 @@ export const CommunicationsWorkspace: React.FC<CommunicationsWorkspaceProps> = (
   const [editingBody, setEditingBody] = useState('');
 
   useEffect(() => {
-    void loadAll();
-  }, []);
+    // Stage 5.1A: Immediately clear previous organization state on workspace switch and invalidate stale responses
+    loadEpochRef.current += 1;
+    setOverview(null);
+    setCampaigns([]);
+    setSelectedCampaign(null);
+    setConsents([]);
+    setTemplates([]);
+    setEditingMsgId(null);
+    setEditingBody('');
+    setNotice(null);
+    setErrorMsg(null);
+    setCampTargetProjectId('');
+    setCampTemplateId('');
+    void loadAll(loadEpochRef.current);
+    void loadConsents(consentChannelFilter, loadEpochRef.current);
+  }, [organizationId]);
 
   useEffect(() => {
-    void loadConsents(consentChannelFilter);
+    void loadConsents(consentChannelFilter, loadEpochRef.current);
   }, [consentChannelFilter]);
 
-  const loadAll = async () => {
+  const loadAll = async (epoch = loadEpochRef.current) => {
     try {
       const [ov, cmp, tpl] = await Promise.all([
         api.getCommunicationsOverview(),
         api.listCommunicationCampaigns(),
         api.listCommunicationTemplates(),
       ]);
+      if (epoch !== loadEpochRef.current) return;
       setOverview(ov.overview || null);
       setCampaigns(cmp.campaigns || []);
       setTemplates(tpl.templates || []);
     } catch (err: any) {
+      if (epoch !== loadEpochRef.current) return;
       setErrorMsg(err?.message || 'Unable to load communications data.');
     }
   };
 
-  const loadConsents = async (channel: 'WHATSAPP_OFFICIAL' | 'EMAIL_SMTP') => {
+  const loadConsents = async (channel: 'WHATSAPP_OFFICIAL' | 'EMAIL_SMTP', epoch = loadEpochRef.current) => {
     try {
       const res = await api.listCommunicationConsents(channel);
+      if (epoch !== loadEpochRef.current) return;
       setConsents(res.consents || []);
     } catch {
+      if (epoch !== loadEpochRef.current) return;
       setConsents([]);
     }
   };

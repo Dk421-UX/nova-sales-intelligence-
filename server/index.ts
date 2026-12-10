@@ -24,13 +24,16 @@ import { communicationRouter } from './routes/communicationApi.ts';
 import { aiRouter } from './routes/aiApi.ts';
 import { organizationRouter } from './routes/organizationApi.ts';
 import { saasRouter } from './routes/saasApi.ts';
-import { rateLimit } from './middleware/security.ts';
+import { applySecurityHeaders, rateLimit } from './middleware/security.ts';
+import { resolveSafeFilePath } from './services/storage/fileSecurity.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 const rootDir = path.resolve(__dirname, '..');
 
 const app = express();
+app.disable('x-powered-by');
+app.use(applySecurityHeaders(config.nodeEnv === 'production'));
 
 // Validate Environment on Startup
 const envValidation = validateEnvironment();
@@ -73,9 +76,61 @@ try {
   }
 } catch (e) {}
 
-app.use('/uploads', express.static(persistentUploadsDir));
-app.use('/layouts', express.static(persistentLayoutsDir));
-app.use('/layouts', express.static(publicLayoutsDir));
+// Private storage protection (Stage 5.1A):
+// Never expose /uploads via unauthenticated express.static.
+// Private tenant files (spreadsheets, logos, draft layouts) must be accessed only via authenticated, tenant-authorized APIs.
+app.use('/uploads', (_req, res) => {
+  return res.status(403).json({
+    error: 'Direct access to private storage is prohibited. Use an authorized workspace endpoint.',
+    code: 'PRIVATE_STORAGE_ACCESS_DENIED',
+  });
+});
+
+// Explicitly public storefront layouts only (published project + public catalog enabled + canonical path boundary check).
+app.get('/layouts/:filename', (req, res) => {
+  const requested = String(req.params.filename || '');
+  const resolved = resolveSafeFilePath(publicLayoutsDir, requested);
+  if (!resolved) {
+    return res.status(404).json({ error: 'Public layout asset not found.', code: 'LAYOUT_NOT_FOUND' });
+  }
+
+  // Verify the asset belongs to a PUBLISHED layout of a published project whose organization enables public catalog
+  if (!isPostgresEnabled()) {
+    try {
+      const db = getDb();
+      const expectedUrl = `/layouts/${resolved.filename}`;
+      const match = db
+        .prepare(
+          `SELECT l.id, l.status, p.is_published, COALESCE(s.public_catalog_enabled, 1) AS public_catalog_enabled
+           FROM layouts l
+           JOIN projects p ON p.id = l.project_id
+           LEFT JOIN saas_organization_settings s ON s.organization_id = p.organization_id
+           WHERE l.image_url = ?
+           ORDER BY CASE WHEN l.status = 'PUBLISHED' THEN 0 ELSE 1 END
+           LIMIT 1`
+        )
+        .get(expectedUrl) as any;
+
+      if (match && (match.status !== 'PUBLISHED' || !match.is_published || match.public_catalog_enabled === 0)) {
+        return res.status(403).json({
+          error: 'This layout is private and requires authorized workspace access.',
+          code: 'PRIVATE_LAYOUT_ACCESS_DENIED',
+        });
+      }
+    } catch {
+      // If saas tables are not present in minimal legacy test DB, allow only verified publicLayoutsDir file
+    }
+  }
+
+  res.setHeader('Content-Type', resolved.mimeType);
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('Cache-Control', 'public, max-age=300');
+  return res.sendFile(resolved.safePath);
+});
+
+app.use('/layouts', (_req, res) => {
+  return res.status(403).json({ error: 'Invalid layout path.', code: 'INVALID_LAYOUT_PATH' });
+});
 
 // Initialize Database & Startup Safety Check
 try {
