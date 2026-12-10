@@ -876,6 +876,10 @@ async function runSuite() {
   const { runStage54RealEstateMatchingTests } = await import('./stage54RealEstateMatchingTests.ts');
   await runStage54RealEstateMatchingTests(assert);
 
+  // Stage 5.5 Intelligent Campaign Studio (Dedicated Acceptance Suite)
+  const { runStage55CampaignStudioTests } = await import('./stage55CampaignStudioTests.ts');
+  await runStage55CampaignStudioTests(assert);
+
   // -------------------------------------------------------------
   // SUMMARY & CLEANUP
   // -------------------------------------------------------------

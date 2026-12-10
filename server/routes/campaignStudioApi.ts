@@ -1,0 +1,302 @@
+import { Response, Router } from 'express';
+import { z } from 'zod';
+import { authenticateToken, AuthRequest } from '../middleware/auth.ts';
+import { rateLimit, validateBody } from '../middleware/security.ts';
+import { campaignStudioRepository } from '../repositories/campaignStudioRepository.ts';
+import { TenantDomainError } from '../services/tenant/types.ts';
+import { withSaasTenant } from './saasApi.ts';
+
+function handleStudioError(res: Response, err: unknown, fallback = 'Campaign Studio operation failed.') {
+  if (err instanceof TenantDomainError) {
+    return res.status(err.statusCode).json({ error: err.message, code: err.code });
+  }
+  console.error('[Campaign Studio API Error]', { message: err instanceof Error ? err.message : 'unknown error' });
+  return res.status(500).json({ error: fallback });
+}
+
+const channelEnum = z.enum(['WHATSAPP_OFFICIAL', 'EMAIL_SMTP']);
+const statusEnum = z.enum([
+  'DRAFT',
+  'AUDIENCE_CONFIGURED',
+  'CONTENT_READY',
+  'VALIDATION_REQUIRED',
+  'PENDING_APPROVAL',
+  'APPROVED',
+  'READY_FOR_EXECUTION',
+  'ARCHIVED',
+]);
+
+const audienceCriteriaSchema = z.object({
+  segmentId: z.string().trim().max(160).nullable().optional(),
+  customerIds: z.array(z.string().trim().min(1).max(160)).max(250).optional(),
+  lifecycleStages: z.array(z.string().trim().min(1).max(60)).max(20).optional(),
+  cities: z.array(z.string().trim().min(1).max(80)).max(20).optional(),
+  targetProjectId: z.string().trim().max(160).nullable().optional(),
+  requirePurchaseHistory: z.boolean().optional(),
+  usePropertyMatching: z.boolean().optional(),
+  minMatchScore: z.number().finite().min(0).max(100).nullable().optional(),
+}).strict();
+
+const updatePolicySchema = z.object({
+  customCampaignTypes: z.array(z.string().trim().min(2).max(60)).max(30).optional(),
+  customTonePresets: z.array(z.string().trim().min(2).max(40)).max(20).optional(),
+  allowSelfApproval: z.boolean().optional(),
+  requireOptOutNotice: z.boolean().optional(),
+  maxAudienceSize: z.number().int().min(1).max(500000).optional(),
+  allowedChannels: z.array(channelEnum).min(1).max(2).optional(),
+}).strict();
+
+const createCampaignSchema = z.object({
+  name: z.string().trim().min(2).max(160),
+  objective: z.string().trim().min(5).max(500),
+  campaignType: z.string().trim().min(2).max(80),
+  description: z.string().trim().max(1000).nullable().optional(),
+  primaryChannel: channelEnum,
+  selectedChannels: z.array(channelEnum).min(1).max(2).optional(),
+  targetProjectId: z.string().trim().max(160).nullable().optional(),
+  templateId: z.string().trim().max(160).nullable().optional(),
+  templateVersion: z.number().int().min(1).nullable().optional(),
+  languageCode: z.enum(['en', 'ta']).optional(),
+  toneStyle: z.string().trim().min(2).max(60).optional(),
+  subjectTemplate: z.string().trim().max(240).nullable().optional(),
+  bodyTemplate: z.string().max(4000).optional(),
+  approvedFactualNotes: z.string().trim().max(2000).nullable().optional(),
+  audienceConfig: audienceCriteriaSchema.optional(),
+  personalizationConfig: z.record(z.string(), z.unknown()).optional(),
+}).strict();
+
+const updateCampaignSchema = createCampaignSchema.partial().extend({
+  nextStatus: statusEnum.optional(),
+}).strict();
+
+const audiencePreviewSchema = z.object({
+  channelType: channelEnum,
+  criteria: audienceCriteriaSchema.optional(),
+}).strict();
+
+const snapshotSchema = z.object({
+  criteria: audienceCriteriaSchema.optional(),
+}).strict();
+
+const personalizationPreviewSchema = z.object({
+  campaignId: z.string().trim().max(160).nullable().optional(),
+  customerIds: z.array(z.string().trim().min(1).max(160)).max(10).optional(),
+  subjectTemplate: z.string().max(240).nullable().optional(),
+  bodyTemplate: z.string().max(4000).optional(),
+  targetProjectId: z.string().trim().max(160).nullable().optional(),
+  primaryChannel: channelEnum.optional(),
+}).strict();
+
+const groqDraftSchema = z.object({
+  campaignId: z.string().trim().max(160).nullable().optional(),
+  action: z.enum(['DRAFT', 'REWRITE', 'TONE_VARIANT', 'SHORTEN', 'EXPAND', 'CHANNEL_ADAPT', 'TRANSLATE_TAMIL_ENGLISH', 'SUBJECT_SUGGEST']),
+  campaignName: z.string().trim().max(160).optional(),
+  objective: z.string().trim().max(500).optional(),
+  campaignType: z.string().trim().max(80).optional(),
+  channelType: channelEnum.optional(),
+  toneStyle: z.string().trim().max(60).optional(),
+  languageCode: z.enum(['en', 'ta']).optional(),
+  existingSubject: z.string().max(240).nullable().optional(),
+  existingBody: z.string().max(4000).nullable().optional(),
+  approvedFactualNotes: z.string().max(2000).nullable().optional(),
+  targetProjectId: z.string().trim().max(160).nullable().optional(),
+}).strict();
+
+const createTemplateSchema = z.object({
+  channelType: channelEnum,
+  purpose: z.string().trim().max(80).optional(),
+  name: z.string().trim().min(2).max(140),
+  languageCode: z.enum(['en', 'ta']).optional(),
+  subjectTemplate: z.string().trim().max(240).nullable().optional(),
+  bodyTemplate: z.string().trim().min(10).max(4000),
+  changeNote: z.string().trim().max(300).optional(),
+}).strict();
+
+const updateTemplateSchema = z.object({
+  name: z.string().trim().min(2).max(140).optional(),
+  languageCode: z.enum(['en', 'ta']).optional(),
+  subjectTemplate: z.string().trim().max(240).nullable().optional(),
+  bodyTemplate: z.string().trim().min(10).max(4000).optional(),
+  changeNote: z.string().trim().max(300).optional(),
+  isArchived: z.boolean().optional(),
+}).strict();
+
+const approvalActionSchema = z.object({
+  action: z.enum(['SUBMIT', 'APPROVE', 'REJECT', 'REQUEST_CHANGES', 'WITHDRAW', 'MARK_READY', 'ARCHIVE']),
+  reason: z.string().trim().max(800).nullable().optional(),
+}).strict();
+
+export const campaignStudioRouter = Router();
+
+// Overview, catalogs & policy
+campaignStudioRouter.get('/overview', authenticateToken, withSaasTenant('org:read'), async (req: AuthRequest, res: Response) => {
+  try {
+    const overview = await campaignStudioRepository.getStudioOverview(req.tenantContext!);
+    res.json({ success: true, ...overview });
+  } catch (err) {
+    handleStudioError(res, err, 'Failed to load Campaign Studio overview.');
+  }
+});
+
+campaignStudioRouter.get('/policy', authenticateToken, withSaasTenant('org:read'), async (req: AuthRequest, res: Response) => {
+  try {
+    const policy = await campaignStudioRepository.getPolicy(req.tenantContext!);
+    res.json({ success: true, policy });
+  } catch (err) {
+    handleStudioError(res, err, 'Failed to load organization campaign policy.');
+  }
+});
+
+campaignStudioRouter.patch('/policy', authenticateToken, withSaasTenant('org:manage'), validateBody(updatePolicySchema), async (req: AuthRequest, res: Response) => {
+  try {
+    const policy = await campaignStudioRepository.updatePolicy(req.tenantContext!, req.body);
+    res.json({ success: true, policy });
+  } catch (err) {
+    handleStudioError(res, err, 'Failed to update organization campaign policy.');
+  }
+});
+
+// Campaigns CRUD
+campaignStudioRouter.get('/campaigns', authenticateToken, withSaasTenant('org:read'), async (req: AuthRequest, res: Response) => {
+  try {
+    const campaigns = await campaignStudioRepository.listCampaigns(req.tenantContext!, {
+      status: typeof req.query.status === 'string' ? req.query.status : undefined,
+      limit: req.query.limit ? Number(req.query.limit) : undefined,
+    });
+    res.json({ success: true, campaigns });
+  } catch (err) {
+    handleStudioError(res, err, 'Failed to load studio campaigns.');
+  }
+});
+
+campaignStudioRouter.post('/campaigns', authenticateToken, withSaasTenant('properties:write'), validateBody(createCampaignSchema), async (req: AuthRequest, res: Response) => {
+  try {
+    const campaign = await campaignStudioRepository.createCampaign(req.tenantContext!, req.body);
+    res.status(201).json({ success: true, campaign });
+  } catch (err) {
+    handleStudioError(res, err, 'Failed to create campaign.');
+  }
+});
+
+campaignStudioRouter.get('/campaigns/:campaignId', authenticateToken, withSaasTenant('org:read'), async (req: AuthRequest, res: Response) => {
+  try {
+    const detail = await campaignStudioRepository.getCampaignDetail(req.tenantContext!, String(req.params.campaignId));
+    res.json({ success: true, ...detail });
+  } catch (err) {
+    handleStudioError(res, err, 'Failed to load campaign detail.');
+  }
+});
+
+campaignStudioRouter.patch('/campaigns/:campaignId', authenticateToken, withSaasTenant('properties:write'), validateBody(updateCampaignSchema), async (req: AuthRequest, res: Response) => {
+  try {
+    const campaign = await campaignStudioRepository.updateCampaign(req.tenantContext!, String(req.params.campaignId), req.body);
+    res.json({ success: true, campaign });
+  } catch (err) {
+    handleStudioError(res, err, 'Failed to update campaign.');
+  }
+});
+
+// Audience Builder & Immutable Snapshots
+campaignStudioRouter.post('/audience/preview', authenticateToken, withSaasTenant('properties:read'), validateBody(audiencePreviewSchema), async (req: AuthRequest, res: Response) => {
+  try {
+    const data = await campaignStudioRepository.previewAudience(req.tenantContext!, req.body);
+    res.json({ success: true, ...data });
+  } catch (err) {
+    handleStudioError(res, err, 'Failed to preview campaign audience.');
+  }
+});
+
+campaignStudioRouter.post('/campaigns/:campaignId/audience-snapshot', authenticateToken, withSaasTenant('properties:write'), validateBody(snapshotSchema), async (req: AuthRequest, res: Response) => {
+  try {
+    const data = await campaignStudioRepository.saveAudienceSnapshot(req.tenantContext!, String(req.params.campaignId), req.body.criteria);
+    res.status(201).json({ success: true, ...data });
+  } catch (err) {
+    handleStudioError(res, err, 'Failed to save immutable audience snapshot.');
+  }
+});
+
+// Personalization Preview
+campaignStudioRouter.post('/personalization/preview', authenticateToken, withSaasTenant('properties:read'), validateBody(personalizationPreviewSchema), async (req: AuthRequest, res: Response) => {
+  try {
+    const data = await campaignStudioRepository.previewCustomerPersonalization(req.tenantContext!, req.body);
+    res.json({ success: true, ...data });
+  } catch (err) {
+    handleStudioError(res, err, 'Failed to render customer personalization preview.');
+  }
+});
+
+// Groq Content Studio (rate-limited, never sends messages, preserves drafts on failure)
+campaignStudioRouter.post(
+  '/content/generate',
+  rateLimit('campaign_groq', Number(process.env.AI_BI_RATE_LIMIT || 40), 60_000),
+  authenticateToken,
+  withSaasTenant('properties:write'),
+  validateBody(groqDraftSchema),
+  async (req: AuthRequest, res: Response) => {
+    try {
+      const result = await campaignStudioRepository.generateContentWithGroq(req.tenantContext!, req.body);
+      res.json({ success: true, ...result });
+    } catch (err) {
+      handleStudioError(res, err, 'Failed to run Groq content studio.');
+    }
+  }
+);
+
+// Versioned Template Library
+campaignStudioRouter.get('/templates', authenticateToken, withSaasTenant('org:read'), async (req: AuthRequest, res: Response) => {
+  try {
+    const templates = await campaignStudioRepository.listVersionedTemplates(
+      req.tenantContext!,
+      req.query.includeArchived === 'true'
+    );
+    res.json({ success: true, templates });
+  } catch (err) {
+    handleStudioError(res, err, 'Failed to load versioned templates.');
+  }
+});
+
+campaignStudioRouter.post('/templates', authenticateToken, withSaasTenant('properties:write'), validateBody(createTemplateSchema), async (req: AuthRequest, res: Response) => {
+  try {
+    const template = await campaignStudioRepository.createVersionedTemplate(req.tenantContext!, req.body);
+    res.status(201).json({ success: true, template });
+  } catch (err) {
+    handleStudioError(res, err, 'Failed to create versioned template.');
+  }
+});
+
+campaignStudioRouter.patch('/templates/:templateId', authenticateToken, withSaasTenant('properties:write'), validateBody(updateTemplateSchema), async (req: AuthRequest, res: Response) => {
+  try {
+    const template = await campaignStudioRepository.updateVersionedTemplate(req.tenantContext!, String(req.params.templateId), req.body);
+    res.json({ success: true, template });
+  } catch (err) {
+    handleStudioError(res, err, 'Failed to update versioned template.');
+  }
+});
+
+campaignStudioRouter.post('/templates/:templateId/duplicate', authenticateToken, withSaasTenant('properties:write'), validateBody(z.object({ name: z.string().trim().min(2).max(140).optional() }).strict()), async (req: AuthRequest, res: Response) => {
+  try {
+    const template = await campaignStudioRepository.duplicateVersionedTemplate(req.tenantContext!, String(req.params.templateId), req.body.name);
+    res.status(201).json({ success: true, template });
+  } catch (err) {
+    handleStudioError(res, err, 'Failed to duplicate template.');
+  }
+});
+
+// Deterministic Validation & Approval Workflow (NO message sending in Stage 5.5!)
+campaignStudioRouter.post('/campaigns/:campaignId/validate', authenticateToken, withSaasTenant('properties:read'), async (req: AuthRequest, res: Response) => {
+  try {
+    const data = await campaignStudioRepository.validateCampaign(req.tenantContext!, String(req.params.campaignId));
+    res.json({ success: true, ...data });
+  } catch (err) {
+    handleStudioError(res, err, 'Failed to validate campaign.');
+  }
+});
+
+campaignStudioRouter.post('/campaigns/:campaignId/approval', authenticateToken, withSaasTenant('org:read'), validateBody(approvalActionSchema), async (req: AuthRequest, res: Response) => {
+  try {
+    const data = await campaignStudioRepository.executeApprovalAction(req.tenantContext!, String(req.params.campaignId), req.body);
+    res.json({ success: true, ...data });
+  } catch (err) {
+    handleStudioError(res, err, 'Failed to process campaign approval action.');
+  }
+});

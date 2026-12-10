@@ -1249,4 +1249,112 @@ export function runMigrations(db: DatabaseType = getDb()) {
     insertMigration.run(22, '022_stage54_realestate_matching', new Date().toISOString());
     console.log('[Migration] Applied: 022_stage54_realestate_matching');
   }
+
+  // Migration 23: Stage 5.5 Intelligent Campaign Studio (Planning, Snapshots, Template Versions & Approvals)
+  if (!appliedVersions.has(23)) {
+    db.exec(`
+      CREATE TABLE IF NOT EXISTS organization_campaign_policies (
+        organization_id TEXT PRIMARY KEY,
+        custom_campaign_types TEXT NOT NULL DEFAULT '[]',
+        custom_tone_presets TEXT NOT NULL DEFAULT '[]',
+        allow_self_approval INTEGER NOT NULL DEFAULT 0,
+        require_opt_out_notice INTEGER NOT NULL DEFAULT 1,
+        max_audience_size INTEGER NOT NULL DEFAULT 5000,
+        allowed_channels TEXT NOT NULL DEFAULT '["WHATSAPP_OFFICIAL","EMAIL_SMTP"]',
+        updated_by TEXT,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS campaign_studio_campaigns (
+        id TEXT PRIMARY KEY,
+        organization_id TEXT NOT NULL,
+        name TEXT NOT NULL,
+        objective TEXT NOT NULL,
+        campaign_type TEXT NOT NULL,
+        description TEXT,
+        selected_channels TEXT NOT NULL DEFAULT '["WHATSAPP_OFFICIAL"]',
+        primary_channel TEXT NOT NULL DEFAULT 'WHATSAPP_OFFICIAL',
+        audience_config TEXT NOT NULL DEFAULT '{}',
+        latest_snapshot_id TEXT,
+        template_id TEXT,
+        template_version INTEGER,
+        language_code TEXT NOT NULL DEFAULT 'en',
+        tone_style TEXT NOT NULL DEFAULT 'PROFESSIONAL',
+        subject_template TEXT,
+        body_template TEXT NOT NULL DEFAULT '',
+        approved_factual_notes TEXT,
+        personalization_config TEXT NOT NULL DEFAULT '{}',
+        target_project_id TEXT,
+        status TEXT NOT NULL DEFAULT 'DRAFT',
+        validation_summary TEXT NOT NULL DEFAULT '{}',
+        created_by TEXT,
+        updated_by TEXT,
+        approved_by TEXT,
+        approved_at TEXT,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS campaign_audience_snapshots (
+        id TEXT PRIMARY KEY,
+        organization_id TEXT NOT NULL,
+        campaign_id TEXT NOT NULL,
+        channel_type TEXT NOT NULL,
+        segment_id TEXT,
+        audience_criteria TEXT NOT NULL DEFAULT '{}',
+        matching_config_version INTEGER,
+        total_matched_crm INTEGER NOT NULL DEFAULT 0,
+        eligible_count INTEGER NOT NULL DEFAULT 0,
+        excluded_count INTEGER NOT NULL DEFAULT 0,
+        opted_out_count INTEGER NOT NULL DEFAULT 0,
+        unspecified_consent_count INTEGER NOT NULL DEFAULT 0,
+        invalid_contact_count INTEGER NOT NULL DEFAULT 0,
+        duplicate_contact_count INTEGER NOT NULL DEFAULT 0,
+        members_snapshot TEXT NOT NULL DEFAULT '[]',
+        created_by TEXT,
+        created_at TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS campaign_template_versions (
+        id TEXT PRIMARY KEY,
+        organization_id TEXT NOT NULL,
+        template_id TEXT NOT NULL,
+        version_number INTEGER NOT NULL,
+        channel_type TEXT NOT NULL,
+        language_code TEXT NOT NULL DEFAULT 'en',
+        name TEXT NOT NULL,
+        subject_template TEXT,
+        body_template TEXT NOT NULL,
+        variables_used TEXT NOT NULL DEFAULT '[]',
+        is_archived INTEGER NOT NULL DEFAULT 0,
+        change_note TEXT,
+        created_by TEXT,
+        created_at TEXT NOT NULL,
+        UNIQUE(organization_id, template_id, version_number)
+      );
+
+      CREATE TABLE IF NOT EXISTS campaign_approval_history (
+        id TEXT PRIMARY KEY,
+        organization_id TEXT NOT NULL,
+        campaign_id TEXT NOT NULL,
+        action TEXT NOT NULL,
+        previous_status TEXT NOT NULL,
+        new_status TEXT NOT NULL,
+        actor_id TEXT,
+        reason TEXT,
+        validation_status_at_action TEXT,
+        created_at TEXT NOT NULL
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_sq_studio_campaigns_org_status ON campaign_studio_campaigns(organization_id, status, updated_at);
+      CREATE INDEX IF NOT EXISTS idx_sq_audience_snapshots_org_camp ON campaign_audience_snapshots(organization_id, campaign_id, created_at);
+      CREATE INDEX IF NOT EXISTS idx_sq_tpl_versions_org_tpl ON campaign_template_versions(organization_id, template_id, version_number);
+      CREATE INDEX IF NOT EXISTS idx_sq_approval_hist_org_camp ON campaign_approval_history(organization_id, campaign_id, created_at);
+    `);
+
+    const insertMigration = db.prepare('INSERT INTO schema_migrations (version, name, applied_at) VALUES (?, ?, ?)');
+    insertMigration.run(23, '023_stage55_intelligent_campaign_studio', new Date().toISOString());
+    console.log('[Migration] Applied: 023_stage55_intelligent_campaign_studio');
+  }
 }

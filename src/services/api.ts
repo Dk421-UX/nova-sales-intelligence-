@@ -2094,4 +2094,214 @@ export const api = {
       'Failed to compare selected properties'
     );
   },
+
+  // ==========================================
+  // STAGE 5.5 INTELLIGENT CAMPAIGN STUDIO
+  // ==========================================
+
+  async getCampaignStudioOverview() {
+    return request<{ success: boolean; planningMetrics: any; policy: any; catalogs: any }>(
+      '/crm/campaign-studio/overview',
+      { headers: getCrmHeaders() },
+      'Failed to load Campaign Studio overview'
+    );
+  },
+
+  async updateCampaignStudioPolicy(payload: {
+    customCampaignTypes?: string[];
+    customTonePresets?: string[];
+    allowSelfApproval?: boolean;
+    requireOptOutNotice?: boolean;
+    maxAudienceSize?: number;
+    allowedChannels?: Array<'WHATSAPP_OFFICIAL' | 'EMAIL_SMTP'>;
+  }) {
+    return request<{ success: boolean; policy: any }>(
+      '/crm/campaign-studio/policy',
+      {
+        method: 'PATCH',
+        headers: getCrmHeaders({ 'Content-Type': 'application/json' }),
+        body: JSON.stringify(payload),
+      },
+      'Failed to update campaign policy'
+    );
+  },
+
+  async listStudioCampaigns(params?: { status?: string; limit?: number }) {
+    const qs = new URLSearchParams();
+    if (params?.status) qs.set('status', params.status);
+    if (params?.limit) qs.set('limit', String(params.limit));
+    const suffix = qs.toString() ? `?${qs.toString()}` : '';
+    return request<{ success: boolean; campaigns: any[] }>(
+      `/crm/campaign-studio/campaigns${suffix}`,
+      { headers: getCrmHeaders() },
+      'Failed to load studio campaigns'
+    );
+  },
+
+  async createStudioCampaign(payload: any) {
+    return request<{ success: boolean; campaign: any }>(
+      '/crm/campaign-studio/campaigns',
+      {
+        method: 'POST',
+        headers: getCrmHeaders({ 'Content-Type': 'application/json' }),
+        body: JSON.stringify(payload),
+      },
+      'Failed to create campaign'
+    );
+  },
+
+  async getStudioCampaignDetail(campaignId: string) {
+    return request<{ success: boolean; campaign: any; latestSnapshot: any | null; snapshots: any[]; approvalHistory: any[] }>(
+      `/crm/campaign-studio/campaigns/${encodeURIComponent(campaignId)}`,
+      { headers: getCrmHeaders() },
+      'Failed to load campaign detail'
+    );
+  },
+
+  async updateStudioCampaign(campaignId: string, payload: any) {
+    return request<{ success: boolean; campaign: any }>(
+      `/crm/campaign-studio/campaigns/${encodeURIComponent(campaignId)}`,
+      {
+        method: 'PATCH',
+        headers: getCrmHeaders({ 'Content-Type': 'application/json' }),
+        body: JSON.stringify(payload),
+      },
+      'Failed to update campaign'
+    );
+  },
+
+  async previewStudioAudience(payload: { channelType: 'WHATSAPP_OFFICIAL' | 'EMAIL_SMTP'; criteria?: any }) {
+    return request<{ success: boolean; matchingConfigVersion: number; evaluation: any }>(
+      '/crm/campaign-studio/audience/preview',
+      {
+        method: 'POST',
+        headers: getCrmHeaders({ 'Content-Type': 'application/json' }),
+        body: JSON.stringify(payload),
+      },
+      'Failed to preview campaign audience'
+    );
+  },
+
+  async saveStudioAudienceSnapshot(campaignId: string, criteria?: any) {
+    return request<{ success: boolean; snapshot: any; campaign: any; evaluation: any }>(
+      `/crm/campaign-studio/campaigns/${encodeURIComponent(campaignId)}/audience-snapshot`,
+      {
+        method: 'POST',
+        headers: getCrmHeaders({ 'Content-Type': 'application/json' }),
+        body: JSON.stringify({ criteria }),
+      },
+      'Failed to save audience snapshot'
+    );
+  },
+
+  async previewStudioPersonalization(payload: {
+    campaignId?: string | null;
+    customerIds?: string[];
+    subjectTemplate?: string | null;
+    bodyTemplate?: string;
+    targetProjectId?: string | null;
+    primaryChannel?: 'WHATSAPP_OFFICIAL' | 'EMAIL_SMTP';
+  }) {
+    return request<{ success: boolean; organizationName: string; variableCatalog: any[]; previews: any[] }>(
+      '/crm/campaign-studio/personalization/preview',
+      {
+        method: 'POST',
+        headers: getCrmHeaders({ 'Content-Type': 'application/json' }),
+        body: JSON.stringify(payload),
+      },
+      'Failed to preview personalized messages'
+    );
+  },
+
+  async generateStudioContentWithGroq(payload: any) {
+    return request<{
+      success: boolean;
+      generated: boolean;
+      preserveExistingDraft: boolean;
+      providerUsed: string;
+      subjectSuggestion: string | null;
+      bodySuggestion: string | null;
+      personalizationExplanation: string | null;
+      requiresHumanReview: boolean;
+      languageReviewNotice: string | null;
+      validationWarnings: string[];
+      errorCode?: string;
+      errorMessage?: string;
+    }>(
+      '/crm/campaign-studio/content/generate',
+      {
+        method: 'POST',
+        headers: getCrmHeaders({ 'Content-Type': 'application/json' }),
+        body: JSON.stringify(payload),
+      },
+      'Failed to invoke Groq content studio'
+    );
+  },
+
+  async listStudioTemplates(includeArchived = false) {
+    return request<{ success: boolean; templates: any[] }>(
+      `/crm/campaign-studio/templates${includeArchived ? '?includeArchived=true' : ''}`,
+      { headers: getCrmHeaders() },
+      'Failed to load template library'
+    );
+  },
+
+  async createStudioTemplate(payload: any) {
+    return request<{ success: boolean; template: any }>(
+      '/crm/campaign-studio/templates',
+      {
+        method: 'POST',
+        headers: getCrmHeaders({ 'Content-Type': 'application/json' }),
+        body: JSON.stringify(payload),
+      },
+      'Failed to create template'
+    );
+  },
+
+  async updateStudioTemplate(templateId: string, payload: any) {
+    return request<{ success: boolean; template: any }>(
+      `/crm/campaign-studio/templates/${encodeURIComponent(templateId)}`,
+      {
+        method: 'PATCH',
+        headers: getCrmHeaders({ 'Content-Type': 'application/json' }),
+        body: JSON.stringify(payload),
+      },
+      'Failed to update template version'
+    );
+  },
+
+  async duplicateStudioTemplate(templateId: string, name?: string) {
+    return request<{ success: boolean; template: any }>(
+      `/crm/campaign-studio/templates/${encodeURIComponent(templateId)}/duplicate`,
+      {
+        method: 'POST',
+        headers: getCrmHeaders({ 'Content-Type': 'application/json' }),
+        body: JSON.stringify({ name }),
+      },
+      'Failed to duplicate template'
+    );
+  },
+
+  async validateStudioCampaign(campaignId: string) {
+    return request<{ success: boolean; report: any; status: string }>(
+      `/crm/campaign-studio/campaigns/${encodeURIComponent(campaignId)}/validate`,
+      { method: 'POST', headers: getCrmHeaders() },
+      'Failed to validate campaign'
+    );
+  },
+
+  async executeStudioApprovalAction(
+    campaignId: string,
+    payload: { action: 'SUBMIT' | 'APPROVE' | 'REJECT' | 'REQUEST_CHANGES' | 'WITHDRAW' | 'MARK_READY' | 'ARCHIVE'; reason?: string | null }
+  ) {
+    return request<{ success: boolean; campaign: any; latestSnapshot: any; snapshots: any[]; approvalHistory: any[] }>(
+      `/crm/campaign-studio/campaigns/${encodeURIComponent(campaignId)}/approval`,
+      {
+        method: 'POST',
+        headers: getCrmHeaders({ 'Content-Type': 'application/json' }),
+        body: JSON.stringify(payload),
+      },
+      'Failed to execute approval action'
+    );
+  },
 };

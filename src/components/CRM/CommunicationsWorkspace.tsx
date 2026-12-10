@@ -12,7 +12,9 @@ import {
   XCircle,
   Plus,
   RefreshCw,
+  Sparkles,
 } from 'lucide-react';
+import { CampaignStudioWorkspace } from './CampaignStudioWorkspace.tsx';
 
 interface CommunicationsWorkspaceProps {
   organizationId?: string;
@@ -31,7 +33,7 @@ const PURPOSES = [
 
 export const CommunicationsWorkspace: React.FC<CommunicationsWorkspaceProps> = ({ organizationId, projects }) => {
   const loadEpochRef = useRef(0);
-  const [subTab, setSubTab] = useState<'CAMPAIGNS' | 'CONSENTS' | 'TEMPLATES' | 'CHANNELS'>('CAMPAIGNS');
+  const [subTab, setSubTab] = useState<'STUDIO' | 'CAMPAIGNS' | 'CONSENTS' | 'TEMPLATES' | 'CHANNELS'>('STUDIO');
   const [overview, setOverview] = useState<any | null>(null);
   const [campaigns, setCampaigns] = useState<any[]>([]);
   const [selectedCampaign, setSelectedCampaign] = useState<{ campaign: any; messages: any[] } | null>(null);
@@ -268,7 +270,8 @@ export const CommunicationsWorkspace: React.FC<CommunicationsWorkspaceProps> = (
           </div>
           <div style={{ display: 'flex', gap: '0.45rem', flexWrap: 'wrap' }}>
             {[
-              { key: 'CAMPAIGNS', label: `Campaigns (${campaigns.length})`, icon: Send },
+              { key: 'STUDIO', label: 'Campaign Studio', icon: Sparkles },
+              { key: 'CAMPAIGNS', label: `Quick Campaigns (${campaigns.length})`, icon: Send },
               { key: 'CONSENTS', label: 'Consent & Opt-Outs', icon: ShieldCheck },
               { key: 'TEMPLATES', label: `Templates (${templates.length})`, icon: FileText },
               { key: 'CHANNELS', label: 'Channel Setup', icon: Settings },
@@ -315,6 +318,11 @@ export const CommunicationsWorkspace: React.FC<CommunicationsWorkspaceProps> = (
         <div style={{ padding: '0.75rem 1rem', borderRadius: 'var(--radius-sm)', background: 'rgba(239, 68, 68, 0.14)', border: '1px solid rgba(239, 68, 68, 0.35)', color: '#fca5a5', fontSize: '0.84rem' }}>
           {errorMsg}
         </div>
+      )}
+
+      {/* SUB-TAB 0: STAGE 5.5 INTELLIGENT CAMPAIGN STUDIO */}
+      {subTab === 'STUDIO' && (
+        <CampaignStudioWorkspace organizationId={organizationId} projects={projects} />
       )}
 
       {/* SUB-TAB 1: CAMPAIGNS */}
