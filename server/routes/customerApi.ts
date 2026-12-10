@@ -110,6 +110,17 @@ customerRouter.post('/', authenticateToken, withSaasTenant('properties:write'), 
   }
 });
 
+const updateCustomerSchema = z.object({
+  customerName: z.string().trim().min(1).max(200).optional(),
+  address: z.string().trim().max(500).nullable().optional(),
+  city: z.string().trim().max(100).nullable().optional(),
+  state: z.string().trim().max(100).nullable().optional(),
+  country: z.string().trim().max(100).nullable().optional(),
+  customerStatus: z.enum(['ACTIVE', 'PROSPECT', 'INACTIVE', 'ARCHIVED']).optional(),
+  verificationStatus: z.enum(['UNVERIFIED', 'PENDING_REVIEW', 'VERIFIED', 'DISPUTED']).optional(),
+  notes: z.string().max(2000).nullable().optional(),
+}).strict();
+
 customerRouter.get('/:customerId', authenticateToken, withSaasTenant('properties:read'), async (req: AuthRequest, res: Response) => {
   try {
     const profile = await customerRepository.getCustomer360(req.tenantContext!, String(req.params.customerId));
@@ -117,6 +128,15 @@ customerRouter.get('/:customerId', authenticateToken, withSaasTenant('properties
     res.json({ success: true, ...profile });
   } catch (err) {
     handleCustomerError(res, err, 'Failed to load customer 360 profile.');
+  }
+});
+
+customerRouter.patch('/:customerId', authenticateToken, withSaasTenant('properties:write'), validateBody(updateCustomerSchema), async (req: AuthRequest, res: Response) => {
+  try {
+    const updated = await customerRepository.updateCustomer(req.tenantContext!, String(req.params.customerId), req.body);
+    res.json({ success: true, customer: updated });
+  } catch (err) {
+    handleCustomerError(res, err, 'Failed to update customer record.');
   }
 });
 

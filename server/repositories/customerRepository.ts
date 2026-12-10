@@ -422,6 +422,97 @@ export const customerRepository = {
     return { id, customer_id: customerId, contact_type: input.contactType, raw_value: input.value.trim(), normalized_value: norm.normalized, is_primary: Boolean(input.isPrimary), verification_status: 'UNVERIFIED', created_at: now };
   },
 
+  async updateCustomer(
+    ctx: ScopeContext,
+    customerId: string,
+    updates: {
+      customerName?: string;
+      address?: string | null;
+      city?: string | null;
+      state?: string | null;
+      country?: string | null;
+      customerStatus?: 'ACTIVE' | 'PROSPECT' | 'INACTIVE' | 'ARCHIVED';
+      verificationStatus?: 'UNVERIFIED' | 'PENDING_REVIEW' | 'VERIFIED' | 'DISPUTED';
+      notes?: string | null;
+    }
+  ) {
+    assertStaffContext(ctx);
+    const now = new Date().toISOString();
+    const cleanName = updates.customerName !== undefined ? updates.customerName.trim() : undefined;
+    const nameParts = cleanName ? cleanName.split(/\s+/) : null;
+    const nextFirstName = nameParts ? (nameParts[0] || null) : undefined;
+    const nextLastName = nameParts ? (nameParts.length > 1 ? nameParts.slice(1).join(' ') : null) : undefined;
+
+    if (isPostgresEnabled()) {
+      return runScopedWrite(ctx, async db => {
+        const res = await db.query<any>(
+          `UPDATE customers
+           SET customer_name = COALESCE($3, customer_name),
+               first_name = CASE WHEN $4::boolean THEN $5 ELSE first_name END,
+               last_name = CASE WHEN $4::boolean THEN $6 ELSE last_name END,
+               address = CASE WHEN $7::boolean THEN $8 ELSE address END,
+               city = CASE WHEN $9::boolean THEN $10 ELSE city END,
+               state = CASE WHEN $11::boolean THEN $12 ELSE state END,
+               country = CASE WHEN $13::boolean THEN $14 ELSE country END,
+               customer_status = COALESCE($15, customer_status),
+               verification_status = COALESCE($16, verification_status),
+               notes = CASE WHEN $17::boolean THEN $18 ELSE notes END,
+               updated_at = now()
+           WHERE organization_id = $1 AND id = $2
+           RETURNING *`,
+          [
+            ctx.organizationId,
+            customerId,
+            cleanName ?? null,
+            cleanName !== undefined,
+            nextFirstName ?? null,
+            nextLastName ?? null,
+            updates.address !== undefined,
+            updates.address ?? null,
+            updates.city !== undefined,
+            updates.city ?? null,
+            updates.state !== undefined,
+            updates.state ?? null,
+            updates.country !== undefined,
+            updates.country ?? null,
+            updates.customerStatus ?? null,
+            updates.verificationStatus ?? null,
+            updates.notes !== undefined,
+            updates.notes ?? null,
+          ]
+        );
+        if (!res.rows[0]) throw new TenantDomainError(404, 'CUSTOMER_NOT_FOUND', 'Customer not found in organization.');
+        return res.rows[0];
+      });
+    }
+
+    const db = getDb();
+    const existing = db.prepare(`SELECT * FROM customers WHERE organization_id = ? AND id = ?`).get(ctx.organizationId, customerId) as any;
+    if (!existing) throw new TenantDomainError(404, 'CUSTOMER_NOT_FOUND', 'Customer not found in organization.');
+
+    db.prepare(
+      `UPDATE customers
+       SET customer_name = ?, first_name = ?, last_name = ?, address = ?, city = ?, state = ?, country = ?,
+           customer_status = ?, verification_status = ?, notes = ?, updated_at = ?
+       WHERE organization_id = ? AND id = ?`
+    ).run(
+      cleanName ?? existing.customer_name,
+      cleanName !== undefined ? (nextFirstName ?? null) : existing.first_name,
+      cleanName !== undefined ? (nextLastName ?? null) : existing.last_name,
+      updates.address !== undefined ? updates.address : existing.address,
+      updates.city !== undefined ? updates.city : existing.city,
+      updates.state !== undefined ? updates.state : existing.state,
+      updates.country !== undefined ? updates.country : existing.country,
+      updates.customerStatus ?? existing.customer_status,
+      updates.verificationStatus ?? existing.verification_status,
+      updates.notes !== undefined ? updates.notes : existing.notes,
+      now,
+      ctx.organizationId,
+      customerId
+    );
+    return db.prepare(`SELECT * FROM customers WHERE organization_id = ? AND id = ?`).get(ctx.organizationId, customerId) as any;
+  },
+
   async listPurchases(ctx: ScopeContext, filters: { customerId?: string; projectId?: string; limit?: number; offset?: number } = {}) {
     assertStaffContext(ctx);
     const limit = Math.max(1, Math.min(200, filters.limit || 50));

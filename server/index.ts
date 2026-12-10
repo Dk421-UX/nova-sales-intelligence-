@@ -20,6 +20,7 @@ import { qualityRouter } from './routes/qualityApi.ts';
 import { retentionRouter } from './routes/retentionApi.ts';
 import { intelligenceRouter } from './routes/intelligenceApi.ts';
 import { aiBiRouter } from './routes/aiBiApi.ts';
+import { communicationRouter } from './routes/communicationApi.ts';
 import { aiRouter } from './routes/aiApi.ts';
 import { organizationRouter } from './routes/organizationApi.ts';
 import { saasRouter } from './routes/saasApi.ts';
@@ -211,6 +212,9 @@ app.use('/crm/intelligence', intelligenceRouter);
 
 app.use('/api/crm/ai-bi', aiBiRouter);
 app.use('/crm/ai-bi', aiBiRouter);
+
+app.use('/api/crm/communications', communicationRouter);
+app.use('/crm/communications', communicationRouter);
 
 app.use('/api/crm', crmRouter);
 app.use('/crm', crmRouter);

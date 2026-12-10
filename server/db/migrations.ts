@@ -975,4 +975,113 @@ export function runMigrations(db: DatabaseType = getDb()) {
     insertMigration.run(18, '018_sqlite_imports_organization_scoping', new Date().toISOString());
     console.log('[Migration] Applied: 018_sqlite_imports_organization_scoping');
   }
+
+  // Migration 19: Communications, Channel-Specific Consent & Campaign Automation
+  if (!appliedVersions.has(19)) {
+    db.exec(`
+      CREATE TABLE IF NOT EXISTS organization_comm_channels (
+        id TEXT PRIMARY KEY,
+        organization_id TEXT NOT NULL,
+        channel_type TEXT NOT NULL,
+        display_label TEXT NOT NULL,
+        provider_name TEXT NOT NULL DEFAULT 'meta_cloud_api',
+        sender_identifier TEXT,
+        business_account_id TEXT,
+        is_enabled INTEGER NOT NULL DEFAULT 0,
+        webhook_verify_token_hint TEXT,
+        config_json TEXT NOT NULL DEFAULT '{}',
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        UNIQUE(organization_id, channel_type)
+      );
+
+      CREATE TABLE IF NOT EXISTS customer_comm_consents (
+        id TEXT PRIMARY KEY,
+        organization_id TEXT NOT NULL,
+        customer_id TEXT NOT NULL,
+        channel_type TEXT NOT NULL,
+        consent_status TEXT NOT NULL DEFAULT 'UNSPECIFIED',
+        consent_source TEXT NOT NULL DEFAULT 'ADMIN_RECORD',
+        consent_notes TEXT,
+        updated_by TEXT,
+        updated_at TEXT NOT NULL,
+        created_at TEXT NOT NULL,
+        UNIQUE(organization_id, customer_id, channel_type)
+      );
+
+      CREATE TABLE IF NOT EXISTS comm_templates (
+        id TEXT PRIMARY KEY,
+        organization_id TEXT NOT NULL,
+        channel_type TEXT NOT NULL,
+        purpose TEXT NOT NULL,
+        name TEXT NOT NULL,
+        provider_template_name TEXT,
+        language_code TEXT NOT NULL DEFAULT 'en',
+        approval_status TEXT NOT NULL DEFAULT 'DRAFT',
+        subject_template TEXT,
+        body_template TEXT NOT NULL,
+        created_by TEXT,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS comm_campaigns (
+        id TEXT PRIMARY KEY,
+        organization_id TEXT NOT NULL,
+        name TEXT NOT NULL,
+        channel_type TEXT NOT NULL,
+        purpose TEXT NOT NULL,
+        segment_id TEXT,
+        template_id TEXT,
+        target_project_id TEXT,
+        status TEXT NOT NULL DEFAULT 'DRAFT',
+        idempotency_key TEXT,
+        total_recipients INTEGER NOT NULL DEFAULT 0,
+        eligible_count INTEGER NOT NULL DEFAULT 0,
+        blocked_consent_count INTEGER NOT NULL DEFAULT 0,
+        sent_count INTEGER NOT NULL DEFAULT 0,
+        delivered_count INTEGER NOT NULL DEFAULT 0,
+        failed_count INTEGER NOT NULL DEFAULT 0,
+        replied_count INTEGER NOT NULL DEFAULT 0,
+        created_by TEXT,
+        approved_by TEXT,
+        approved_at TEXT,
+        executed_at TEXT,
+        cancelled_at TEXT,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS comm_messages (
+        id TEXT PRIMARY KEY,
+        organization_id TEXT NOT NULL,
+        campaign_id TEXT NOT NULL,
+        customer_id TEXT NOT NULL,
+        channel_type TEXT NOT NULL,
+        recipient_address TEXT,
+        subject_text TEXT,
+        personalized_body TEXT NOT NULL,
+        grounding_context TEXT NOT NULL DEFAULT '{}',
+        consent_snapshot TEXT NOT NULL DEFAULT 'UNSPECIFIED',
+        delivery_status TEXT NOT NULL DEFAULT 'DRAFT',
+        provider_message_id TEXT,
+        error_message TEXT,
+        reply_text TEXT,
+        replied_at TEXT,
+        sent_at TEXT,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        UNIQUE(organization_id, campaign_id, customer_id)
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_sq_comm_consents_org ON customer_comm_consents(organization_id, channel_type, consent_status);
+      CREATE INDEX IF NOT EXISTS idx_sq_comm_templates_org ON comm_templates(organization_id, channel_type, approval_status);
+      CREATE INDEX IF NOT EXISTS idx_sq_comm_campaigns_org ON comm_campaigns(organization_id, status, created_at);
+      CREATE INDEX IF NOT EXISTS idx_sq_comm_messages_org ON comm_messages(organization_id, campaign_id, delivery_status);
+    `);
+
+    const insertMigration = db.prepare('INSERT INTO schema_migrations (version, name, applied_at) VALUES (?, ?, ?)');
+    insertMigration.run(19, '019_stage5_communications_and_consent', new Date().toISOString());
+    console.log('[Migration] Applied: 019_stage5_communications_and_consent');
+  }
 }

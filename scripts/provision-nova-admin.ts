@@ -25,15 +25,16 @@ async function provisionNovaAdmin() {
   const email = (process.env.NOVA_ADMIN_EMAIL || '').trim().toLowerCase();
   const displayName = (process.env.NOVA_ADMIN_NAME || 'NOVA Administrator').trim();
   const tempPassword = process.env.NOVA_ADMIN_TEMP_PASSWORD || '';
+  const issueReset = process.env.NOVA_ADMIN_ISSUE_RESET === 'true';
 
   if (!email || !/^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(email)) {
     throw new Error('NOVA_ADMIN_EMAIL must be provided as a valid email address via environment variable.');
   }
-  if (!tempPassword || tempPassword.length < 8) {
+  if (!issueReset && (!tempPassword || tempPassword.length < 8)) {
     throw new Error('NOVA_ADMIN_TEMP_PASSWORD must be provided (minimum 8 characters) via environment variable.');
   }
 
-  const passwordHash = bcrypt.hashSync(tempPassword, 10);
+  const passwordHash = tempPassword ? bcrypt.hashSync(tempPassword, 10) : '';
 
   if (isPostgresEnabled()) {
     try {
@@ -83,6 +84,32 @@ async function provisionNovaAdmin() {
               [orgRow.id, existingUser.id]
             )
           ).rows[0];
+          if (issueReset) {
+            const rawToken = crypto.randomBytes(24).toString('hex');
+            const tokenHash = crypto.createHash('sha256').update(rawToken).digest('hex');
+            const expiresAt = new Date(Date.now() + 30 * 60 * 1000).toISOString();
+            await db.query(
+              `UPDATE platform_users
+               SET password_reset_token_hash = $2,
+                   password_reset_expires_at = $3,
+                   must_change_password = true,
+                   updated_at = now()
+               WHERE id = $1`,
+              [existingUser.id, tokenHash, expiresAt]
+            );
+            return {
+              mode: 'postgres',
+              organizationId: orgRow.id,
+              organizationCreated: orgCreated,
+              adminCreated: false,
+              membershipStatus: existingMem?.status || 'NONE',
+              resetIssued: true,
+              resetExpiresAt: expiresAt,
+              // Operator-only single-use token (only printed when explicitly requested via NOVA_ADMIN_ISSUE_RESET=true)
+              oneTimeResetToken: rawToken,
+              message: 'Issued a single-use 30-minute password reset token for existing NOVA administrator without overwriting password.',
+            };
+          }
           return {
             mode: 'postgres',
             organizationId: orgRow.id,
@@ -91,6 +118,10 @@ async function provisionNovaAdmin() {
             membershipStatus: existingMem?.status || 'NONE',
             message: 'Administrator email already exists; existing account was preserved without overwriting.',
           };
+        }
+
+        if (issueReset) {
+          throw new Error('NOVA_ADMIN_ISSUE_RESET=true requires an existing administrator account matching NOVA_ADMIN_EMAIL.');
         }
 
         const userId = crypto.randomUUID();
@@ -152,13 +183,40 @@ async function provisionNovaAdmin() {
 
     const existingUser = db.prepare(`SELECT id FROM saas_users WHERE LOWER(email) = LOWER(?) LIMIT 1`).get(email) as any;
     if (existingUser) {
+      const existingMem = db.prepare(`SELECT status FROM saas_memberships WHERE organization_id = ? AND user_id = ? LIMIT 1`).get(org.id, existingUser.id) as any;
+      if (issueReset) {
+        const rawToken = crypto.randomBytes(24).toString('hex');
+        const tokenHash = crypto.createHash('sha256').update(rawToken).digest('hex');
+        const expiresAt = new Date(Date.now() + 30 * 60 * 1000).toISOString();
+        db.prepare(
+          `UPDATE saas_users
+           SET password_reset_token_hash = ?, password_reset_expires_at = ?, must_change_password = 1, updated_at = ?
+           WHERE id = ?`
+        ).run(tokenHash, expiresAt, now, existingUser.id);
+        return {
+          mode: 'sqlite',
+          organizationId: org.id,
+          organizationCreated: orgCreated,
+          adminCreated: false,
+          membershipStatus: existingMem?.status || 'NONE',
+          resetIssued: true,
+          resetExpiresAt: expiresAt,
+          oneTimeResetToken: rawToken,
+          message: 'Issued a single-use 30-minute password reset token for existing NOVA administrator without overwriting password.',
+        };
+      }
       return {
         mode: 'sqlite',
         organizationId: org.id,
         organizationCreated: orgCreated,
         adminCreated: false,
+        membershipStatus: existingMem?.status || 'NONE',
         message: 'Administrator email already exists; existing account was preserved without overwriting.',
       };
+    }
+
+    if (issueReset) {
+      throw new Error('NOVA_ADMIN_ISSUE_RESET=true requires an existing administrator account matching NOVA_ADMIN_EMAIL.');
     }
 
     const userId = crypto.randomUUID();

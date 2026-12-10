@@ -856,6 +856,10 @@ async function runSuite() {
   const { runMultiTenantProjectIsolationTests } = await import('./multiTenantProjectIsolationTests.ts');
   await runMultiTenantProjectIsolationTests(assert);
 
+  // Project NOVA Operating System: Customer Edit/Archive, Personalized Comms, Consent & AI BI
+  const { runNovaOperatingSystemTests } = await import('./novaOperatingSystemTests.ts');
+  await runNovaOperatingSystemTests(assert);
+
   // -------------------------------------------------------------
   // SUMMARY & CLEANUP
   // -------------------------------------------------------------

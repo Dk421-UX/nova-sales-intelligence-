@@ -1656,4 +1656,167 @@ export const api = {
       'Failed to delete knowledge document'
     );
   },
+
+  // --- Stage 5: Customer Edit/Archive + Personalized Communications & Consent ---
+  async updateCustomer(customerId: string, payload: Record<string, unknown>) {
+    return request<{ success: boolean; customer: any }>(
+      `/crm/customers/${encodeURIComponent(customerId)}`,
+      {
+        method: 'PATCH',
+        headers: getCrmHeaders({ 'Content-Type': 'application/json' }),
+        body: JSON.stringify(payload),
+      },
+      'Failed to update customer'
+    );
+  },
+
+  async getCommunicationsOverview() {
+    return request<{ success: boolean; overview: any }>(
+      '/crm/communications/overview',
+      { headers: getCrmHeaders() },
+      'Failed to load communications overview'
+    );
+  },
+
+  async updateCommunicationChannel(payload: {
+    channelType: 'WHATSAPP_OFFICIAL' | 'EMAIL_SMTP';
+    displayLabel?: string;
+    senderIdentifier?: string | null;
+    businessAccountId?: string | null;
+    isEnabled?: boolean;
+  }) {
+    return request<{ success: boolean; channel: any }>(
+      '/crm/communications/channels',
+      {
+        method: 'PATCH',
+        headers: getCrmHeaders({ 'Content-Type': 'application/json' }),
+        body: JSON.stringify(payload),
+      },
+      'Failed to save channel settings'
+    );
+  },
+
+  async listCommunicationConsents(channelType?: 'WHATSAPP_OFFICIAL' | 'EMAIL_SMTP') {
+    const qs = channelType ? `?channelType=${encodeURIComponent(channelType)}` : '';
+    return request<{ success: boolean; consents: any[] }>(
+      `/crm/communications/consents${qs}`,
+      { headers: getCrmHeaders() },
+      'Failed to load customer consents'
+    );
+  },
+
+  async setCustomerConsent(
+    customerId: string,
+    payload: { channelType: 'WHATSAPP_OFFICIAL' | 'EMAIL_SMTP'; consentStatus: 'OPTED_IN' | 'OPTED_OUT' | 'UNSPECIFIED'; consentNotes?: string }
+  ) {
+    return request<{ success: boolean; consent: any }>(
+      `/crm/communications/consents/${encodeURIComponent(customerId)}`,
+      {
+        method: 'PUT',
+        headers: getCrmHeaders({ 'Content-Type': 'application/json' }),
+        body: JSON.stringify(payload),
+      },
+      'Failed to update customer consent'
+    );
+  },
+
+  async listCommunicationTemplates() {
+    return request<{ success: boolean; templates: any[] }>(
+      '/crm/communications/templates',
+      { headers: getCrmHeaders() },
+      'Failed to load message templates'
+    );
+  },
+
+  async createCommunicationTemplate(payload: any) {
+    return request<{ success: boolean; template: any }>(
+      '/crm/communications/templates',
+      {
+        method: 'POST',
+        headers: getCrmHeaders({ 'Content-Type': 'application/json' }),
+        body: JSON.stringify(payload),
+      },
+      'Failed to create template'
+    );
+  },
+
+  async updateCommunicationTemplateStatus(templateId: string, approvalStatus: 'DRAFT' | 'APPROVED' | 'REJECTED') {
+    return request<{ success: boolean; template: any }>(
+      `/crm/communications/templates/${encodeURIComponent(templateId)}`,
+      {
+        method: 'PATCH',
+        headers: getCrmHeaders({ 'Content-Type': 'application/json' }),
+        body: JSON.stringify({ approvalStatus }),
+      },
+      'Failed to update template status'
+    );
+  },
+
+  async listCommunicationCampaigns() {
+    return request<{ success: boolean; campaigns: any[] }>(
+      '/crm/communications/campaigns',
+      { headers: getCrmHeaders() },
+      'Failed to load campaigns'
+    );
+  },
+
+  async createCommunicationCampaign(payload: any) {
+    return request<{ success: boolean; campaign: any; messages: any[] }>(
+      '/crm/communications/campaigns',
+      {
+        method: 'POST',
+        headers: getCrmHeaders({ 'Content-Type': 'application/json' }),
+        body: JSON.stringify(payload),
+      },
+      'Failed to create campaign'
+    );
+  },
+
+  async getCommunicationCampaignDetail(campaignId: string) {
+    return request<{ success: boolean; campaign: any; messages: any[] }>(
+      `/crm/communications/campaigns/${encodeURIComponent(campaignId)}`,
+      { headers: getCrmHeaders() },
+      'Failed to load campaign details'
+    );
+  },
+
+  async updateCommunicationMessageDraft(messageId: string, payload: { subjectText?: string; personalizedBody: string }) {
+    return request<{ success: boolean; message: any }>(
+      `/crm/communications/messages/${encodeURIComponent(messageId)}`,
+      {
+        method: 'PATCH',
+        headers: getCrmHeaders({ 'Content-Type': 'application/json' }),
+        body: JSON.stringify(payload),
+      },
+      'Failed to update message draft'
+    );
+  },
+
+  async approveCommunicationCampaign(campaignId: string) {
+    return request<{ success: boolean; campaign: any }>(
+      `/crm/communications/campaigns/${encodeURIComponent(campaignId)}/approve`,
+      { method: 'POST', headers: getCrmHeaders() },
+      'Failed to approve campaign'
+    );
+  },
+
+  async executeCommunicationCampaign(campaignId: string, confirmed: boolean) {
+    return request<{ success: boolean; campaign: any; sentCount: number; failedCount: number; blockedCount: number }>(
+      `/crm/communications/campaigns/${encodeURIComponent(campaignId)}/execute`,
+      {
+        method: 'POST',
+        headers: getCrmHeaders({ 'Content-Type': 'application/json' }),
+        body: JSON.stringify({ confirmed }),
+      },
+      'Failed to execute campaign'
+    );
+  },
+
+  async cancelCommunicationCampaign(campaignId: string) {
+    return request<{ success: boolean; campaign: any }>(
+      `/crm/communications/campaigns/${encodeURIComponent(campaignId)}/cancel`,
+      { method: 'POST', headers: getCrmHeaders() },
+      'Failed to cancel campaign'
+    );
+  },
 };

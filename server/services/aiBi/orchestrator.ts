@@ -1,6 +1,7 @@
 import { customerRepository } from '../../repositories/customerRepository.ts';
 import { intelligenceRepository } from '../../repositories/intelligenceRepository.ts';
 import { qualityRepository } from '../../repositories/qualityRepository.ts';
+import { communicationRepository } from '../../repositories/communicationRepository.ts';
 import { retentionRepository } from '../../repositories/retentionRepository.ts';
 import { ScopeContext } from '../../repositories/types.ts';
 import { OrganizationAiSettings, synthesizeWithConfiguredProvider } from './providerLayer.ts';
@@ -186,6 +187,7 @@ export async function answerBusinessQuestion(input: {
   const isQualityQ = /\b(duplicate\w*|quality|clean\w*|merge\w*|invalid|missing contact|data gap\w*)\b/.test(q);
   const isCustomerQ = /\b(customer\w*|buyer\w*|client\w*|segment\w*|lifecycle|repeat|inactive|follow-?up\w*|enquir\w*|retention|purchase\w*|revenue)\b/.test(q);
   const isDocQ = /\b(polic(?:y|ies)|document\w*|note\w*|faq\w*|guideline\w*|brochure\w*|process\w*|rule\w*)\b/.test(q);
+  const isCommQ = /\b(campaign\w*|whatsapp|consent\w*|opt-?out\w*|repl(?:y|ies)|message\w*|communicat\w*|deliver\w*)\b/.test(q);
 
   const executedOperations: string[] = [];
   const evidenceReferences: EvidenceReference[] = [];
@@ -199,7 +201,55 @@ export async function answerBusinessQuestion(input: {
   const matchedChunks = rankRelevantChunks(trimmedQ, knowledgeDocs, 3);
 
   // Route to allowlisted tenant-scoped read-only repositories
-  if (isOpportunityQ) {
+  if (isCommQ) {
+    executedOperations.push('communications_and_campaigns_summary');
+    const commOv = await communicationRepository.getOverview(ctx);
+    const s = commOv.stats;
+    if (s.total_campaigns === 0 && s.opted_in_consents === 0 && s.opted_out_consents === 0) {
+      return {
+        answer: 'No communication campaigns or customer messaging consent records exist in this company workspace yet.',
+        answerType: 'INSUFFICIENT_DATA',
+        evidenceReferences: [],
+        calculationExplanation: 'Queried organization-scoped comm_campaigns and customer_comm_consents (0 records).',
+        evidenceStrength: 'INSUFFICIENT',
+        evidenceStrengthReason: 'No campaigns or consent records have been created yet.',
+        limitations: ['Configure customer consents and create a draft campaign in Communications Centre first.'],
+        suggestedNextAction: 'Open Communications Centre to record customer consents and build your first personalized campaign.',
+        executedOperations,
+        providerUsed: 'deterministic_engine',
+      };
+    }
+    answerType = 'DERIVED_CALCULATION';
+    const campaignsWithReplies = (commOv.recentCampaigns || []).filter((c: any) => Number(c.replied_count || 0) > 0);
+    calculationExplanation = `Aggregated from comm_campaigns (${s.total_campaigns}), comm_messages (sent=${s.total_sent}, delivered=${s.total_delivered}, replies=${s.total_replies}), and customer_comm_consents (opted_in=${s.opted_in_consents}, opted_out=${s.opted_out_consents}).`;
+    summaryParts.push(
+      `Communication summary: ${s.total_campaigns} campaign(s), ${s.total_sent} message(s) sent, ${s.total_delivered} delivered, ${s.total_failed} failed, and ${s.total_replies} customer replie(s) recorded.`
+    );
+    if (campaignsWithReplies.length > 0) {
+      summaryParts.push(
+        `Campaigns with recorded replies: ${campaignsWithReplies.map((c: any) => `${c.name} (${c.replied_count} reply/replies)`).join(', ')}.`
+      );
+    }
+    summaryParts.push(
+      `Consent status: ${s.opted_in_consents} opted-in contact consent(s), ${s.opted_out_consents} opted-out contact(s), and ${s.approved_templates} approved message template(s).`
+    );
+    evidenceReferences.push({
+      sourceType: 'ANALYTICS',
+      sourceId: ctx.organizationId,
+      label: `Communications Overview (${s.total_campaigns} campaigns, ${s.total_replies} replies)`,
+      organizationScoped: true,
+    });
+    for (const c of campaignsWithReplies.slice(0, 5)) {
+      evidenceReferences.push({
+        sourceType: 'ANALYTICS',
+        sourceId: c.id,
+        label: `Campaign: ${c.name} (${c.replied_count} replies, ${c.sent_count} sent)`,
+        timestamp: c.updated_at || c.created_at || null,
+        organizationScoped: true,
+      });
+    }
+    suggestedNextAction = 'Review campaign replies, blocked opt-outs, and channel configuration in Communications Centre.';
+  } else if (isOpportunityQ) {
     executedOperations.push('opportunity_discovery_and_explanations');
     const opps = await intelligenceRepository.listOpportunities(ctx, { limit: 30 });
     const openOpps = opps.filter(o => o.status === 'NEW' || o.status === 'REVIEWED');

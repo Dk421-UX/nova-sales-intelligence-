@@ -10,6 +10,7 @@ import { CustomerRetentionWorkspace } from '../components/CRM/CustomerRetentionW
 import { BusinessIntelligenceWorkspace } from '../components/CRM/BusinessIntelligenceWorkspace.tsx';
 import { AiBusinessIntelligenceWorkspace } from '../components/CRM/AiBusinessIntelligenceWorkspace.tsx';
 import { TenantPlotExplorerWorkspace } from '../components/CRM/TenantPlotExplorerWorkspace.tsx';
+import { CommunicationsWorkspace } from '../components/CRM/CommunicationsWorkspace.tsx';
 import { RecordQualityWorkspace } from '../components/CRM/RecordQualityWorkspace.tsx';
 import { TeamSettingsWorkspace } from '../components/CRM/TeamSettingsWorkspace.tsx';
 import { LayoutMapperTool } from '../components/CRM/LayoutMapperTool.tsx';
@@ -923,6 +924,7 @@ export const CrmDashboardView: React.FC<CrmDashboardViewProps> = ({
             ...(workspaceConfig?.applicationProfile?.plotExplorerEnabled
               ? [{ key: 'PLOT_EXPLORER', label: workspaceConfig.applicationProfile.isNovaTenant ? 'NOVA Plot Explorer' : 'Plot Explorer' }]
               : []),
+            { key: 'COMMUNICATIONS', label: 'Communications' },
             { key: 'AI_BI', label: 'Ask Your Business' },
             { key: 'INTELLIGENCE', label: 'Business Intelligence' },
             { key: 'RETENTION', label: 'Customer Insights' },
@@ -1011,6 +1013,7 @@ export const CrmDashboardView: React.FC<CrmDashboardViewProps> = ({
                   </button>
                 )}
                 <button className="btn btn-primary btn-sm" onClick={() => handleTabChange('AI_BI')}>Ask Your Business</button>
+                <button className="btn btn-secondary btn-sm" onClick={() => handleTabChange('COMMUNICATIONS')}>Communications Centre</button>
                 <button className="btn btn-secondary btn-sm" onClick={() => handleTabChange('INTELLIGENCE')}>Open Opportunity Centre</button>
                 <button className="btn btn-secondary btn-sm" onClick={() => handleTabChange('RETENTION')}>Open Customer Insights</button>
                 <button className="btn btn-secondary btn-sm" onClick={() => handleTabChange('QUALITY')}>Review Record Quality</button>
@@ -1041,6 +1044,8 @@ export const CrmDashboardView: React.FC<CrmDashboardViewProps> = ({
             }}
             onOpenPublicStorefront={onOpenPublicShowcase}
           />
+        ) : activeTab === 'COMMUNICATIONS' ? (
+          <CommunicationsWorkspace key={`comm-${selectedOrganizationId}`} projects={projects} />
         ) : activeTab === 'AI_BI' ? (
           <AiBusinessIntelligenceWorkspace key={`aibi-${selectedOrganizationId}`} />
         ) : activeTab === 'INTELLIGENCE' ? (
