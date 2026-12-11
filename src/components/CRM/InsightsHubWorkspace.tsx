@@ -1,75 +1,235 @@
-import React, { useEffect, useState } from 'react';
-import { BarChart3, CheckCircle2, Compass, RefreshCw } from 'lucide-react';
+import React, { useEffect, useMemo, useState } from 'react';
+import {
+  AlertTriangle,
+  ArrowRight,
+  BarChart3,
+  CheckCircle2,
+  Compass,
+  Info,
+  RefreshCw,
+  Sparkles,
+} from 'lucide-react';
 import { api } from '../../services/api.ts';
-import { BusinessIntelligenceWorkspace } from './BusinessIntelligenceWorkspace.tsx';
+import { Project } from '../../types/models.ts';
+import { WorkspaceSectionKey } from '../../utils/appRouter.ts';
+import { AiBusinessIntelligenceWorkspace } from './AiBusinessIntelligenceWorkspace.tsx';
+import { InsightsOpportunitiesPanel } from './InsightsOpportunitiesPanel.tsx';
+import { InsightsActionsPanel } from './InsightsActionsPanel.tsx';
 
-export type InsightsHubTab = 'ANALYTICS' | 'ACTIONS' | 'OPPORTUNITIES';
+export type InsightsHubTab = 'OVERVIEW' | 'ASK_AI' | 'OPPORTUNITIES' | 'ACTIONS';
 
 interface InsightsHubWorkspaceProps {
   organizationId: string;
+  projects?: Project[];
+  propertiesEnabled?: boolean;
   initialTab?: InsightsHubTab;
+  onNavigate?: (section: WorkspaceSectionKey) => void;
+}
+
+function formatPoint(pt: any, suffix = ''): { text: string; muted: boolean } {
+  if (!pt) return { text: 'Unavailable', muted: true };
+  if (pt.status === 'AVAILABLE') return { text: `${pt.value}${suffix}`, muted: false };
+  if (pt.status === 'PERMISSION_RESTRICTED') return { text: 'Restricted', muted: true };
+  return { text: 'Unavailable', muted: true };
 }
 
 export const InsightsHubWorkspace: React.FC<InsightsHubWorkspaceProps> = ({
   organizationId,
-  initialTab = 'ANALYTICS',
+  projects = [],
+  propertiesEnabled = false,
+  initialTab = 'OVERVIEW',
+  onNavigate,
 }) => {
   const [tab, setTab] = useState<InsightsHubTab>(initialTab);
   const [analytics, setAnalytics] = useState<any | null>(null);
-  const [loadingAnalytics, setLoadingAnalytics] = useState(false);
-  const [analyticsError, setAnalyticsError] = useState<string | null>(null);
-
   const [nbaData, setNbaData] = useState<any | null>(null);
-  const [loadingNba, setLoadingNba] = useState(false);
-  const [nbaError, setNbaError] = useState<string | null>(null);
+  const [openOppsCount, setOpenOppsCount] = useState<number | null>(null);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState<string | null>(null);
 
-  const loadAnalytics = async () => {
-    setLoadingAnalytics(true);
-    setAnalyticsError(null);
+  // Embedded Ask AI handoff state inside Insights
+  const [askQuestion, setAskQuestion] = useState<string | null>(null);
+  const [askContext, setAskContext] = useState<{
+    customerId?: string | null;
+    projectId?: string | null;
+    propertyIds?: string[];
+    contextLabel?: string | null;
+  } | null>(null);
+
+  const loadOverview = async () => {
+    setLoading(true);
+    setError(null);
     try {
-      const res = await api.getUnifiedBusinessAnalytics();
-      setAnalytics(res.analytics || null);
+      const [anRes, nbaRes, oppRes] = await Promise.all([
+        api.getUnifiedBusinessAnalytics(),
+        api.getNextBestActions().catch(() => null),
+        api.listBusinessOpportunities().catch(() => null),
+      ]);
+      setAnalytics(anRes.analytics || null);
+      setNbaData(nbaRes);
+      if (oppRes && Array.isArray(oppRes.opportunities)) {
+        const open = oppRes.opportunities.filter(
+          (o: any) => !['ACTIONED', 'DISMISSED'].includes(String(o.status || 'NEW').toUpperCase())
+        );
+        setOpenOppsCount(open.length);
+      } else {
+        setOpenOppsCount(null);
+      }
     } catch (err: any) {
-      setAnalyticsError(err?.message || 'Unable to load unified business analytics.');
+      setError(err?.message || 'Unable to load unified business insights.');
       setAnalytics(null);
     } finally {
-      setLoadingAnalytics(false);
-    }
-  };
-
-  const loadNba = async () => {
-    setLoadingNba(true);
-    setNbaError(null);
-    try {
-      const res = await api.getNextBestActions();
-      setNbaData(res);
-    } catch (err: any) {
-      setNbaError(err?.message || 'Unable to load recommended actions.');
-      setNbaData(null);
-    } finally {
-      setLoadingNba(false);
+      setLoading(false);
     }
   };
 
   useEffect(() => {
     setAnalytics(null);
     setNbaData(null);
-    if (tab === 'ANALYTICS') void loadAnalytics();
-    if (tab === 'ACTIONS') void loadNba();
+    setAskQuestion(null);
+    setAskContext(null);
+    void loadOverview();
   }, [organizationId]);
 
-  useEffect(() => {
-    if (tab === 'ANALYTICS' && !analytics && !loadingAnalytics) void loadAnalytics();
-    if (tab === 'ACTIONS' && !nbaData && !loadingNba) void loadNba();
-  }, [tab]);
+  const handleOpenAskAi = (
+    prompt: string,
+    ctx?: { customerId?: string | null; projectId?: string | null; propertyIds?: string[]; contextLabel?: string | null }
+  ) => {
+    setAskQuestion(prompt);
+    setAskContext(ctx || null);
+    setTab('ASK_AI');
+  };
+
+  const navigateSafe = (section: WorkspaceSectionKey) => {
+    if (onNavigate) onNavigate(section);
+  };
+
+  // Honest Data Availability & Trust Assessment (Distinguishes 0 vs Missing vs Restricted)
+  const availabilitySummary = useMemo(() => {
+    if (!analytics) return null;
+    const totalCustomers =
+      analytics.customerAnalytics?.totalCustomers?.status === 'AVAILABLE'
+        ? Number(analytics.customerAnalytics.totalCustomers.value || 0)
+        : null;
+    const totalInventory =
+      analytics.realEstateAnalytics?.totalInventory?.status === 'AVAILABLE'
+        ? Number(analytics.realEstateAnalytics.totalInventory.value || 0)
+        : null;
+    const totalProjects =
+      analytics.realEstateAnalytics?.totalProjects?.status === 'AVAILABLE'
+        ? Number(analytics.realEstateAnalytics.totalProjects.value || 0)
+        : null;
+    const overdueFollowups =
+      analytics.relationshipAnalytics?.overdueFollowups?.status === 'AVAILABLE'
+        ? Number(analytics.relationshipAnalytics.overdueFollowups.value || 0)
+        : null;
+    const failedComms =
+      analytics.communicationAnalytics?.failedMessages?.status === 'AVAILABLE'
+        ? Number(analytics.communicationAnalytics.failedMessages.value || 0)
+        : null;
+
+    return { totalCustomers, totalInventory, totalProjects, overdueFollowups, failedComms };
+  }, [analytics]);
+
+  const domainCards = useMemo(() => {
+    if (!analytics) return [];
+    const cards = [
+      {
+        title: 'Customer Analytics',
+        d: analytics.customerAnalytics,
+        rows: [
+          ['Total Customers', analytics.customerAnalytics?.totalCustomers],
+          ['New (30d)', analytics.customerAnalytics?.newCustomers30d],
+          ['Active', analytics.customerAnalytics?.activeCustomers],
+          ['Repeat Buyers', analytics.customerAnalytics?.repeatCustomers],
+          ['Avg Profile Completeness', analytics.customerAnalytics?.averageProfileCompleteness, '%'],
+          ['Avg Quality Score', analytics.customerAnalytics?.dataQualityIndicators?.averageQualityScore, '%'],
+        ],
+      },
+      ...(propertiesEnabled
+        ? [
+            {
+              title: `${analytics.realEstateAnalytics?.labels?.inventoryLabel || 'Real-Estate'} Analytics`,
+              d: analytics.realEstateAnalytics,
+              rows: [
+                ['Projects', analytics.realEstateAnalytics?.totalProjects],
+                ['Total Inventory', analytics.realEstateAnalytics?.totalInventory],
+                ['Available', analytics.realEstateAnalytics?.availableInventory],
+                ['Booked', analytics.realEstateAnalytics?.bookedInventory],
+                ['Sold / Registered', analytics.realEstateAnalytics?.soldInventory],
+                ['Matching Runs', analytics.realEstateAnalytics?.matchingActivityCount],
+              ],
+            },
+          ]
+        : []),
+      {
+        title: 'Relationship & Follow-up Health',
+        d: analytics.relationshipAnalytics,
+        rows: [
+          ['Recorded Interactions', analytics.relationshipAnalytics?.totalInteractions],
+          ['Pending Follow-ups', analytics.relationshipAnalytics?.pendingFollowups],
+          ['Overdue Follow-ups', analytics.relationshipAnalytics?.overdueFollowups],
+          ['Customers w/ Interactions', analytics.relationshipAnalytics?.engagementIndicators?.customersWithRecordedInteractions],
+        ],
+      },
+      {
+        title: 'Campaign Readiness',
+        d: analytics.campaignAnalytics,
+        rows: [
+          ['Total Campaigns', analytics.campaignAnalytics?.totalCampaigns],
+          ['Pending Approval', analytics.campaignAnalytics?.approvalStatus?.pendingApproval],
+          ['Approved', analytics.campaignAnalytics?.approvalStatus?.approved],
+          ['Ready for Execution', analytics.campaignAnalytics?.approvalStatus?.readyForExecution],
+        ],
+      },
+      {
+        title: 'Communication Execution Analytics',
+        d: analytics.communicationAnalytics,
+        rows: [
+          ['Executions', analytics.communicationAnalytics?.totalExecutions],
+          ['Queued / Pending', analytics.communicationAnalytics?.queuedMessages],
+          ['Delivered', analytics.communicationAnalytics?.deliveredMessages],
+          ['Failed / Needs Retry', analytics.communicationAnalytics?.failedMessages],
+          ['Unconfirmed Outcomes', analytics.communicationAnalytics?.unknownDeliveryOutcomes],
+          ['Active Suppressions', analytics.communicationAnalytics?.suppressionIndicators?.activeSuppressions],
+        ],
+      },
+      {
+        title: 'Data Intelligence Analytics',
+        d: analytics.dataIntelligenceAnalytics,
+        rows: [
+          ['Connected Sources', analytics.dataIntelligenceAnalytics?.connectedSources],
+          ['Cataloged Datasets', analytics.dataIntelligenceAnalytics?.catalogedDatasets],
+          ['Cataloged Rows', analytics.dataIntelligenceAnalytics?.importedRecords],
+          ['Avg Dataset Completeness', analytics.dataIntelligenceAnalytics?.averageCompletenessScore, '%'],
+          ['Pending Format Changes', analytics.dataIntelligenceAnalytics?.pendingSchemaChanges],
+        ],
+      },
+    ];
+    return cards;
+  }, [analytics, propertiesEnabled]);
+
+  const topRecommendations: any[] = (nbaData?.recommendations || [])
+    .filter((r: any) => (propertiesEnabled ? true : r.category !== 'PROPERTY_MATCH'))
+    .slice(0, 3);
 
   return (
-    <div style={{ display: 'flex', flexDirection: 'column', gap: '1rem' }}>
+    <div style={{ display: 'flex', flexDirection: 'column', gap: '1rem', minWidth: 0, width: '100%' }}>
+      {/* Unified 4-Tab Insights Navigation */}
       <div className="viyaan-subtabs" role="tablist" aria-label="Insights Sections">
         {[
-          { key: 'ANALYTICS' as InsightsHubTab, label: 'Business Analytics', icon: BarChart3 },
-          { key: 'ACTIONS' as InsightsHubTab, label: 'Next Best Actions', icon: CheckCircle2 },
-          { key: 'OPPORTUNITIES' as InsightsHubTab, label: 'Opportunities & Explorer', icon: Compass },
+          { key: 'OVERVIEW' as InsightsHubTab, label: 'Overview', icon: BarChart3 },
+          { key: 'ASK_AI' as InsightsHubTab, label: 'Ask AI', icon: Sparkles },
+          {
+            key: 'OPPORTUNITIES' as InsightsHubTab,
+            label: openOppsCount !== null ? `Opportunities (${openOppsCount})` : 'Opportunities',
+            icon: Compass,
+          },
+          {
+            key: 'ACTIONS' as InsightsHubTab,
+            label: `Recommended Actions (${(nbaData?.recommendations || []).length})`,
+            icon: CheckCircle2,
+          },
         ].map(t => {
           const Icon = t.icon;
           const active = tab === t.key;
@@ -89,207 +249,192 @@ export const InsightsHubWorkspace: React.FC<InsightsHubWorkspaceProps> = ({
         })}
       </div>
 
-      {tab === 'ANALYTICS' && (
-        <div style={{ display: 'flex', flexDirection: 'column', gap: '1rem' }}>
-          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '0.5rem' }}>
+      {/* ==================== TAB 1: UNIFIED OVERVIEW ==================== */}
+      {tab === 'OVERVIEW' && (
+        <div style={{ display: 'flex', flexDirection: 'column', gap: '1.05rem', minWidth: 0 }}>
+          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '0.6rem' }}>
             <div>
-              <h3 style={{ margin: 0, color: '#fff', fontSize: '1.05rem' }}>Unified Business Analytics</h3>
+              <h3 style={{ margin: 0, color: '#fff', fontSize: '1.06rem' }}>Unified Business Insights</h3>
               <div style={{ fontSize: '0.8rem', color: 'var(--text-muted)' }}>
-                {analytics?.honestMetricsPolicy || 'Every figure is computed from authorized company records. Zero (0) is distinct from Unavailable.'}
+                {analytics?.honestMetricsPolicy || 'Every figure is derived from authorized workspace records. Zero (0) is distinct from Unavailable or Restricted.'}
               </div>
             </div>
-            <button type="button" className="btn btn-secondary btn-sm" onClick={() => void loadAnalytics()} disabled={loadingAnalytics}>
-              <RefreshCw size={14} /> {loadingAnalytics ? 'Refreshing…' : 'Refresh'}
-            </button>
+            <div style={{ display: 'flex', gap: '0.45rem', flexWrap: 'wrap' }}>
+              <button
+                type="button"
+                className="btn btn-outline-gold btn-sm"
+                onClick={() =>
+                  handleOpenAskAi('Summarize what changed in our business recently and what needs attention first.', {
+                    contextLabel: 'Insights Overview',
+                  })
+                }
+              >
+                <Sparkles size={14} /> Ask AI About Insights
+              </button>
+              <button type="button" className="btn btn-secondary btn-sm" onClick={() => void loadOverview()} disabled={loading}>
+                <RefreshCw size={14} /> {loading ? 'Refreshing…' : 'Refresh'}
+              </button>
+            </div>
           </div>
 
-          {analyticsError && (
-            <div style={{ padding: '0.75rem', borderRadius: 'var(--radius-sm)', background: 'rgba(239,68,68,0.12)', color: '#fca5a5', fontSize: '0.84rem' }}>
-              {analyticsError}
+          {error && (
+            <div role="alert" style={{ padding: '0.75rem 1rem', borderRadius: 8, background: 'rgba(239,68,68,0.12)', border: '1px solid rgba(239,68,68,0.35)', color: '#fca5a5', fontSize: '0.84rem' }}>
+              {error}
             </div>
           )}
 
-          {loadingAnalytics && !analytics ? (
-            <div style={{ fontSize: '0.85rem', color: 'var(--text-muted)' }}>Loading 6-domain analytics…</div>
-          ) : analytics ? (
-            <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(280px, 1fr))', gap: '0.9rem' }}>
-              {[
-                {
-                  title: 'Customer Analytics',
-                  d: analytics.customerAnalytics,
-                  rows: [
-                    ['Total Customers', analytics.customerAnalytics?.totalCustomers],
-                    ['New (30d)', analytics.customerAnalytics?.newCustomers30d],
-                    ['Active', analytics.customerAnalytics?.activeCustomers],
-                    ['Repeat Buyers', analytics.customerAnalytics?.repeatCustomers],
-                    ['Avg Profile Completeness', analytics.customerAnalytics?.averageProfileCompleteness, '%'],
-                    ['Avg Quality Score', analytics.customerAnalytics?.dataQualityIndicators?.averageQualityScore, '%'],
-                  ],
-                },
-                {
-                  title: `${analytics.realEstateAnalytics?.labels?.inventoryLabel || 'Real-Estate'} Analytics`,
-                  d: analytics.realEstateAnalytics,
-                  rows: [
-                    ['Projects', analytics.realEstateAnalytics?.totalProjects],
-                    ['Total Inventory', analytics.realEstateAnalytics?.totalInventory],
-                    ['Available', analytics.realEstateAnalytics?.availableInventory],
-                    ['Booked', analytics.realEstateAnalytics?.bookedInventory],
-                    ['Sold / Registered', analytics.realEstateAnalytics?.soldInventory],
-                    ['Matching Runs', analytics.realEstateAnalytics?.matchingActivityCount],
-                  ],
-                },
-                {
-                  title: 'Relationship Analytics',
-                  d: analytics.relationshipAnalytics,
-                  rows: [
-                    ['Recorded Interactions', analytics.relationshipAnalytics?.totalInteractions],
-                    ['Pending Follow-ups', analytics.relationshipAnalytics?.pendingFollowups],
-                    ['Overdue Follow-ups', analytics.relationshipAnalytics?.overdueFollowups],
-                    ['Customers w/ Interactions', analytics.relationshipAnalytics?.engagementIndicators?.customersWithRecordedInteractions],
-                  ],
-                },
-                {
-                  title: 'Campaign Analytics',
-                  d: analytics.campaignAnalytics,
-                  rows: [
-                    ['Total Campaigns', analytics.campaignAnalytics?.totalCampaigns],
-                    ['Pending Approval', analytics.campaignAnalytics?.approvalStatus?.pendingApproval],
-                    ['Approved', analytics.campaignAnalytics?.approvalStatus?.approved],
-                    ['Ready for Execution', analytics.campaignAnalytics?.approvalStatus?.readyForExecution],
-                  ],
-                },
-                {
-                  title: 'Communication Execution Analytics',
-                  d: analytics.communicationAnalytics,
-                  rows: [
-                    ['Executions', analytics.communicationAnalytics?.totalExecutions],
-                    ['Queued / Pending', analytics.communicationAnalytics?.queuedMessages],
-                    ['Delivered', analytics.communicationAnalytics?.deliveredMessages],
-                    ['Failed / Needs Retry', analytics.communicationAnalytics?.failedMessages],
-                    ['Unconfirmed Outcomes', analytics.communicationAnalytics?.unknownDeliveryOutcomes],
-                    ['Active Suppressions', analytics.communicationAnalytics?.suppressionIndicators?.activeSuppressions],
-                  ],
-                },
-                {
-                  title: 'Data Intelligence Analytics',
-                  d: analytics.dataIntelligenceAnalytics,
-                  rows: [
-                    ['Connected Sources', analytics.dataIntelligenceAnalytics?.connectedSources],
-                    ['Cataloged Datasets', analytics.dataIntelligenceAnalytics?.catalogedDatasets],
-                    ['Cataloged Rows', analytics.dataIntelligenceAnalytics?.importedRecords],
-                    ['Avg Dataset Completeness', analytics.dataIntelligenceAnalytics?.averageCompletenessScore, '%'],
-                    ['Pending Format Changes', analytics.dataIntelligenceAnalytics?.pendingSchemaChanges],
-                  ],
-                },
-              ].map((card, idx) => (
+          {/* Honest Data Availability & Reliability Banner */}
+          {availabilitySummary && (
+            <div
+              className="card"
+              style={{
+                padding: '0.95rem 1.15rem',
+                border: `1px solid ${availabilitySummary.totalCustomers === 0 ? 'rgba(251, 191, 36, 0.35)' : 'rgba(56, 189, 248, 0.3)'}`,
+                display: 'flex',
+                justifyContent: 'space-between',
+                alignItems: 'center',
+                flexWrap: 'wrap',
+                gap: '0.75rem',
+              }}
+            >
+              <div style={{ display: 'flex', gap: '0.65rem', alignItems: 'flex-start', minWidth: 0, flex: '1 1 260px' }}>
+                {availabilitySummary.totalCustomers === 0 ? (
+                  <AlertTriangle size={18} color="#fbbf24" style={{ flexShrink: 0, marginTop: 2 }} />
+                ) : (
+                  <Info size={18} color="#38bdf8" style={{ flexShrink: 0, marginTop: 2 }} />
+                )}
+                <div style={{ fontSize: '0.82rem', color: '#cbd5e1', lineHeight: 1.5 }}>
+                  <strong style={{ color: '#fff' }}>Data Availability &amp; Reliability: </strong>
+                  {availabilitySummary.totalCustomers === 0 ? (
+                    <>
+                      Customer retention and purchase-trend insights are currently data-limited because <strong>0 customer records</strong> are imported in this workspace.
+                      {propertiesEnabled && availabilitySummary.totalInventory !== null && availabilitySummary.totalInventory > 0 && (
+                        <> Validated inventory intelligence is active across <strong>{availabilitySummary.totalProjects} project(s)</strong> and <strong>{availabilitySummary.totalInventory} property record(s)</strong>.</>
+                      )}
+                    </>
+                  ) : (
+                    <>
+                      Live intelligence is grounded in <strong>{availabilitySummary.totalCustomers} customer record(s)</strong>
+                      {propertiesEnabled && availabilitySummary.totalInventory !== null ? ` and ${availabilitySummary.totalInventory} property record(s)` : ''}.
+                      {availabilitySummary.overdueFollowups ? ` ${availabilitySummary.overdueFollowups} follow-up(s) are overdue.` : ''}
+                      {availabilitySummary.failedComms ? ` ${availabilitySummary.failedComms} communication delivery issue(s) need review.` : ''}
+                    </>
+                  )}
+                </div>
+              </div>
+              {availabilitySummary.totalCustomers === 0 && (
+                <button type="button" className="btn btn-primary btn-sm" onClick={() => navigateSafe('INGESTION')}>
+                  Import Customers in Data Hub <ArrowRight size={13} />
+                </button>
+              )}
+            </div>
+          )}
+
+          {/* Top Prioritized Recommended Actions Preview */}
+          {topRecommendations.length > 0 && (
+            <div className="card" style={{ padding: '1rem 1.15rem', display: 'flex', flexDirection: 'column', gap: '0.7rem' }}>
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '0.5rem' }}>
+                <strong style={{ color: '#fff', fontSize: '0.94rem' }}>What Needs Attention Next</strong>
+                <button type="button" className="btn btn-secondary btn-sm" onClick={() => setTab('ACTIONS')}>
+                  View All Recommended Actions <ArrowRight size={13} />
+                </button>
+              </div>
+              <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(min(240px, 100%), 1fr))', gap: '0.65rem' }}>
+                {topRecommendations.map(rec => (
+                  <div key={rec.id} style={{ background: '#0f172a', borderRadius: 8, padding: '0.8rem 0.9rem', border: '1px solid var(--border-subtle)', display: 'flex', flexDirection: 'column', gap: '0.35rem' }}>
+                    <span style={{ fontSize: '0.68rem', fontWeight: 700, color: rec.priority === 'HIGH' ? '#fca5a5' : '#fde68a' }}>
+                      {rec.priority} PRIORITY
+                    </span>
+                    <div style={{ fontWeight: 600, color: '#fff', fontSize: '0.86rem' }}>{rec.recommendation}</div>
+                    <div style={{ fontSize: '0.78rem', color: 'var(--text-muted)', lineHeight: 1.4 }}>{rec.reason}</div>
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
+
+          {/* Industry-Aware Domain Analytics Grid */}
+          {loading && !analytics ? (
+            <div className="card" style={{ padding: '1.5rem', textAlign: 'center', color: 'var(--text-muted)', fontSize: '0.85rem' }}>
+              Loading unified business analytics…
+            </div>
+          ) : (
+            <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(min(270px, 100%), 1fr))', gap: '0.9rem' }}>
+              {domainCards.map((card, idx) => (
                 <div
                   key={idx}
-                  style={{
-                    background: 'var(--bg-surface)',
-                    border: '1px solid var(--border-medium)',
-                    borderRadius: 'var(--radius-md)',
-                    padding: '1rem',
-                    display: 'flex',
-                    flexDirection: 'column',
-                    gap: '0.5rem',
-                  }}
+                  className="card"
+                  style={{ padding: '1rem 1.1rem', display: 'flex', flexDirection: 'column', gap: '0.48rem' }}
                 >
-                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '0.4rem' }}>
                     <strong style={{ color: '#fff', fontSize: '0.92rem' }}>{card.title}</strong>
-                    {card.d?.permissionRestricted && <span style={{ fontSize: '0.72rem', color: '#fbbf24' }}>Restricted</span>}
+                    {card.d?.permissionRestricted && (
+                      <span style={{ fontSize: '0.7rem', color: '#fbbf24', fontWeight: 600 }}>Restricted</span>
+                    )}
                   </div>
-                  {card.rows.map(([label, pt, suffix]: any, rIdx: number) => (
-                    <div key={rIdx} style={{ display: 'flex', justifyContent: 'space-between', gap: '0.5rem', fontSize: '0.82rem', borderBottom: '1px solid var(--border-subtle)', paddingBottom: '0.25rem' }}>
-                      <span style={{ color: 'var(--text-muted)' }}>{label}</span>
-                      <span style={{ color: pt?.status === 'AVAILABLE' ? '#fff' : 'var(--text-muted)', fontWeight: 600 }}>
-                        {pt?.status === 'AVAILABLE'
-                          ? `${pt.value}${suffix || ''}`
-                          : pt?.status === 'PERMISSION_RESTRICTED'
-                            ? 'Restricted'
-                            : 'Unavailable'}
-                      </span>
-                    </div>
-                  ))}
+                  {card.rows.map(([label, pt, suffix]: any, rIdx: number) => {
+                    const fmt = formatPoint(pt, suffix);
+                    return (
+                      <div
+                        key={rIdx}
+                        style={{
+                          display: 'flex',
+                          justifyContent: 'space-between',
+                          gap: '0.5rem',
+                          fontSize: '0.82rem',
+                          borderBottom: '1px solid var(--border-subtle)',
+                          paddingBottom: '0.26rem',
+                        }}
+                      >
+                        <span style={{ color: 'var(--text-muted)' }}>{label}</span>
+                        <span style={{ color: fmt.muted ? 'var(--text-muted)' : '#fff', fontWeight: 600 }}>
+                          {fmt.text}
+                        </span>
+                      </div>
+                    );
+                  })}
                 </div>
               ))}
             </div>
-          ) : null}
-        </div>
-      )}
-
-      {tab === 'ACTIONS' && (
-        <div style={{ display: 'flex', flexDirection: 'column', gap: '0.85rem' }}>
-          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '0.5rem' }}>
-            <div>
-              <h3 style={{ margin: 0, color: '#fff', fontSize: '1.05rem' }}>Evidence-Backed Next Best Actions</h3>
-              <div style={{ fontSize: '0.8rem', color: 'var(--text-muted)' }}>
-                {nbaData?.humanApprovalNotice || 'Advisory recommendations grounded in verified company records. Human approval is always required.'}
-              </div>
-            </div>
-            <button type="button" className="btn btn-secondary btn-sm" onClick={() => void loadNba()} disabled={loadingNba}>
-              <RefreshCw size={14} /> {loadingNba ? 'Refreshing…' : 'Refresh'}
-            </button>
-          </div>
-
-          {nbaError && (
-            <div style={{ padding: '0.75rem', borderRadius: 'var(--radius-sm)', background: 'rgba(239,68,68,0.12)', color: '#fca5a5', fontSize: '0.84rem' }}>
-              {nbaError}
-            </div>
-          )}
-
-          {loadingNba && !nbaData ? (
-            <div style={{ fontSize: '0.85rem', color: 'var(--text-muted)' }}>Evaluating company records…</div>
-          ) : (nbaData?.recommendations || []).length === 0 ? (
-            <div style={{ background: 'var(--bg-surface)', border: '1px solid var(--border-subtle)', borderRadius: 'var(--radius-md)', padding: '1rem', fontSize: '0.86rem', color: 'var(--text-muted)' }}>
-              No urgent next-best-action recommendations triggered from current company records.
-            </div>
-          ) : (
-            (nbaData.recommendations || []).map((rec: any) => (
-              <div
-                key={rec.id}
-                style={{
-                  background: 'var(--bg-surface)',
-                  border: '1px solid var(--border-medium)',
-                  borderRadius: 'var(--radius-md)',
-                  padding: '1rem',
-                  display: 'flex',
-                  flexDirection: 'column',
-                  gap: '0.45rem',
-                }}
-              >
-                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '0.4rem' }}>
-                  <strong style={{ color: '#fff', fontSize: '0.94rem' }}>{rec.recommendation}</strong>
-                  <div style={{ display: 'flex', gap: '0.4rem', flexWrap: 'wrap' }}>
-                    <span style={{ fontSize: '0.7rem', padding: '0.15rem 0.45rem', borderRadius: 999, background: rec.priority === 'HIGH' ? 'rgba(239,68,68,0.18)' : 'rgba(245,158,11,0.18)', color: rec.priority === 'HIGH' ? '#fca5a5' : '#fbbf24' }}>
-                      {rec.priority}
-                    </span>
-                    <span style={{ fontSize: '0.7rem', padding: '0.15rem 0.45rem', borderRadius: 999, background: 'rgba(59,130,246,0.16)', color: '#60a5fa' }}>
-                      {rec.evidenceQuality}
-                    </span>
-                    <span style={{ fontSize: '0.7rem', padding: '0.15rem 0.45rem', borderRadius: 999, background: 'rgba(148,163,184,0.16)', color: '#cbd5e1' }}>
-                      Permission: {rec.requiredPermission}
-                    </span>
-                  </div>
-                </div>
-                <div style={{ fontSize: '0.83rem', color: 'var(--text-secondary)' }}>{rec.reason}</div>
-                {Array.isArray(rec.supportingEvidence) && rec.supportingEvidence.length > 0 && (
-                  <ul style={{ margin: '0.2rem 0 0 1.1rem', padding: 0, fontSize: '0.79rem', color: 'var(--text-muted)' }}>
-                    {rec.supportingEvidence.map((ev: string, i: number) => (
-                      <li key={i}>{ev}</li>
-                    ))}
-                  </ul>
-                )}
-                <div style={{ fontSize: '0.79rem', color: 'var(--brand-gold)', marginTop: '0.2rem' }}>
-                  Suggested Next Step (Human Approval Required): {rec.suggestedNextStep}
-                </div>
-              </div>
-            ))
           )}
         </div>
       )}
 
+      {/* ==================== TAB 2: UNIFIED ASK AI ==================== */}
+      {tab === 'ASK_AI' && (
+        <AiBusinessIntelligenceWorkspace
+          key={`ins-ask-${organizationId}`}
+          organizationId={organizationId}
+          projects={projects}
+          propertiesEnabled={propertiesEnabled}
+          streamlined
+          initialQuestion={askQuestion}
+          onInitialQuestionConsumed={() => setAskQuestion(null)}
+          initialContext={askContext}
+          onInitialContextConsumed={() => setAskContext(null)}
+        />
+      )}
+
+      {/* ==================== TAB 3: OPPORTUNITIES ==================== */}
       {tab === 'OPPORTUNITIES' && (
-        <BusinessIntelligenceWorkspace key={`ins-bi-${organizationId}`} />
+        <InsightsOpportunitiesPanel
+          key={`ins-opp-${organizationId}`}
+          organizationId={organizationId}
+          propertiesEnabled={propertiesEnabled}
+          onNavigate={navigateSafe}
+          onAskAi={handleOpenAskAi}
+        />
+      )}
+
+      {/* ==================== TAB 4: RECOMMENDED ACTIONS ==================== */}
+      {tab === 'ACTIONS' && (
+        <InsightsActionsPanel
+          key={`ins-act-${organizationId}`}
+          organizationId={organizationId}
+          propertiesEnabled={propertiesEnabled}
+          onNavigate={navigateSafe}
+          onAskAi={handleOpenAskAi}
+        />
       )}
     </div>
   );

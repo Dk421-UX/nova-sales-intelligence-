@@ -45,10 +45,14 @@ interface ChatTurn {
   createdAt?: string;
 }
 
-const QUICK_PROMPTS = [
+const UNIVERSAL_QUICK_PROMPTS = [
   'How many active customers do we have and which have outstanding follow-ups?',
   'Which segments are eligible for a campaign and how many messages were delivered?',
-  'What are the main data-quality problems and what changed in our inventory recently?',
+  'What are the main data-quality problems and operational issues right now?',
+  'Explain the biggest opportunities in our current business data',
+];
+
+const REAL_ESTATE_QUICK_PROMPTS = [
   'Show available plots below 30 lakh',
   'Which plots have missing facing information?',
   'Find the best available plots for this customer',
@@ -76,6 +80,8 @@ const STRENGTH_LABELS: Record<string, { label: string; color: string }> = {
 interface AiBusinessIntelligenceWorkspaceProps {
   organizationId?: string;
   projects?: Array<{ id: string; name: string; city?: string }>;
+  propertiesEnabled?: boolean;
+  streamlined?: boolean;
   initialQuestion?: string | null;
   onInitialQuestionConsumed?: () => void;
   initialContext?: {
@@ -90,6 +96,8 @@ interface AiBusinessIntelligenceWorkspaceProps {
 export const AiBusinessIntelligenceWorkspace: React.FC<AiBusinessIntelligenceWorkspaceProps> = ({
   organizationId,
   projects = [],
+  propertiesEnabled = true,
+  streamlined = true,
   initialQuestion,
   onInitialQuestionConsumed,
   initialContext,
@@ -226,11 +234,13 @@ export const AiBusinessIntelligenceWorkspace: React.FC<AiBusinessIntelligenceWor
       const res = await api.getAiBiConfig();
       const cfg = res.config || null;
       setConfig(cfg);
-      const defTab = cfg?.defaultDashboardConfig?.defaultSubTab;
-      if (defTab && defTab !== 'ASK') {
-        setSubTab(defTab);
-        if (defTab === 'ANALYTICS') void loadUnifiedAnalytics();
-        if (defTab === 'RECOMMENDATIONS') void loadNextBestActions();
+      if (!streamlined) {
+        const defTab = cfg?.defaultDashboardConfig?.defaultSubTab;
+        if (defTab && defTab !== 'ASK') {
+          setSubTab(defTab);
+          if (defTab === 'ANALYTICS') void loadUnifiedAnalytics();
+          if (defTab === 'RECOMMENDATIONS') void loadNextBestActions();
+        }
       }
     } catch {
       setConfig(null);
@@ -462,19 +472,27 @@ export const AiBusinessIntelligenceWorkspace: React.FC<AiBusinessIntelligenceWor
         </div>
 
         <div style={{ display: 'flex', gap: '0.45rem', flexWrap: 'wrap' }}>
-          {[
-            { key: 'ASK', label: 'AI Assistant', icon: Sparkles },
-            { key: 'ANALYTICS', label: 'Business Analytics', icon: BarChart3 },
-            { key: 'RECOMMENDATIONS', label: 'Next Best Actions', icon: CheckCircle2 },
-            { key: 'INSIGHTS', label: 'Executive Summary', icon: ShieldCheck },
-            { key: 'DOCUMENTS', label: `Knowledge Docs (${documents.length})`, icon: BookOpen },
-            { key: 'HISTORY', label: `My History (${conversations.length})`, icon: History },
-            { key: 'SETTINGS', label: 'Intelligence Config', icon: Settings },
-          ].map(tab => {
+          {(streamlined
+            ? [
+                { key: 'ASK', label: 'AI Assistant', icon: Sparkles },
+                { key: 'DOCUMENTS', label: `Knowledge Docs (${documents.length})`, icon: BookOpen },
+                { key: 'HISTORY', label: `My History (${conversations.length})`, icon: History },
+              ]
+            : [
+                { key: 'ASK', label: 'AI Assistant', icon: Sparkles },
+                { key: 'ANALYTICS', label: 'Business Analytics', icon: BarChart3 },
+                { key: 'RECOMMENDATIONS', label: 'Next Best Actions', icon: CheckCircle2 },
+                { key: 'INSIGHTS', label: 'Executive Summary', icon: ShieldCheck },
+                { key: 'DOCUMENTS', label: `Knowledge Docs (${documents.length})`, icon: BookOpen },
+                { key: 'HISTORY', label: `My History (${conversations.length})`, icon: History },
+                { key: 'SETTINGS', label: 'Intelligence Config', icon: Settings },
+              ]
+          ).map(tab => {
             const Icon = tab.icon;
             return (
               <button
                 key={tab.key}
+                type="button"
                 className={`btn btn-sm ${subTab === tab.key ? 'btn-primary' : 'btn-secondary'}`}
                 onClick={() => {
                   setSubTab(tab.key as any);
@@ -775,27 +793,29 @@ export const AiBusinessIntelligenceWorkspace: React.FC<AiBusinessIntelligenceWor
                   ))}
                 </select>
               </div>
-              <div className="viyaan-ask-context-field">
-                <label style={{ display: 'block', fontSize: '0.74rem', color: 'var(--text-muted)', marginBottom: '0.25rem' }}>
-                  Project Context (Optional)
-                </label>
-                <select
-                  aria-label="Assistant Project Context"
-                  value={contextProjectId}
-                  onChange={e => setContextProjectId(e.target.value)}
-                  className="viyaan-ask-context-select"
-                >
-                  <option value="">All Projects</option>
-                  {projects.map(p => (
-                    <option key={p.id} value={p.id}>
-                      {p.name} {p.city ? `(${p.city})` : ''}
-                    </option>
-                  ))}
-                </select>
-              </div>
+              {(propertiesEnabled || projects.length > 0) && (
+                <div className="viyaan-ask-context-field">
+                  <label style={{ display: 'block', fontSize: '0.74rem', color: 'var(--text-muted)', marginBottom: '0.25rem' }}>
+                    Project Context (Optional)
+                  </label>
+                  <select
+                    aria-label="Assistant Project Context"
+                    value={contextProjectId}
+                    onChange={e => setContextProjectId(e.target.value)}
+                    className="viyaan-ask-context-select"
+                  >
+                    <option value="">All Projects</option>
+                    {projects.map(p => (
+                      <option key={p.id} value={p.id}>
+                        {p.name} {p.city ? `(${p.city})` : ''}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              )}
             </div>
             <div className="viyaan-ask-prompts">
-              {QUICK_PROMPTS.map(prompt => (
+              {(propertiesEnabled ? [...UNIVERSAL_QUICK_PROMPTS, ...REAL_ESTATE_QUICK_PROMPTS] : UNIVERSAL_QUICK_PROMPTS).map(prompt => (
                 <button
                   key={prompt}
                   type="button"
@@ -807,6 +827,11 @@ export const AiBusinessIntelligenceWorkspace: React.FC<AiBusinessIntelligenceWor
                 </button>
               ))}
             </div>
+            {activeConversationId && turns.length > 0 && (
+              <div style={{ marginTop: '0.65rem', fontSize: '0.74rem', color: '#7dd3fc' }}>
+                Follow-up conversation active — your next question will build on this thread&apos;s validated context.
+              </div>
+            )}
           </div>
 
           {/* Conversation Stream */}
@@ -871,6 +896,13 @@ export const AiBusinessIntelligenceWorkspace: React.FC<AiBusinessIntelligenceWor
                             </span>
                           );
                         })()}
+                        {turn.answer.providerUsed && (
+                          <span style={{ fontSize: '0.7rem', padding: '0.15rem 0.5rem', borderRadius: 999, background: 'rgba(148,163,184,0.14)', color: '#cbd5e1' }}>
+                            {turn.answer.providerUsed.toLowerCase().includes('groq')
+                              ? 'Explained via Groq AI + Verified Records'
+                              : 'Verified Deterministic Engine'}
+                          </span>
+                        )}
                       </div>
 
                       {/* How this was calculated */}

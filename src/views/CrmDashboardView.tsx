@@ -893,7 +893,13 @@ export const CrmDashboardView: React.FC<CrmDashboardViewProps> = ({
 
         {activePrimaryNav === 'INSIGHTS' && (
           <LazyBoundary label="Insights">
-            <InsightsHubWorkspace key={`inshub-${selectedOrganizationId}`} organizationId={selectedOrganizationId} />
+            <InsightsHubWorkspace
+              key={`inshub-${selectedOrganizationId}`}
+              organizationId={selectedOrganizationId}
+              projects={projects}
+              propertiesEnabled={propertiesEnabled}
+              onNavigate={section => handleTabChange(section)}
+            />
           </LazyBoundary>
         )}
 
@@ -925,6 +931,8 @@ export const CrmDashboardView: React.FC<CrmDashboardViewProps> = ({
               key={`aibi-${selectedOrganizationId}`}
               organizationId={selectedOrganizationId}
               projects={projects}
+              propertiesEnabled={propertiesEnabled}
+              streamlined
               initialQuestion={pendingQuickAsk}
               onInitialQuestionConsumed={() => setPendingQuickAsk(null)}
               initialContext={pendingAiContext}
