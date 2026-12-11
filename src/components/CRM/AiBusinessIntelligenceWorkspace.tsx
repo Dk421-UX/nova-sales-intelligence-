@@ -189,7 +189,14 @@ export const AiBusinessIntelligenceWorkspace: React.FC<AiBusinessIntelligenceWor
   const loadConfig = async () => {
     try {
       const res = await api.getAiBiConfig();
-      setConfig(res.config || null);
+      const cfg = res.config || null;
+      setConfig(cfg);
+      const defTab = cfg?.defaultDashboardConfig?.defaultSubTab;
+      if (defTab && defTab !== 'ASK') {
+        setSubTab(defTab);
+        if (defTab === 'ANALYTICS') void loadUnifiedAnalytics();
+        if (defTab === 'RECOMMENDATIONS') void loadNextBestActions();
+      }
     } catch {
       setConfig(null);
     }

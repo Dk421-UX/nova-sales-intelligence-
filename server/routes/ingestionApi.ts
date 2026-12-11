@@ -24,10 +24,6 @@ import { MAX_INGESTION_FILE_BYTES } from '../services/storage/objectStorage.ts';
 import { PermissionKey, TenantDomainError } from '../services/tenant/types.ts';
 import { withSaasTenant } from './saasApi.ts';
 
-const LOCAL_DEV_ORG_ID = '00000000-0000-4000-8000-000000000001';
-const LOCAL_DEV_USER_ID = '00000000-0000-4000-8000-000000000002';
-const LOCAL_DEV_MEMBERSHIP_ID = '00000000-0000-4000-8000-000000000003';
-
 const ingestionUpload = multer({
   storage: multer.memoryStorage(),
   limits: { fileSize: MAX_INGESTION_FILE_BYTES, files: 1 },

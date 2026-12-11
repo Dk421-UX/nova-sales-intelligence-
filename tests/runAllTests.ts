@@ -888,6 +888,10 @@ async function runSuite() {
   const { runStage57UnifiedIntelligenceTests } = await import('./stage57UnifiedIntelligenceTests.ts');
   await runStage57UnifiedIntelligenceTests(assert);
 
+  // Stage 5.8 Full Platform Integration & Isolated QA Acceptance
+  const { runStage58PlatformAcceptanceTests } = await import('./stage58PlatformAcceptanceTests.ts');
+  await runStage58PlatformAcceptanceTests(assert);
+
   // -------------------------------------------------------------
   // SUMMARY & CLEANUP
   // -------------------------------------------------------------
