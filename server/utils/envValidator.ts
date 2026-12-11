@@ -1,4 +1,5 @@
 import { config } from '../config.ts';
+import { isMasterEncryptionKeyConfigured } from '../services/communications/providers/credentialVault.ts';
 
 export interface EnvValidationResult {
   isValid: boolean;
@@ -11,6 +12,7 @@ export interface EnvValidationResult {
     supabaseAnonKey: boolean;
     supabaseServiceRoleKey: boolean;
     groqApiKey: boolean;
+    commMasterEncryptionKey: boolean;
     officialWebsiteUrl: boolean;
   };
   warnings: string[];
@@ -25,6 +27,7 @@ export function validateEnvironment(): EnvValidationResult {
   const hasSupabaseAnon = Boolean(config.supabaseAnonKey);
   const hasSupabaseService = Boolean(config.supabaseServiceRoleKey);
   const hasGroqKey = Boolean(config.aiApiKey);
+  const hasCommMasterKey = isMasterEncryptionKeyConfigured();
   const hasOfficialUrl = Boolean(config.officialWebsiteUrl);
 
   const isSupabaseFullyConfigured = hasSupabaseUrl && (hasSupabaseAnon || hasSupabaseService);
@@ -35,6 +38,14 @@ export function validateEnvironment(): EnvValidationResult {
 
   if (!hasGroqKey) {
     warnings.push('GROQ_API_KEY is not configured. AI assistant will operate using verified deterministic rule-based tool execution.');
+  }
+
+  if (!hasCommMasterKey) {
+    if (isProduction) {
+      warnings.push('COMM_CREDENTIAL_MASTER_KEY (minimum 16 characters) is not configured. Saving or decrypting external communication channel credentials will be blocked in production until set.');
+    } else {
+      warnings.push('COMM_CREDENTIAL_MASTER_KEY is not set. Local development uses an ephemeral process key (saved channel secrets will not persist across restarts).');
+    }
   }
 
   if (!hasOfficialUrl) {
@@ -79,6 +90,7 @@ export function validateEnvironment(): EnvValidationResult {
       supabaseAnonKey: hasSupabaseAnon,
       supabaseServiceRoleKey: hasSupabaseService,
       groqApiKey: hasGroqKey,
+      commMasterEncryptionKey: hasCommMasterKey,
       officialWebsiteUrl: hasOfficialUrl
     },
     warnings,
@@ -88,7 +100,7 @@ export function validateEnvironment(): EnvValidationResult {
 
 export function printStartupStatus(validation: EnvValidationResult) {
   console.log(`====================================================`);
-  console.log(` NOVA PROPERTY EXPLORER — RUNTIME CONFIGURATION AUDIT`);
+  console.log(` VIYAAN AI — RUNTIME CONFIGURATION AUDIT`);
   console.log(`====================================================`);
   console.log(` Port:                     ${config.port}`);
   console.log(` Environment:              ${config.nodeEnv}`);
@@ -99,7 +111,7 @@ export function printStartupStatus(validation: EnvValidationResult) {
   console.log(` Supabase Anon/Public Key: ${validation.configuredItems.supabaseAnonKey ? '✓ Configured' : '✗ Missing'}`);
   console.log(` Supabase Service Key:     ${validation.configuredItems.supabaseServiceRoleKey ? '✓ Configured' : '✗ Missing'}`);
   console.log(` Groq AI Runtime Engine:   ${validation.configuredItems.groqApiKey ? '✓ Configured (' + config.aiModel + ')' : '⚠ Fallback Deterministic'}`);
-  console.log(` Official Nova Website:    ✓ ${config.officialWebsiteUrl}`);
+  console.log(` Credential Vault Key:     ${validation.configuredItems.commMasterEncryptionKey ? '✓ Configured (AES-256-GCM)' : '⚠ Ephemeral Dev Key'}`);
   console.log(` Local Storage Fallback:   ${config.dbPath}`);
 
   if (validation.warnings.length > 0) {

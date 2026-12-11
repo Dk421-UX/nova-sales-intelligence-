@@ -4,8 +4,8 @@ import path from 'path';
 import fs from 'fs';
 import { fileURLToPath } from 'url';
 import { config } from './config.ts';
-import { getDb } from './db/database.ts';
-import { assertRestrictedApplicationRole, getPostgresHealth, isPostgresEnabled } from './db/postgres/index.ts';
+import { closeDb, getDb } from './db/database.ts';
+import { assertRestrictedApplicationRole, closePostgresPool, getPostgresHealth, isPostgresEnabled } from './db/postgres/index.ts';
 import { runMigrations } from './db/migrations.ts';
 import { seedDatabase } from './db/seed.ts';
 import { validateEnvironment, printStartupStatus } from './utils/envValidator.ts';
@@ -234,7 +234,7 @@ const readinessMiddleware = async (req: express.Request, res: express.Response, 
         success: false,
         error: {
           code: 'DATABASE_NOT_READY',
-          message: 'Nova property data is temporarily synchronizing or unavailable. Please retry shortly.'
+          message: 'Workspace data is temporarily synchronizing or unavailable. Please retry shortly.'
         }
       });
     }
@@ -245,7 +245,7 @@ const readinessMiddleware = async (req: express.Request, res: express.Response, 
       success: false,
       error: {
         code: 'DATABASE_NOT_READY',
-        message: 'Nova property data is temporarily synchronizing or unavailable. Please retry shortly.'
+        message: 'Workspace data is temporarily synchronizing or unavailable. Please retry shortly.'
       }
     });
   }
@@ -334,9 +334,41 @@ app.use((err: any, req: express.Request, res: express.Response, next: express.Ne
 
 // Start Server (Binds to 0.0.0.0 for cloud/Render compatibility, skipped in Vercel Serverless)
 if (process.env.NODE_ENV !== 'test' && !process.env.VERCEL) {
-  app.listen(config.port, '0.0.0.0', () => {
+  const httpServer = app.listen(config.port, '0.0.0.0', () => {
     console.log(`[Server] Live on http://0.0.0.0:${config.port}`);
   });
+
+  let shuttingDown = false;
+  const gracefulShutdown = (signal: string) => {
+    if (shuttingDown) return;
+    shuttingDown = true;
+    console.log(`[Server] Received ${signal}. Draining active connections and closing database handles...`);
+    const forceTimer = setTimeout(() => {
+      console.error('[Server] Forced shutdown after 8s grace window.');
+      process.exit(1);
+    }, 8000);
+    forceTimer.unref();
+
+    httpServer.close(async () => {
+      try {
+        if (isPostgresEnabled()) {
+          await closePostgresPool();
+        } else {
+          closeDb();
+        }
+        clearTimeout(forceTimer);
+        console.log('[Server] Graceful shutdown complete.');
+        process.exit(0);
+      } catch (err: any) {
+        console.error('[Server] Error during shutdown cleanup:', err?.message || err);
+        clearTimeout(forceTimer);
+        process.exit(1);
+      }
+    });
+  };
+
+  process.once('SIGINT', () => gracefulShutdown('SIGINT'));
+  process.once('SIGTERM', () => gracefulShutdown('SIGTERM'));
 }
 
 export default app;

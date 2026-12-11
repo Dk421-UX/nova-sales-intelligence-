@@ -2,6 +2,7 @@ import { getDb } from '../db/database.ts';
 import { getPostgresHealth, isPostgresEnabled } from '../db/postgres/index.ts';
 import { getSupabase, getSupabaseAdmin, isSupabaseConfigured } from '../db/supabaseClient.ts';
 import { checkStorageHealth } from './storageService.ts';
+import { isMasterEncryptionKeyConfigured } from './communications/providers/credentialVault.ts';
 import { config } from '../config.ts';
 
 export interface HealthReport {
@@ -33,6 +34,10 @@ export interface HealthReport {
     model: string;
     configured: boolean;
     status: 'online' | 'unconfigured' | 'fallback';
+  };
+  communications: {
+    masterEncryptionKeyConfigured: boolean;
+    executionWorkerMode: 'on_demand_tick';
   };
   officialWebsite: {
     url: string;
@@ -70,6 +75,10 @@ export async function getSystemHealth(): Promise<HealthReport> {
         model: config.aiModel,
         configured: aiConfigured,
         status: aiConfigured ? 'online' : 'fallback',
+      },
+      communications: {
+        masterEncryptionKeyConfigured: isMasterEncryptionKeyConfigured(),
+        executionWorkerMode: 'on_demand_tick',
       },
       officialWebsite: {
         url: config.officialWebsiteUrl,
@@ -155,6 +164,10 @@ export async function getSystemHealth(): Promise<HealthReport> {
       model: config.aiModel,
       configured: aiConfigured,
       status: aiConfigured ? 'online' : 'fallback'
+    },
+    communications: {
+      masterEncryptionKeyConfigured: isMasterEncryptionKeyConfigured(),
+      executionWorkerMode: 'on_demand_tick',
     },
     officialWebsite: {
       url: config.officialWebsiteUrl,

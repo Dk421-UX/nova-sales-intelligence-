@@ -135,6 +135,35 @@ textarea:focus-visible {
   outline-offset: 2px;
 }
 
+.viyaan-skip-link {
+  position: fixed;
+  top: -100px;
+  left: 1rem;
+  z-index: 9999;
+  padding: 0.55rem 0.95rem;
+  background: var(--brand-gold);
+  color: var(--text-inverse);
+  font-weight: 700;
+  font-size: 0.85rem;
+  border-radius: var(--radius-sm);
+  box-shadow: var(--shadow-md);
+  transition: top var(--transition-fast);
+}
+
+.viyaan-skip-link:focus,
+.viyaan-skip-link:focus-visible {
+  top: 0.75rem;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
+}
+
 input, select, textarea {
   font-family: inherit;
   color: var(--text-primary);

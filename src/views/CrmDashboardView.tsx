@@ -155,6 +155,33 @@ export const CrmDashboardView: React.FC<CrmDashboardViewProps> = ({
     void initializeWorkspace();
   }, []);
 
+  // Keyboard accessibility: allow Escape to dismiss open inline workspace modals when not mid-submission
+  useEffect(() => {
+    const anyModalOpen =
+      isLayoutModalOpen || isReconfigOpen || isCreateProjectOpen || isDeleteProjectOpen || isClearInventoryOpen;
+    if (!anyModalOpen) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key !== 'Escape') return;
+      if (isClearInventoryOpen && !isClearingInventory) setIsClearInventoryOpen(false);
+      else if (isDeleteProjectOpen && !isDeletingProject) setIsDeleteProjectOpen(false);
+      else if (isCreateProjectOpen && !isCreatingProject) setIsCreateProjectOpen(false);
+      else if (isReconfigOpen) setIsReconfigOpen(false);
+      else if (isLayoutModalOpen && !isUploadingLayout) setIsLayoutModalOpen(false);
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [
+    isLayoutModalOpen,
+    isUploadingLayout,
+    isReconfigOpen,
+    isCreateProjectOpen,
+    isCreatingProject,
+    isDeleteProjectOpen,
+    isDeletingProject,
+    isClearInventoryOpen,
+    isClearingInventory,
+  ]);
+
   // Sync URL route changes (Browser Back / Forward / deep link) into workspace state
   useEffect(() => {
     if (routeSection && routeSection !== activeTab) {
@@ -1339,10 +1366,16 @@ export const CrmDashboardView: React.FC<CrmDashboardViewProps> = ({
 
       {/* Layout Upload & Lifecycle Management Modal */}
       {isLayoutModalOpen && currentProject && (
-        <div className="modal-overlay" onClick={() => setIsLayoutModalOpen(false)}>
+        <div
+          className="modal-overlay"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="modal-layout-manager-title"
+          onClick={() => !isUploadingLayout && setIsLayoutModalOpen(false)}
+        >
           <div className="modal-content" style={{ maxWidth: '640px', maxHeight: '90vh', overflowY: 'auto' }} onClick={e => e.stopPropagation()}>
             <div className="modal-header">
-              <h3 style={{ fontSize: '1.2rem', color: '#fff', margin: 0, display: 'flex', alignItems: 'center', gap: '0.45rem' }}>
+              <h3 id="modal-layout-manager-title" style={{ fontSize: '1.2rem', color: '#fff', margin: 0, display: 'flex', alignItems: 'center', gap: '0.45rem' }}>
                 <Layers size={18} color="var(--brand-gold)" /> Official Layout Lifecycle Manager
               </h3>
             </div>
@@ -1548,10 +1581,16 @@ export const CrmDashboardView: React.FC<CrmDashboardViewProps> = ({
 
       {/* Project Reconfiguration Modal (e.g. PLOT -> APARTMENT) */}
       {isReconfigOpen && currentProject && (
-        <div className="modal-overlay" onClick={() => setIsReconfigOpen(false)}>
+        <div
+          className="modal-overlay"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="modal-reconfig-project-title"
+          onClick={() => setIsReconfigOpen(false)}
+        >
           <div className="modal-content" style={{ maxWidth: '520px' }} onClick={e => e.stopPropagation()}>
             <div className="modal-header">
-              <h3 style={{ fontSize: '1.2rem', color: '#fff', margin: 0 }}>
+              <h3 id="modal-reconfig-project-title" style={{ fontSize: '1.2rem', color: '#fff', margin: 0 }}>
                 Reconfigure Project Classification
               </h3>
             </div>
@@ -1582,7 +1621,7 @@ export const CrmDashboardView: React.FC<CrmDashboardViewProps> = ({
                 <textarea
                   rows={3}
                   required
-                  placeholder="e.g. Nova company board decision to construct multi-storey apartments..."
+                  placeholder="e.g. Board decision to transition project into multi-storey residences..."
                   value={reconfigReason}
                   onChange={e => setReconfigReason(e.target.value)}
                   style={{ width: '100%', resize: 'none' }}
@@ -1603,12 +1642,18 @@ export const CrmDashboardView: React.FC<CrmDashboardViewProps> = ({
 
       {/* Create Project Modal */}
       {isCreateProjectOpen && (
-        <div className="modal-overlay" onClick={() => setIsCreateProjectOpen(false)}>
+        <div
+          className="modal-overlay"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="modal-create-project-title"
+          onClick={() => !isCreatingProject && setIsCreateProjectOpen(false)}
+        >
           <div className="modal-content" style={{ maxWidth: '540px' }} onClick={e => e.stopPropagation()}>
             <form onSubmit={handleCreateProject}>
               <div className="modal-header">
-                <h3 style={{ fontSize: '1.2rem', color: '#fff', margin: 0, display: 'flex', alignItems: 'center', gap: '0.45rem' }}>
-                  <PlusCircle size={18} color="var(--brand-gold)" /> + Create New Project
+                <h3 id="modal-create-project-title" style={{ fontSize: '1.2rem', color: '#fff', margin: 0, display: 'flex', alignItems: 'center', gap: '0.45rem' }}>
+                  <PlusCircle size={18} color="var(--brand-gold)" /> Create New Project
                 </h3>
               </div>
               <div className="modal-body" style={{ display: 'flex', flexDirection: 'column', gap: '1rem' }}>
@@ -1619,7 +1664,7 @@ export const CrmDashboardView: React.FC<CrmDashboardViewProps> = ({
                   <input
                     type="text"
                     required
-                    placeholder="e.g. Nova Silver Springs"
+                    placeholder="e.g. Silver Springs Phase 1"
                     value={newProjectName}
                     onChange={e => setNewProjectName(e.target.value)}
                     style={{ width: '100%' }}
@@ -1715,10 +1760,16 @@ export const CrmDashboardView: React.FC<CrmDashboardViewProps> = ({
 
       {/* Delete Project Confirmation Modal */}
       {isDeleteProjectOpen && currentProject && (
-        <div className="modal-overlay" onClick={() => setIsDeleteProjectOpen(false)}>
+        <div
+          className="modal-overlay"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="modal-delete-project-title"
+          onClick={() => !isDeletingProject && setIsDeleteProjectOpen(false)}
+        >
           <div className="modal-content" style={{ maxWidth: '480px' }} onClick={e => e.stopPropagation()}>
             <div className="modal-header">
-              <h3 style={{ fontSize: '1.15rem', color: '#ef4444', margin: 0, display: 'flex', alignItems: 'center', gap: '0.45rem' }}>
+              <h3 id="modal-delete-project-title" style={{ fontSize: '1.15rem', color: '#ef4444', margin: 0, display: 'flex', alignItems: 'center', gap: '0.45rem' }}>
                 <AlertTriangle size={20} /> Delete Project Confirmation
               </h3>
             </div>
@@ -1756,10 +1807,16 @@ export const CrmDashboardView: React.FC<CrmDashboardViewProps> = ({
 
       {/* Clear Project Inventory Modal (Phase 10 & 11) */}
       {isClearInventoryOpen && currentProject && (
-        <div className="modal-overlay" onClick={() => setIsClearInventoryOpen(false)}>
+        <div
+          className="modal-overlay"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="modal-clear-inventory-title"
+          onClick={() => !isClearingInventory && setIsClearInventoryOpen(false)}
+        >
           <div className="modal-content" style={{ maxWidth: '520px', border: '1px solid rgba(245, 158, 11, 0.4)' }} onClick={e => e.stopPropagation()}>
             <div className="modal-header" style={{ background: 'rgba(245, 158, 11, 0.1)', borderBottom: '1px solid rgba(245, 158, 11, 0.25)' }}>
-              <h3 style={{ fontSize: '1.15rem', color: '#f59e0b', margin: 0, display: 'flex', alignItems: 'center', gap: '0.5rem', fontWeight: 700 }}>
+              <h3 id="modal-clear-inventory-title" style={{ fontSize: '1.15rem', color: '#f59e0b', margin: 0, display: 'flex', alignItems: 'center', gap: '0.5rem', fontWeight: 700 }}>
                 <AlertTriangle size={20} /> Clear Project Inventory: {currentProject.name}
               </h3>
             </div>

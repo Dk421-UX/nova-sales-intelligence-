@@ -230,6 +230,9 @@ export const AppShell: React.FC<AppShellProps> = ({
 
   return (
     <div className={`viyaan-shell ${collapsed ? 'is-collapsed' : ''}`}>
+      <a href="#main-workspace-content" className="viyaan-skip-link">
+        Skip to main content
+      </a>
       {/* Desktop Collapsible Sidebar */}
       <aside className="viyaan-sidebar" aria-label="Primary Sidebar">
         <div className="viyaan-sidebar-header">
@@ -380,7 +383,7 @@ export const AppShell: React.FC<AppShellProps> = ({
           </div>
         </header>
 
-        <main className="viyaan-content">
+        <main id="main-workspace-content" tabIndex={-1} className="viyaan-content">
           <div className="viyaan-content-inner">
             <div className="viyaan-page-header">
               <div>
