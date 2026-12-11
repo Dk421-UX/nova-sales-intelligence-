@@ -21,6 +21,8 @@ import { CommunicationExecutionWorkspace } from './CommunicationExecutionWorkspa
 interface CommunicationsWorkspaceProps {
   organizationId?: string;
   projects: Project[];
+  initialSubTab?: 'EXECUTION' | 'CONSENTS' | 'TEMPLATES' | 'CHANNELS';
+  isAdmin?: boolean;
 }
 
 const PURPOSES = [
@@ -33,9 +35,18 @@ const PURPOSES = [
   { value: 'FEEDBACK_REQUEST', label: 'Customer Feedback Request' },
 ];
 
-export const CommunicationsWorkspace: React.FC<CommunicationsWorkspaceProps> = ({ organizationId, projects }) => {
+export const CommunicationsWorkspace: React.FC<CommunicationsWorkspaceProps> = ({
+  organizationId,
+  projects,
+  initialSubTab = 'EXECUTION',
+  isAdmin = true,
+}) => {
   const loadEpochRef = useRef(0);
-  const [subTab, setSubTab] = useState<'STUDIO' | 'EXECUTION' | 'CAMPAIGNS' | 'CONSENTS' | 'TEMPLATES' | 'CHANNELS'>('STUDIO');
+  const [subTab, setSubTab] = useState<'STUDIO' | 'EXECUTION' | 'CAMPAIGNS' | 'CONSENTS' | 'TEMPLATES' | 'CHANNELS'>(initialSubTab);
+
+  useEffect(() => {
+    setSubTab(initialSubTab);
+  }, [initialSubTab]);
   const [overview, setOverview] = useState<any | null>(null);
   const [campaigns, setCampaigns] = useState<any[]>([]);
   const [selectedCampaign, setSelectedCampaign] = useState<{ campaign: any; messages: any[] } | null>(null);
@@ -272,13 +283,13 @@ export const CommunicationsWorkspace: React.FC<CommunicationsWorkspaceProps> = (
           </div>
           <div style={{ display: 'flex', gap: '0.45rem', flexWrap: 'wrap' }}>
             {[
-              { key: 'STUDIO', label: 'Campaign Studio', icon: Sparkles },
-              { key: 'EXECUTION', label: 'Execution Engine', icon: Zap },
-              { key: 'CAMPAIGNS', label: `Quick Campaigns (${campaigns.length})`, icon: Send },
-              { key: 'CONSENTS', label: 'Consent & Opt-Outs', icon: ShieldCheck },
-              { key: 'TEMPLATES', label: `Templates (${templates.length})`, icon: FileText },
-              { key: 'CHANNELS', label: 'Channel Setup', icon: Settings },
-            ].map(tab => {
+              { key: 'EXECUTION', label: 'Delivery Monitor & Inbox', icon: Zap, visible: true },
+              { key: 'CONSENTS', label: 'Consent & Opt-Outs', icon: ShieldCheck, visible: true },
+              { key: 'TEMPLATES', label: `Templates (${templates.length})`, icon: FileText, visible: true },
+              { key: 'CHANNELS', label: 'Channel Setup', icon: Settings, visible: isAdmin },
+            ]
+              .filter(tab => tab.visible)
+              .map(tab => {
               const Icon = tab.icon;
               return (
                 <button

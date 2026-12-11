@@ -76,11 +76,15 @@ const STRENGTH_LABELS: Record<string, { label: string; color: string }> = {
 interface AiBusinessIntelligenceWorkspaceProps {
   organizationId?: string;
   projects?: Array<{ id: string; name: string; city?: string }>;
+  initialQuestion?: string | null;
+  onInitialQuestionConsumed?: () => void;
 }
 
 export const AiBusinessIntelligenceWorkspace: React.FC<AiBusinessIntelligenceWorkspaceProps> = ({
   organizationId,
   projects = [],
+  initialQuestion,
+  onInitialQuestionConsumed,
 }) => {
   const [subTab, setSubTab] = useState<'ASK' | 'ANALYTICS' | 'RECOMMENDATIONS' | 'INSIGHTS' | 'DOCUMENTS' | 'HISTORY' | 'SETTINGS'>('ASK');
   const loadEpochRef = useRef(0);
@@ -94,8 +98,16 @@ export const AiBusinessIntelligenceWorkspace: React.FC<AiBusinessIntelligenceWor
   const [nbaError, setNbaError] = useState<string | null>(null);
 
   // Ask state
-  const [question, setQuestion] = useState('');
+  const [question, setQuestion] = useState(initialQuestion || '');
   const [activeConversationId, setActiveConversationId] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (initialQuestion && initialQuestion.trim()) {
+      setSubTab('ASK');
+      setQuestion(initialQuestion);
+      onInitialQuestionConsumed?.();
+    }
+  }, [initialQuestion]);
   const [turns, setTurns] = useState<ChatTurn[]>([]);
   const [isAsking, setIsAsking] = useState(false);
   const [askError, setAskError] = useState<string | null>(null);

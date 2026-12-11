@@ -1,19 +1,31 @@
-import React, { useState, useEffect, useCallback } from 'react';
+import React, { useState, useEffect, useCallback, lazy } from 'react';
 import { Project } from './types/models.ts';
 import { api } from './services/api.ts';
 import { Header, Footer } from './components/Header.tsx';
-import { CustomerHomeView } from './views/CustomerHomeView.tsx';
-import { CustomerProjectView } from './views/CustomerProjectView.tsx';
-import { CrmDashboardView } from './views/CrmDashboardView.tsx';
 import { SaasLandingView } from './views/SaasLandingView.tsx';
-import { SaasAuthOnboardingView } from './views/SaasAuthOnboardingView.tsx';
-import { AskNovaAI } from './components/Customer/AskNovaAI.tsx';
+import { LazyBoundary } from './components/CRM/LazyBoundary.tsx';
 import {
   navigateToRoute,
   parseAppLocation,
   ParsedAppRoute,
   WorkspaceSectionKey,
 } from './utils/appRouter.ts';
+
+const CustomerHomeView = lazy(() =>
+  import('./views/CustomerHomeView.tsx').then(m => ({ default: m.CustomerHomeView }))
+);
+const CustomerProjectView = lazy(() =>
+  import('./views/CustomerProjectView.tsx').then(m => ({ default: m.CustomerProjectView }))
+);
+const CrmDashboardView = lazy(() =>
+  import('./views/CrmDashboardView.tsx').then(m => ({ default: m.CrmDashboardView }))
+);
+const SaasAuthOnboardingView = lazy(() =>
+  import('./views/SaasAuthOnboardingView.tsx').then(m => ({ default: m.SaasAuthOnboardingView }))
+);
+const AskNovaAI = lazy(() =>
+  import('./components/Customer/AskNovaAI.tsx').then(m => ({ default: m.AskNovaAI }))
+);
 
 function resolveInitialRoute(): ParsedAppRoute {
   const parsed = parseAppLocation(window.location);
@@ -144,54 +156,60 @@ export const App: React.FC = () => {
 
   if (route.view === 'workspaces') {
     return (
-      <SaasAuthOnboardingView
-        initialMode="workspace-select"
-        onAuthenticatedWorkspace={organizationId => {
-          api.setActiveOrganizationId(organizationId);
-          go({ view: 'crm', organizationId, section: 'OVERVIEW' });
-          window.scrollTo({ top: 0, behavior: 'smooth' });
-        }}
-        onBackToLanding={() => {
-          // Authenticated users returning from Universal Workspace Dashboard stay in workspace if one is active,
-          // or explicitly visit the public overview without dropping their session.
-          const activeOrg = api.getActiveOrganizationId();
-          if (activeOrg && localStorage.getItem('nova_auth_token')) {
-            go({ view: 'crm', organizationId: activeOrg, section: 'OVERVIEW' });
-          } else {
-            go({ view: 'landing' });
-          }
-        }}
-      />
+      <LazyBoundary label="Workspace Selector">
+        <SaasAuthOnboardingView
+          initialMode="workspace-select"
+          onAuthenticatedWorkspace={organizationId => {
+            api.setActiveOrganizationId(organizationId);
+            go({ view: 'crm', organizationId, section: 'OVERVIEW' });
+            window.scrollTo({ top: 0, behavior: 'smooth' });
+          }}
+          onBackToLanding={() => {
+            // Authenticated users returning from Universal Workspace Dashboard stay in workspace if one is active,
+            // or explicitly visit the public overview without dropping their session.
+            const activeOrg = api.getActiveOrganizationId();
+            if (activeOrg && localStorage.getItem('nova_auth_token')) {
+              go({ view: 'crm', organizationId: activeOrg, section: 'OVERVIEW' });
+            } else {
+              go({ view: 'landing' });
+            }
+          }}
+        />
+      </LazyBoundary>
     );
   }
 
   if (route.view === 'auth') {
     return (
-      <SaasAuthOnboardingView
-        initialMode={route.authMode}
-        initialInviteToken={route.inviteToken || ''}
-        onAuthenticatedWorkspace={organizationId => {
-          api.setActiveOrganizationId(organizationId);
-          go({ view: 'crm', organizationId, section: 'OVERVIEW' });
-          window.scrollTo({ top: 0, behavior: 'smooth' });
-        }}
-        onBackToLanding={() => go({ view: 'landing' })}
-      />
+      <LazyBoundary label="Sign In">
+        <SaasAuthOnboardingView
+          initialMode={route.authMode}
+          initialInviteToken={route.inviteToken || ''}
+          onAuthenticatedWorkspace={organizationId => {
+            api.setActiveOrganizationId(organizationId);
+            go({ view: 'crm', organizationId, section: 'OVERVIEW' });
+            window.scrollTo({ top: 0, behavior: 'smooth' });
+          }}
+          onBackToLanding={() => go({ view: 'landing' })}
+        />
+      </LazyBoundary>
     );
   }
 
   if (route.view === 'crm') {
     return (
       <div className="app-container">
-        <CrmDashboardView
-          routeOrganizationId={route.organizationId}
-          routeSection={route.section}
-          routeProjectId={route.projectId}
-          onRouteChange={handleWorkspaceRouteChange}
-          onLogout={handleLogout}
-          onOpenPublicShowcase={slug => handleOpenTenantShowcase(slug)}
-          onOpenWorkspaceSelector={() => go({ view: 'workspaces' })}
-        />
+        <LazyBoundary label="Company Workspace">
+          <CrmDashboardView
+            routeOrganizationId={route.organizationId}
+            routeSection={route.section}
+            routeProjectId={route.projectId}
+            onRouteChange={handleWorkspaceRouteChange}
+            onLogout={handleLogout}
+            onOpenPublicShowcase={slug => handleOpenTenantShowcase(slug)}
+            onOpenWorkspaceSelector={() => go({ view: 'workspaces' })}
+          />
+        </LazyBoundary>
       </div>
     );
   }
@@ -228,32 +246,38 @@ export const App: React.FC = () => {
           </div>
         )}
 
-        {route.view === 'home' && (
-          <CustomerHomeView
-            projects={projects}
-            isLoading={isLoading}
-            error={errorMsg}
-            onRetry={loadPublicProjects}
-            onSelectProject={handleSelectProject}
-            onOpenAi={() => setIsAiOpen(true)}
-          />
-        )}
+        <LazyBoundary label="Property Showcase">
+          {route.view === 'home' && (
+            <CustomerHomeView
+              projects={projects}
+              isLoading={isLoading}
+              error={errorMsg}
+              onRetry={loadPublicProjects}
+              onSelectProject={handleSelectProject}
+              onOpenAi={() => setIsAiOpen(true)}
+            />
+          )}
 
-        {route.view === 'project' && route.projectSlug && (
-          <CustomerProjectView
-            projectSlug={route.projectSlug}
-            onBack={() => go({ view: 'home', showcaseSlug: route.showcaseSlug })}
-          />
-        )}
+          {route.view === 'project' && route.projectSlug && (
+            <CustomerProjectView
+              projectSlug={route.projectSlug}
+              onBack={() => go({ view: 'home', showcaseSlug: route.showcaseSlug })}
+            />
+          )}
+        </LazyBoundary>
       </main>
 
       <Footer tenantSlug={route.showcaseSlug} />
 
-      <AskNovaAI
-        isOpen={isAiOpen}
-        onClose={() => setIsAiOpen(false)}
-        currentProjectSlug={route.view === 'project' ? route.projectSlug : undefined}
-      />
+      {isAiOpen && (
+        <LazyBoundary label="Assistant">
+          <AskNovaAI
+            isOpen={isAiOpen}
+            onClose={() => setIsAiOpen(false)}
+            currentProjectSlug={route.view === 'project' ? route.projectSlug : undefined}
+          />
+        </LazyBoundary>
+      )}
     </div>
   );
 };

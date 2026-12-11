@@ -2,7 +2,9 @@ import { AuthFlowMode } from '../views/SaasAuthOnboardingView.tsx';
 
 export type WorkspaceSectionKey =
   | 'OVERVIEW'
+  | 'PROPERTIES'
   | 'PLOT_EXPLORER'
+  | 'CAMPAIGNS'
   | 'COMMUNICATIONS'
   | 'AI_BI'
   | 'INTELLIGENCE'
@@ -17,9 +19,22 @@ export type WorkspaceSectionKey =
   | 'SETTINGS'
   | 'AUDIT';
 
+export type PrimaryNavKey =
+  | 'OVERVIEW'
+  | 'CUSTOMERS'
+  | 'PROPERTIES'
+  | 'DATA_HUB'
+  | 'INSIGHTS'
+  | 'CAMPAIGNS'
+  | 'COMMUNICATIONS'
+  | 'ASK_AI'
+  | 'SETTINGS';
+
 export const SECTION_TO_SLUG: Record<WorkspaceSectionKey, string> = {
   OVERVIEW: 'overview',
+  PROPERTIES: 'properties',
   PLOT_EXPLORER: 'plot-explorer',
+  CAMPAIGNS: 'campaigns',
   COMMUNICATIONS: 'communications',
   AI_BI: 'ask-business',
   INTELLIGENCE: 'intelligence',
@@ -35,9 +50,67 @@ export const SECTION_TO_SLUG: Record<WorkspaceSectionKey, string> = {
   AUDIT: 'activity',
 };
 
-export const SLUG_TO_SECTION: Record<string, WorkspaceSectionKey> = Object.fromEntries(
-  Object.entries(SECTION_TO_SLUG).map(([k, v]) => [v, k as WorkspaceSectionKey])
-) as Record<string, WorkspaceSectionKey>;
+export function mapSectionToPrimaryNav(section: WorkspaceSectionKey): PrimaryNavKey {
+  switch (section) {
+    case 'OVERVIEW':
+      return 'OVERVIEW';
+    case 'CUSTOMERS':
+    case 'PURCHASES':
+    case 'RETENTION':
+      return 'CUSTOMERS';
+    case 'PROPERTIES':
+    case 'PLOT_EXPLORER':
+    case 'INVENTORY':
+    case 'HEALTH':
+      return 'PROPERTIES';
+    case 'INGESTION':
+    case 'QUALITY':
+      return 'DATA_HUB';
+    case 'INTELLIGENCE':
+      return 'INSIGHTS';
+    case 'CAMPAIGNS':
+      return 'CAMPAIGNS';
+    case 'COMMUNICATIONS':
+      return 'COMMUNICATIONS';
+    case 'AI_BI':
+      return 'ASK_AI';
+    case 'TEAM':
+    case 'SETTINGS':
+    case 'AUDIT':
+      return 'SETTINGS';
+  }
+}
+
+export function mapPrimaryNavToSection(nav: PrimaryNavKey): WorkspaceSectionKey {
+  switch (nav) {
+    case 'OVERVIEW':
+      return 'OVERVIEW';
+    case 'CUSTOMERS':
+      return 'CUSTOMERS';
+    case 'PROPERTIES':
+      return 'PROPERTIES';
+    case 'DATA_HUB':
+      return 'INGESTION';
+    case 'INSIGHTS':
+      return 'INTELLIGENCE';
+    case 'CAMPAIGNS':
+      return 'CAMPAIGNS';
+    case 'COMMUNICATIONS':
+      return 'COMMUNICATIONS';
+    case 'ASK_AI':
+      return 'AI_BI';
+    case 'SETTINGS':
+      return 'SETTINGS';
+  }
+}
+
+export const SLUG_TO_SECTION: Record<string, WorkspaceSectionKey> = {
+  ...(Object.fromEntries(
+    Object.entries(SECTION_TO_SLUG).map(([k, v]) => [v, k as WorkspaceSectionKey])
+  ) as Record<string, WorkspaceSectionKey>),
+  'data-hub': 'INGESTION',
+  'ask-ai': 'AI_BI',
+};
 
 export type ParsedAppRoute =
   | { view: 'landing' }

@@ -29,7 +29,7 @@ export const SaasLandingView: React.FC<SaasLandingViewProps> = ({
 }) => {
   const [productName, setProductName] = useState('Universal Data Intelligence Platform');
   const [productTagline, setProductTagline] = useState(
-    'Bring scattered spreadsheets, customer records, and sales history into one private company workspace—so your team can trust every profile and make confident decisions.'
+    'An intelligent business platform that helps organizations unify scattered spreadsheets, understand every customer relationship, and make evidence-backed decisions with grounded AI.'
   );
   const [activeDocTopic, setActiveDocTopic] = useState<'getting-started' | 'onboarding' | 'workspace' | 'data' | 'security' | 'integrations'>('getting-started');
   const [contactName, setContactName] = useState('');
@@ -166,7 +166,7 @@ export const SaasLandingView: React.FC<SaasLandingViewProps> = ({
                 letterSpacing: '-0.025em',
               }}
             >
-              Turn scattered business records into one trustworthy customer directory.
+              Understand your data, customers, and opportunities in one simple workspace.
             </h1>
             <p style={{ margin: '1.15rem 0 1.8rem', fontSize: '1.02rem', lineHeight: 1.65, color: '#94a3b8', maxWidth: 620 }}>
               {productTagline}
@@ -219,6 +219,71 @@ export const SaasLandingView: React.FC<SaasLandingViewProps> = ({
                 </div>
               </div>
             ))}
+          </div>
+        </section>
+
+        {/* How Viyaan AI Works + Grounded AI Explanation */}
+        <section id="how-it-works" style={{ borderTop: '1px solid rgba(148, 163, 184, 0.12)', padding: '2.75rem 1.25rem' }}>
+          <div className="max-w-7xl" style={{ display: 'flex', flexDirection: 'column', gap: '1.5rem' }}>
+            <div style={{ maxWidth: 680 }}>
+              <span style={{ fontSize: '0.75rem', fontWeight: 700, color: 'var(--brand-gold)', textTransform: 'uppercase', letterSpacing: '0.06em' }}>
+                How Viyaan AI Works
+              </span>
+              <h2 style={{ margin: '0.35rem 0 0', fontSize: 'clamp(1.35rem, 2.5vw, 1.65rem)', fontWeight: 700, color: '#f8fafc' }}>
+                Powerful intelligence underneath. Simple daily workflow on the surface.
+              </h2>
+            </div>
+
+            <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(240px, 1fr))', gap: '1rem' }}>
+              {[
+                {
+                  step: '01',
+                  title: 'Connect & Import Your Data',
+                  desc: 'Upload Excel or CSV spreadsheets, preview every column, review warnings and duplicates, and import approved records without losing original source values.',
+                },
+                {
+                  step: '02',
+                  title: 'Understand Customers & Operations',
+                  desc: 'Bring purchase history, preferences, follow-ups, and real-time analytics together in one clear view—honestly separating verified zeros from missing records.',
+                },
+                {
+                  step: '03',
+                  title: 'Ask AI & Take Approved Action',
+                  desc: 'Ask plain-language questions grounded strictly in your authorized company records, review evidence-backed recommendations, and run consent-verified campaigns.',
+                },
+              ].map(item => (
+                <div key={item.step} className="card" style={{ padding: '1.25rem', display: 'flex', flexDirection: 'column', gap: '0.5rem' }}>
+                  <span style={{ fontSize: '0.76rem', fontWeight: 800, color: 'var(--brand-gold)' }}>STEP {item.step}</span>
+                  <h3 style={{ margin: 0, fontSize: '1.02rem', color: '#f8fafc' }}>{item.title}</h3>
+                  <p style={{ margin: 0, fontSize: '0.86rem', color: '#94a3b8', lineHeight: 1.55 }}>{item.desc}</p>
+                </div>
+              ))}
+            </div>
+
+            <div
+              className="card"
+              style={{
+                padding: '1.25rem 1.4rem',
+                display: 'flex',
+                justifyContent: 'space-between',
+                alignItems: 'center',
+                flexWrap: 'wrap',
+                gap: '1rem',
+                border: '1px solid rgba(212, 175, 55, 0.28)',
+              }}
+            >
+              <div style={{ maxWidth: 740 }}>
+                <div style={{ display: 'flex', alignItems: 'center', gap: '0.45rem', color: 'var(--brand-gold)', fontWeight: 700, fontSize: '0.84rem', marginBottom: '0.25rem' }}>
+                  <ShieldCheck size={16} /> Evidence-Grounded AI Built for Business Trust
+                </div>
+                <div style={{ fontSize: '0.88rem', color: '#cbd5e1', lineHeight: 1.6 }}>
+                  Every AI answer cites supporting company records, respects each employee&apos;s workspace permissions, protects customer contact details before external language-model phrasing, and never invents figures or sends messages automatically.
+                </div>
+              </div>
+              <button className="btn btn-primary btn-sm" onClick={onGetStarted}>
+                Start Private Workspace <ArrowRight size={14} />
+              </button>
+            </div>
           </div>
         </section>
 
