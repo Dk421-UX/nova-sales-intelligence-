@@ -26,8 +26,8 @@ const DataHubShellWorkspace = lazy(() =>
 const InsightsHubWorkspace = lazy(() =>
   import('../components/CRM/InsightsHubWorkspace.tsx').then(m => ({ default: m.InsightsHubWorkspace }))
 );
-const CampaignStudioWorkspace = lazy(() =>
-  import('../components/CRM/CampaignStudioWorkspace.tsx').then(m => ({ default: m.CampaignStudioWorkspace }))
+const CampaignsHubWorkspace = lazy(() =>
+  import('../components/CRM/CampaignsHubWorkspace.tsx').then(m => ({ default: m.CampaignsHubWorkspace }))
 );
 const CommunicationsWorkspace = lazy(() =>
   import('../components/CRM/CommunicationsWorkspace.tsx').then(m => ({ default: m.CommunicationsWorkspace }))
@@ -905,10 +905,21 @@ export const CrmDashboardView: React.FC<CrmDashboardViewProps> = ({
 
         {activePrimaryNav === 'CAMPAIGNS' && (
           <LazyBoundary label="Campaigns">
-            <CampaignStudioWorkspace
+            <CampaignsHubWorkspace
               key={`camp-${selectedOrganizationId}`}
               organizationId={selectedOrganizationId}
               projects={projects}
+              propertiesEnabled={propertiesEnabled}
+              isAdmin={isAdmin}
+              onOpenChannelSettings={() => {
+                setCommInitialSubTab('CHANNELS');
+                handleTabChange('COMMUNICATIONS');
+              }}
+              onAskAi={(prompt, ctx) => {
+                setPendingQuickAsk(prompt);
+                setPendingAiContext(ctx || null);
+                handleTabChange('AI_BI');
+              }}
             />
           </LazyBoundary>
         )}

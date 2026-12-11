@@ -21,6 +21,9 @@ import { Project } from '../../types/models.ts';
 interface CampaignStudioWorkspaceProps {
   organizationId?: string;
   projects: Project[];
+  initialSection?: StudioSection;
+  propertiesEnabled?: boolean;
+  onGoToDelivery?: () => void;
 }
 
 type StudioSection = 'OVERVIEW' | 'CAMPAIGNS' | 'TEMPLATES' | 'APPROVALS';
@@ -39,9 +42,16 @@ const STATUS_STYLE: Record<string, { color: string; bg: string }> = {
 export const CampaignStudioWorkspace: React.FC<CampaignStudioWorkspaceProps> = ({
   organizationId,
   projects,
+  initialSection = 'OVERVIEW',
+  propertiesEnabled = true,
+  onGoToDelivery,
 }) => {
   const loadEpochRef = useRef(0);
-  const [section, setSection] = useState<StudioSection>('OVERVIEW');
+  const [section, setSection] = useState<StudioSection>(initialSection);
+
+  useEffect(() => {
+    setSection(initialSection);
+  }, [initialSection]);
   const [loading, setLoading] = useState(true);
   const [notice, setNotice] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -421,10 +431,10 @@ export const CampaignStudioWorkspace: React.FC<CampaignStudioWorkspaceProps> = (
         <div>
           <div style={{ display: 'flex', alignItems: 'center', gap: '0.45rem' }}>
             <Sparkles size={16} color="#d4af37" />
-            <strong style={{ color: '#fff', fontSize: '1rem' }}>Intelligent Campaign Studio (Stage 5.5 Planning)</strong>
+            <strong style={{ color: '#fff', fontSize: '1rem' }}>Campaign Studio</strong>
           </div>
           <div style={{ fontSize: '0.78rem', color: 'var(--text-muted)', marginTop: '0.2rem' }}>
-            Plan, personalize, validate, and approve consent-verified campaigns. Zero messages are dispatched in Stage 5.5 (execution is Stage 5.6).
+            Plan, personalize, validate, and approve consent-verified campaigns before delivery.
           </div>
         </div>
         <div style={{ display: 'flex', gap: '0.45rem', flexWrap: 'wrap' }}>
@@ -474,7 +484,7 @@ export const CampaignStudioWorkspace: React.FC<CampaignStudioWorkspaceProps> = (
                 {[
                   { label: 'Total Planned Campaigns', value: metrics?.totalCampaigns ?? 0 },
                   { label: 'Pending Approval', value: metrics?.pendingApprovalCount ?? 0 },
-                  { label: 'Ready for Stage 5.6', value: metrics?.readyForExecutionCount ?? 0 },
+                  { label: 'Ready to Send', value: metrics?.readyForExecutionCount ?? 0 },
                   { label: 'Eligible Audience Snapshots', value: metrics?.totalEligibleAudience ?? 0 },
                   { label: 'Excluded (Consent/Contact)', value: metrics?.totalExcludedAudience ?? 0 },
                   {
@@ -845,7 +855,12 @@ export const CampaignStudioWorkspace: React.FC<CampaignStudioWorkspaceProps> = (
                   )}
                   {selectedDetail.campaign.status === 'APPROVED' && (
                     <button type="button" className="btn btn-primary btn-sm" onClick={() => void handleApprovalAction('MARK_READY')}>
-                      Mark Ready for Stage 5.6 Execution
+                      Mark Ready to Send
+                    </button>
+                  )}
+                  {selectedDetail.campaign.status === 'READY_FOR_EXECUTION' && onGoToDelivery && (
+                    <button type="button" className="btn btn-primary btn-sm" onClick={onGoToDelivery}>
+                      Proceed to Delivery &amp; Activity →
                     </button>
                   )}
                   {selectedDetail.campaign.status !== 'ARCHIVED' && (
