@@ -567,6 +567,39 @@ export const CustomerMasterWorkspace: React.FC<CustomerMasterWorkspaceProps> = (
                 </form>
               </div>
 
+              {/* Stage 5.7: Property Matching History */}
+              <div>
+                <div style={{ fontSize: '0.78rem', fontWeight: 700, color: '#cbd5e1', marginBottom: '0.4rem' }}>
+                  Property Matching History ({Array.isArray(selectedProfile.matchingHistory) ? selectedProfile.matchingHistory.length : 0})
+                </div>
+                {Array.isArray(selectedProfile.matchingHistory) && selectedProfile.matchingHistory.length > 0 ? (
+                  selectedProfile.matchingHistory.slice(0, 5).map((run: any) => (
+                    <div key={run.id} style={{ padding: '0.45rem 0.6rem', background: '#0f172a', borderRadius: 6, marginBottom: '0.3rem', fontSize: '0.75rem', color: '#94a3b8' }}>
+                      <strong style={{ color: '#e2e8f0' }}>{run.matchedCount} matched</strong> / {run.candidateCount} evaluated · {run.algorithmVersion} (v{run.configVersion}) · {run.createdAt ? new Date(run.createdAt).toLocaleDateString() : ''}
+                    </div>
+                  ))
+                ) : (
+                  <div style={{ fontSize: '0.74rem', color: '#64748b' }}>No property matching runs recorded for this customer yet.</div>
+                )}
+              </div>
+
+              {/* Stage 5.7: Campaign Participation */}
+              <div>
+                <div style={{ fontSize: '0.78rem', fontWeight: 700, color: '#cbd5e1', marginBottom: '0.4rem' }}>
+                  Campaign Participation ({Array.isArray(selectedProfile.campaignParticipation) ? selectedProfile.campaignParticipation.length : 0})
+                </div>
+                {Array.isArray(selectedProfile.campaignParticipation) && selectedProfile.campaignParticipation.length > 0 ? (
+                  selectedProfile.campaignParticipation.slice(0, 5).map((cp: any) => (
+                    <div key={`${cp.snapshotId}-${cp.campaignId}`} style={{ padding: '0.45rem 0.6rem', background: '#0f172a', borderRadius: 6, marginBottom: '0.3rem', fontSize: '0.75rem', color: '#94a3b8' }}>
+                      <strong style={{ color: '#e2e8f0' }}>{cp.campaignName}</strong> ({cp.channelType}) · {cp.eligibilityStatus}
+                      {cp.exclusionReason ? ` — ${cp.exclusionReason}` : ''}
+                    </div>
+                  ))
+                ) : (
+                  <div style={{ fontSize: '0.74rem', color: '#64748b' }}>No campaign audience participation recorded for this customer yet.</div>
+                )}
+              </div>
+
               {/* Unified Chronological Relationship Timeline */}
               {selectedProfile.relationshipTimeline?.events?.length > 0 && (
                 <div>

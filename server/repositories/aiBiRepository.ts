@@ -10,7 +10,12 @@ import {
   sanitizeUntrustedDocumentText,
 } from '../services/aiBi/orchestrator.ts';
 import {
+  DEFAULT_AI_DATA_POLICY,
+  DEFAULT_AI_FEATURE_PERMISSIONS,
   DEFAULT_AI_SETTINGS,
+  DEFAULT_DASHBOARD_CONFIG,
+  DEFAULT_INTELLIGENCE_MODULES,
+  DEFAULT_RECOMMENDATION_POLICY,
   OrganizationAiSettings,
 } from '../services/aiBi/providerLayer.ts';
 import { TenantDomainError } from '../services/tenant/types.ts';
@@ -70,31 +75,33 @@ async function recordAiAudit(
 export const aiBiRepository = {
   async getAiSettings(ctx: ScopeContext): Promise<OrganizationAiSettings> {
     assertStaffContext(ctx);
+    const hydrate = (r: any): OrganizationAiSettings => {
+      if (!r) return { ...DEFAULT_AI_SETTINGS };
+      const extra = parseJsonSafe<Record<string, any>>(r.intelligence_config_json, {});
+      return {
+        providerType: r.provider_type || 'deterministic_only',
+        endpointUrl: r.endpoint_url || null,
+        modelName: r.model_name || null,
+        externalAiEnabled: Boolean(r.external_ai_enabled),
+        maxContextChars: Number(r.max_context_chars || 6000),
+        timeoutMs: Number(r.timeout_ms || 12000),
+        piiPolicy: extra.piiPolicy || DEFAULT_AI_SETTINGS.piiPolicy,
+        enabledModules: { ...DEFAULT_INTELLIGENCE_MODULES, ...(extra.enabledModules || {}) },
+        aiDataPolicy: { ...DEFAULT_AI_DATA_POLICY, ...(extra.aiDataPolicy || {}) },
+        aiFeaturePermissions: { ...DEFAULT_AI_FEATURE_PERMISSIONS, ...(extra.aiFeaturePermissions || {}) },
+        recommendationPolicy: { ...DEFAULT_RECOMMENDATION_POLICY, ...(extra.recommendationPolicy || {}) },
+        defaultDashboardConfig: { ...DEFAULT_DASHBOARD_CONFIG, ...(extra.defaultDashboardConfig || {}) },
+      };
+    };
+
     if (isPostgresEnabled()) {
       return runScopedRead(ctx, async db => {
         const res = await db.query<any>(`SELECT * FROM organization_ai_settings WHERE organization_id = $1`, [ctx.organizationId]);
-        const r = res.rows[0];
-        if (!r) return { ...DEFAULT_AI_SETTINGS };
-        return {
-          providerType: r.provider_type || 'deterministic_only',
-          endpointUrl: r.endpoint_url || null,
-          modelName: r.model_name || null,
-          externalAiEnabled: Boolean(r.external_ai_enabled),
-          maxContextChars: Number(r.max_context_chars || 6000),
-          timeoutMs: Number(r.timeout_ms || 12000),
-        };
+        return hydrate(res.rows[0]);
       });
     }
     const r = getDb().prepare(`SELECT * FROM organization_ai_settings WHERE organization_id = ?`).get(ctx.organizationId) as any;
-    if (!r) return { ...DEFAULT_AI_SETTINGS };
-    return {
-      providerType: r.provider_type || 'deterministic_only',
-      endpointUrl: r.endpoint_url || null,
-      modelName: r.model_name || null,
-      externalAiEnabled: Boolean(r.external_ai_enabled),
-      maxContextChars: Number(r.max_context_chars || 6000),
-      timeoutMs: Number(r.timeout_ms || 12000),
-    };
+    return hydrate(r);
   },
 
   async updateAiSettings(ctx: ScopeContext, patch: Partial<OrganizationAiSettings>): Promise<OrganizationAiSettings> {
@@ -107,14 +114,28 @@ export const aiBiRepository = {
       externalAiEnabled: patch.externalAiEnabled !== undefined ? Boolean(patch.externalAiEnabled) : cur.externalAiEnabled,
       maxContextChars: Math.max(1000, Math.min(32000, Number(patch.maxContextChars ?? cur.maxContextChars))),
       timeoutMs: Math.max(2000, Math.min(60000, Number(patch.timeoutMs ?? cur.timeoutMs))),
+      piiPolicy: patch.piiPolicy || cur.piiPolicy || 'MASK_BEFORE_EXTERNAL_AI',
+      enabledModules: { ...DEFAULT_INTELLIGENCE_MODULES, ...(cur.enabledModules || {}), ...(patch.enabledModules || {}) },
+      aiDataPolicy: { ...DEFAULT_AI_DATA_POLICY, ...(cur.aiDataPolicy || {}), ...(patch.aiDataPolicy || {}) },
+      aiFeaturePermissions: { ...DEFAULT_AI_FEATURE_PERMISSIONS, ...(cur.aiFeaturePermissions || {}), ...(patch.aiFeaturePermissions || {}) },
+      recommendationPolicy: { ...DEFAULT_RECOMMENDATION_POLICY, ...(cur.recommendationPolicy || {}), ...(patch.recommendationPolicy || {}) },
+      defaultDashboardConfig: { ...DEFAULT_DASHBOARD_CONFIG, ...(cur.defaultDashboardConfig || {}), ...(patch.defaultDashboardConfig || {}) },
     };
+    const intelligenceConfigJson = JSON.stringify({
+      piiPolicy: next.piiPolicy,
+      enabledModules: next.enabledModules,
+      aiDataPolicy: next.aiDataPolicy,
+      aiFeaturePermissions: next.aiFeaturePermissions,
+      recommendationPolicy: next.recommendationPolicy,
+      defaultDashboardConfig: next.defaultDashboardConfig,
+    });
     const now = new Date().toISOString();
 
     if (isPostgresEnabled()) {
       await runScopedWrite(ctx, async db => {
         await db.query(
-          `INSERT INTO organization_ai_settings (organization_id, provider_type, endpoint_url, model_name, external_ai_enabled, max_context_chars, timeout_ms, created_at, updated_at)
-           VALUES ($1, $2, $3, $4, $5, $6, $7, $8::timestamptz, $8::timestamptz)
+          `INSERT INTO organization_ai_settings (organization_id, provider_type, endpoint_url, model_name, external_ai_enabled, max_context_chars, timeout_ms, intelligence_config_json, created_at, updated_at)
+           VALUES ($1, $2, $3, $4, $5, $6, $7, $8::jsonb, $9::timestamptz, $9::timestamptz)
            ON CONFLICT (organization_id) DO UPDATE SET
              provider_type = EXCLUDED.provider_type,
              endpoint_url = EXCLUDED.endpoint_url,
@@ -122,18 +143,19 @@ export const aiBiRepository = {
              external_ai_enabled = EXCLUDED.external_ai_enabled,
              max_context_chars = EXCLUDED.max_context_chars,
              timeout_ms = EXCLUDED.timeout_ms,
+             intelligence_config_json = EXCLUDED.intelligence_config_json,
              updated_at = EXCLUDED.updated_at`,
-          [ctx.organizationId, next.providerType, next.endpointUrl, next.modelName, next.externalAiEnabled, next.maxContextChars, next.timeoutMs, now]
+          [ctx.organizationId, next.providerType, next.endpointUrl, next.modelName, next.externalAiEnabled, next.maxContextChars, next.timeoutMs, intelligenceConfigJson, now]
         );
-        await recordAiAudit(ctx, { entityId: ctx.organizationId, action: 'AI_SETTINGS_UPDATED', newValues: { providerType: next.providerType, externalAiEnabled: next.externalAiEnabled } }, db);
+        await recordAiAudit(ctx, { entityId: ctx.organizationId, action: 'AI_SETTINGS_UPDATED', newValues: { providerType: next.providerType, externalAiEnabled: next.externalAiEnabled, piiPolicy: next.piiPolicy } }, db);
       });
       return next;
     }
 
     getDb()
       .prepare(
-        `INSERT INTO organization_ai_settings (organization_id, provider_type, endpoint_url, model_name, external_ai_enabled, max_context_chars, timeout_ms, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+        `INSERT INTO organization_ai_settings (organization_id, provider_type, endpoint_url, model_name, external_ai_enabled, max_context_chars, timeout_ms, intelligence_config_json, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
          ON CONFLICT(organization_id) DO UPDATE SET
            provider_type = excluded.provider_type,
            endpoint_url = excluded.endpoint_url,
@@ -141,10 +163,11 @@ export const aiBiRepository = {
            external_ai_enabled = excluded.external_ai_enabled,
            max_context_chars = excluded.max_context_chars,
            timeout_ms = excluded.timeout_ms,
+           intelligence_config_json = excluded.intelligence_config_json,
            updated_at = excluded.updated_at`
       )
-      .run(ctx.organizationId, next.providerType, next.endpointUrl, next.modelName, next.externalAiEnabled ? 1 : 0, next.maxContextChars, next.timeoutMs, now, now);
-    await recordAiAudit(ctx, { entityId: ctx.organizationId, action: 'AI_SETTINGS_UPDATED', newValues: { providerType: next.providerType, externalAiEnabled: next.externalAiEnabled } });
+      .run(ctx.organizationId, next.providerType, next.endpointUrl, next.modelName, next.externalAiEnabled ? 1 : 0, next.maxContextChars, next.timeoutMs, intelligenceConfigJson, now, now);
+    await recordAiAudit(ctx, { entityId: ctx.organizationId, action: 'AI_SETTINGS_UPDATED', newValues: { providerType: next.providerType, externalAiEnabled: next.externalAiEnabled, piiPolicy: next.piiPolicy } });
     return next;
   },
 

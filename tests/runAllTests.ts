@@ -884,6 +884,10 @@ async function runSuite() {
   const { runStage56ExecutionTests } = await import('./stage56ExecutionTests.ts');
   await runStage56ExecutionTests(assert);
 
+  // Stage 5.7 Unified AI Intelligence & Business Analytics
+  const { runStage57UnifiedIntelligenceTests } = await import('./stage57UnifiedIntelligenceTests.ts');
+  await runStage57UnifiedIntelligenceTests(assert);
+
   // -------------------------------------------------------------
   // SUMMARY & CLEANUP
   // -------------------------------------------------------------

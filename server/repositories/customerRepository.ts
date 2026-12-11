@@ -151,6 +151,8 @@ export const customerRepository = {
           execItemsRes,
           inboundRes,
           enqRes,
+          matchRunsRes,
+          campaignSnapsRes,
         ] = await Promise.all([
           db.query<any>(
             `SELECT * FROM customer_contacts WHERE organization_id = $1 AND customer_id = $2 ORDER BY is_primary DESC, created_at ASC`,
@@ -238,7 +240,62 @@ export const customerRepository = {
              ORDER BY e.created_at DESC LIMIT 25`,
             [ctx.organizationId, customerId]
           ),
+          db.query<any>(
+            `SELECT id, project_scope_id, algorithm_version, config_version, candidate_count, matched_count, excluded_count, results_snapshot, created_at
+             FROM property_matching_runs
+             WHERE organization_id = $1 AND customer_id = $2
+             ORDER BY created_at DESC LIMIT 15`,
+            [ctx.organizationId, customerId]
+          ).catch(() => ({ rows: [] })),
+          db.query<any>(
+            `SELECT s.id AS snapshot_id, s.campaign_id, s.channel_type, s.members_snapshot, s.created_at AS snapshot_created_at,
+                    c.name AS campaign_name, c.campaign_type, c.status AS campaign_status
+             FROM campaign_audience_snapshots s
+             JOIN campaign_studio_campaigns c ON c.organization_id = s.organization_id AND c.id = s.campaign_id
+             WHERE s.organization_id = $1
+             ORDER BY s.created_at DESC LIMIT 40`,
+            [ctx.organizationId]
+          ).catch(() => ({ rows: [] })),
         ]);
+
+        const matchingHistory = (matchRunsRes.rows || []).map((r: any) => {
+          const parsedResults = parseJsonSafe<any[]>(r.results_snapshot, []);
+          return {
+            id: r.id,
+            projectScopeId: r.project_scope_id || null,
+            algorithmVersion: r.algorithm_version || 'stage54-v1.0',
+            configVersion: Number(r.config_version || 1),
+            candidateCount: Number(r.candidate_count || 0),
+            matchedCount: Number(r.matched_count || 0),
+            excludedCount: Number(r.excluded_count || 0),
+            topMatches: parsedResults.slice(0, 3).map((m: any) => ({
+              propertyId: m?.property?.propertyId || m?.propertyId || null,
+              propertyNumber: m?.property?.propertyNumber || m?.propertyNumber || null,
+              projectName: m?.property?.projectName || m?.projectName || null,
+              compatibilityScore: m?.compatibilityScore ?? null,
+            })),
+            createdAt: r.created_at,
+          };
+        });
+
+        const campaignParticipation: any[] = [];
+        for (const snap of campaignSnapsRes.rows || []) {
+          const members = parseJsonSafe<any[]>(snap.members_snapshot, []);
+          const found = members.find((m: any) => m?.customerId === customerId || m?.customer_id === customerId);
+          if (found) {
+            campaignParticipation.push({
+              campaignId: snap.campaign_id,
+              campaignName: snap.campaign_name,
+              campaignType: snap.campaign_type,
+              campaignStatus: snap.campaign_status,
+              channelType: snap.channel_type,
+              snapshotId: snap.snapshot_id,
+              eligibilityStatus: found.eligible === false ? 'EXCLUDED' : 'ELIGIBLE',
+              exclusionReason: found.exclusionReason || found.exclusion_reason || null,
+              snapshotCreatedAt: snap.snapshot_created_at,
+            });
+          }
+        }
 
         const mergedComms = [...commRes.rows, ...execItemsRes.rows, ...inboundRes.rows];
         const preferences = prefRes.rows[0] || null;
@@ -289,6 +346,9 @@ export const customerRepository = {
           preferences,
           consents: consentsRes.rows,
           communications: mergedComms,
+          inboundReplies: inboundRes.rows,
+          matchingHistory,
+          campaignParticipation,
           enquiries: enqRes.rows,
           dataReliability,
           relationshipTimeline,
@@ -343,6 +403,9 @@ export const customerRepository = {
 
     let consents: any[] = [];
     let communications: any[] = [];
+    let inboundReplies: any[] = [];
+    let matchingHistory: any[] = [];
+    let campaignParticipation: any[] = [];
     try {
       consents = db.prepare(`SELECT * FROM customer_comm_consents WHERE organization_id = ? AND customer_id = ? ORDER BY channel_type ASC`).all(ctx.organizationId, customerId) as any[];
       const legacyComms = db.prepare(`SELECT * FROM comm_messages WHERE organization_id = ? AND customer_id = ? ORDER BY created_at DESC LIMIT 30`).all(ctx.organizationId, customerId) as any[];
@@ -367,7 +430,68 @@ export const customerRepository = {
           )
           .all(ctx.organizationId, customerId) as any[];
       } catch {}
+      inboundReplies = inboundComms;
       communications = [...legacyComms, ...execComms, ...inboundComms];
+    } catch {}
+
+    try {
+      const mRows = db
+        .prepare(
+          `SELECT id, project_scope_id, algorithm_version, config_version, candidate_count, matched_count, excluded_count, results_snapshot, created_at
+           FROM property_matching_runs
+           WHERE organization_id = ? AND customer_id = ?
+           ORDER BY created_at DESC LIMIT 15`
+        )
+        .all(ctx.organizationId, customerId) as any[];
+      matchingHistory = mRows.map((r: any) => {
+        const parsedResults = parseJsonSafe<any[]>(r.results_snapshot, []);
+        return {
+          id: r.id,
+          projectScopeId: r.project_scope_id || null,
+          algorithmVersion: r.algorithm_version || 'stage54-v1.0',
+          configVersion: Number(r.config_version || 1),
+          candidateCount: Number(r.candidate_count || 0),
+          matchedCount: Number(r.matched_count || 0),
+          excludedCount: Number(r.excluded_count || 0),
+          topMatches: parsedResults.slice(0, 3).map((m: any) => ({
+            propertyId: m?.property?.propertyId || m?.propertyId || null,
+            propertyNumber: m?.property?.propertyNumber || m?.propertyNumber || null,
+            projectName: m?.property?.projectName || m?.projectName || null,
+            compatibilityScore: m?.compatibilityScore ?? null,
+          })),
+          createdAt: r.created_at,
+        };
+      });
+    } catch {}
+
+    try {
+      const snapRows = db
+        .prepare(
+          `SELECT s.id AS snapshot_id, s.campaign_id, s.channel_type, s.members_snapshot, s.created_at AS snapshot_created_at,
+                  c.name AS campaign_name, c.campaign_type, c.status AS campaign_status
+           FROM campaign_audience_snapshots s
+           JOIN campaign_studio_campaigns c ON c.organization_id = s.organization_id AND c.id = s.campaign_id
+           WHERE s.organization_id = ?
+           ORDER BY s.created_at DESC LIMIT 40`
+        )
+        .all(ctx.organizationId) as any[];
+      for (const snap of snapRows) {
+        const members = parseJsonSafe<any[]>(snap.members_snapshot, []);
+        const found = members.find((m: any) => m?.customerId === customerId || m?.customer_id === customerId);
+        if (found) {
+          campaignParticipation.push({
+            campaignId: snap.campaign_id,
+            campaignName: snap.campaign_name,
+            campaignType: snap.campaign_type,
+            campaignStatus: snap.campaign_status,
+            channelType: snap.channel_type,
+            snapshotId: snap.snapshot_id,
+            eligibilityStatus: found.eligible === false ? 'EXCLUDED' : 'ELIGIBLE',
+            exclusionReason: found.exclusionReason || found.exclusion_reason || null,
+            snapshotCreatedAt: snap.snapshot_created_at,
+          });
+        }
+      }
     } catch {}
 
     const enquiries: any[] = [];
@@ -425,6 +549,9 @@ export const customerRepository = {
       preferences,
       consents,
       communications,
+      inboundReplies,
+      matchingHistory,
+      campaignParticipation,
       enquiries,
       dataReliability,
       relationshipTimeline,

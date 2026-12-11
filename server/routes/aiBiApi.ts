@@ -3,7 +3,10 @@ import { z } from 'zod';
 import { authenticateToken, AuthRequest } from '../middleware/auth.ts';
 import { rateLimit, validateBody } from '../middleware/security.ts';
 import { aiBiRepository } from '../repositories/aiBiRepository.ts';
-import { TenantDomainError } from '../services/tenant/types.ts';
+import { getUnifiedBusinessAnalytics } from '../services/analytics/unifiedAnalyticsService.ts';
+import { generateNextBestActions } from '../services/intelligence/nextBestActionEngine.ts';
+import { hasRequiredPermissions } from '../services/aiBi/unifiedTools.ts';
+import { PermissionKey, TenantDomainError } from '../services/tenant/types.ts';
 import { withSaasTenant } from './saasApi.ts';
 
 function handleAiBiError(res: Response, err: unknown, fallback = 'AI Business Intelligence request failed.') {
@@ -24,6 +27,22 @@ const askBiSchema = z.object({
   }).strict().optional(),
 }).strict();
 
+const permissionEnum = z.enum([
+  'org:read',
+  'org:manage',
+  'members:read',
+  'members:manage',
+  'roles:read',
+  'roles:manage',
+  'projects:read',
+  'projects:write',
+  'properties:read',
+  'properties:write',
+  'imports:apply',
+  'drafts:publish',
+  'audit:read',
+]);
+
 const updateAiConfigSchema = z.object({
   providerType: z.enum(['deterministic_only', 'openai_compatible', 'ollama', 'lm_studio', 'groq']).optional(),
   endpointUrl: z.string().trim().max(400).nullable().optional(),
@@ -31,6 +50,39 @@ const updateAiConfigSchema = z.object({
   externalAiEnabled: z.boolean().optional(),
   maxContextChars: z.number().int().min(1000).max(32000).optional(),
   timeoutMs: z.number().int().min(2000).max(60000).optional(),
+  piiPolicy: z.enum(['MASK_BEFORE_EXTERNAL_AI', 'BLOCK_EXTERNAL_IF_PII', 'ALLOW_STANDARD_REDACTION']).optional(),
+  enabledModules: z.object({
+    dataIntelligence: z.boolean().optional(),
+    customerIntelligence: z.boolean().optional(),
+    realEstateIntelligence: z.boolean().optional(),
+    campaignStudio: z.boolean().optional(),
+    communicationExecution: z.boolean().optional(),
+    businessAnalytics: z.boolean().optional(),
+    nextBestActions: z.boolean().optional(),
+  }).strict().optional(),
+  aiDataPolicy: z.object({
+    allowKnowledgeDocs: z.boolean().optional(),
+    allowCrossModuleQueries: z.boolean().optional(),
+    requireEvidenceCitations: z.boolean().optional(),
+  }).strict().optional(),
+  aiFeaturePermissions: z.object({
+    askAssistantMinPermission: permissionEnum.optional(),
+    analyticsMinPermission: permissionEnum.optional(),
+    recommendationsMinPermission: permissionEnum.optional(),
+  }).strict().optional(),
+  recommendationPolicy: z.object({
+    enabled: z.boolean().optional(),
+    maxRecommendations: z.number().int().min(1).max(50).optional(),
+    includeDataQuality: z.boolean().optional(),
+    includeFollowups: z.boolean().optional(),
+    includePropertyMatches: z.boolean().optional(),
+    includeCampaignConsent: z.boolean().optional(),
+    includeFailedComms: z.boolean().optional(),
+  }).strict().optional(),
+  defaultDashboardConfig: z.object({
+    defaultSubTab: z.enum(['ASK', 'ANALYTICS', 'RECOMMENDATIONS', 'INSIGHTS', 'DOCUMENTS', 'HISTORY', 'SETTINGS']).optional(),
+    showUnavailableMetrics: z.boolean().optional(),
+  }).strict().optional(),
 }).strict();
 
 const createDocSchema = z.object({
@@ -68,6 +120,12 @@ aiBiRouter.post(
   validateBody(askBiSchema),
   async (req: AuthRequest, res: Response) => {
     try {
+      const cfg = await aiBiRepository.getAiSettings(req.tenantContext!);
+      const minPerm = (cfg.aiFeaturePermissions?.askAssistantMinPermission || 'org:read') as PermissionKey;
+      const permCheck = hasRequiredPermissions(req.tenantContext!, [minPerm]);
+      if (!permCheck.allowed) {
+        return res.status(403).json({ error: `AI Assistant requires '${minPerm}' permission in this organization.`, code: 'PERMISSION_DENIED' });
+      }
       const data = await aiBiRepository.askAndPersist(req.tenantContext!, {
         question: req.body.question,
         conversationId: req.body.conversationId || null,
@@ -79,6 +137,42 @@ aiBiRouter.post(
     }
   }
 );
+
+aiBiRouter.get('/analytics', authenticateToken, withSaasTenant('org:read'), async (req: AuthRequest, res: Response) => {
+  try {
+    const cfg = await aiBiRepository.getAiSettings(req.tenantContext!);
+    if (cfg.enabledModules?.businessAnalytics === false) {
+      return res.status(403).json({ error: 'Unified Business Analytics is disabled in organization configuration.', code: 'MODULE_DISABLED' });
+    }
+    const minPerm = (cfg.aiFeaturePermissions?.analyticsMinPermission || 'org:read') as PermissionKey;
+    const permCheck = hasRequiredPermissions(req.tenantContext!, [minPerm]);
+    if (!permCheck.allowed) {
+      return res.status(403).json({ error: `Business Analytics requires '${minPerm}' permission in this organization.`, code: 'PERMISSION_DENIED' });
+    }
+    const analytics = await getUnifiedBusinessAnalytics(req.tenantContext!);
+    res.json({ success: true, analytics });
+  } catch (err) {
+    handleAiBiError(res, err, 'Failed to load unified business analytics.');
+  }
+});
+
+aiBiRouter.get('/recommendations', authenticateToken, withSaasTenant('org:read'), async (req: AuthRequest, res: Response) => {
+  try {
+    const cfg = await aiBiRepository.getAiSettings(req.tenantContext!);
+    if (cfg.enabledModules?.nextBestActions === false) {
+      return res.status(403).json({ error: 'Next Best Actions is disabled in organization configuration.', code: 'MODULE_DISABLED' });
+    }
+    const minPerm = (cfg.aiFeaturePermissions?.recommendationsMinPermission || 'org:read') as PermissionKey;
+    const permCheck = hasRequiredPermissions(req.tenantContext!, [minPerm]);
+    if (!permCheck.allowed) {
+      return res.status(403).json({ error: `Next Best Actions requires '${minPerm}' permission in this organization.`, code: 'PERMISSION_DENIED' });
+    }
+    const data = await generateNextBestActions(req.tenantContext!, cfg.recommendationPolicy);
+    res.json({ success: true, ...data });
+  } catch (err) {
+    handleAiBiError(res, err, 'Failed to generate next best actions.');
+  }
+});
 
 aiBiRouter.get('/insights', authenticateToken, withSaasTenant('org:read'), async (req: AuthRequest, res: Response) => {
   try {

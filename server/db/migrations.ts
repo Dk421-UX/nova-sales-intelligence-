@@ -1517,4 +1517,15 @@ export function runMigrations(db: DatabaseType = getDb()) {
     insertMigration.run(24, '024_stage56_communication_execution', new Date().toISOString());
     console.log('[Migration] Applied: 024_stage56_communication_execution');
   }
+
+  // Migration 25: Stage 5.7 — Organization Intelligence Configuration (Additive)
+  if (!appliedVersions.has(25)) {
+    const aiCols = (db.prepare(`PRAGMA table_info(organization_ai_settings)`).all() as any[]).map(c => c.name);
+    if (aiCols.length > 0 && !aiCols.includes('intelligence_config_json')) {
+      db.exec(`ALTER TABLE organization_ai_settings ADD COLUMN intelligence_config_json TEXT NOT NULL DEFAULT '{}'`);
+    }
+    const insertMigration = db.prepare('INSERT INTO schema_migrations (version, name, applied_at) VALUES (?, ?, ?)');
+    insertMigration.run(25, '025_stage57_org_intelligence_config', new Date().toISOString());
+    console.log('[Migration] Applied: 025_stage57_org_intelligence_config');
+  }
 }

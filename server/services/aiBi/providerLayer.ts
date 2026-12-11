@@ -1,4 +1,5 @@
 import { config } from '../../config.ts';
+import type { PermissionKey } from '../tenant/types.ts';
 
 export type AiProviderType =
   | 'deterministic_only'
@@ -7,6 +8,48 @@ export type AiProviderType =
   | 'lm_studio'
   | 'groq';
 
+export type AiPiiPolicy =
+  | 'MASK_BEFORE_EXTERNAL_AI'
+  | 'BLOCK_EXTERNAL_IF_PII'
+  | 'ALLOW_STANDARD_REDACTION';
+
+export interface OrganizationIntelligenceModulesConfig {
+  dataIntelligence: boolean;
+  customerIntelligence: boolean;
+  realEstateIntelligence: boolean;
+  campaignStudio: boolean;
+  communicationExecution: boolean;
+  businessAnalytics: boolean;
+  nextBestActions: boolean;
+}
+
+export interface OrganizationAiDataPolicy {
+  allowKnowledgeDocs: boolean;
+  allowCrossModuleQueries: boolean;
+  requireEvidenceCitations: boolean;
+}
+
+export interface OrganizationAiFeaturePermissions {
+  askAssistantMinPermission: PermissionKey;
+  analyticsMinPermission: PermissionKey;
+  recommendationsMinPermission: PermissionKey;
+}
+
+export interface OrganizationRecommendationPolicy {
+  enabled: boolean;
+  maxRecommendations: number;
+  includeDataQuality: boolean;
+  includeFollowups: boolean;
+  includePropertyMatches: boolean;
+  includeCampaignConsent: boolean;
+  includeFailedComms: boolean;
+}
+
+export interface OrganizationDefaultDashboardConfig {
+  defaultSubTab: 'ASK' | 'ANALYTICS' | 'RECOMMENDATIONS' | 'INSIGHTS' | 'DOCUMENTS' | 'HISTORY' | 'SETTINGS';
+  showUnavailableMetrics: boolean;
+}
+
 export interface OrganizationAiSettings {
   providerType: AiProviderType;
   endpointUrl: string | null;
@@ -14,7 +57,50 @@ export interface OrganizationAiSettings {
   externalAiEnabled: boolean;
   maxContextChars: number;
   timeoutMs: number;
+  piiPolicy?: AiPiiPolicy;
+  enabledModules?: OrganizationIntelligenceModulesConfig;
+  aiDataPolicy?: OrganizationAiDataPolicy;
+  aiFeaturePermissions?: OrganizationAiFeaturePermissions;
+  recommendationPolicy?: OrganizationRecommendationPolicy;
+  defaultDashboardConfig?: OrganizationDefaultDashboardConfig;
 }
+
+export const DEFAULT_INTELLIGENCE_MODULES: OrganizationIntelligenceModulesConfig = {
+  dataIntelligence: true,
+  customerIntelligence: true,
+  realEstateIntelligence: true,
+  campaignStudio: true,
+  communicationExecution: true,
+  businessAnalytics: true,
+  nextBestActions: true,
+};
+
+export const DEFAULT_AI_DATA_POLICY: OrganizationAiDataPolicy = {
+  allowKnowledgeDocs: true,
+  allowCrossModuleQueries: true,
+  requireEvidenceCitations: true,
+};
+
+export const DEFAULT_AI_FEATURE_PERMISSIONS: OrganizationAiFeaturePermissions = {
+  askAssistantMinPermission: 'org:read',
+  analyticsMinPermission: 'org:read',
+  recommendationsMinPermission: 'org:read',
+};
+
+export const DEFAULT_RECOMMENDATION_POLICY: OrganizationRecommendationPolicy = {
+  enabled: true,
+  maxRecommendations: 15,
+  includeDataQuality: true,
+  includeFollowups: true,
+  includePropertyMatches: true,
+  includeCampaignConsent: true,
+  includeFailedComms: true,
+};
+
+export const DEFAULT_DASHBOARD_CONFIG: OrganizationDefaultDashboardConfig = {
+  defaultSubTab: 'ASK',
+  showUnavailableMetrics: true,
+};
 
 export const DEFAULT_AI_SETTINGS: OrganizationAiSettings = {
   providerType: 'deterministic_only',
@@ -23,7 +109,46 @@ export const DEFAULT_AI_SETTINGS: OrganizationAiSettings = {
   externalAiEnabled: false,
   maxContextChars: 6000,
   timeoutMs: 12000,
+  piiPolicy: 'MASK_BEFORE_EXTERNAL_AI',
+  enabledModules: { ...DEFAULT_INTELLIGENCE_MODULES },
+  aiDataPolicy: { ...DEFAULT_AI_DATA_POLICY },
+  aiFeaturePermissions: { ...DEFAULT_AI_FEATURE_PERMISSIONS },
+  recommendationPolicy: { ...DEFAULT_RECOMMENDATION_POLICY },
+  defaultDashboardConfig: { ...DEFAULT_DASHBOARD_CONFIG },
 };
+
+const EMAIL_PII_REGEX = /\b[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}\b/gi;
+const PHONE_PII_REGEX = /(?:\+?\d{1,3}[\s.-]?)?(?:\(?\d{3,5}\)?[\s.-]?)?\d{3,5}[\s.-]?\d{4,5}\b/g;
+
+export function redactPiiForExternalAi(text: string): {
+  sanitized: string;
+  piiDetected: boolean;
+  redactedCount: number;
+} {
+  let redactedCount = 0;
+  let sanitized = String(text || '');
+
+  sanitized = sanitized.replace(EMAIL_PII_REGEX, () => {
+    redactedCount++;
+    return '[REDACTED_EMAIL]';
+  });
+
+  sanitized = sanitized.replace(PHONE_PII_REGEX, match => {
+    const digits = match.replace(/\D/g, '');
+    // Only treat 10-15 digit sequences as phone numbers (preserve prices, dates, sq.ft. numbers, IDs)
+    if (digits.length >= 10 && digits.length <= 15 && !/^20\d{6,}$/.test(digits)) {
+      redactedCount++;
+      return '[REDACTED_PHONE]';
+    }
+    return match;
+  });
+
+  return {
+    sanitized,
+    piiDetected: redactedCount > 0,
+    redactedCount,
+  };
+}
 
 export interface ProviderSynthesisInput {
   question: string;
@@ -103,7 +228,28 @@ export async function synthesizeWithConfiguredProvider(
     };
   }
 
-  const boundedEvidence = input.evidenceSummary.slice(0, Math.max(1000, settings.maxContextChars));
+  const piiPolicy = settings.piiPolicy || 'MASK_BEFORE_EXTERNAL_AI';
+  const qPii = redactPiiForExternalAi(input.question);
+  const draftPii = redactPiiForExternalAi(deterministicDraft);
+  const evPii = redactPiiForExternalAi(input.evidenceSummary);
+  const convPii = redactPiiForExternalAi(input.conversationContext || '');
+  const anyPiiDetected = qPii.piiDetected || draftPii.piiDetected || evPii.piiDetected || convPii.piiDetected;
+
+  if (piiPolicy === 'BLOCK_EXTERNAL_IF_PII' && anyPiiDetected) {
+    return {
+      usedExternalProvider: false,
+      providerLabel: 'deterministic_engine',
+      text: deterministicDraft,
+      fallbackReason: 'PII_POLICY_BLOCKED_EXTERNAL_AI',
+    };
+  }
+
+  const safeQuestion = piiPolicy === 'MASK_BEFORE_EXTERNAL_AI' ? qPii.sanitized : input.question;
+  const safeDraft = piiPolicy === 'MASK_BEFORE_EXTERNAL_AI' ? draftPii.sanitized : deterministicDraft;
+  const safeEvidence = piiPolicy === 'MASK_BEFORE_EXTERNAL_AI' ? evPii.sanitized : input.evidenceSummary;
+  const safeConv = piiPolicy === 'MASK_BEFORE_EXTERNAL_AI' ? convPii.sanitized : (input.conversationContext || '');
+
+  const boundedEvidence = safeEvidence.slice(0, Math.max(1000, settings.maxContextChars));
   const controller = new AbortController();
   const timeout = setTimeout(() => controller.abort(), Math.max(500, settings.timeoutMs || 12000));
   const fetcher = input.fetchImpl || fetch;
@@ -130,7 +276,7 @@ export async function synthesizeWithConfiguredProvider(
           },
           {
             role: 'user',
-            content: `Business Question: ${input.question}${input.conversationContext ? `\n\nRecent Conversation Context (reference only):\n${input.conversationContext.slice(0, 800)}` : ''}\n\nVerified Deterministic Answer:\n${deterministicDraft}\n\n<verified_business_data>\n${boundedEvidence}\n</verified_business_data>`,
+            content: `Business Question: ${safeQuestion}${safeConv ? `\n\nRecent Conversation Context (reference only):\n${safeConv.slice(0, 800)}` : ''}\n\nVerified Deterministic Answer:\n${safeDraft}\n\n<verified_business_data>\n${boundedEvidence}\n</verified_business_data>`,
           },
         ],
       }),

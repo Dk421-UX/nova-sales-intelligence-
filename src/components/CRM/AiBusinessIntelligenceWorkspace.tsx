@@ -46,13 +46,13 @@ interface ChatTurn {
 }
 
 const QUICK_PROMPTS = [
-  'Give me a complete business summary across customers, inventory, and opportunities',
-  'How many available, booked, and sold inventory items do we have?',
+  'How many active customers do we have and which have outstanding follow-ups?',
+  'Which segments are eligible for a campaign and how many messages were delivered?',
+  'What are the main data-quality problems and what changed in our inventory recently?',
   'Show available plots below 30 lakh',
   'Which plots have missing facing information?',
   'Find the best available plots for this customer',
   'Why is the first one better?',
-  'Which customers need follow-up or attention right now?',
 ];
 
 const ANSWER_TYPE_LABELS: Record<string, { label: string; color: string; bg: string }> = {
@@ -82,8 +82,16 @@ export const AiBusinessIntelligenceWorkspace: React.FC<AiBusinessIntelligenceWor
   organizationId,
   projects = [],
 }) => {
-  const [subTab, setSubTab] = useState<'ASK' | 'INSIGHTS' | 'DOCUMENTS' | 'HISTORY' | 'SETTINGS'>('ASK');
+  const [subTab, setSubTab] = useState<'ASK' | 'ANALYTICS' | 'RECOMMENDATIONS' | 'INSIGHTS' | 'DOCUMENTS' | 'HISTORY' | 'SETTINGS'>('ASK');
   const loadEpochRef = useRef(0);
+
+  // Stage 5.7: Unified Analytics & Next Best Actions state
+  const [unifiedAnalytics, setUnifiedAnalytics] = useState<any | null>(null);
+  const [loadingAnalytics, setLoadingAnalytics] = useState(false);
+  const [analyticsError, setAnalyticsError] = useState<string | null>(null);
+  const [nbaData, setNbaData] = useState<any | null>(null);
+  const [loadingNba, setLoadingNba] = useState(false);
+  const [nbaError, setNbaError] = useState<string | null>(null);
 
   // Ask state
   const [question, setQuestion] = useState('');
@@ -331,6 +339,34 @@ export const AiBusinessIntelligenceWorkspace: React.FC<AiBusinessIntelligenceWor
     }
   };
 
+  const loadUnifiedAnalytics = async () => {
+    setLoadingAnalytics(true);
+    setAnalyticsError(null);
+    try {
+      const res = await api.getUnifiedBusinessAnalytics();
+      setUnifiedAnalytics(res.analytics || null);
+    } catch (err: any) {
+      setAnalyticsError(err?.message || 'Unable to load unified analytics.');
+      setUnifiedAnalytics(null);
+    } finally {
+      setLoadingAnalytics(false);
+    }
+  };
+
+  const loadNextBestActions = async () => {
+    setLoadingNba(true);
+    setNbaError(null);
+    try {
+      const res = await api.getNextBestActions();
+      setNbaData(res);
+    } catch (err: any) {
+      setNbaError(err?.message || 'Unable to load recommendations.');
+      setNbaData(null);
+    } finally {
+      setLoadingNba(false);
+    }
+  };
+
   const handleSaveConfig = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!config) return;
@@ -343,9 +379,14 @@ export const AiBusinessIntelligenceWorkspace: React.FC<AiBusinessIntelligenceWor
         endpointUrl: config.endpointUrl ?? config.endpoint_url ?? null,
         externalAiEnabled: Boolean(config.externalAiEnabled ?? config.external_ai_enabled),
         timeoutMs: Number(config.timeoutMs ?? config.timeout_ms) || 12000,
+        piiPolicy: config.piiPolicy || 'MASK_BEFORE_EXTERNAL_AI',
+        enabledModules: config.enabledModules,
+        aiDataPolicy: config.aiDataPolicy,
+        recommendationPolicy: config.recommendationPolicy,
+        defaultDashboardConfig: config.defaultDashboardConfig,
       });
       setConfig(res.config);
-      setConfigMessage('Assistant preferences saved.');
+      setConfigMessage('Organization intelligence preferences saved.');
     } catch (err: any) {
       setConfigMessage(err?.message || 'Could not save settings.');
     } finally {
@@ -381,18 +422,24 @@ export const AiBusinessIntelligenceWorkspace: React.FC<AiBusinessIntelligenceWor
 
         <div style={{ display: 'flex', gap: '0.45rem', flexWrap: 'wrap' }}>
           {[
-            { key: 'ASK', label: 'Ask Assistant', icon: Sparkles },
-            { key: 'INSIGHTS', label: 'Business Insights', icon: BarChart3 },
+            { key: 'ASK', label: 'AI Assistant', icon: Sparkles },
+            { key: 'ANALYTICS', label: 'Business Analytics', icon: BarChart3 },
+            { key: 'RECOMMENDATIONS', label: 'Next Best Actions', icon: CheckCircle2 },
+            { key: 'INSIGHTS', label: 'Executive Summary', icon: ShieldCheck },
             { key: 'DOCUMENTS', label: `Knowledge Docs (${documents.length})`, icon: BookOpen },
             { key: 'HISTORY', label: `My History (${conversations.length})`, icon: History },
-            { key: 'SETTINGS', label: 'Assistant Settings', icon: Settings },
+            { key: 'SETTINGS', label: 'Intelligence Config', icon: Settings },
           ].map(tab => {
             const Icon = tab.icon;
             return (
               <button
                 key={tab.key}
                 className={`btn btn-sm ${subTab === tab.key ? 'btn-primary' : 'btn-secondary'}`}
-                onClick={() => setSubTab(tab.key as any)}
+                onClick={() => {
+                  setSubTab(tab.key as any);
+                  if (tab.key === 'ANALYTICS' && !unifiedAnalytics) void loadUnifiedAnalytics();
+                  if (tab.key === 'RECOMMENDATIONS' && !nbaData) void loadNextBestActions();
+                }}
                 style={{ display: 'inline-flex', alignItems: 'center', gap: '0.35rem' }}
               >
                 <Icon size={14} /> {tab.label}
@@ -401,6 +448,211 @@ export const AiBusinessIntelligenceWorkspace: React.FC<AiBusinessIntelligenceWor
           })}
         </div>
       </div>
+
+      {/* STAGE 5.7 SUB-TAB: UNIFIED BUSINESS ANALYTICS (6 DOMAINS) */}
+      {subTab === 'ANALYTICS' && (
+        <div style={{ display: 'flex', flexDirection: 'column', gap: '1rem' }}>
+          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '0.5rem' }}>
+            <div>
+              <h4 style={{ margin: 0, color: '#fff' }}>Unified Business Analytics</h4>
+              <div style={{ fontSize: '0.78rem', color: 'var(--text-muted)' }}>
+                {unifiedAnalytics?.honestMetricsPolicy || 'All metrics derive from authorized organization records. Zero (0) is distinct from Unavailable.'}
+              </div>
+            </div>
+            <button className="btn btn-secondary btn-sm" onClick={() => void loadUnifiedAnalytics()} disabled={loadingAnalytics}>
+              <RefreshCw size={14} /> {loadingAnalytics ? 'Refreshing…' : 'Refresh Analytics'}
+            </button>
+          </div>
+          {analyticsError && (
+            <div style={{ padding: '0.75rem', borderRadius: 'var(--radius-sm)', background: 'rgba(239,68,68,0.12)', color: '#fca5a5', fontSize: '0.84rem' }}>
+              {analyticsError}
+            </div>
+          )}
+          {loadingAnalytics && !unifiedAnalytics ? (
+            <div style={{ color: 'var(--text-muted)', fontSize: '0.85rem' }}>Loading 6-domain analytics…</div>
+          ) : unifiedAnalytics ? (
+            <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(290px, 1fr))', gap: '0.9rem' }}>
+              {[
+                {
+                  title: 'Customer Analytics',
+                  d: unifiedAnalytics.customerAnalytics,
+                  rows: [
+                    ['Total Customers', unifiedAnalytics.customerAnalytics?.totalCustomers],
+                    ['New (30d)', unifiedAnalytics.customerAnalytics?.newCustomers30d],
+                    ['Active', unifiedAnalytics.customerAnalytics?.activeCustomers],
+                    ['Repeat Buyers', unifiedAnalytics.customerAnalytics?.repeatCustomers],
+                    ['Avg Profile Completeness', unifiedAnalytics.customerAnalytics?.averageProfileCompleteness, '%'],
+                    ['Avg Quality Score', unifiedAnalytics.customerAnalytics?.dataQualityIndicators?.averageQualityScore, '%'],
+                  ],
+                },
+                {
+                  title: `${unifiedAnalytics.realEstateAnalytics?.labels?.inventoryLabel || 'Real-Estate'} Analytics`,
+                  d: unifiedAnalytics.realEstateAnalytics,
+                  rows: [
+                    ['Projects', unifiedAnalytics.realEstateAnalytics?.totalProjects],
+                    ['Total Inventory', unifiedAnalytics.realEstateAnalytics?.totalInventory],
+                    ['Available', unifiedAnalytics.realEstateAnalytics?.availableInventory],
+                    ['Booked', unifiedAnalytics.realEstateAnalytics?.bookedInventory],
+                    ['Sold / Registered', unifiedAnalytics.realEstateAnalytics?.soldInventory],
+                    ['Recent Inventory Changes', unifiedAnalytics.realEstateAnalytics?.recentInventoryChangesCount],
+                    ['Matching Runs', unifiedAnalytics.realEstateAnalytics?.matchingActivityCount],
+                  ],
+                },
+                {
+                  title: 'Relationship Analytics',
+                  d: unifiedAnalytics.relationshipAnalytics,
+                  rows: [
+                    ['Recorded Interactions', unifiedAnalytics.relationshipAnalytics?.totalInteractions],
+                    ['Pending Follow-ups', unifiedAnalytics.relationshipAnalytics?.pendingFollowups],
+                    ['Overdue Follow-ups', unifiedAnalytics.relationshipAnalytics?.overdueFollowups],
+                    ['Customers w/ Interactions', unifiedAnalytics.relationshipAnalytics?.engagementIndicators?.customersWithRecordedInteractions],
+                    ['No Recorded Interaction', unifiedAnalytics.relationshipAnalytics?.engagementIndicators?.customersWithNoRecordedInteraction],
+                  ],
+                },
+                {
+                  title: 'Campaign Analytics',
+                  d: unifiedAnalytics.campaignAnalytics,
+                  rows: [
+                    ['Total Campaigns', unifiedAnalytics.campaignAnalytics?.totalCampaigns],
+                    ['Pending Approval', unifiedAnalytics.campaignAnalytics?.approvalStatus?.pendingApproval],
+                    ['Approved', unifiedAnalytics.campaignAnalytics?.approvalStatus?.approved],
+                    ['Ready for Execution', unifiedAnalytics.campaignAnalytics?.approvalStatus?.readyForExecution],
+                    ['Audience Matched', unifiedAnalytics.campaignAnalytics?.audienceSizeTotal],
+                    ['Eligible Audience', unifiedAnalytics.campaignAnalytics?.eligibleAudienceTotal],
+                  ],
+                },
+                {
+                  title: 'Communication Execution Analytics',
+                  d: unifiedAnalytics.communicationAnalytics,
+                  rows: [
+                    ['Executions', unifiedAnalytics.communicationAnalytics?.totalExecutions],
+                    ['Queued / Pending', unifiedAnalytics.communicationAnalytics?.queuedMessages],
+                    ['Delivered', unifiedAnalytics.communicationAnalytics?.deliveredMessages],
+                    ['Failed / Dead-Letter', unifiedAnalytics.communicationAnalytics?.failedMessages],
+                    ['Unknown Outcomes', unifiedAnalytics.communicationAnalytics?.unknownDeliveryOutcomes],
+                    ['Active Suppressions', unifiedAnalytics.communicationAnalytics?.suppressionIndicators?.activeSuppressions],
+                    ['Opted-In Consents', unifiedAnalytics.communicationAnalytics?.suppressionIndicators?.optedInConsents],
+                  ],
+                },
+                {
+                  title: 'Data Intelligence Analytics',
+                  d: unifiedAnalytics.dataIntelligenceAnalytics,
+                  rows: [
+                    ['Connected Sources', unifiedAnalytics.dataIntelligenceAnalytics?.connectedSources],
+                    ['Cataloged Datasets', unifiedAnalytics.dataIntelligenceAnalytics?.catalogedDatasets],
+                    ['Cataloged Rows', unifiedAnalytics.dataIntelligenceAnalytics?.importedRecords],
+                    ['Avg Dataset Completeness', unifiedAnalytics.dataIntelligenceAnalytics?.averageCompletenessScore, '%'],
+                    ['Pending Schema Changes', unifiedAnalytics.dataIntelligenceAnalytics?.pendingSchemaChanges],
+                    ['Missing / Quality Issues', unifiedAnalytics.dataIntelligenceAnalytics?.missingValuesAndQualityIssues],
+                  ],
+                },
+              ].map((card, idx) => (
+                <div
+                  key={idx}
+                  style={{
+                    background: 'var(--bg-surface)',
+                    border: '1px solid var(--border-medium)',
+                    borderRadius: 'var(--radius-md)',
+                    padding: '1rem',
+                    display: 'flex',
+                    flexDirection: 'column',
+                    gap: '0.55rem',
+                  }}
+                >
+                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                    <strong style={{ color: '#fff', fontSize: '0.92rem' }}>{card.title}</strong>
+                    {card.d?.permissionRestricted && (
+                      <span style={{ fontSize: '0.7rem', color: '#fbbf24' }}>Restricted</span>
+                    )}
+                  </div>
+                  {card.rows.map(([label, pt, suffix]: any, rIdx: number) => (
+                    <div key={rIdx} style={{ display: 'flex', justifyContent: 'space-between', gap: '0.5rem', fontSize: '0.82rem', borderBottom: '1px solid var(--border-subtle)', paddingBottom: '0.28rem' }}>
+                      <span style={{ color: 'var(--text-muted)' }}>{label}</span>
+                      <span style={{ color: pt?.status === 'AVAILABLE' ? '#fff' : '#94a3b8', fontWeight: 600 }}>
+                        {pt?.status === 'AVAILABLE'
+                          ? `${pt.value}${suffix || ''}`
+                          : pt?.status === 'PERMISSION_RESTRICTED'
+                            ? 'Restricted'
+                            : 'Unavailable'}
+                      </span>
+                    </div>
+                  ))}
+                </div>
+              ))}
+            </div>
+          ) : null}
+        </div>
+      )}
+
+      {/* STAGE 5.7 SUB-TAB: EVIDENCE-BACKED NEXT BEST ACTIONS */}
+      {subTab === 'RECOMMENDATIONS' && (
+        <div style={{ display: 'flex', flexDirection: 'column', gap: '0.9rem' }}>
+          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '0.5rem' }}>
+            <div>
+              <h4 style={{ margin: 0, color: '#fff' }}>Evidence-Backed Next Best Actions</h4>
+              <div style={{ fontSize: '0.78rem', color: 'var(--text-muted)' }}>
+                {nbaData?.humanApprovalNotice || 'Advisory recommendations grounded in verified company records. Human approval is always required.'}
+              </div>
+            </div>
+            <button className="btn btn-secondary btn-sm" onClick={() => void loadNextBestActions()} disabled={loadingNba}>
+              <RefreshCw size={14} /> {loadingNba ? 'Refreshing…' : 'Refresh Recommendations'}
+            </button>
+          </div>
+          {nbaError && (
+            <div style={{ padding: '0.75rem', borderRadius: 'var(--radius-sm)', background: 'rgba(239,68,68,0.12)', color: '#fca5a5', fontSize: '0.84rem' }}>
+              {nbaError}
+            </div>
+          )}
+          {loadingNba && !nbaData ? (
+            <div style={{ color: 'var(--text-muted)', fontSize: '0.85rem' }}>Evaluating organization records…</div>
+          ) : (nbaData?.recommendations || []).length === 0 ? (
+            <div style={{ background: 'var(--bg-surface)', border: '1px solid var(--border-subtle)', borderRadius: 'var(--radius-md)', padding: '1rem', color: 'var(--text-muted)', fontSize: '0.86rem' }}>
+              No urgent next-best-action recommendations triggered from current company records.
+            </div>
+          ) : (
+            (nbaData.recommendations || []).map((rec: any) => (
+              <div
+                key={rec.id}
+                style={{
+                  background: 'var(--bg-surface)',
+                  border: '1px solid var(--border-medium)',
+                  borderRadius: 'var(--radius-md)',
+                  padding: '1rem',
+                  display: 'flex',
+                  flexDirection: 'column',
+                  gap: '0.45rem',
+                }}
+              >
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '0.4rem' }}>
+                  <strong style={{ color: '#fff', fontSize: '0.94rem' }}>{rec.recommendation}</strong>
+                  <div style={{ display: 'flex', gap: '0.4rem', flexWrap: 'wrap' }}>
+                    <span style={{ fontSize: '0.7rem', padding: '0.15rem 0.45rem', borderRadius: 999, background: rec.priority === 'HIGH' ? 'rgba(239,68,68,0.18)' : 'rgba(245,158,11,0.18)', color: rec.priority === 'HIGH' ? '#f87171' : '#fbbf24' }}>
+                      {rec.priority}
+                    </span>
+                    <span style={{ fontSize: '0.7rem', padding: '0.15rem 0.45rem', borderRadius: 999, background: 'rgba(59,130,246,0.16)', color: '#60a5fa' }}>
+                      {rec.evidenceQuality}
+                    </span>
+                    <span style={{ fontSize: '0.7rem', padding: '0.15rem 0.45rem', borderRadius: 999, background: 'rgba(148,163,184,0.16)', color: '#cbd5e1' }}>
+                      Permission: {rec.requiredPermission}
+                    </span>
+                  </div>
+                </div>
+                <div style={{ fontSize: '0.83rem', color: '#cbd5e1' }}>{rec.reason}</div>
+                {Array.isArray(rec.supportingEvidence) && rec.supportingEvidence.length > 0 && (
+                  <ul style={{ margin: '0.2rem 0 0 1.1rem', padding: 0, fontSize: '0.79rem', color: 'var(--text-muted)' }}>
+                    {rec.supportingEvidence.map((ev: string, i: number) => (
+                      <li key={i}>{ev}</li>
+                    ))}
+                  </ul>
+                )}
+                <div style={{ fontSize: '0.79rem', color: 'var(--brand-gold)', marginTop: '0.2rem' }}>
+                  Suggested Next Step (Human Approval Required): {rec.suggestedNextStep}
+                </div>
+              </div>
+            ))
+          )}
+        </div>
+      )}
 
       {/* SUB-TAB 1: ASK YOUR BUSINESS */}
       {subTab === 'ASK' && (
@@ -944,6 +1196,48 @@ export const AiBusinessIntelligenceWorkspace: React.FC<AiBusinessIntelligenceWor
                     style={{ padding: '0.55rem 0.75rem', borderRadius: 'var(--radius-sm)', background: 'var(--bg-surface-raised)', border: '1px solid var(--border-medium)', color: '#fff' }}
                   />
                 </label>
+              </div>
+
+              <label style={{ display: 'flex', flexDirection: 'column', gap: '0.35rem', fontSize: '0.84rem', color: '#fff' }}>
+                Customer PII Handling Policy (Before External AI Synthesis)
+                <select
+                  value={config.piiPolicy || 'MASK_BEFORE_EXTERNAL_AI'}
+                  onChange={e => setConfig({ ...config, piiPolicy: e.target.value })}
+                  style={{ padding: '0.6rem 0.8rem', borderRadius: 'var(--radius-sm)', background: 'var(--bg-surface-raised)', border: '1px solid var(--border-medium)', color: '#fff' }}
+                >
+                  <option value="MASK_BEFORE_EXTERNAL_AI">Mask Emails &amp; Phones Before External AI (Recommended)</option>
+                  <option value="BLOCK_EXTERNAL_IF_PII">Block External AI When PII Detected (Deterministic Fallback)</option>
+                  <option value="ALLOW_STANDARD_REDACTION">Standard Summary Mode</option>
+                </select>
+              </label>
+
+              <div style={{ display: 'flex', flexDirection: 'column', gap: '0.45rem', padding: '0.75rem', borderRadius: 'var(--radius-sm)', background: 'var(--bg-surface-raised)', border: '1px solid var(--border-subtle)' }}>
+                <strong style={{ fontSize: '0.82rem', color: '#fff' }}>Enabled Intelligence Modules</strong>
+                <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(180px, 1fr))', gap: '0.4rem', fontSize: '0.8rem', color: '#cbd5e1' }}>
+                  {[
+                    ['dataIntelligence', 'Data Intelligence'],
+                    ['customerIntelligence', 'Customer Intelligence'],
+                    ['realEstateIntelligence', 'Real-Estate Intelligence'],
+                    ['campaignStudio', 'Campaign Studio'],
+                    ['communicationExecution', 'Communication Execution'],
+                    ['businessAnalytics', 'Unified Analytics'],
+                    ['nextBestActions', 'Next Best Actions'],
+                  ].map(([k, lbl]) => (
+                    <label key={k} style={{ display: 'flex', alignItems: 'center', gap: '0.4rem' }}>
+                      <input
+                        type="checkbox"
+                        checked={config.enabledModules?.[k] !== false}
+                        onChange={e =>
+                          setConfig({
+                            ...config,
+                            enabledModules: { ...(config.enabledModules || {}), [k]: e.target.checked },
+                          })
+                        }
+                      />
+                      {lbl}
+                    </label>
+                  ))}
+                </div>
               </div>
 
               <div style={{ fontSize: '0.78rem', color: 'var(--text-muted)' }}>

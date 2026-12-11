@@ -1601,6 +1601,12 @@ export const api = {
     externalAiEnabled?: boolean;
     maxContextChars?: number;
     timeoutMs?: number;
+    piiPolicy?: 'MASK_BEFORE_EXTERNAL_AI' | 'BLOCK_EXTERNAL_IF_PII' | 'ALLOW_STANDARD_REDACTION';
+    enabledModules?: Record<string, boolean>;
+    aiDataPolicy?: Record<string, boolean>;
+    aiFeaturePermissions?: Record<string, string>;
+    recommendationPolicy?: Record<string, any>;
+    defaultDashboardConfig?: Record<string, any>;
   }) {
     return request<{ success: boolean; config: any }>(
       '/crm/ai-bi/config',
@@ -1646,6 +1652,29 @@ export const api = {
       '/crm/ai-bi/insights',
       { headers: getCrmHeaders() },
       'Failed to load business insights'
+    );
+  },
+
+  async getUnifiedBusinessAnalytics() {
+    return request<{ success: boolean; analytics: any }>(
+      '/crm/ai-bi/analytics',
+      { headers: getCrmHeaders() },
+      'Failed to load unified business analytics'
+    );
+  },
+
+  async getNextBestActions() {
+    return request<{
+      success: boolean;
+      generatedAt: string;
+      policyEnabled: boolean;
+      totalRecommendations: number;
+      recommendations: any[];
+      humanApprovalNotice: string;
+    }>(
+      '/crm/ai-bi/recommendations',
+      { headers: getCrmHeaders() },
+      'Failed to load next best action recommendations'
     );
   },
 
