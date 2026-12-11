@@ -1,17 +1,25 @@
 import React, { useEffect, useState } from 'react';
-import { Database, ShieldCheck } from 'lucide-react';
+import { Database, History, ShieldCheck, UploadCloud } from 'lucide-react';
 import { Project } from '../../types/models.ts';
+import { GuidedDataHubWizard } from './GuidedDataHubWizard.tsx';
+import { DataHubHistoryPanel } from './DataHubHistoryPanel.tsx';
 import { RecordQualityWorkspace } from './RecordQualityWorkspace.tsx';
 import { UniversalIngestionWorkspace } from './UniversalIngestionWorkspace.tsx';
 
-export type DataHubTab = 'IMPORT' | 'QUALITY';
+export type DataHubTab = 'IMPORT' | 'QUALITY' | 'HISTORY' | 'ADVANCED';
 
 interface DataHubShellWorkspaceProps {
   organizationId: string;
   projects: Project[];
   currentProjectId: string;
   initialTab?: DataHubTab;
+  propertiesEnabled?: boolean;
+  isAdmin?: boolean;
   onDataChanged: () => void | Promise<void>;
+  onAskAi?: (
+    prompt: string,
+    context?: { customerId?: string | null; projectId?: string | null; contextLabel?: string | null }
+  ) => void;
 }
 
 export const DataHubShellWorkspace: React.FC<DataHubShellWorkspaceProps> = ({
@@ -19,7 +27,10 @@ export const DataHubShellWorkspace: React.FC<DataHubShellWorkspaceProps> = ({
   projects,
   currentProjectId,
   initialTab = 'IMPORT',
+  propertiesEnabled = false,
+  isAdmin = true,
   onDataChanged,
+  onAskAi,
 }) => {
   const [tab, setTab] = useState<DataHubTab>(initialTab);
 
@@ -28,11 +39,13 @@ export const DataHubShellWorkspace: React.FC<DataHubShellWorkspaceProps> = ({
   }, [initialTab]);
 
   return (
-    <div style={{ display: 'flex', flexDirection: 'column', gap: '1rem' }}>
+    <div style={{ display: 'flex', flexDirection: 'column', gap: '1rem', minWidth: 0, width: '100%' }}>
       <div className="viyaan-subtabs" role="tablist" aria-label="Data Hub Sections">
         {[
-          { key: 'IMPORT' as DataHubTab, label: 'Import Data & Sources', icon: Database },
+          { key: 'IMPORT' as DataHubTab, label: 'Guided Import', icon: UploadCloud },
           { key: 'QUALITY' as DataHubTab, label: 'Duplicates & Conflicts', icon: ShieldCheck },
+          { key: 'HISTORY' as DataHubTab, label: 'Import History & Sources', icon: History },
+          ...(isAdmin ? [{ key: 'ADVANCED' as DataHubTab, label: 'Advanced Catalog', icon: Database }] : []),
         ].map(t => {
           const Icon = t.icon;
           const active = tab === t.key;
@@ -53,17 +66,37 @@ export const DataHubShellWorkspace: React.FC<DataHubShellWorkspaceProps> = ({
       </div>
 
       {tab === 'IMPORT' && (
+        <GuidedDataHubWizard
+          key={`dh-wiz-${organizationId}`}
+          organizationId={organizationId}
+          projects={projects}
+          currentProjectId={currentProjectId}
+          propertiesEnabled={propertiesEnabled}
+          onDataChanged={onDataChanged}
+          onOpenDuplicatesReview={() => setTab('QUALITY')}
+          onOpenHistoryTab={() => setTab('HISTORY')}
+          onAskAi={onAskAi}
+        />
+      )}
+
+      {tab === 'QUALITY' && <RecordQualityWorkspace key={`dh-qual-${organizationId}`} />}
+
+      {tab === 'HISTORY' && (
+        <DataHubHistoryPanel
+          key={`dh-hist-${organizationId}`}
+          organizationId={organizationId}
+          onDataChanged={onDataChanged}
+        />
+      )}
+
+      {tab === 'ADVANCED' && isAdmin && (
         <UniversalIngestionWorkspace
-          key={`dh-ing-${organizationId}`}
+          key={`dh-adv-${organizationId}`}
           organizationId={organizationId}
           projects={projects}
           currentProjectId={currentProjectId}
           onDataChanged={onDataChanged}
         />
-      )}
-
-      {tab === 'QUALITY' && (
-        <RecordQualityWorkspace key={`dh-qual-${organizationId}`} />
       )}
     </div>
   );

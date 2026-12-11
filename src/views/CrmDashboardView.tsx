@@ -874,11 +874,18 @@ export const CrmDashboardView: React.FC<CrmDashboardViewProps> = ({
               projects={projects}
               currentProjectId={currentProject?.id || ''}
               initialTab={activeTab === 'QUALITY' ? 'QUALITY' : 'IMPORT'}
+              propertiesEnabled={propertiesEnabled}
+              isAdmin={isAdmin}
               onDataChanged={async () => {
                 await Promise.all([loadProjects(), loadAnalytics()]);
                 if (selectedProjectId) {
                   await loadProjectInventory(selectedProjectId);
                 }
+              }}
+              onAskAi={(prompt, ctx) => {
+                setPendingQuickAsk(prompt);
+                setPendingAiContext(ctx || null);
+                handleTabChange('AI_BI');
               }}
             />
           </LazyBoundary>
