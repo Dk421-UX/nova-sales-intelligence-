@@ -414,14 +414,12 @@ export const AiBusinessIntelligenceWorkspace: React.FC<AiBusinessIntelligenceWor
   };
 
   return (
-    <div style={{ display: 'flex', flexDirection: 'column', gap: '1.25rem', width: '100%' }}>
+    <div className="viyaan-ask-root">
       {/* Header Banner */}
       <div
+        className="viyaan-ask-panel"
         style={{
-          background: 'var(--bg-surface)',
           border: '1px solid var(--border-medium)',
-          borderRadius: 'var(--radius-md)',
-          padding: '1.25rem',
           display: 'flex',
           flexWrap: 'wrap',
           justifyContent: 'space-between',
@@ -675,23 +673,17 @@ export const AiBusinessIntelligenceWorkspace: React.FC<AiBusinessIntelligenceWor
 
       {/* SUB-TAB 1: ASK YOUR BUSINESS */}
       {subTab === 'ASK' && (
-        <div style={{ display: 'flex', flexDirection: 'column', gap: '1rem' }}>
+        <div className="viyaan-ask-root" style={{ gap: '1rem' }}>
           {/* Quick business prompts */}
-          <div
-            style={{
-              background: 'var(--bg-surface)',
-              border: '1px solid var(--border-subtle)',
-              borderRadius: 'var(--radius-md)',
-              padding: '1rem',
-            }}
-          >
-            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '0.65rem', flexWrap: 'wrap', gap: '0.5rem' }}>
+          <div className="viyaan-ask-panel">
+            <div className="viyaan-ask-conv-header">
               <span style={{ fontSize: '0.78rem', fontWeight: 600, color: 'var(--text-muted)', textTransform: 'uppercase', letterSpacing: '0.04em' }}>
                 Suggested Business Questions
               </span>
               {turns.length > 0 && (
                 <button
-                  className="btn btn-secondary btn-sm"
+                  type="button"
+                  className="btn btn-secondary btn-sm viyaan-ask-new-conv-btn"
                   onClick={() => {
                     setActiveConversationId(null);
                     setTurns([]);
@@ -703,16 +695,16 @@ export const AiBusinessIntelligenceWorkspace: React.FC<AiBusinessIntelligenceWor
               )}
             </div>
             {/* Optional Context Pickers (server-revalidated) */}
-            <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(210px, 1fr))', gap: '0.6rem', marginBottom: '0.75rem' }}>
-              <div>
-                <label style={{ display: 'block', fontSize: '0.72rem', color: 'var(--text-muted)', marginBottom: '0.2rem' }}>
+            <div className="viyaan-ask-context-grid">
+              <div className="viyaan-ask-context-field">
+                <label style={{ display: 'block', fontSize: '0.74rem', color: 'var(--text-muted)', marginBottom: '0.25rem' }}>
                   Customer Context (Optional)
                 </label>
                 <select
                   aria-label="Assistant Customer Context"
                   value={contextCustomerId}
                   onChange={e => setContextCustomerId(e.target.value)}
-                  style={{ width: '100%' }}
+                  className="viyaan-ask-context-select"
                 >
                   <option value="">All Customers (Workspace-Wide)</option>
                   {customers.map(c => (
@@ -722,15 +714,15 @@ export const AiBusinessIntelligenceWorkspace: React.FC<AiBusinessIntelligenceWor
                   ))}
                 </select>
               </div>
-              <div>
-                <label style={{ display: 'block', fontSize: '0.72rem', color: 'var(--text-muted)', marginBottom: '0.2rem' }}>
+              <div className="viyaan-ask-context-field">
+                <label style={{ display: 'block', fontSize: '0.74rem', color: 'var(--text-muted)', marginBottom: '0.25rem' }}>
                   Project Context (Optional)
                 </label>
                 <select
                   aria-label="Assistant Project Context"
                   value={contextProjectId}
                   onChange={e => setContextProjectId(e.target.value)}
-                  style={{ width: '100%' }}
+                  className="viyaan-ask-context-select"
                 >
                   <option value="">All Projects</option>
                   {projects.map(p => (
@@ -741,14 +733,14 @@ export const AiBusinessIntelligenceWorkspace: React.FC<AiBusinessIntelligenceWor
                 </select>
               </div>
             </div>
-            <div style={{ display: 'flex', flexWrap: 'wrap', gap: '0.5rem' }}>
+            <div className="viyaan-ask-prompts">
               {QUICK_PROMPTS.map(prompt => (
                 <button
                   key={prompt}
-                  className="btn btn-secondary btn-sm"
+                  type="button"
+                  className="btn btn-secondary btn-sm viyaan-ask-prompt-btn"
                   disabled={isAsking}
                   onClick={() => handleAsk(prompt)}
-                  style={{ textAlign: 'left', whiteSpace: 'normal', lineHeight: 1.35 }}
                 >
                   {prompt}
                 </button>
@@ -758,12 +750,10 @@ export const AiBusinessIntelligenceWorkspace: React.FC<AiBusinessIntelligenceWor
 
           {/* Conversation Stream */}
           <div
+            className="viyaan-ask-panel"
             style={{
-              background: 'var(--bg-surface)',
               border: '1px solid var(--border-medium)',
-              borderRadius: 'var(--radius-md)',
-              padding: '1.15rem',
-              minHeight: '280px',
+              minHeight: '260px',
               display: 'flex',
               flexDirection: 'column',
               gap: '1rem',
@@ -783,13 +773,14 @@ export const AiBusinessIntelligenceWorkspace: React.FC<AiBusinessIntelligenceWor
               turns.map(turn => (
                 <div
                   key={turn.id}
+                  className="viyaan-ask-turn"
                   style={{
                     alignSelf: turn.role === 'user' ? 'flex-end' : 'stretch',
-                    maxWidth: turn.role === 'user' ? '82%' : '100%',
+                    maxWidth: turn.role === 'user' ? '92%' : '100%',
                     background: turn.role === 'user' ? 'rgba(212, 175, 55, 0.14)' : 'var(--bg-surface-raised)',
                     border: `1px solid ${turn.role === 'user' ? 'rgba(212, 175, 55, 0.35)' : 'var(--border-subtle)'}`,
                     borderRadius: 'var(--radius-md)',
-                    padding: '0.95rem 1.1rem',
+                    padding: '0.95rem 1.05rem',
                   }}
                 >
                   <div style={{ fontSize: '0.72rem', fontWeight: 700, color: 'var(--text-muted)', textTransform: 'uppercase', marginBottom: '0.35rem' }}>
@@ -904,30 +895,22 @@ export const AiBusinessIntelligenceWorkspace: React.FC<AiBusinessIntelligenceWor
               e.preventDefault();
               handleAsk();
             }}
-            style={{ display: 'flex', gap: '0.6rem', flexWrap: 'wrap' }}
+            className="viyaan-ask-form"
           >
             <input
               type="text"
+              aria-label="Ask a business question"
               value={question}
               onChange={e => setQuestion(e.target.value)}
               placeholder="Ask about customers, inventory availability, opportunities, record quality, or company policies..."
-              style={{
-                flex: '1 1 260px',
-                padding: '0.75rem 1rem',
-                borderRadius: 'var(--radius-sm)',
-                background: 'var(--bg-surface)',
-                border: '1px solid var(--border-medium)',
-                color: '#fff',
-                fontSize: '0.92rem',
-              }}
+              className="viyaan-ask-input"
             />
             <button
               type="submit"
-              className="btn btn-primary"
+              className="btn btn-primary viyaan-ask-submit"
               disabled={isAsking || !question.trim()}
-              style={{ display: 'inline-flex', alignItems: 'center', gap: '0.4rem' }}
             >
-              <Send size={15} /> Ask
+              <Send size={15} /> Ask AI
             </button>
           </form>
         </div>

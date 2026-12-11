@@ -1775,3 +1775,158 @@ img {
   }
 }
 
+/* ============================================================
+   STAGE 6.1 — ASK AI RESPONSIVE LAYOUT (DESKTOP + MOBILE)
+   ============================================================ */
+.viyaan-ask-root {
+  display: flex;
+  flex-direction: column;
+  gap: 1.15rem;
+  width: 100%;
+  min-width: 0;
+  max-width: 100%;
+}
+
+.viyaan-ask-panel {
+  width: 100%;
+  min-width: 0;
+  max-width: 100%;
+  background: var(--bg-surface);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-md);
+  padding: 1.05rem 1.15rem;
+  box-sizing: border-box;
+}
+
+.viyaan-ask-conv-header {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 0.55rem;
+  margin-bottom: 0.75rem;
+  min-width: 0;
+}
+
+.viyaan-ask-context-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 0.7rem;
+  margin-bottom: 0.85rem;
+  width: 100%;
+  min-width: 0;
+}
+
+.viyaan-ask-context-field {
+  min-width: 0;
+  width: 100%;
+}
+
+.viyaan-ask-context-select {
+  width: 100%;
+  max-width: 100%;
+  min-width: 0;
+  text-overflow: ellipsis;
+  overflow: hidden;
+}
+
+.viyaan-ask-prompts {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.5rem;
+  width: 100%;
+  min-width: 0;
+}
+
+.viyaan-ask-prompt-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: flex-start;
+  text-align: left;
+  flex: 0 1 auto;
+  max-width: 100%;
+  min-width: 0;
+  white-space: normal;
+  word-break: break-word;
+  overflow-wrap: break-word;
+  line-height: 1.4;
+  height: auto;
+  min-height: 38px;
+  padding: 0.5rem 0.8rem;
+}
+
+.viyaan-ask-form {
+  display: flex;
+  align-items: stretch;
+  gap: 0.6rem;
+  width: 100%;
+  min-width: 0;
+}
+
+.viyaan-ask-input {
+  flex: 1 1 0%;
+  min-width: 0;
+  width: 100%;
+  max-width: 100%;
+  padding: 0.7rem 0.95rem;
+  border-radius: var(--radius-sm);
+  background: var(--bg-surface);
+  border: 1px solid var(--border-medium);
+  color: #fff;
+  font-size: 0.9rem;
+}
+
+.viyaan-ask-submit {
+  flex-shrink: 0;
+  min-height: 42px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 0.4rem;
+}
+
+.viyaan-ask-turn {
+  min-width: 0;
+  max-width: 100%;
+  overflow-wrap: break-word;
+  word-break: break-word;
+}
+
+@media (max-width: 640px) {
+  .viyaan-ask-panel {
+    padding: 0.9rem;
+  }
+
+  .viyaan-ask-context-grid {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 0.6rem;
+  }
+
+  .viyaan-ask-prompts {
+    flex-direction: column;
+    gap: 0.5rem;
+  }
+
+  .viyaan-ask-prompt-btn {
+    width: 100%;
+    flex: 0 0 auto;
+    min-height: 44px;
+    padding: 0.62rem 0.85rem;
+    font-size: 0.84rem;
+  }
+
+  .viyaan-ask-form {
+    flex-direction: column;
+    gap: 0.55rem;
+  }
+
+  .viyaan-ask-submit {
+    width: 100%;
+  }
+
+  .viyaan-ask-new-conv-btn {
+    width: 100%;
+    justify-content: center;
+  }
+}
+

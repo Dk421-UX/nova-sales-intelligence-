@@ -264,19 +264,17 @@ export const OverviewWorkspace: React.FC<OverviewWorkspaceProps> = ({
       {/* 2. Quick Ask AI Launcher */}
       <section
         aria-label="Quick Ask AI"
+        className="viyaan-ask-panel"
         style={{
-          background: 'var(--bg-surface)',
           border: '1px solid rgba(212, 175, 55, 0.28)',
-          borderRadius: 'var(--radius-md)',
-          padding: '1.15rem 1.25rem',
           display: 'flex',
           flexDirection: 'column',
           gap: '0.75rem',
         }}
       >
-        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: '0.5rem' }}>
-          <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem' }}>
-            <Sparkles size={17} color="var(--brand-gold)" />
+        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: '0.5rem', minWidth: 0 }}>
+          <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem', minWidth: 0 }}>
+            <Sparkles size={17} color="var(--brand-gold)" style={{ flexShrink: 0 }} />
             <h2 style={{ margin: 0, fontSize: '1rem', color: '#fff' }}>Ask AI about your business</h2>
           </div>
           <span style={{ fontSize: '0.74rem', color: 'var(--text-muted)' }}>
@@ -284,29 +282,22 @@ export const OverviewWorkspace: React.FC<OverviewWorkspaceProps> = ({
           </span>
         </div>
 
-        <form onSubmit={handleQuickAskSubmit} style={{ display: 'flex', gap: '0.55rem', flexWrap: 'wrap' }}>
+        <form onSubmit={handleQuickAskSubmit} className="viyaan-ask-form">
           <input
             type="text"
             aria-label="Ask a business question"
             value={quickQuestion}
             onChange={e => setQuickQuestion(e.target.value)}
             placeholder="Ask about customers, overdue follow-ups, inventory availability, or recent campaigns…"
-            style={{
-              flex: '1 1 260px',
-              padding: '0.62rem 0.85rem',
-              borderRadius: 'var(--radius-sm)',
-              background: 'var(--bg-surface-raised)',
-              border: '1px solid var(--border-medium)',
-              color: '#fff',
-              fontSize: '0.88rem',
-            }}
+            className="viyaan-ask-input"
+            style={{ background: 'var(--bg-surface-raised)' }}
           />
-          <button type="submit" className="btn btn-primary btn-sm" style={{ display: 'inline-flex', alignItems: 'center', gap: '0.35rem' }}>
+          <button type="submit" className="btn btn-primary btn-sm viyaan-ask-submit">
             Ask AI <ArrowRight size={14} />
           </button>
         </form>
 
-        <div style={{ display: 'flex', gap: '0.45rem', flexWrap: 'wrap' }}>
+        <div className="viyaan-ask-prompts">
           {[
             'How many active customers do we have and which have overdue follow-ups?',
             'What changed in our inventory recently?',
@@ -315,9 +306,9 @@ export const OverviewWorkspace: React.FC<OverviewWorkspaceProps> = ({
             <button
               key={prompt}
               type="button"
-              className="btn btn-secondary btn-sm"
+              className="btn btn-secondary btn-sm viyaan-ask-prompt-btn"
               onClick={() => onQuickAsk(prompt)}
-              style={{ fontSize: '0.76rem' }}
+              style={{ fontSize: '0.78rem' }}
             >
               {prompt}
             </button>
