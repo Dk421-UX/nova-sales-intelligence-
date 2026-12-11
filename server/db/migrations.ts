@@ -1528,4 +1528,127 @@ export function runMigrations(db: DatabaseType = getDb()) {
     insertMigration.run(25, '025_stage57_org_intelligence_config', new Date().toISOString());
     console.log('[Migration] Applied: 025_stage57_org_intelligence_config');
   }
+
+  // Migration 26: Stage 6.7 — Purchase-Date Precision, Configurable Cohorts, Relationship Priority,
+  // Customer-Level Campaign Strategies, Bounded Journeys, Layout Calibration & Admin Bulk Checkpoints (Additive)
+  if (!appliedVersions.has(26)) {
+    const purchaseCols = (db.prepare(`PRAGMA table_info(customer_purchases)`).all() as any[]).map(c => c.name);
+    if (purchaseCols.length > 0) {
+      if (!purchaseCols.includes('purchase_date_raw')) {
+        db.exec(`ALTER TABLE customer_purchases ADD COLUMN purchase_date_raw TEXT`);
+      }
+      if (!purchaseCols.includes('purchase_date_precision')) {
+        db.exec(`ALTER TABLE customer_purchases ADD COLUMN purchase_date_precision TEXT NOT NULL DEFAULT 'UNKNOWN'`);
+      }
+      if (!purchaseCols.includes('purchase_year')) {
+        db.exec(`ALTER TABLE customer_purchases ADD COLUMN purchase_year INTEGER`);
+      }
+      if (!purchaseCols.includes('purchase_month')) {
+        db.exec(`ALTER TABLE customer_purchases ADD COLUMN purchase_month INTEGER`);
+      }
+    }
+
+    const layoutCols = (db.prepare(`PRAGMA table_info(layouts)`).all() as any[]).map(c => c.name);
+    if (layoutCols.length > 0 && !layoutCols.includes('calibration_json')) {
+      db.exec(`ALTER TABLE layouts ADD COLUMN calibration_json TEXT NOT NULL DEFAULT '{}'`);
+    }
+
+    db.exec(`
+      CREATE TABLE IF NOT EXISTS org_customer_intelligence_config (
+        organization_id TEXT PRIMARY KEY,
+        cohorts_json TEXT NOT NULL DEFAULT '[]',
+        date_basis TEXT NOT NULL DEFAULT 'LATEST_PURCHASE',
+        timezone TEXT NOT NULL DEFAULT 'Asia/Kolkata',
+        priority_weights_json TEXT NOT NULL DEFAULT '{}',
+        updated_by TEXT,
+        updated_at TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS campaign_customer_strategies (
+        id TEXT PRIMARY KEY,
+        organization_id TEXT NOT NULL,
+        campaign_id TEXT NOT NULL,
+        customer_id TEXT NOT NULL,
+        objective TEXT NOT NULL,
+        recommended_channel TEXT NOT NULL,
+        strategy_angle TEXT NOT NULL,
+        included_reason TEXT NOT NULL,
+        recorded_facts_json TEXT NOT NULL DEFAULT '[]',
+        populated_vars_json TEXT NOT NULL DEFAULT '{}',
+        missing_vars_json TEXT NOT NULL DEFAULT '[]',
+        draft_subject TEXT,
+        draft_body TEXT NOT NULL,
+        human_edited_body TEXT,
+        draft_rationale TEXT NOT NULL,
+        requires_human_edit INTEGER NOT NULL DEFAULT 0,
+        risks_json TEXT NOT NULL DEFAULT '[]',
+        generated_by TEXT,
+        updated_by TEXT,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        UNIQUE(organization_id, campaign_id, customer_id)
+      );
+
+      CREATE TABLE IF NOT EXISTS campaign_journeys (
+        id TEXT PRIMARY KEY,
+        organization_id TEXT NOT NULL,
+        campaign_id TEXT,
+        name TEXT NOT NULL,
+        objective TEXT NOT NULL,
+        status TEXT NOT NULL DEFAULT 'DRAFT',
+        entry_criteria_json TEXT NOT NULL DEFAULT '{}',
+        exit_criteria_json TEXT NOT NULL DEFAULT '{}',
+        steps_json TEXT NOT NULL DEFAULT '[]',
+        max_messages_per_customer INTEGER NOT NULL DEFAULT 3,
+        min_hours_between_messages INTEGER NOT NULL DEFAULT 48,
+        max_retries INTEGER NOT NULL DEFAULT 2,
+        human_escalation_enabled INTEGER NOT NULL DEFAULT 1,
+        created_by TEXT,
+        approved_by TEXT,
+        approved_at TEXT,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS campaign_journey_enrollments (
+        id TEXT PRIMARY KEY,
+        organization_id TEXT NOT NULL,
+        journey_id TEXT NOT NULL,
+        customer_id TEXT NOT NULL,
+        state TEXT NOT NULL DEFAULT 'ACTIVE',
+        current_step_index INTEGER NOT NULL DEFAULT 0,
+        messages_sent_count INTEGER NOT NULL DEFAULT 0,
+        retries_used INTEGER NOT NULL DEFAULT 0,
+        last_message_at TEXT,
+        next_action_at TEXT,
+        exit_reason TEXT,
+        history_json TEXT NOT NULL DEFAULT '[]',
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        UNIQUE(organization_id, journey_id, customer_id)
+      );
+
+      CREATE TABLE IF NOT EXISTS admin_bulk_checkpoints (
+        id TEXT PRIMARY KEY,
+        organization_id TEXT NOT NULL,
+        entity_type TEXT NOT NULL,
+        operation TEXT NOT NULL,
+        affected_count INTEGER NOT NULL DEFAULT 0,
+        reason TEXT NOT NULL,
+        snapshot_json TEXT NOT NULL DEFAULT '[]',
+        result_json TEXT NOT NULL DEFAULT '{}',
+        executed_by TEXT NOT NULL,
+        created_at TEXT NOT NULL
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_sq_camp_cust_strat ON campaign_customer_strategies(organization_id, campaign_id, customer_id);
+      CREATE INDEX IF NOT EXISTS idx_sq_camp_journeys_org ON campaign_journeys(organization_id, status);
+      CREATE INDEX IF NOT EXISTS idx_sq_camp_journey_enroll ON campaign_journey_enrollments(organization_id, journey_id, state);
+      CREATE INDEX IF NOT EXISTS idx_sq_admin_bulk_ckpt ON admin_bulk_checkpoints(organization_id, created_at);
+    `);
+
+    const insertMigration = db.prepare('INSERT INTO schema_migrations (version, name, applied_at) VALUES (?, ?, ?)');
+    insertMigration.run(26, '026_stage67_intelligence_campaigns_plots', new Date().toISOString());
+    console.log('[Migration] Applied: 026_stage67_intelligence_campaigns_plots');
+  }
 }

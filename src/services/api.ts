@@ -2493,4 +2493,64 @@ export const api = {
       'Failed to load execution analytics'
     );
   },
+
+  // --- Stage 6.7: Customer Cohorts, Campaign Intelligence, Plot Management & Bulk Admin ---
+  async getCustomerIntelligenceSummary(params?: {
+    cohortKey?: string;
+    priorityLevel?: string;
+    onlyRepeat?: boolean;
+    onlyIncompletePurchases?: boolean;
+    onlyNoInteraction?: boolean;
+  }) {
+    const q = new URLSearchParams();
+    if (params?.cohortKey) q.set('cohortKey', params.cohortKey);
+    if (params?.priorityLevel) q.set('priorityLevel', params.priorityLevel);
+    if (params?.onlyRepeat) q.set('onlyRepeat', 'true');
+    if (params?.onlyIncompletePurchases) q.set('onlyIncompletePurchases', 'true');
+    if (params?.onlyNoInteraction) q.set('onlyNoInteraction', 'true');
+    const qs = q.toString() ? `?${q.toString()}` : '';
+    return request<{ success: boolean; config: any; metrics: any; customers: any[] }>(`/crm/customers/intelligence/summary${qs}`, { headers: getCrmHeaders() }, 'Failed to load customer summary');
+  },
+  async getCustomerIntelligenceConfig() {
+    return request<{ success: boolean; config: any }>('/crm/customers/intelligence/config', { headers: getCrmHeaders() }, 'Failed to load config');
+  },
+  async updateCustomerIntelligenceConfig(payload: Record<string, unknown>) {
+    return request<{ success: boolean; config: any }>('/crm/customers/intelligence/config', { method: 'PUT', headers: getCrmHeaders({ 'Content-Type': 'application/json' }), body: JSON.stringify(payload) }, 'Failed to save config');
+  },
+  async generateCampaignStrategy(campaignId: string) {
+    return request<{ success: boolean; strategy: any }>(`/crm/campaign-studio/campaigns/${encodeURIComponent(campaignId)}/strategy`, { method: 'POST', headers: getCrmHeaders({ 'Content-Type': 'application/json' }), body: '{}' }, 'Failed to generate strategy');
+  },
+  async generateCampaignCustomerStrategies(campaignId: string, limit = 50) {
+    return request<{ success: boolean; campaignId: string; generatedCount: number; strategies: any[] }>(`/crm/campaign-studio/campaigns/${encodeURIComponent(campaignId)}/personalize-customers`, { method: 'POST', headers: getCrmHeaders({ 'Content-Type': 'application/json' }), body: JSON.stringify({ limit }) }, 'Failed to personalize');
+  },
+  async listCampaignCustomerStrategies(campaignId: string) {
+    return request<{ success: boolean; strategies: any[] }>(`/crm/campaign-studio/campaigns/${encodeURIComponent(campaignId)}/customer-strategies`, { headers: getCrmHeaders() }, 'Failed to list strategies');
+  },
+  async updateCampaignCustomerDraft(campaignId: string, customerId: string, humanEditedBody: string) {
+    return request<{ success: boolean; strategy: any }>(`/crm/campaign-studio/campaigns/${encodeURIComponent(campaignId)}/customer-strategies/${encodeURIComponent(customerId)}`, { method: 'PATCH', headers: getCrmHeaders({ 'Content-Type': 'application/json' }), body: JSON.stringify({ humanEditedBody }) }, 'Failed to save draft');
+  },
+  async listCampaignJourneys() {
+    return request<{ success: boolean; journeys: any[] }>('/crm/campaign-studio/journeys', { headers: getCrmHeaders() }, 'Failed to load journeys');
+  },
+  async createCampaignJourney(payload: Record<string, unknown>) {
+    return request<{ success: boolean; journey: any }>('/crm/campaign-studio/journeys', { method: 'POST', headers: getCrmHeaders({ 'Content-Type': 'application/json' }), body: JSON.stringify(payload) }, 'Failed to create journey');
+  },
+  async restoreProperty(propertyId: string, reason?: string) {
+    return request<{ success: boolean; property: any }>(`/crm/properties/${encodeURIComponent(propertyId)}/restore`, { method: 'POST', headers: getCrmHeaders({ 'Content-Type': 'application/json' }), body: JSON.stringify({ reason }) }, 'Failed to restore');
+  },
+  async safeDeleteProperty(propertyId: string, confirmation: string, reason: string) {
+    return request<{ success: boolean; deleted: boolean; propertyId: string }>(`/crm/properties/${encodeURIComponent(propertyId)}`, { method: 'DELETE', headers: getCrmHeaders({ 'Content-Type': 'application/json' }), body: JSON.stringify({ confirmation, reason }) }, 'Failed to delete');
+  },
+  async saveLayoutCalibration(layoutId: string, calibration: Record<string, unknown>) {
+    return request<{ success: boolean; layoutId: string; calibration: any }>(`/crm/layouts/${encodeURIComponent(layoutId)}/calibration`, { method: 'PUT', headers: getCrmHeaders({ 'Content-Type': 'application/json' }), body: JSON.stringify(calibration) }, 'Failed to calibrate');
+  },
+  async rollbackLayoutVersion(projectId: string, layoutId: string, reason: string) {
+    return request<{ success: boolean; restoredLayoutId: string; version: number }>(`/crm/projects/${encodeURIComponent(projectId)}/layouts/${encodeURIComponent(layoutId)}/rollback`, { method: 'POST', headers: getCrmHeaders({ 'Content-Type': 'application/json' }), body: JSON.stringify({ reason }) }, 'Failed to rollback');
+  },
+  async previewAdminBulk(payload: { entityType: 'PROPERTIES' | 'CUSTOMERS'; operation: 'ARCHIVE' | 'RESTORE' | 'STATUS_UPDATE'; recordIds: string[]; targetStatus?: string | null }) {
+    return request<{ success: boolean; preview: any }>('/crm/admin/bulk/preview', { method: 'POST', headers: getCrmHeaders({ 'Content-Type': 'application/json' }), body: JSON.stringify(payload) }, 'Failed to preview');
+  },
+  async executeAdminBulk(payload: { entityType: 'PROPERTIES' | 'CUSTOMERS'; operation: 'ARCHIVE' | 'RESTORE' | 'STATUS_UPDATE'; recordIds: string[]; targetStatus?: string | null; reason: string; confirmed: boolean }) {
+    return request<{ success: boolean; checkpointId: string; appliedCount: number }>('/crm/admin/bulk/execute', { method: 'POST', headers: getCrmHeaders({ 'Content-Type': 'application/json' }), body: JSON.stringify(payload) }, 'Failed to execute');
+  },
 };

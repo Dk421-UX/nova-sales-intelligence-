@@ -22,8 +22,12 @@ import {
 } from '../services/projectService.ts';
 import {
   assertSqlitePropertyOwnership,
-  getProperties, createProperty, updateProperty, stageStatusUpdate, archiveProperty, savePropertyGeometry
+  getProperties, createProperty, updateProperty, stageStatusUpdate, archiveProperty, savePropertyGeometry,
+  restoreProperty, safeDeleteProperty, saveLayoutCalibration, rollbackLayoutVersion
 } from '../services/propertyService.ts';
+import {
+  previewAdminBulkOperation, executeAdminBulkOperation, listAdminBulkCheckpoints
+} from '../services/adminBulkService.ts';
 import { getPendingDrafts, publishProjectDrafts, discardDraftChanges } from '../services/publishService.ts';
 import { parseExcelSheets, generateImportPreview, applyImport, inspectSheetStructure } from '../services/excelService.ts';
 import { getAuditLogs, recordAuditLog } from '../services/auditService.ts';
@@ -703,6 +707,95 @@ crmRouter.post('/properties/:id/archive', authenticateToken, withCrmTenant('prop
     res.json({ success: true, message: 'Property archived safely.' });
   } catch (err: any) {
     handleCrmError(res, err, 'Failed to archive property.', 400);
+  }
+});
+
+// Stage 6.7 Phase F: Restore Archived Property
+crmRouter.post('/properties/:id/restore', authenticateToken, withCrmTenant('properties:write'), async (req: AuthRequest, res: Response) => {
+  try {
+    const propertyId = req.params.id as string;
+    assertSqlitePropertyOwnership(propertyId, req.tenantContext?.organizationId);
+    const property = restoreProperty(propertyId, req.body?.reason || 'Restored by administrator', req.user!.id, req.user!.role);
+    res.json({ success: true, property, message: 'Property restored cleanly.' });
+  } catch (err: any) {
+    handleCrmError(res, err, 'Failed to restore property.', 400);
+  }
+});
+
+// Stage 6.7 Phase F: Safe Deletion Guard (blocks physical deletion whenever dependent business history exists)
+crmRouter.delete('/properties/:id', authenticateToken, withCrmTenant('org:manage', ['ADMIN']), async (req: AuthRequest, res: Response) => {
+  try {
+    const propertyId = req.params.id as string;
+    assertSqlitePropertyOwnership(propertyId, req.tenantContext?.organizationId);
+    const result = safeDeleteProperty(
+      propertyId,
+      { confirmation: String(req.body?.confirmation || ''), reason: String(req.body?.reason || '') },
+      req.user!.id,
+      req.user!.role
+    );
+    res.json({ success: true, ...result });
+  } catch (err: any) {
+    handleCrmError(res, err, 'Failed to safely delete property.', 400);
+  }
+});
+
+// Stage 6.7 Phase F: Layout Calibration & Version Rollback
+crmRouter.put('/layouts/:id/calibration', authenticateToken, withCrmTenant('properties:write'), async (req: AuthRequest, res: Response) => {
+  try {
+    const layoutId = String(req.params.id);
+    const layout = getDb().prepare(`SELECT project_id FROM layouts WHERE id = ?`).get(layoutId) as any;
+    if (!layout) return res.status(404).json({ error: 'Layout not found.' });
+    assertSqliteProjectOwnership(layout.project_id, req.tenantContext?.organizationId);
+    const result = saveLayoutCalibration(layoutId, req.body || {}, req.user!.id, req.user!.role);
+    res.json({ success: true, ...result });
+  } catch (err: any) {
+    handleCrmError(res, err, 'Failed to save layout calibration.', 400);
+  }
+});
+
+crmRouter.post('/projects/:projectId/layouts/:layoutId/rollback', authenticateToken, withCrmTenant('org:manage', ['ADMIN']), async (req: AuthRequest, res: Response) => {
+  try {
+    const projectId = String(req.params.projectId);
+    const layoutId = String(req.params.layoutId);
+    assertSqliteProjectOwnership(projectId, req.tenantContext?.organizationId);
+    const result = rollbackLayoutVersion(
+      projectId,
+      layoutId,
+      String(req.body?.reason || 'Restored prior layout version'),
+      req.user!.id,
+      req.user!.role
+    );
+    res.json({ success: true, ...result });
+  } catch (err: any) {
+    handleCrmError(res, err, 'Failed to rollback layout version.', 400);
+  }
+});
+
+// Stage 6.7 Phase G: Administrative Bulk Preview, Transactional Execution & Recovery Checkpoints
+crmRouter.post('/admin/bulk/preview', authenticateToken, withCrmTenant('org:manage', ['ADMIN']), async (req: AuthRequest, res: Response) => {
+  try {
+    const preview = await previewAdminBulkOperation(req.tenantContext!, req.body);
+    res.json({ success: true, preview });
+  } catch (err: any) {
+    handleCrmError(res, err, 'Failed to preview bulk operation.', 400);
+  }
+});
+
+crmRouter.post('/admin/bulk/execute', authenticateToken, withCrmTenant('org:manage', ['ADMIN']), async (req: AuthRequest, res: Response) => {
+  try {
+    const result = await executeAdminBulkOperation(req.tenantContext!, req.body);
+    res.json({ success: true, ...result });
+  } catch (err: any) {
+    handleCrmError(res, err, 'Failed to execute bulk operation.', 400);
+  }
+});
+
+crmRouter.get('/admin/bulk/checkpoints', authenticateToken, withCrmTenant('org:manage', ['ADMIN']), async (req: AuthRequest, res: Response) => {
+  try {
+    const checkpoints = await listAdminBulkCheckpoints(req.tenantContext!);
+    res.json({ success: true, checkpoints });
+  } catch (err: any) {
+    handleCrmError(res, err, 'Failed to load recovery checkpoints.', 400);
   }
 });
 

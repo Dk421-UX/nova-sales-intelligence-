@@ -10,6 +10,13 @@ import {
   buildUnifiedRelationshipTimeline,
   computeCustomerDataReliability,
 } from '../services/customer/customer360Intelligence.ts';
+import {
+  classifyPurchaseCohort,
+  computeRelationshipPriority,
+  CustomerIntelligenceConfig,
+  DEFAULT_CUSTOMER_INTELLIGENCE_CONFIG,
+  parsePurchaseDate,
+} from '../services/customer/purchaseAndCohortEngine.ts';
 import { TenantDomainError } from '../services/tenant/types.ts';
 import { auditRepository } from './auditRepository.ts';
 import { assertStaffContext, runScopedRead, runScopedWrite, ScopeContext } from './types.ts';
@@ -331,6 +338,41 @@ export const customerRepository = {
           reliability: dataReliability,
         });
 
+        const intelCfg = await customerRepository.getCustomerIntelligenceConfig(ctx).catch(() => DEFAULT_CUSTOMER_INTELLIGENCE_CONFIG);
+        const purchaseCohort = classifyPurchaseCohort(
+          purchasesRes.rows.map((p: any) => ({
+            id: p.id,
+            purchaseDate: p.purchase_date ? String(p.purchase_date) : null,
+            purchaseDateRaw: p.purchase_date_raw || null,
+            purchaseDatePrecision: p.purchase_date_precision || null,
+            purchaseYear: p.purchase_year ?? null,
+            purchaseMonth: p.purchase_month ?? null,
+            amount: p.amount ?? null,
+            projectName: p.project_name || p.project_name_raw || null,
+            propertyNumber: p.property_number || p.property_number_raw || null,
+            transactionStatus: p.transaction_status || null,
+          })),
+          intelCfg
+        );
+        const recordedVal = purchasesRes.rows.reduce((s: number, p: any) => s + (Number(p.amount) > 0 ? Number(p.amount) : 0), 0);
+        const relationshipPriority = computeRelationshipPriority(
+          {
+            purchaseCount: purchasesRes.rows.length,
+            totalRecordedPurchaseValue: recordedVal > 0 ? recordedVal : null,
+            hasReliablePurchaseValue: recordedVal > 0,
+            interactionCount: actRes.rows.length,
+            lastInteractionAt: actRes.rows[0]?.occurred_at || null,
+            followupCount: fupRes.rows.length,
+            openFollowupCount: fupRes.rows.filter((f: any) => f.status === 'PENDING').length,
+            campaignReplyCount: inboundRes.rows.length,
+            campaignParticipationCount: campaignParticipation.length,
+            hasRecordedPreferences: Boolean(preferences),
+            verificationStatus: cRes.rows[0]?.verification_status || null,
+            hasProjectAssociation: purchasesRes.rows.some((p: any) => Boolean(p.project_id || p.project_name_raw)),
+          },
+          intelCfg.priorityWeights
+        );
+
         return {
           customer: cRes.rows[0],
           contacts: contactsRes.rows,
@@ -354,6 +396,8 @@ export const customerRepository = {
           relationshipTimeline,
           inactivityState,
           relationshipInsights,
+          purchaseCohort,
+          relationshipPriority,
         };
       });
     }
@@ -534,6 +578,41 @@ export const customerRepository = {
       reliability: dataReliability,
     });
 
+    const intelCfg = await customerRepository.getCustomerIntelligenceConfig(ctx).catch(() => DEFAULT_CUSTOMER_INTELLIGENCE_CONFIG);
+    const purchaseCohort = classifyPurchaseCohort(
+      purchases.map((p: any) => ({
+        id: p.id,
+        purchaseDate: p.purchase_date ? String(p.purchase_date) : null,
+        purchaseDateRaw: p.purchase_date_raw || null,
+        purchaseDatePrecision: p.purchase_date_precision || null,
+        purchaseYear: p.purchase_year ?? null,
+        purchaseMonth: p.purchase_month ?? null,
+        amount: p.amount ?? null,
+        projectName: p.project_name || p.project_name_raw || null,
+        propertyNumber: p.property_number || p.property_number_raw || null,
+        transactionStatus: p.transaction_status || null,
+      })),
+      intelCfg
+    );
+    const recordedVal = purchases.reduce((s: number, p: any) => s + (Number(p.amount) > 0 ? Number(p.amount) : 0), 0);
+    const relationshipPriority = computeRelationshipPriority(
+      {
+        purchaseCount: purchases.length,
+        totalRecordedPurchaseValue: recordedVal > 0 ? recordedVal : null,
+        hasReliablePurchaseValue: recordedVal > 0,
+        interactionCount: activities.length,
+        lastInteractionAt: activities[0]?.occurred_at || null,
+        followupCount: followups.length,
+        openFollowupCount: followups.filter((f: any) => f.status === 'PENDING').length,
+        campaignReplyCount: inboundReplies.length,
+        campaignParticipationCount: campaignParticipation.length,
+        hasRecordedPreferences: Boolean(preferences),
+        verificationStatus: customer?.verification_status || null,
+        hasProjectAssociation: purchases.some((p: any) => Boolean(p.project_id || p.project_name_raw)),
+      },
+      intelCfg.priorityWeights
+    );
+
     return {
       customer,
       contacts,
@@ -557,6 +636,8 @@ export const customerRepository = {
       relationshipTimeline,
       inactivityState,
       relationshipInsights,
+      purchaseCohort,
+      relationshipPriority,
     };
   },
 
@@ -1100,6 +1181,8 @@ export const customerRepository = {
     assertStaffContext(ctx);
     const id = `purch_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`;
     const now = new Date().toISOString();
+    const parsedDate = parsePurchaseDate(input.purchaseDate);
+    const pgExactDate = parsedDate.precision === 'DAY' ? parsedDate.normalized : null;
 
     if (isPostgresEnabled()) {
       return runScopedWrite(ctx, async db => {
@@ -1108,9 +1191,10 @@ export const customerRepository = {
         const res = await db.query<any>(
           `INSERT INTO customer_purchases (
              id, organization_id, customer_id, purchase_reference, project_id, project_name_raw,
-             property_id, property_number_raw, purchase_date, amount, currency,
+             property_id, property_number_raw, purchase_date, purchase_date_raw, purchase_date_precision,
+             purchase_year, purchase_month, amount, currency,
              transaction_status, verification_status, notes
-           ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9::date, $10, $11, $12, 'UNVERIFIED', $13)
+           ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9::date, $10, $11, $12, $13, $14, $15, $16, 'UNVERIFIED', $17)
            RETURNING *`,
           [
             id,
@@ -1121,14 +1205,18 @@ export const customerRepository = {
             input.projectNameRaw || null,
             input.propertyId || null,
             input.propertyNumberRaw || null,
-            input.purchaseDate || null,
+            pgExactDate,
+            parsedDate.raw,
+            parsedDate.precision,
+            parsedDate.year,
+            parsedDate.month,
             input.amount ?? null,
             input.currency || 'INR',
             input.transactionStatus || 'RECORDED',
             input.notes || null,
           ]
         );
-        return res.rows[0];
+        return { ...res.rows[0], dateParse: parsedDate };
       });
     }
 
@@ -1138,9 +1226,10 @@ export const customerRepository = {
     db.prepare(
       `INSERT INTO customer_purchases (
          id, organization_id, customer_id, purchase_reference, project_id, project_name_raw,
-         property_id, property_number_raw, purchase_date, amount, currency,
+         property_id, property_number_raw, purchase_date, purchase_date_raw, purchase_date_precision,
+         purchase_year, purchase_month, amount, currency,
          transaction_status, verification_status, notes, created_at, updated_at
-       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'UNVERIFIED', ?, ?, ?)`
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'UNVERIFIED', ?, ?, ?)`
     ).run(
       id,
       ctx.organizationId,
@@ -1150,7 +1239,11 @@ export const customerRepository = {
       input.projectNameRaw || null,
       input.propertyId || null,
       input.propertyNumberRaw || null,
-      input.purchaseDate || null,
+      parsedDate.normalized,
+      parsedDate.raw,
+      parsedDate.precision,
+      parsedDate.year,
+      parsedDate.month,
       input.amount ?? null,
       input.currency || 'INR',
       input.transactionStatus || 'RECORDED',
@@ -1158,7 +1251,272 @@ export const customerRepository = {
       now,
       now
     );
-    return { id, customer_id: input.customerId, amount: input.amount ?? null, currency: input.currency || 'INR', transaction_status: input.transactionStatus || 'RECORDED', verification_status: 'UNVERIFIED', created_at: now };
+    return {
+      id,
+      customer_id: input.customerId,
+      purchase_date: parsedDate.normalized,
+      purchase_date_raw: parsedDate.raw,
+      purchase_date_precision: parsedDate.precision,
+      purchase_year: parsedDate.year,
+      purchase_month: parsedDate.month,
+      amount: input.amount ?? null,
+      currency: input.currency || 'INR',
+      transaction_status: input.transactionStatus || 'RECORDED',
+      verification_status: 'UNVERIFIED',
+      created_at: now,
+      dateParse: parsedDate,
+    };
+  },
+
+  async getCustomerIntelligenceConfig(ctx: ScopeContext): Promise<CustomerIntelligenceConfig> {
+    assertStaffContext(ctx);
+    if (isPostgresEnabled()) {
+      return runScopedRead(ctx, async db => {
+        const res = await db.query<any>(
+          `SELECT * FROM org_customer_intelligence_config WHERE organization_id = $1`,
+          [ctx.organizationId]
+        );
+        const row = res.rows[0];
+        if (!row) return { ...DEFAULT_CUSTOMER_INTELLIGENCE_CONFIG };
+        const cohorts = parseJsonSafe(row.cohorts_json, DEFAULT_CUSTOMER_INTELLIGENCE_CONFIG.cohorts);
+        const weights = parseJsonSafe(row.priority_weights_json, DEFAULT_CUSTOMER_INTELLIGENCE_CONFIG.priorityWeights);
+        return {
+          cohorts: Array.isArray(cohorts) && cohorts.length > 0 ? cohorts : DEFAULT_CUSTOMER_INTELLIGENCE_CONFIG.cohorts,
+          dateBasis: row.date_basis === 'FIRST_PURCHASE' ? 'FIRST_PURCHASE' : 'LATEST_PURCHASE',
+          timezone: row.timezone || 'Asia/Kolkata',
+          priorityWeights: { ...DEFAULT_CUSTOMER_INTELLIGENCE_CONFIG.priorityWeights, ...weights },
+        };
+      });
+    }
+
+    const db = getDb();
+    try {
+      const row = db
+        .prepare(`SELECT * FROM org_customer_intelligence_config WHERE organization_id = ?`)
+        .get(ctx.organizationId) as any;
+      if (!row) return { ...DEFAULT_CUSTOMER_INTELLIGENCE_CONFIG };
+      const cohorts = parseJsonSafe(row.cohorts_json, DEFAULT_CUSTOMER_INTELLIGENCE_CONFIG.cohorts);
+      const weights = parseJsonSafe(row.priority_weights_json, DEFAULT_CUSTOMER_INTELLIGENCE_CONFIG.priorityWeights);
+      return {
+        cohorts: Array.isArray(cohorts) && cohorts.length > 0 ? cohorts : DEFAULT_CUSTOMER_INTELLIGENCE_CONFIG.cohorts,
+        dateBasis: row.date_basis === 'FIRST_PURCHASE' ? 'FIRST_PURCHASE' : 'LATEST_PURCHASE',
+        timezone: row.timezone || 'Asia/Kolkata',
+        priorityWeights: { ...DEFAULT_CUSTOMER_INTELLIGENCE_CONFIG.priorityWeights, ...weights },
+      };
+    } catch {
+      return { ...DEFAULT_CUSTOMER_INTELLIGENCE_CONFIG };
+    }
+  },
+
+  async updateCustomerIntelligenceConfig(
+    ctx: ScopeContext,
+    patch: Partial<CustomerIntelligenceConfig>
+  ): Promise<CustomerIntelligenceConfig> {
+    assertStaffContext(ctx);
+    const current = await this.getCustomerIntelligenceConfig(ctx);
+    const next: CustomerIntelligenceConfig = {
+      cohorts: Array.isArray(patch.cohorts) && patch.cohorts.length > 0 ? patch.cohorts : current.cohorts,
+      dateBasis: patch.dateBasis === 'FIRST_PURCHASE' ? 'FIRST_PURCHASE' : patch.dateBasis === 'LATEST_PURCHASE' ? 'LATEST_PURCHASE' : current.dateBasis,
+      timezone: patch.timezone?.trim() || current.timezone,
+      priorityWeights: { ...current.priorityWeights, ...(patch.priorityWeights || {}) },
+    };
+    const now = new Date().toISOString();
+    const actor = ctx.userId || 'system';
+
+    if (isPostgresEnabled()) {
+      await runScopedWrite(ctx, async db => {
+        await db.query(
+          `INSERT INTO org_customer_intelligence_config (
+             organization_id, cohorts_json, date_basis, timezone, priority_weights_json, updated_by, updated_at
+           ) VALUES ($1, $2::jsonb, $3, $4, $5::jsonb, $6, NOW())
+           ON CONFLICT (organization_id) DO UPDATE SET
+             cohorts_json = EXCLUDED.cohorts_json,
+             date_basis = EXCLUDED.date_basis,
+             timezone = EXCLUDED.timezone,
+             priority_weights_json = EXCLUDED.priority_weights_json,
+             updated_by = EXCLUDED.updated_by,
+             updated_at = NOW()`,
+          [ctx.organizationId, JSON.stringify(next.cohorts), next.dateBasis, next.timezone, JSON.stringify(next.priorityWeights), actor]
+        );
+      });
+      return next;
+    }
+
+    const db = getDb();
+    db.prepare(
+      `INSERT INTO org_customer_intelligence_config (
+         organization_id, cohorts_json, date_basis, timezone, priority_weights_json, updated_by, updated_at
+       ) VALUES (?, ?, ?, ?, ?, ?, ?)
+       ON CONFLICT(organization_id) DO UPDATE SET
+         cohorts_json = excluded.cohorts_json,
+         date_basis = excluded.date_basis,
+         timezone = excluded.timezone,
+         priority_weights_json = excluded.priority_weights_json,
+         updated_by = excluded.updated_by,
+         updated_at = excluded.updated_at`
+    ).run(ctx.organizationId, JSON.stringify(next.cohorts), next.dateBasis, next.timezone, JSON.stringify(next.priorityWeights), actor, now);
+    return next;
+  },
+
+  async getCustomerIntelligenceSummary(
+    ctx: ScopeContext,
+    filters: { cohortKey?: string; priorityLevel?: string; onlyRepeat?: boolean; onlyIncompletePurchases?: boolean; onlyNoInteraction?: boolean } = {}
+  ) {
+    assertStaffContext(ctx);
+    const config = await this.getCustomerIntelligenceConfig(ctx);
+
+    let customers: any[] = [];
+    let purchases: any[] = [];
+    let activities: any[] = [];
+    let followups: any[] = [];
+    let preferences: any[] = [];
+    let inboundReplies: any[] = [];
+
+    if (isPostgresEnabled()) {
+      await runScopedRead(ctx, async db => {
+        const [cR, pR, aR, fR, prefR, inbR] = await Promise.all([
+          db.query<any>(`SELECT id, customer_name, external_customer_code, city, customer_status, verification_status, created_at FROM customers WHERE organization_id = $1 AND customer_status <> 'MERGED' ORDER BY created_at DESC LIMIT 500`, [ctx.organizationId]),
+          db.query<any>(`SELECT id, customer_id, project_id, project_name_raw, property_id, property_number_raw, purchase_date, purchase_date_raw, purchase_date_precision, purchase_year, purchase_month, amount, transaction_status FROM customer_purchases WHERE organization_id = $1`, [ctx.organizationId]),
+          db.query<any>(`SELECT customer_id, MAX(occurred_at) AS last_at, COUNT(*)::int AS cnt FROM customer_activities WHERE organization_id = $1 GROUP BY customer_id`, [ctx.organizationId]),
+          db.query<any>(`SELECT customer_id, COUNT(*)::int AS total_cnt, SUM(CASE WHEN status = 'PENDING' THEN 1 ELSE 0 END)::int AS open_cnt FROM customer_followups WHERE organization_id = $1 GROUP BY customer_id`, [ctx.organizationId]),
+          db.query<any>(`SELECT customer_id FROM customer_preferences WHERE organization_id = $1`, [ctx.organizationId]),
+          db.query<any>(`SELECT customer_id, COUNT(*)::int AS cnt FROM comm_inbound_messages WHERE organization_id = $1 AND customer_id IS NOT NULL GROUP BY customer_id`, [ctx.organizationId]).catch(() => ({ rows: [] })),
+        ]);
+        customers = cR.rows;
+        purchases = pR.rows;
+        activities = aR.rows;
+        followups = fR.rows;
+        preferences = prefR.rows;
+        inboundReplies = inbR.rows;
+      });
+    } else {
+      const db = getDb();
+      customers = db.prepare(`SELECT id, customer_name, external_customer_code, city, customer_status, verification_status, created_at FROM customers WHERE organization_id = ? AND customer_status <> 'MERGED' ORDER BY created_at DESC LIMIT 500`).all(ctx.organizationId) as any[];
+      purchases = db.prepare(`SELECT id, customer_id, project_id, project_name_raw, property_id, property_number_raw, purchase_date, purchase_date_raw, purchase_date_precision, purchase_year, purchase_month, amount, transaction_status FROM customer_purchases WHERE organization_id = ?`).all(ctx.organizationId) as any[];
+      activities = db.prepare(`SELECT customer_id, MAX(occurred_at) AS last_at, COUNT(*) AS cnt FROM customer_activities WHERE organization_id = ? GROUP BY customer_id`).all(ctx.organizationId) as any[];
+      followups = db.prepare(`SELECT customer_id, COUNT(*) AS total_cnt, SUM(CASE WHEN status = 'PENDING' THEN 1 ELSE 0 END) AS open_cnt FROM customer_followups WHERE organization_id = ? GROUP BY customer_id`).all(ctx.organizationId) as any[];
+      try { preferences = db.prepare(`SELECT customer_id FROM customer_preferences WHERE organization_id = ?`).all(ctx.organizationId) as any[]; } catch {}
+      try { inboundReplies = db.prepare(`SELECT customer_id, COUNT(*) AS cnt FROM comm_inbound_messages WHERE organization_id = ? AND customer_id IS NOT NULL GROUP BY customer_id`).all(ctx.organizationId) as any[]; } catch {}
+    }
+
+    const purchByCust = new Map<string, any[]>();
+    for (const p of purchases) {
+      const list = purchByCust.get(p.customer_id) || [];
+      list.push(p);
+      purchByCust.set(p.customer_id, list);
+    }
+    const actByCust = new Map<string, { cnt: number; lastAt: string | null }>();
+    for (const a of activities) actByCust.set(a.customer_id, { cnt: Number(a.cnt || 0), lastAt: a.last_at || null });
+    const fupByCust = new Map<string, { total: number; open: number }>();
+    for (const f of followups) fupByCust.set(f.customer_id, { total: Number(f.total_cnt || 0), open: Number(f.open_cnt || 0) });
+    const prefSet = new Set(preferences.map((p: any) => p.customer_id));
+    const replyByCust = new Map<string, number>();
+    for (const r of inboundReplies) replyByCust.set(r.customer_id, Number(r.cnt || 0));
+
+    const cohortCounts: Record<string, number> = {};
+    let repeatBuyers = 0;
+    let incompletePurchaseRecords = 0;
+    let highPriorityRelationships = 0;
+    let requiringFollowup = 0;
+    let noRecordedInteraction = 0;
+
+    const enriched = customers.map(c => {
+      const cPurchases = purchByCust.get(c.id) || [];
+      const cohort = classifyPurchaseCohort(
+        cPurchases.map(p => ({
+          id: p.id,
+          purchaseDate: p.purchase_date ? String(p.purchase_date) : null,
+          purchaseDateRaw: p.purchase_date_raw || null,
+          purchaseDatePrecision: p.purchase_date_precision || null,
+          purchaseYear: p.purchase_year ?? null,
+          purchaseMonth: p.purchase_month ?? null,
+          amount: p.amount ?? null,
+          projectName: p.project_name_raw || null,
+          propertyNumber: p.property_number_raw || null,
+          transactionStatus: p.transaction_status || null,
+        })),
+        config
+      );
+      const act = actByCust.get(c.id) || { cnt: 0, lastAt: null };
+      const fup = fupByCust.get(c.id) || { total: 0, open: 0 };
+      const replies = replyByCust.get(c.id) || 0;
+      const totalVal = cPurchases.reduce((s, p) => s + (Number(p.amount) > 0 ? Number(p.amount) : 0), 0);
+
+      const priority = computeRelationshipPriority(
+        {
+          purchaseCount: cPurchases.length,
+          totalRecordedPurchaseValue: totalVal > 0 ? totalVal : null,
+          hasReliablePurchaseValue: totalVal > 0,
+          interactionCount: act.cnt,
+          lastInteractionAt: act.lastAt,
+          followupCount: fup.total,
+          openFollowupCount: fup.open,
+          campaignReplyCount: replies,
+          campaignParticipationCount: 0,
+          hasRecordedPreferences: prefSet.has(c.id),
+          verificationStatus: c.verification_status || null,
+          hasProjectAssociation: cPurchases.some(p => Boolean(p.project_id || p.project_name_raw)),
+        },
+        config.priorityWeights
+      );
+
+      const hasIncompletePurchase = cPurchases.some(
+        p => (!p.purchase_date && !p.purchase_year) || (!p.project_id && !p.project_name_raw)
+      );
+
+      cohortCounts[cohort.cohortKey] = (cohortCounts[cohort.cohortKey] || 0) + 1;
+      if (cPurchases.length >= 2) repeatBuyers++;
+      if (hasIncompletePurchase) incompletePurchaseRecords++;
+      if (priority.priorityLevel === 'HIGH') highPriorityRelationships++;
+      if (fup.open > 0) requiringFollowup++;
+      if (act.cnt === 0) noRecordedInteraction++;
+
+      return {
+        customerId: c.id,
+        customerName: c.customer_name,
+        externalCustomerCode: c.external_customer_code || null,
+        city: c.city || null,
+        customerStatus: c.customer_status,
+        verificationStatus: c.verification_status,
+        purchaseCount: cPurchases.length,
+        totalRecordedPurchaseValue: totalVal > 0 ? totalVal : null,
+        hasIncompletePurchase,
+        openFollowupCount: fup.open,
+        interactionCount: act.cnt,
+        purchaseCohort: cohort,
+        relationshipPriority: priority,
+      };
+    });
+
+    const filtered = enriched.filter(item => {
+      if (filters.cohortKey && item.purchaseCohort.cohortKey !== filters.cohortKey) return false;
+      if (filters.priorityLevel && item.relationshipPriority.priorityLevel !== filters.priorityLevel) return false;
+      if (filters.onlyRepeat && item.purchaseCount < 2) return false;
+      if (filters.onlyIncompletePurchases && !item.hasIncompletePurchase) return false;
+      if (filters.onlyNoInteraction && item.interactionCount > 0) return false;
+      return true;
+    });
+
+    return {
+      config,
+      metrics: {
+        totalCustomers: customers.length,
+        recentBuyers: cohortCounts['RECENT_BUYER'] || 0,
+        existingBuyers: cohortCounts['EXISTING_BUYER'] || 0,
+        longTermBuyers: cohortCounts['LONG_TERM_BUYER'] || 0,
+        unclassifiedOrNoPurchase:
+          (cohortCounts['NO_PURCHASE_RECORDED'] || 0) +
+          (cohortCounts['UNCLASSIFIED_DATE_UNKNOWN'] || 0) +
+          (cohortCounts['UNCLASSIFIED_OUT_OF_RANGE'] || 0),
+        cohortCounts,
+        repeatBuyers,
+        incompletePurchaseRecords,
+        importantRelationships: highPriorityRelationships,
+        requiringFollowup,
+        noRecordedInteraction,
+      },
+      customers: filtered,
+    };
   },
 
   async getWorkspaceAnalytics(ctx: ScopeContext) {

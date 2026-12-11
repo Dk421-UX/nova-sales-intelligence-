@@ -892,6 +892,10 @@ async function runSuite() {
   const { runStage58PlatformAcceptanceTests } = await import('./stage58PlatformAcceptanceTests.ts');
   await runStage58PlatformAcceptanceTests(assert);
 
+  // Stage 6.7 Customer Intelligence, Campaign Strategy/Journeys, Plot Geometry & Bulk Admin
+  const { runStage67Tests } = await import('./stage67Tests.ts');
+  await runStage67Tests(assert);
+
   // -------------------------------------------------------------
   // SUMMARY & CLEANUP
   // -------------------------------------------------------------

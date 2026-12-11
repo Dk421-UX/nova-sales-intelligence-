@@ -3,6 +3,7 @@ import { z } from 'zod';
 import { authenticateToken, AuthRequest } from '../middleware/auth.ts';
 import { rateLimit, validateBody } from '../middleware/security.ts';
 import { campaignStudioRepository } from '../repositories/campaignStudioRepository.ts';
+import { campaignIntelligenceRepository } from '../repositories/campaignIntelligenceRepository.ts';
 import { TenantDomainError } from '../services/tenant/types.ts';
 import { withSaasTenant } from './saasApi.ts';
 
@@ -14,7 +15,7 @@ function handleStudioError(res: Response, err: unknown, fallback = 'Campaign Stu
   return res.status(500).json({ error: fallback });
 }
 
-const channelEnum = z.enum(['WHATSAPP_OFFICIAL', 'EMAIL_SMTP']);
+const channelEnum = z.enum(['WHATSAPP_OFFICIAL', 'EMAIL_SMTP', 'SMS_DLT', 'TELEGRAM_BOT']);
 const statusEnum = z.enum([
   'DRAFT',
   'AUDIENCE_CONFIGURED',
@@ -43,7 +44,7 @@ const updatePolicySchema = z.object({
   allowSelfApproval: z.boolean().optional(),
   requireOptOutNotice: z.boolean().optional(),
   maxAudienceSize: z.number().int().min(1).max(500000).optional(),
-  allowedChannels: z.array(channelEnum).min(1).max(2).optional(),
+  allowedChannels: z.array(channelEnum).min(1).max(4).optional(),
 }).strict();
 
 const createCampaignSchema = z.object({
@@ -52,7 +53,7 @@ const createCampaignSchema = z.object({
   campaignType: z.string().trim().min(2).max(80),
   description: z.string().trim().max(1000).nullable().optional(),
   primaryChannel: channelEnum,
-  selectedChannels: z.array(channelEnum).min(1).max(2).optional(),
+  selectedChannels: z.array(channelEnum).min(1).max(4).optional(),
   targetProjectId: z.string().trim().max(160).nullable().optional(),
   templateId: z.string().trim().max(160).nullable().optional(),
   templateVersion: z.number().int().min(1).nullable().optional(),
@@ -298,5 +299,111 @@ campaignStudioRouter.post('/campaigns/:campaignId/approval', authenticateToken, 
     res.json({ success: true, ...data });
   } catch (err) {
     handleStudioError(res, err, 'Failed to process campaign approval action.');
+  }
+});
+
+// Stage 6.7 Phase D: Campaign Strategy, Customer-Level Explainable Personalization & Bounded Journeys
+const humanDraftEditSchema = z.object({
+  humanEditedBody: z.string().trim().min(5).max(4000),
+}).strict();
+
+const createJourneySchema = z.object({
+  campaignId: z.string().trim().max(160).nullable().optional(),
+  name: z.string().trim().min(2).max(160),
+  objective: z.string().trim().min(2).max(100),
+  entryCriteria: z.record(z.string(), z.unknown()).optional(),
+  exitCriteria: z.record(z.string(), z.unknown()).optional(),
+  maxMessagesPerCustomer: z.number().int().min(1).max(10).optional(),
+  minHoursBetweenMessages: z.number().int().min(1).max(720).optional(),
+  maxRetries: z.number().int().min(0).max(5).optional(),
+  humanEscalationEnabled: z.boolean().optional(),
+  steps: z.array(z.object({
+    stepIndex: z.number().int().min(0).optional(),
+    stepType: z.enum(['INITIAL_MESSAGE', 'SCHEDULED_FOLLOWUP', 'NO_RESPONSE_FOLLOWUP', 'HUMAN_ESCALATION']),
+    delayHours: z.number().int().min(0).max(720),
+    channelType: channelEnum,
+    messagePrompt: z.string().trim().min(2).max(2000),
+  }).strict()).min(1).max(10),
+}).strict();
+
+campaignStudioRouter.post('/campaigns/:campaignId/strategy', authenticateToken, withSaasTenant('properties:read'), async (req: AuthRequest, res: Response) => {
+  try {
+    const data = await campaignIntelligenceRepository.generateCampaignStrategy(req.tenantContext!, String(req.params.campaignId));
+    res.json({ success: true, ...data });
+  } catch (err) {
+    handleStudioError(res, err, 'Failed to generate campaign strategy.');
+  }
+});
+
+campaignStudioRouter.post('/campaigns/:campaignId/personalize-customers', authenticateToken, withSaasTenant('properties:write'), async (req: AuthRequest, res: Response) => {
+  try {
+    const limit = Math.max(1, Math.min(100, Number(req.body?.limit || 50)));
+    const data = await campaignIntelligenceRepository.generateCustomerStrategies(req.tenantContext!, String(req.params.campaignId), limit);
+    res.json({ success: true, ...data });
+  } catch (err) {
+    handleStudioError(res, err, 'Failed to generate individualized customer strategies.');
+  }
+});
+
+campaignStudioRouter.get('/campaigns/:campaignId/customer-strategies', authenticateToken, withSaasTenant('properties:read'), async (req: AuthRequest, res: Response) => {
+  try {
+    const strategies = await campaignIntelligenceRepository.listCustomerStrategies(req.tenantContext!, String(req.params.campaignId));
+    res.json({ success: true, strategies });
+  } catch (err) {
+    handleStudioError(res, err, 'Failed to list customer campaign strategies.');
+  }
+});
+
+campaignStudioRouter.patch('/campaigns/:campaignId/customer-strategies/:customerId', authenticateToken, withSaasTenant('properties:write'), validateBody(humanDraftEditSchema), async (req: AuthRequest, res: Response) => {
+  try {
+    const updated = await campaignIntelligenceRepository.updateCustomerStrategyDraft(
+      req.tenantContext!,
+      String(req.params.campaignId),
+      String(req.params.customerId),
+      req.body.humanEditedBody
+    );
+    res.json({ success: true, strategy: updated });
+  } catch (err) {
+    handleStudioError(res, err, 'Failed to update customer draft.');
+  }
+});
+
+campaignStudioRouter.get('/journeys', authenticateToken, withSaasTenant('org:read'), async (req: AuthRequest, res: Response) => {
+  try {
+    const journeys = await campaignIntelligenceRepository.listJourneys(req.tenantContext!);
+    res.json({ success: true, journeys });
+  } catch (err) {
+    handleStudioError(res, err, 'Failed to load campaign journeys.');
+  }
+});
+
+campaignStudioRouter.post('/journeys', authenticateToken, withSaasTenant('properties:write'), validateBody(createJourneySchema), async (req: AuthRequest, res: Response) => {
+  try {
+    const journey = await campaignIntelligenceRepository.createJourney(req.tenantContext!, req.body);
+    res.status(201).json({ success: true, journey });
+  } catch (err) {
+    handleStudioError(res, err, 'Failed to create campaign journey.');
+  }
+});
+
+campaignStudioRouter.post('/journeys/:journeyId/enroll', authenticateToken, withSaasTenant('properties:write'), validateBody(z.object({ customerId: z.string().trim().min(1).max(160) }).strict()), async (req: AuthRequest, res: Response) => {
+  try {
+    const enrollment = await campaignIntelligenceRepository.enrollCustomer(req.tenantContext!, String(req.params.journeyId), req.body.customerId);
+    res.status(201).json({ success: true, enrollment });
+  } catch (err) {
+    handleStudioError(res, err, 'Failed to enroll customer in journey.');
+  }
+});
+
+campaignStudioRouter.post('/journeys/:journeyId/tick', authenticateToken, withSaasTenant('org:manage'), async (req: AuthRequest, res: Response) => {
+  try {
+    const result = await campaignIntelligenceRepository.tickJourney(
+      req.tenantContext!,
+      String(req.params.journeyId),
+      typeof req.body?.simulatedNowIso === 'string' ? req.body.simulatedNowIso : undefined
+    );
+    res.json({ success: true, ...result });
+  } catch (err) {
+    handleStudioError(res, err, 'Failed to process journey tick.');
   }
 });

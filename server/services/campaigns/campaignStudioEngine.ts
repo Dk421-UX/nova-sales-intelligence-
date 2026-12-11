@@ -14,7 +14,7 @@ export type CampaignStudioStatus =
   | 'READY_FOR_EXECUTION'
   | 'ARCHIVED';
 
-export type CampaignChannelType = 'WHATSAPP_OFFICIAL' | 'EMAIL_SMTP';
+export type CampaignChannelType = 'WHATSAPP_OFFICIAL' | 'EMAIL_SMTP' | 'SMS_DLT' | 'TELEGRAM_BOT';
 
 export const DEFAULT_CAMPAIGN_TYPES = [
   'NEW_PROJECT_ANNOUNCEMENT',

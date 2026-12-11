@@ -3,6 +3,7 @@ import { z } from 'zod';
 import { authenticateToken, AuthRequest } from '../middleware/auth.ts';
 import { validateBody } from '../middleware/security.ts';
 import { customerRepository } from '../repositories/customerRepository.ts';
+import { parsePurchaseDate } from '../services/customer/purchaseAndCohortEngine.ts';
 import { TenantDomainError } from '../services/tenant/types.ts';
 import { withSaasTenant } from './saasApi.ts';
 
@@ -59,6 +60,74 @@ customerRouter.get('/analytics/summary', authenticateToken, withSaasTenant('org:
     res.json({ success: true, analytics });
   } catch (err) {
     handleCustomerError(res, err, 'Failed to load workspace analytics.');
+  }
+});
+
+// Stage 6.7 Phase B: Configurable Purchase-Recency Cohorts & Explainable Relationship Priority
+const cohortRuleSchema = z.object({
+  key: z.string().trim().min(1).max(64),
+  label: z.string().trim().min(1).max(120),
+  minDays: z.number().int().min(0).nullable(),
+  maxDays: z.number().int().min(0).nullable(),
+  minInclusive: z.boolean().optional(),
+  maxInclusive: z.boolean().optional(),
+}).strict();
+
+const customerIntelligenceConfigSchema = z.object({
+  cohorts: z.array(cohortRuleSchema).min(1).max(12).optional(),
+  dateBasis: z.enum(['LATEST_PURCHASE', 'FIRST_PURCHASE']).optional(),
+  timezone: z.string().trim().min(2).max(80).optional(),
+  priorityWeights: z.object({
+    purchaseCountPoints: z.number().min(0).max(100).optional(),
+    repeatBuyerBonus: z.number().min(0).max(100).optional(),
+    recordedValuePoints: z.number().min(0).max(100).optional(),
+    interactionHistoryPoints: z.number().min(0).max(100).optional(),
+    followupHistoryPoints: z.number().min(0).max(100).optional(),
+    campaignEngagementPoints: z.number().min(0).max(100).optional(),
+    preferencesRecordedPoints: z.number().min(0).max(100).optional(),
+    verifiedImportanceBonus: z.number().min(0).max(100).optional(),
+  }).strict().optional(),
+}).strict();
+
+customerRouter.get('/intelligence/config', authenticateToken, withSaasTenant('org:read'), async (req: AuthRequest, res: Response) => {
+  try {
+    const config = await customerRepository.getCustomerIntelligenceConfig(req.tenantContext!);
+    res.json({ success: true, config });
+  } catch (err) {
+    handleCustomerError(res, err, 'Failed to load customer intelligence configuration.');
+  }
+});
+
+customerRouter.put('/intelligence/config', authenticateToken, withSaasTenant('org:manage'), validateBody(customerIntelligenceConfigSchema), async (req: AuthRequest, res: Response) => {
+  try {
+    const config = await customerRepository.updateCustomerIntelligenceConfig(req.tenantContext!, req.body);
+    res.json({ success: true, config });
+  } catch (err) {
+    handleCustomerError(res, err, 'Failed to save customer intelligence configuration.');
+  }
+});
+
+customerRouter.get('/intelligence/summary', authenticateToken, withSaasTenant('properties:read'), async (req: AuthRequest, res: Response) => {
+  try {
+    const summary = await customerRepository.getCustomerIntelligenceSummary(req.tenantContext!, {
+      cohortKey: req.query.cohortKey ? String(req.query.cohortKey) : undefined,
+      priorityLevel: req.query.priorityLevel ? String(req.query.priorityLevel) : undefined,
+      onlyRepeat: req.query.onlyRepeat === 'true',
+      onlyIncompletePurchases: req.query.onlyIncompletePurchases === 'true',
+      onlyNoInteraction: req.query.onlyNoInteraction === 'true',
+    });
+    res.json({ success: true, ...summary });
+  } catch (err) {
+    handleCustomerError(res, err, 'Failed to load customer intelligence summary.');
+  }
+});
+
+customerRouter.post('/intelligence/parse-date', authenticateToken, withSaasTenant('org:read'), async (req: AuthRequest, res: Response) => {
+  try {
+    const parsed = parsePurchaseDate(req.body?.value, { preferDayFirst: req.body?.preferDayFirst !== false });
+    res.json({ success: true, parsed });
+  } catch (err) {
+    handleCustomerError(res, err, 'Failed to parse purchase date.');
   }
 });
 

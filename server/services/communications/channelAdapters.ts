@@ -1,4 +1,4 @@
-export type CommChannelType = 'WHATSAPP_OFFICIAL' | 'EMAIL_SMTP';
+export type CommChannelType = 'WHATSAPP_OFFICIAL' | 'EMAIL_SMTP' | 'SMS_DLT' | 'TELEGRAM_BOT';
 
 export interface ChannelRuntimeConfig {
   channelType: CommChannelType;

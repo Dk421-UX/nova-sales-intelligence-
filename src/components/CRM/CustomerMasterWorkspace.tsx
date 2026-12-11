@@ -711,6 +711,45 @@ export const CustomerMasterWorkspace: React.FC<CustomerMasterWorkspaceProps> = (
                 </div>
               )}
 
+              {/* Stage 6.7: Purchase Cohort & Explainable Relationship Priority (Strictly Separate Dimensions) */}
+              {(selectedProfile.purchaseCohort || selectedProfile.relationshipPriority) && (
+                <div style={{ padding: '0.65rem 0.75rem', background: '#0f172a', borderRadius: 8, border: '1px solid var(--border-subtle)', fontSize: '0.75rem', display: 'flex', flexDirection: 'column', gap: '0.35rem' }}>
+                  {selectedProfile.purchaseCohort && (
+                    <div>
+                      <strong style={{ color: '#fde68a' }}>Purchase Cohort:</strong>{' '}
+                      <span style={{ color: '#fff', fontWeight: 600 }}>{selectedProfile.purchaseCohort.cohortLabel}</span>
+                      {selectedProfile.purchaseCohort.anchorDate && (
+                        <span style={{ color: '#94a3b8' }}>
+                          {' '}· Anchor: {selectedProfile.purchaseCohort.anchorDate} ({selectedProfile.purchaseCohort.anchorDatePrecision})
+                        </span>
+                      )}
+                      <div style={{ color: '#94a3b8', fontSize: '0.71rem' }}>{selectedProfile.purchaseCohort.explanation}</div>
+                    </div>
+                  )}
+                  {selectedProfile.relationshipPriority && (
+                    <div>
+                      <strong style={{ color: '#6ee7b7' }}>Relationship Priority:</strong>{' '}
+                      <span style={{ color: '#fff', fontWeight: 700 }}>
+                        {selectedProfile.relationshipPriority.priorityLevel} ({selectedProfile.relationshipPriority.score}/{selectedProfile.relationshipPriority.maxPossibleScore})
+                      </span>
+                      {selectedProfile.relationshipPriority.supportingEvidence?.length > 0 && (
+                        <div style={{ color: '#cbd5e1', fontSize: '0.71rem' }}>
+                          Evidence: {selectedProfile.relationshipPriority.supportingEvidence.join(' • ')}
+                        </div>
+                      )}
+                      {selectedProfile.relationshipPriority.missingEvidence?.length > 0 && (
+                        <div style={{ color: '#94a3b8', fontSize: '0.7rem' }}>
+                          Missing: {selectedProfile.relationshipPriority.missingEvidence.slice(0, 3).join(' • ')}
+                        </div>
+                      )}
+                      <div style={{ color: '#38bdf8', fontSize: '0.71rem', marginTop: 2 }}>
+                        Suggested Next Action (Human Review): {selectedProfile.relationshipPriority.recommendedNextAction}
+                      </div>
+                    </div>
+                  )}
+                </div>
+              )}
+
               {/* Communication Consents */}
               <div>
                 <div style={{ fontSize: '0.78rem', fontWeight: 700, color: '#cbd5e1', marginBottom: '0.35rem' }}>

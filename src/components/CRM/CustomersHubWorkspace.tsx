@@ -1,6 +1,7 @@
 import React, { useEffect, useState } from 'react';
 import { CalendarClock, Receipt, TrendingUp, Users } from 'lucide-react';
 import { Project } from '../../types/models.ts';
+import { api } from '../../services/api.ts';
 import { CustomerMasterWorkspace } from './CustomerMasterWorkspace.tsx';
 import { CustomerFollowupsPanel } from './CustomerFollowupsPanel.tsx';
 import { CustomerRetentionWorkspace } from './CustomerRetentionWorkspace.tsx';
@@ -31,13 +32,74 @@ export const CustomersHubWorkspace: React.FC<CustomersHubWorkspaceProps> = ({
 }) => {
   const [tab, setTab] = useState<CustomersHubTab>(initialTab);
   const [pendingCustomerId, setPendingCustomerId] = useState<string | null>(null);
+  const [intelMetrics, setIntelMetrics] = useState<any | null>(null);
 
   useEffect(() => {
     setTab(initialTab);
   }, [initialTab]);
 
+  useEffect(() => {
+    let active = true;
+    setIntelMetrics(null);
+    api
+      .getCustomerIntelligenceSummary()
+      .then(res => {
+        if (active && res?.metrics) setIntelMetrics(res.metrics);
+      })
+      .catch(() => {
+        if (active) setIntelMetrics(null);
+      });
+    return () => {
+      active = false;
+    };
+  }, [organizationId]);
+
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: '1rem', minWidth: 0, width: '100%' }}>
+      {intelMetrics && (
+        <div
+          aria-label="Customer Intelligence Cohorts & Relationship Priority Summary"
+          style={{
+            display: 'grid',
+            gridTemplateColumns: 'repeat(auto-fit, minmax(125px, 1fr))',
+            gap: '0.55rem',
+            background: 'var(--bg-surface)',
+            border: '1px solid var(--border-subtle)',
+            borderRadius: 'var(--radius-md)',
+            padding: '0.7rem 0.85rem',
+          }}
+        >
+          {[
+            { label: 'Total Customers', value: intelMetrics.totalCustomers },
+            { label: 'Recent Buyers', value: intelMetrics.recentBuyers },
+            { label: 'Existing Buyers', value: intelMetrics.existingBuyers },
+            { label: 'Long-Term Buyers', value: intelMetrics.longTermBuyers },
+            { label: 'Repeat Buyers', value: intelMetrics.repeatBuyers },
+            { label: 'Important Relations', value: intelMetrics.importantRelationships },
+            { label: 'Follow-ups Due', value: intelMetrics.requiringFollowup },
+            { label: 'No Interaction', value: intelMetrics.noRecordedInteraction },
+          ].map(card => (
+            <div
+              key={card.label}
+              style={{
+                background: 'var(--bg-surface-raised)',
+                border: '1px solid var(--border-subtle)',
+                borderRadius: 'var(--radius-sm)',
+                padding: '0.45rem 0.6rem',
+                minWidth: 0,
+              }}
+            >
+              <div style={{ fontSize: '0.68rem', color: 'var(--text-muted)', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>
+                {card.label}
+              </div>
+              <div style={{ fontSize: '1.05rem', fontWeight: 700, color: '#fff', marginTop: '0.1rem' }}>
+                {card.value}
+              </div>
+            </div>
+          ))}
+        </div>
+      )}
+
       <div className="viyaan-subtabs" role="tablist" aria-label="Customers Workspace Sections">
         {[
           { key: 'DIRECTORY' as CustomersHubTab, label: 'Directory & 360°', icon: Users },
