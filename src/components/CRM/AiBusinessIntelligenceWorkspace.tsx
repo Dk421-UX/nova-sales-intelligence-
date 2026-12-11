@@ -78,6 +78,13 @@ interface AiBusinessIntelligenceWorkspaceProps {
   projects?: Array<{ id: string; name: string; city?: string }>;
   initialQuestion?: string | null;
   onInitialQuestionConsumed?: () => void;
+  initialContext?: {
+    customerId?: string | null;
+    projectId?: string | null;
+    propertyIds?: string[];
+    contextLabel?: string | null;
+  } | null;
+  onInitialContextConsumed?: () => void;
 }
 
 export const AiBusinessIntelligenceWorkspace: React.FC<AiBusinessIntelligenceWorkspaceProps> = ({
@@ -85,6 +92,8 @@ export const AiBusinessIntelligenceWorkspace: React.FC<AiBusinessIntelligenceWor
   projects = [],
   initialQuestion,
   onInitialQuestionConsumed,
+  initialContext,
+  onInitialContextConsumed,
 }) => {
   const [subTab, setSubTab] = useState<'ASK' | 'ANALYTICS' | 'RECOMMENDATIONS' | 'INSIGHTS' | 'DOCUMENTS' | 'HISTORY' | 'SETTINGS'>('ASK');
   const loadEpochRef = useRef(0);
@@ -112,10 +121,22 @@ export const AiBusinessIntelligenceWorkspace: React.FC<AiBusinessIntelligenceWor
   const [isAsking, setIsAsking] = useState(false);
   const [askError, setAskError] = useState<string | null>(null);
 
-  // Stage 5.4: Validated context pickers
+  // Stage 5.4 + 6.2: Validated context pickers & contextual Ask AI state
   const [customers, setCustomers] = useState<any[]>([]);
-  const [contextCustomerId, setContextCustomerId] = useState<string>('');
-  const [contextProjectId, setContextProjectId] = useState<string>('');
+  const [contextCustomerId, setContextCustomerId] = useState<string>(initialContext?.customerId || '');
+  const [contextProjectId, setContextProjectId] = useState<string>(initialContext?.projectId || '');
+  const [contextPropertyIds, setContextPropertyIds] = useState<string[]>(initialContext?.propertyIds || []);
+  const [contextBannerLabel, setContextBannerLabel] = useState<string | null>(initialContext?.contextLabel || null);
+
+  useEffect(() => {
+    if (!initialContext) return;
+    setSubTab('ASK');
+    if (initialContext.customerId !== undefined) setContextCustomerId(initialContext.customerId || '');
+    if (initialContext.projectId !== undefined) setContextProjectId(initialContext.projectId || '');
+    setContextPropertyIds(Array.isArray(initialContext.propertyIds) ? initialContext.propertyIds : []);
+    setContextBannerLabel(initialContext.contextLabel || null);
+    onInitialContextConsumed?.();
+  }, [initialContext]);
 
   // Insights state
   const [insights, setInsights] = useState<any | null>(null);
@@ -144,8 +165,10 @@ export const AiBusinessIntelligenceWorkspace: React.FC<AiBusinessIntelligenceWor
     setActiveConversationId(null);
     setTurns([]);
     setAskError(null);
-    setContextCustomerId('');
-    setContextProjectId('');
+    setContextCustomerId(initialContext?.customerId || '');
+    setContextProjectId(initialContext?.projectId || '');
+    setContextPropertyIds(Array.isArray(initialContext?.propertyIds) ? initialContext.propertyIds : []);
+    setContextBannerLabel(initialContext?.contextLabel || null);
     setCustomers([]);
 
     loadInsights();
@@ -231,10 +254,11 @@ export const AiBusinessIntelligenceWorkspace: React.FC<AiBusinessIntelligenceWor
 
     try {
       const ctxPayload =
-        contextCustomerId || contextProjectId
+        contextCustomerId || contextProjectId || contextPropertyIds.length > 0
           ? {
               customerId: contextCustomerId || null,
               projectId: contextProjectId || null,
+              propertyIds: contextPropertyIds.length > 0 ? contextPropertyIds : undefined,
             }
           : undefined;
       const res = await api.askAiBi({
@@ -694,6 +718,43 @@ export const AiBusinessIntelligenceWorkspace: React.FC<AiBusinessIntelligenceWor
                 </button>
               )}
             </div>
+            {/* Active Contextual Ask AI Banner (Stage 6.2) */}
+            {(contextBannerLabel || contextPropertyIds.length > 0) && (
+              <div
+                style={{
+                  marginBottom: '0.75rem',
+                  padding: '0.55rem 0.75rem',
+                  borderRadius: 8,
+                  background: 'rgba(212, 175, 55, 0.12)',
+                  border: '1px solid rgba(212, 175, 55, 0.32)',
+                  display: 'flex',
+                  justifyContent: 'space-between',
+                  alignItems: 'center',
+                  flexWrap: 'wrap',
+                  gap: '0.5rem',
+                  fontSize: '0.8rem',
+                  color: '#fde68a',
+                }}
+              >
+                <span>
+                  <strong style={{ color: '#fff' }}>Active Context:</strong>{' '}
+                  {contextBannerLabel || `${contextPropertyIds.length} selected property record(s)`}
+                </span>
+                <button
+                  type="button"
+                  className="btn btn-secondary btn-sm"
+                  onClick={() => {
+                    setContextBannerLabel(null);
+                    setContextPropertyIds([]);
+                    setContextCustomerId('');
+                    setContextProjectId('');
+                  }}
+                >
+                  Clear Context
+                </button>
+              </div>
+            )}
+
             {/* Optional Context Pickers (server-revalidated) */}
             <div className="viyaan-ask-context-grid">
               <div className="viyaan-ask-context-field">

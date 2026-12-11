@@ -47,6 +47,9 @@ const InventoryTable = lazy(() =>
 const RealEstateMatchingPanel = lazy(() =>
   import('../components/CRM/RealEstateMatchingPanel.tsx').then(m => ({ default: m.RealEstateMatchingPanel }))
 );
+const PropertyDiscoveryPanel = lazy(() =>
+  import('../components/CRM/PropertyDiscoveryPanel.tsx').then(m => ({ default: m.PropertyDiscoveryPanel }))
+);
 const PropertyEditModal = lazy(() =>
   import('../components/CRM/PropertyEditModal.tsx').then(m => ({ default: m.PropertyEditModal }))
 );
@@ -137,8 +140,15 @@ export const CrmDashboardView: React.FC<CrmDashboardViewProps> = ({
   const [isLoading, setIsLoading] = useState(true);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [pendingQuickAsk, setPendingQuickAsk] = useState<string | null>(null);
+  const [pendingAiContext, setPendingAiContext] = useState<{
+    customerId?: string | null;
+    projectId?: string | null;
+    propertyIds?: string[];
+    contextLabel?: string | null;
+  } | null>(null);
+  const [pendingMatchCustomerId, setPendingMatchCustomerId] = useState<string | null>(null);
   const [commInitialSubTab, setCommInitialSubTab] = useState<'EXECUTION' | 'CONSENTS' | 'TEMPLATES' | 'CHANNELS'>('EXECUTION');
-  const [propertiesSubTab, setPropertiesSubTab] = useState<'EXPLORER' | 'INVENTORY' | 'MATCHING' | 'HEALTH'>('EXPLORER');
+  const [propertiesSubTab, setPropertiesSubTab] = useState<'EXPLORER' | 'DISCOVERY' | 'INVENTORY' | 'MATCHING' | 'HEALTH'>('EXPLORER');
   const loadEpochRef = useRef(0);
 
   useEffect(() => {
@@ -201,7 +211,10 @@ export const CrmDashboardView: React.FC<CrmDashboardViewProps> = ({
     else if (activeTab === 'INVENTORY') setPropertiesSubTab('INVENTORY');
     else if (activeTab === 'HEALTH') setPropertiesSubTab('HEALTH');
     else if (activeTab === 'PROPERTIES') {
-      setPropertiesSubTab(workspaceConfig?.applicationProfile?.plotExplorerEnabled ? 'EXPLORER' : 'INVENTORY');
+      setPropertiesSubTab(prev => {
+        if (prev === 'MATCHING' || prev === 'DISCOVERY') return prev;
+        return workspaceConfig?.applicationProfile?.plotExplorerEnabled ? 'EXPLORER' : 'DISCOVERY';
+      });
     }
   }, [activeTab, workspaceConfig?.applicationProfile?.plotExplorerEnabled]);
 
@@ -323,6 +336,9 @@ export const CrmDashboardView: React.FC<CrmDashboardViewProps> = ({
     setAnalyticsWarning(null);
     setLoadError(null);
     setPermissionError(null);
+    setPendingQuickAsk(null);
+    setPendingAiContext(null);
+    setPendingMatchCustomerId(null);
     setSelectedOrganizationId(orgId);
     api.setActiveOrganizationId(orgId || null);
     if (pushUrl && orgId) {
@@ -827,6 +843,7 @@ export const CrmDashboardView: React.FC<CrmDashboardViewProps> = ({
               key={`custhub-${selectedOrganizationId}`}
               organizationId={selectedOrganizationId}
               projects={projects}
+              propertiesEnabled={propertiesEnabled}
               initialTab={
                 activeTab === 'PURCHASES'
                   ? 'PURCHASES'
@@ -834,6 +851,17 @@ export const CrmDashboardView: React.FC<CrmDashboardViewProps> = ({
                     ? 'FOLLOWUPS'
                     : 'DIRECTORY'
               }
+              onFindMatchingProperties={customerId => {
+                setPendingMatchCustomerId(customerId);
+                setPropertiesSubTab('MATCHING');
+                handleTabChange('PROPERTIES');
+              }}
+              onOpenCampaigns={() => handleTabChange('CAMPAIGNS')}
+              onAskAi={(prompt, ctx) => {
+                setPendingQuickAsk(prompt);
+                setPendingAiContext(ctx || null);
+                handleTabChange('AI_BI');
+              }}
             />
           </LazyBoundary>
         )}
@@ -892,6 +920,8 @@ export const CrmDashboardView: React.FC<CrmDashboardViewProps> = ({
               projects={projects}
               initialQuestion={pendingQuickAsk}
               onInitialQuestionConsumed={() => setPendingQuickAsk(null)}
+              initialContext={pendingAiContext}
+              onInitialContextConsumed={() => setPendingAiContext(null)}
             />
           </LazyBoundary>
         )}
@@ -1026,6 +1056,7 @@ export const CrmDashboardView: React.FC<CrmDashboardViewProps> = ({
                 ...(workspaceConfig?.applicationProfile?.plotExplorerEnabled
                   ? [{ key: 'EXPLORER' as const, label: isNovaTenant ? 'NOVA Plot Explorer' : 'Plot Explorer' }]
                   : []),
+                { key: 'DISCOVERY' as const, label: 'Overview & Discovery' },
                 { key: 'INVENTORY' as const, label: `Inventory (${properties.length})` },
                 { key: 'MATCHING' as const, label: 'Property Matching' },
                 { key: 'HEALTH' as const, label: `Project Health (${projectHealth ? `${projectHealth.readinessScore}%` : '—'})` },
@@ -1047,6 +1078,27 @@ export const CrmDashboardView: React.FC<CrmDashboardViewProps> = ({
                 </button>
               ))}
             </div>
+
+            {propertiesSubTab === 'DISCOVERY' && (
+              <LazyBoundary label="Property Discovery">
+                <PropertyDiscoveryPanel
+                  key={`propdisc-${selectedOrganizationId}`}
+                  organizationId={selectedOrganizationId}
+                  projects={projects}
+                  plotExplorerEnabled={Boolean(workspaceConfig?.applicationProfile?.plotExplorerEnabled)}
+                  onOpenProjectInExplorer={projectId => {
+                    handleProjectSelect(projectId);
+                    setPropertiesSubTab('EXPLORER');
+                    handleTabChange('PLOT_EXPLORER');
+                  }}
+                  onAskAi={(prompt, ctx) => {
+                    setPendingQuickAsk(prompt);
+                    setPendingAiContext(ctx || null);
+                    handleTabChange('AI_BI');
+                  }}
+                />
+              </LazyBoundary>
+            )}
 
             {propertiesSubTab === 'EXPLORER' && workspaceConfig?.applicationProfile?.plotExplorerEnabled && (
               <LazyBoundary label="Plot Explorer">
@@ -1112,6 +1164,13 @@ export const CrmDashboardView: React.FC<CrmDashboardViewProps> = ({
                 <RealEstateMatchingPanel
                   key={`match-${selectedOrganizationId}`}
                   projectSummaries={projects.map(p => ({ projectId: p.id, name: p.name, city: p.city }))}
+                  initialCustomerId={pendingMatchCustomerId}
+                  onInitialCustomerConsumed={() => setPendingMatchCustomerId(null)}
+                  onAskAi={(prompt, ctx) => {
+                    setPendingQuickAsk(prompt);
+                    setPendingAiContext(ctx || null);
+                    handleTabChange('AI_BI');
+                  }}
                 />
               </LazyBoundary>
             )}

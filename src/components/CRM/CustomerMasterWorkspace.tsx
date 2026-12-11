@@ -1,9 +1,13 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Archive,
+  Building2,
+  CalendarClock,
   Edit3,
   FileText,
   Mail,
+  Megaphone,
+  MessageSquarePlus,
   Phone,
   Plus,
   RefreshCw,
@@ -18,16 +22,41 @@ import {
 import { api } from '../../services/api.ts';
 import { Project } from '../../types/models.ts';
 
+const TRUST_BADGE_MAP: Record<string, { label: string; color: string; bg: string }> = {
+  VERIFIED: { label: 'Verified', color: '#34d399', bg: 'rgba(16,185,129,0.14)' },
+  SOURCE_BACKED: { label: 'Source-Backed', color: '#38bdf8', bg: 'rgba(56,189,248,0.14)' },
+  NORMALIZED: { label: 'Normalized', color: '#a78bfa', bg: 'rgba(167,139,250,0.14)' },
+  CONFLICTING: { label: 'Conflicting', color: '#f87171', bg: 'rgba(248,113,113,0.14)' },
+  UNKNOWN: { label: 'Unknown', color: '#94a3b8', bg: 'rgba(148,163,184,0.16)' },
+};
+
 interface CustomerMasterWorkspaceProps {
   organizationId: string;
   projects: Project[];
   initialSubTab?: 'CUSTOMERS' | 'PURCHASES';
+  embeddedInHub?: boolean;
+  propertiesEnabled?: boolean;
+  initialCustomerId?: string | null;
+  onInitialCustomerConsumed?: () => void;
+  onFindMatchingProperties?: (customerId: string) => void;
+  onOpenCampaigns?: () => void;
+  onAskAi?: (
+    prompt: string,
+    context?: { customerId?: string | null; projectId?: string | null; contextLabel?: string | null }
+  ) => void;
 }
 
 export const CustomerMasterWorkspace: React.FC<CustomerMasterWorkspaceProps> = ({
   organizationId,
   projects,
   initialSubTab = 'CUSTOMERS',
+  embeddedInHub = false,
+  propertiesEnabled = false,
+  initialCustomerId = null,
+  onInitialCustomerConsumed,
+  onFindMatchingProperties,
+  onOpenCampaigns,
+  onAskAi,
 }) => {
   const loadEpochRef = useRef(0);
   const [subTab, setSubTab] = useState<'CUSTOMERS' | 'PURCHASES'>(initialSubTab);
@@ -35,6 +64,7 @@ export const CustomerMasterWorkspace: React.FC<CustomerMasterWorkspaceProps> = (
   const [purchases, setPurchases] = useState<any[]>([]);
   const [searchQ, setSearchQ] = useState('');
   const [statusFilter, setStatusFilter] = useState('');
+  const [sortBy, setSortBy] = useState<'NAME_ASC' | 'PURCHASES_DESC' | 'RECENT'>('NAME_ASC');
   const [isLoading, setIsLoading] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [noticeMsg, setNoticeMsg] = useState<string | null>(null);
@@ -45,6 +75,15 @@ export const CustomerMasterWorkspace: React.FC<CustomerMasterWorkspaceProps> = (
   const [newPhone, setNewPhone] = useState('');
   const [newEmail, setNewEmail] = useState('');
   const [newCity, setNewCity] = useState('');
+
+  // Inline contextual Log Interaction & Schedule Follow-up inside Customer 360
+  const [showLogInteraction, setShowLogInteraction] = useState(false);
+  const [interactionType, setInteractionType] = useState('FOLLOWUP_CALL');
+  const [interactionTitle, setInteractionTitle] = useState('');
+  const [showScheduleFollowup, setShowScheduleFollowup] = useState(false);
+  const [quickFupTitle, setQuickFupTitle] = useState('');
+  const [quickFupDueAt, setQuickFupDueAt] = useState(() => new Date(Date.now() + 86_400_000).toISOString().slice(0, 16));
+  const [quickFupNotes, setQuickFupNotes] = useState('');
 
   // Edit customer inline state
   const [isEditingCustomer, setIsEditingCustomer] = useState(false);
@@ -256,31 +295,123 @@ export const CustomerMasterWorkspace: React.FC<CustomerMasterWorkspaceProps> = (
     }
   };
 
-  return (
-    <div style={{ display: 'flex', flexDirection: 'column', gap: '1.25rem' }}>
-      {/* Header */}
-      <div style={{ background: 'var(--bg-surface)', border: '1px solid var(--border-medium)', borderRadius: 'var(--radius-md)', padding: '1.25rem 1.5rem', display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '1rem' }}>
-        <div>
-          <span style={{ fontSize: '0.72rem', color: 'var(--brand-gold)', fontWeight: 700, textTransform: 'uppercase', letterSpacing: '0.06em' }}>
-            Customer Directory &amp; Purchases
-          </span>
-          <h3 style={{ margin: '0.2rem 0 0', fontSize: '1.25rem', color: '#fff' }}>
-            Company Customer Profiles &amp; Purchase History
-          </h3>
-        </div>
+  useEffect(() => {
+    setSubTab(initialSubTab);
+  }, [initialSubTab]);
 
-        <div style={{ display: 'flex', gap: '0.5rem', flexWrap: 'wrap' }}>
-          <button className={`btn btn-sm ${subTab === 'CUSTOMERS' ? 'btn-primary' : 'btn-secondary'}`} onClick={() => setSubTab('CUSTOMERS')}>
-            <User size={14} /> Customers ({customers.length})
-          </button>
-          <button className={`btn btn-sm ${subTab === 'PURCHASES' ? 'btn-primary' : 'btn-secondary'}`} onClick={() => setSubTab('PURCHASES')}>
-            <ShoppingBag size={14} /> Purchases ({purchases.length})
-          </button>
-          <button className="btn btn-primary btn-sm" onClick={() => setShowNewCustomer(!showNewCustomer)}>
-            <Plus size={14} /> Add Customer
-          </button>
+  useEffect(() => {
+    if (initialCustomerId) {
+      setSubTab('CUSTOMERS');
+      void handleOpenProfile(initialCustomerId);
+      onInitialCustomerConsumed?.();
+    }
+  }, [initialCustomerId]);
+
+  const sortedCustomers = useMemo(() => {
+    const list = [...customers];
+    if (sortBy === 'PURCHASES_DESC') {
+      list.sort((a, b) => Number(b.purchase_count || 0) - Number(a.purchase_count || 0));
+    } else if (sortBy === 'RECENT') {
+      list.sort((a, b) => String(b.updated_at || b.created_at || '').localeCompare(String(a.updated_at || a.created_at || '')));
+    } else {
+      list.sort((a, b) => String(a.customer_name || '').localeCompare(String(b.customer_name || '')));
+    }
+    return list;
+  }, [customers, sortBy]);
+
+  const handleLogQuickInteraction = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!selectedProfile?.customer?.id || !interactionTitle.trim()) return;
+    setErrorMsg(null);
+    try {
+      await api.logCustomerActivity({
+        customerId: selectedProfile.customer.id,
+        activityType: interactionType,
+        title: interactionTitle.trim(),
+      });
+      setInteractionTitle('');
+      setShowLogInteraction(false);
+      setNoticeMsg('Interaction recorded in customer relationship timeline.');
+      await handleOpenProfile(selectedProfile.customer.id);
+    } catch (err: any) {
+      setErrorMsg(err?.message || 'Failed to log customer interaction.');
+    }
+  };
+
+  const handleScheduleQuickFollowup = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!selectedProfile?.customer?.id || !quickFupTitle.trim() || !quickFupDueAt) return;
+    setErrorMsg(null);
+    try {
+      await api.createCustomerFollowup({
+        customerId: selectedProfile.customer.id,
+        title: quickFupTitle.trim(),
+        dueAt: new Date(quickFupDueAt).toISOString(),
+        notes: quickFupNotes.trim() || undefined,
+      });
+      setQuickFupTitle('');
+      setQuickFupNotes('');
+      setShowScheduleFollowup(false);
+      setNoticeMsg('Follow-up scheduled for this customer.');
+      await handleOpenProfile(selectedProfile.customer.id);
+    } catch (err: any) {
+      setErrorMsg(err?.message || 'Failed to schedule follow-up.');
+    }
+  };
+
+  return (
+    <div style={{ display: 'flex', flexDirection: 'column', gap: '1.15rem', minWidth: 0, width: '100%' }}>
+      {/* Header */}
+      {!embeddedInHub ? (
+        <div style={{ background: 'var(--bg-surface)', border: '1px solid var(--border-medium)', borderRadius: 'var(--radius-md)', padding: '1.15rem 1.35rem', display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '0.85rem' }}>
+          <div>
+            <span style={{ fontSize: '0.72rem', color: 'var(--brand-gold)', fontWeight: 700, textTransform: 'uppercase', letterSpacing: '0.06em' }}>
+              Customer Directory &amp; Purchases
+            </span>
+            <h3 style={{ margin: '0.2rem 0 0', fontSize: '1.2rem', color: '#fff' }}>
+              Company Customer Profiles &amp; Purchase History
+            </h3>
+          </div>
+
+          <div style={{ display: 'flex', gap: '0.5rem', flexWrap: 'wrap' }}>
+            <button className={`btn btn-sm ${subTab === 'CUSTOMERS' ? 'btn-primary' : 'btn-secondary'}`} onClick={() => setSubTab('CUSTOMERS')}>
+              <User size={14} /> Customers ({customers.length})
+            </button>
+            <button className={`btn btn-sm ${subTab === 'PURCHASES' ? 'btn-primary' : 'btn-secondary'}`} onClick={() => setSubTab('PURCHASES')}>
+              <ShoppingBag size={14} /> Purchases ({purchases.length})
+            </button>
+            <button className="btn btn-primary btn-sm" onClick={() => setShowNewCustomer(!showNewCustomer)}>
+              <Plus size={14} /> Add Customer
+            </button>
+          </div>
         </div>
-      </div>
+      ) : (
+        subTab === 'CUSTOMERS' && (
+          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '0.65rem' }}>
+            <div style={{ fontSize: '0.84rem', color: 'var(--text-muted)' }}>
+              Showing <strong style={{ color: '#fff' }}>{sortedCustomers.length}</strong> customer record(s) in this workspace. Select any customer to open their unified 360° profile.
+            </div>
+            <div style={{ display: 'flex', gap: '0.5rem', flexWrap: 'wrap' }}>
+              {onAskAi && (
+                <button
+                  type="button"
+                  className="btn btn-outline-gold btn-sm"
+                  onClick={() =>
+                    onAskAi('Which customers have overdue follow-ups or have not had a recent recorded interaction?', {
+                      contextLabel: 'Customer Directory',
+                    })
+                  }
+                >
+                  <Sparkles size={14} /> Ask AI
+                </button>
+              )}
+              <button type="button" className="btn btn-primary btn-sm" onClick={() => setShowNewCustomer(!showNewCustomer)}>
+                <Plus size={14} /> Add Customer
+              </button>
+            </div>
+          </div>
+        )
+      )}
 
       {errorMsg && (
         <div role="alert" style={{ padding: '0.8rem 1rem', borderRadius: 8, background: 'rgba(239,68,68,0.12)', border: '1px solid rgba(239,68,68,0.35)', color: '#fca5a5', fontSize: '0.86rem' }}>
@@ -289,7 +420,7 @@ export const CustomerMasterWorkspace: React.FC<CustomerMasterWorkspaceProps> = (
       )}
 
       {showNewCustomer && (
-        <form onSubmit={handleCreateCustomer} style={{ background: 'var(--bg-surface)', border: '1px solid var(--border-medium)', borderRadius: 'var(--radius-md)', padding: '1.25rem', display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(180px, 1fr))', gap: '0.75rem', alignItems: 'end' }}>
+        <form onSubmit={handleCreateCustomer} style={{ background: 'var(--bg-surface)', border: '1px solid var(--border-medium)', borderRadius: 'var(--radius-md)', padding: '1.15rem', display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(min(180px, 100%), 1fr))', gap: '0.65rem', alignItems: 'end' }}>
           <input type="text" required value={newName} onChange={e => setNewName(e.target.value)} placeholder="Customer Full Name *" />
           <input type="text" value={newPhone} onChange={e => setNewPhone(e.target.value)} placeholder="Primary Phone" />
           <input type="email" value={newEmail} onChange={e => setNewEmail(e.target.value)} placeholder="Primary Email" />
@@ -300,12 +431,13 @@ export const CustomerMasterWorkspace: React.FC<CustomerMasterWorkspaceProps> = (
 
       {subTab === 'CUSTOMERS' ? (
         <div className={`saas-customer-layout ${selectedProfile ? '' : 'single'}`}>
-          <div style={{ background: 'var(--bg-surface)', border: '1px solid var(--border-medium)', borderRadius: 'var(--radius-md)', padding: '1.15rem', minWidth: 0 }}>
-            <div style={{ display: 'flex', gap: '0.6rem', marginBottom: '1rem', flexWrap: 'wrap' }}>
-              <div style={{ position: 'relative', flex: 1, minWidth: 200 }}>
+          <div style={{ background: 'var(--bg-surface)', border: '1px solid var(--border-medium)', borderRadius: 'var(--radius-md)', padding: '1.1rem', minWidth: 0 }}>
+            <div style={{ display: 'flex', gap: '0.55rem', marginBottom: '1rem', flexWrap: 'wrap' }}>
+              <div style={{ position: 'relative', flex: '1 1 200px', minWidth: 0 }}>
                 <Search size={14} style={{ position: 'absolute', left: '0.75rem', top: '50%', transform: 'translateY(-50%)', color: 'var(--text-muted)' }} />
                 <input
                   type="text"
+                  aria-label="Search customers"
                   value={searchQ}
                   onChange={e => setSearchQ(e.target.value)}
                   onKeyDown={e => e.key === 'Enter' && loadData()}
@@ -313,20 +445,26 @@ export const CustomerMasterWorkspace: React.FC<CustomerMasterWorkspaceProps> = (
                   style={{ width: '100%', paddingLeft: '2.2rem' }}
                 />
               </div>
-              <select value={statusFilter} onChange={e => setStatusFilter(e.target.value)} style={{ padding: '0.45rem 0.65rem', background: 'var(--bg-surface-raised)', color: '#fff', border: '1px solid var(--border-medium)', borderRadius: 6 }}>
+              <select aria-label="Filter by customer status" value={statusFilter} onChange={e => setStatusFilter(e.target.value)} style={{ padding: '0.45rem 0.65rem', background: 'var(--bg-surface-raised)', color: '#fff', border: '1px solid var(--border-medium)', borderRadius: 6 }}>
                 <option value="">All Statuses</option>
-                <option value="ACTIVE">ACTIVE</option>
-                <option value="PROSPECT">PROSPECT</option>
-                <option value="INACTIVE">INACTIVE</option>
+                <option value="ACTIVE">Active</option>
+                <option value="PROSPECT">Prospect</option>
+                <option value="INACTIVE">Inactive</option>
+                <option value="ARCHIVED">Archived</option>
               </select>
-              <button className="btn btn-secondary btn-sm" onClick={() => void loadData()}>
+              <select aria-label="Sort customers" value={sortBy} onChange={e => setSortBy(e.target.value as any)} style={{ padding: '0.45rem 0.65rem', background: 'var(--bg-surface-raised)', color: '#fff', border: '1px solid var(--border-medium)', borderRadius: 6 }}>
+                <option value="NAME_ASC">Sort: Name (A–Z)</option>
+                <option value="PURCHASES_DESC">Sort: Most Purchases</option>
+                <option value="RECENT">Sort: Recently Updated</option>
+              </select>
+              <button type="button" className="btn btn-secondary btn-sm" onClick={() => void loadData()}>
                 <RefreshCw size={14} /> {isLoading ? 'Loading...' : 'Search'}
               </button>
             </div>
 
-            {customers.length === 0 ? (
-              <p style={{ color: 'var(--text-muted)', margin: '1rem 0' }}>
-                No customers in this organization yet. Upload a Customer or Purchase dataset in <strong>Data Intelligence</strong> or add one manually above.
+            {sortedCustomers.length === 0 ? (
+              <p style={{ color: 'var(--text-muted)', margin: '1rem 0', fontSize: '0.86rem' }}>
+                No customers in this organization yet. Upload a Customer or Purchase dataset in <strong>Data Hub</strong> or add one manually above.
               </p>
             ) : (
               <div className="saas-table-wrap">
@@ -335,35 +473,50 @@ export const CustomerMasterWorkspace: React.FC<CustomerMasterWorkspaceProps> = (
                     <tr>
                       <th>Customer</th>
                       <th>Contacts</th>
-                      <th>City</th>
-                      <th>Verification</th>
+                      <th>Status &amp; Stage</th>
+                      <th>Trust</th>
                       <th>Purchases</th>
                       <th>Action</th>
                     </tr>
                   </thead>
                   <tbody>
-                    {customers.map(c => (
-                      <tr key={c.id}>
-                        <td>
-                          <div style={{ fontWeight: 600, color: '#fff' }}>{c.customer_name}</div>
-                          <div style={{ fontSize: '0.72rem', color: 'var(--text-muted)' }}>{c.external_customer_code || c.id}</div>
-                        </td>
-                        <td style={{ fontSize: '0.8rem' }}>
-                          {(c.contacts || []).slice(0, 2).map((ct: any) => (
-                            <div key={ct.id}>{ct.contactType}: {ct.normalizedValue || ct.rawValue}</div>
-                          ))}
-                          {(!c.contacts || c.contacts.length === 0) && '—'}
-                        </td>
-                        <td>{c.city || '—'}</td>
-                        <td><span className="badge badge-draft">{c.verification_status}</span></td>
-                        <td>{c.purchase_count || 0}</td>
-                        <td>
-                          <button className="btn btn-secondary btn-sm" onClick={() => handleOpenProfile(c.id)}>
-                            Customer 360
-                          </button>
-                        </td>
-                      </tr>
-                    ))}
+                    {sortedCustomers.map(c => {
+                      const trustKey = String(c.verification_status || 'UNKNOWN').toUpperCase();
+                      const trustBadge = TRUST_BADGE_MAP[trustKey] || TRUST_BADGE_MAP.UNKNOWN;
+                      return (
+                        <tr key={c.id}>
+                          <td>
+                            <div style={{ fontWeight: 600, color: '#fff' }}>{c.customer_name}</div>
+                            <div style={{ fontSize: '0.72rem', color: 'var(--text-muted)' }}>
+                              {c.external_customer_code || c.city || 'No external code'}
+                            </div>
+                          </td>
+                          <td style={{ fontSize: '0.8rem' }}>
+                            {(c.contacts || []).slice(0, 2).map((ct: any) => (
+                              <div key={ct.id}>{ct.contactType}: {ct.normalizedValue || ct.rawValue}</div>
+                            ))}
+                            {(!c.contacts || c.contacts.length === 0) && '—'}
+                          </td>
+                          <td style={{ fontSize: '0.78rem' }}>
+                            <div style={{ color: '#e2e8f0', fontWeight: 600 }}>{c.customer_status || 'ACTIVE'}</div>
+                            <div style={{ color: 'var(--text-muted)', fontSize: '0.72rem' }}>
+                              {String(c.lifecycle_stage || 'NEW_CUSTOMER').replace(/_/g, ' ')}
+                            </div>
+                          </td>
+                          <td>
+                            <span style={{ fontSize: '0.7rem', fontWeight: 700, padding: '0.16rem 0.5rem', borderRadius: 999, color: trustBadge.color, background: trustBadge.bg }}>
+                              {trustBadge.label}
+                            </span>
+                          </td>
+                          <td style={{ fontWeight: 600, color: '#fff' }}>{c.purchase_count || 0}</td>
+                          <td>
+                            <button type="button" className="btn btn-secondary btn-sm" onClick={() => void handleOpenProfile(c.id)}>
+                              Customer 360
+                            </button>
+                          </td>
+                        </tr>
+                      );
+                    })}
                   </tbody>
                 </table>
               </div>
@@ -371,19 +524,115 @@ export const CustomerMasterWorkspace: React.FC<CustomerMasterWorkspaceProps> = (
           </div>
 
           {selectedProfile && (
-            <div style={{ background: 'var(--bg-surface)', border: '1px solid rgba(56, 189, 248, 0.35)', borderRadius: 'var(--radius-md)', padding: '1.25rem', display: 'flex', flexDirection: 'column', gap: '1rem' }}>
-              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start' }}>
-                <div>
+            <div style={{ background: 'var(--bg-surface)', border: '1px solid rgba(56, 189, 248, 0.35)', borderRadius: 'var(--radius-md)', padding: '1.15rem', display: 'flex', flexDirection: 'column', gap: '1rem', minWidth: 0 }}>
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', gap: '0.5rem' }}>
+                <div style={{ minWidth: 0 }}>
                   <span style={{ fontSize: '0.72rem', color: '#38bdf8', fontWeight: 700, textTransform: 'uppercase' }}>Customer 360 Profile</span>
-                  <h4 style={{ margin: '0.2rem 0 0', color: '#fff', fontSize: '1.15rem' }}>{selectedProfile.customer.customer_name}</h4>
+                  <h4 style={{ margin: '0.2rem 0 0', color: '#fff', fontSize: '1.15rem', wordBreak: 'break-word' }}>{selectedProfile.customer.customer_name}</h4>
                   <div style={{ fontSize: '0.78rem', color: 'var(--text-muted)' }}>
-                    {selectedProfile.customer.city || 'No city'} • Stage: {String(selectedProfile.customer.lifecycle_stage || 'NEW_CUSTOMER').replace(/_/g, ' ')} • Status: {selectedProfile.customer.customer_status}
+                    {selectedProfile.customer.city || 'No city'} · Stage: {String(selectedProfile.customer.lifecycle_stage || 'NEW_CUSTOMER').replace(/_/g, ' ')} · Status: {selectedProfile.customer.customer_status}
                   </div>
                 </div>
-                <button className="btn btn-secondary btn-sm" onClick={() => setSelectedProfile(null)} aria-label="Close profile">
+                <button type="button" className="btn btn-secondary btn-sm" onClick={() => setSelectedProfile(null)} aria-label="Close profile">
                   <X size={14} />
                 </button>
               </div>
+
+              {/* Contextual Action Bar */}
+              <div style={{ display: 'flex', gap: '0.45rem', flexWrap: 'wrap', paddingBottom: '0.65rem', borderBottom: '1px solid var(--border-subtle)' }}>
+                {onAskAi && (
+                  <button
+                    type="button"
+                    className="btn btn-primary btn-sm"
+                    onClick={() =>
+                      onAskAi(`Summarize ${selectedProfile.customer.customer_name}'s relationship history and suggest the next follow-up.`, {
+                        customerId: selectedProfile.customer.id,
+                        contextLabel: `Customer: ${selectedProfile.customer.customer_name}`,
+                      })
+                    }
+                  >
+                    <Sparkles size={13} /> Ask AI
+                  </button>
+                )}
+                {propertiesEnabled && onFindMatchingProperties && (
+                  <button
+                    type="button"
+                    className="btn btn-outline-gold btn-sm"
+                    onClick={() => onFindMatchingProperties(selectedProfile.customer.id)}
+                  >
+                    <Building2 size={13} /> Find Matching Properties
+                  </button>
+                )}
+                <button
+                  type="button"
+                  className="btn btn-secondary btn-sm"
+                  onClick={() => {
+                    setShowLogInteraction(v => !v);
+                    setShowScheduleFollowup(false);
+                  }}
+                >
+                  <MessageSquarePlus size={13} /> Log Interaction
+                </button>
+                <button
+                  type="button"
+                  className="btn btn-secondary btn-sm"
+                  onClick={() => {
+                    setShowScheduleFollowup(v => !v);
+                    setShowLogInteraction(false);
+                  }}
+                >
+                  <CalendarClock size={13} /> Schedule Follow-up
+                </button>
+                {onOpenCampaigns && (
+                  <button type="button" className="btn btn-secondary btn-sm" onClick={onOpenCampaigns}>
+                    <Megaphone size={13} /> Campaign Audience
+                  </button>
+                )}
+                <button type="button" className="btn btn-secondary btn-sm" onClick={() => setIsEditingCustomer(v => !v)}>
+                  <Edit3 size={13} /> {isEditingCustomer ? 'Cancel Edit' : 'Edit'}
+                </button>
+                <button type="button" className="btn btn-secondary btn-sm" onClick={() => void handleToggleArchiveCustomer()}>
+                  {selectedProfile.customer.customer_status === 'ARCHIVED' ? <><RotateCcw size={13} /> Restore</> : <><Archive size={13} /> Archive</>}
+                </button>
+              </div>
+
+              {noticeMsg && (
+                <div style={{ padding: '0.5rem 0.7rem', borderRadius: 6, background: 'rgba(16,185,129,0.12)', border: '1px solid rgba(16,185,129,0.3)', color: '#6ee7b7', fontSize: '0.78rem' }}>
+                  {noticeMsg}
+                </div>
+              )}
+
+              {showLogInteraction && (
+                <form onSubmit={handleLogQuickInteraction} style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(min(150px, 100%), 1fr))', gap: '0.45rem', padding: '0.75rem', background: '#0f172a', borderRadius: 8, border: '1px solid var(--border-subtle)' }}>
+                  <select value={interactionType} onChange={e => setInteractionType(e.target.value)}>
+                    <option value="FOLLOWUP_CALL">Phone Call</option>
+                    <option value="SITE_VISIT">Site Visit</option>
+                    <option value="MEETING">Meeting</option>
+                    <option value="NOTE">Relationship Note</option>
+                  </select>
+                  <input type="text" required value={interactionTitle} onChange={e => setInteractionTitle(e.target.value)} placeholder="Interaction summary *" style={{ gridColumn: '1 / -1' }} />
+                  <button type="submit" className="btn btn-primary btn-sm" style={{ gridColumn: '1 / -1' }}>Save Interaction</button>
+                </form>
+              )}
+
+              {showScheduleFollowup && (
+                <form onSubmit={handleScheduleQuickFollowup} style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(min(150px, 100%), 1fr))', gap: '0.45rem', padding: '0.75rem', background: '#0f172a', borderRadius: 8, border: '1px solid var(--border-subtle)' }}>
+                  <input type="text" required value={quickFupTitle} onChange={e => setQuickFupTitle(e.target.value)} placeholder="Follow-up purpose *" style={{ gridColumn: '1 / -1' }} />
+                  <input type="datetime-local" required value={quickFupDueAt} onChange={e => setQuickFupDueAt(e.target.value)} style={{ gridColumn: '1 / -1' }} />
+                  <input type="text" value={quickFupNotes} onChange={e => setQuickFupNotes(e.target.value)} placeholder="Notes (optional)" style={{ gridColumn: '1 / -1' }} />
+                  <button type="submit" className="btn btn-primary btn-sm" style={{ gridColumn: '1 / -1' }}>Save Follow-up</button>
+                </form>
+              )}
+
+              {isEditingCustomer && (
+                <form onSubmit={handleSaveCustomerEdit} style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(min(150px, 100%), 1fr))', gap: '0.45rem', padding: '0.75rem', background: '#0f172a', borderRadius: 8, border: '1px solid var(--border-subtle)' }}>
+                  <input type="text" value={editName} onChange={e => setEditName(e.target.value)} placeholder="Customer Name *" required />
+                  <input type="text" value={editCity} onChange={e => setEditCity(e.target.value)} placeholder="City" />
+                  <input type="text" value={editAddress} onChange={e => setEditAddress(e.target.value)} placeholder="Address" style={{ gridColumn: '1 / -1' }} />
+                  <input type="text" value={editNotes} onChange={e => setEditNotes(e.target.value)} placeholder="Notes" style={{ gridColumn: '1 / -1' }} />
+                  <button type="submit" className="btn btn-primary btn-sm" style={{ gridColumn: '1 / -1' }}>Save Changes</button>
+                </form>
+              )}
 
               {/* Contacts */}
               <div>
@@ -432,7 +681,7 @@ export const CustomerMasterWorkspace: React.FC<CustomerMasterWorkspaceProps> = (
                   ))
                 )}
 
-                <form onSubmit={handleRecordPurchase} style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '0.4rem', marginTop: '0.55rem' }}>
+                <form onSubmit={handleRecordPurchase} style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(min(150px, 100%), 1fr))', gap: '0.4rem', marginTop: '0.55rem' }}>
                   <select value={purchProjectId} onChange={e => setPurchProjectId(e.target.value)} style={{ padding: '0.35rem', background: 'var(--bg-surface-raised)', color: '#fff', border: '1px solid var(--border-medium)', borderRadius: 6 }}>
                     <option value="">Project (Optional)</option>
                     {projects.map(p => <option key={p.id} value={p.id}>{p.name}</option>)}
@@ -443,30 +692,6 @@ export const CustomerMasterWorkspace: React.FC<CustomerMasterWorkspaceProps> = (
                   <button type="submit" className="btn btn-secondary btn-sm" style={{ gridColumn: '1 / -1' }}>+ Record Purchase</button>
                 </form>
               </div>
-
-              {/* Edit / Archive / Restore Customer Controls */}
-              <div style={{ display: 'flex', gap: '0.45rem', flexWrap: 'wrap' }}>
-                <button type="button" className="btn btn-secondary btn-sm" onClick={() => setIsEditingCustomer(v => !v)} style={{ display: 'inline-flex', alignItems: 'center', gap: '0.3rem' }}>
-                  <Edit3 size={13} /> {isEditingCustomer ? 'Cancel Edit' : 'Edit Profile'}
-                </button>
-                <button type="button" className="btn btn-secondary btn-sm" onClick={() => void handleToggleArchiveCustomer()} style={{ display: 'inline-flex', alignItems: 'center', gap: '0.3rem' }}>
-                  {selectedProfile.customer.customer_status === 'ARCHIVED' ? <><RotateCcw size={13} /> Restore</> : <><Archive size={13} /> Archive</>}
-                </button>
-              </div>
-              {noticeMsg && (
-                <div style={{ padding: '0.45rem 0.65rem', borderRadius: 6, background: 'rgba(16,185,129,0.12)', border: '1px solid rgba(16,185,129,0.3)', color: '#6ee7b7', fontSize: '0.76rem' }}>
-                  {noticeMsg}
-                </div>
-              )}
-              {isEditingCustomer && (
-                <form onSubmit={handleSaveCustomerEdit} style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '0.45rem', padding: '0.65rem', background: '#0f172a', borderRadius: 8 }}>
-                  <input type="text" value={editName} onChange={e => setEditName(e.target.value)} placeholder="Customer Name *" required />
-                  <input type="text" value={editCity} onChange={e => setEditCity(e.target.value)} placeholder="City" />
-                  <input type="text" value={editAddress} onChange={e => setEditAddress(e.target.value)} placeholder="Address" style={{ gridColumn: '1 / -1' }} />
-                  <input type="text" value={editNotes} onChange={e => setEditNotes(e.target.value)} placeholder="Notes" style={{ gridColumn: '1 / -1' }} />
-                  <button type="submit" className="btn btn-primary btn-sm" style={{ gridColumn: '1 / -1' }}>Save Changes</button>
-                </form>
-              )}
 
               {/* Profile Reliability & Data Trust (Completeness separated from Trust) */}
               {selectedProfile.dataReliability && (
@@ -600,19 +825,27 @@ export const CustomerMasterWorkspace: React.FC<CustomerMasterWorkspaceProps> = (
                 )}
               </div>
 
-              {/* Unified Chronological Relationship Timeline */}
-              {selectedProfile.relationshipTimeline?.events?.length > 0 && (
-                <div>
-                  <div style={{ fontSize: '0.78rem', fontWeight: 700, color: '#cbd5e1', marginBottom: '0.4rem' }}>
-                    Unified Relationship Timeline ({selectedProfile.relationshipTimeline.total})
-                  </div>
-                  {selectedProfile.relationshipTimeline.events.slice(0, 10).map((ev: any) => (
-                    <div key={ev.eventId} style={{ padding: '0.4rem 0.6rem', background: '#0f172a', borderRadius: 6, marginBottom: '0.3rem', fontSize: '0.75rem', color: '#94a3b8' }}>
+              {/* Unified Chronological Relationship Timeline (Single Consolidated Feed) */}
+              <div>
+                <div style={{ fontSize: '0.78rem', fontWeight: 700, color: '#cbd5e1', marginBottom: '0.4rem' }}>
+                  Relationship Timeline ({selectedProfile.relationshipTimeline?.total ?? (selectedProfile.activities?.length || 0)})
+                </div>
+                {selectedProfile.relationshipTimeline?.events?.length > 0 ? (
+                  selectedProfile.relationshipTimeline.events.slice(0, 12).map((ev: any) => (
+                    <div key={ev.eventId} style={{ padding: '0.45rem 0.65rem', background: '#0f172a', borderRadius: 6, marginBottom: '0.3rem', fontSize: '0.75rem', color: '#94a3b8' }}>
                       <strong style={{ color: '#e2e8f0' }}>{ev.title}</strong> · {ev.sourceModule} · {ev.occurredAt ? new Date(ev.occurredAt).toLocaleDateString() : 'Unknown Date'}
                     </div>
-                  ))}
-                </div>
-              )}
+                  ))
+                ) : Array.isArray(selectedProfile.activities) && selectedProfile.activities.length > 0 ? (
+                  selectedProfile.activities.slice(0, 10).map((a: any) => (
+                    <div key={a.id} style={{ padding: '0.45rem 0.65rem', background: '#0f172a', borderRadius: 6, marginBottom: '0.3rem', fontSize: '0.75rem', color: '#94a3b8' }}>
+                      <strong style={{ color: '#e2e8f0' }}>{a.title}</strong> · {String(a.activity_type).replace(/_/g, ' ')} · {new Date(a.occurred_at).toLocaleDateString()}
+                    </div>
+                  ))
+                ) : (
+                  <div style={{ fontSize: '0.74rem', color: 'var(--text-muted)' }}>No persisted relationship events recorded yet.</div>
+                )}
+              </div>
 
               {Array.isArray(selectedProfile.recommendations) && selectedProfile.recommendations.length > 0 && (
                 <div>
@@ -634,20 +867,7 @@ export const CustomerMasterWorkspace: React.FC<CustomerMasterWorkspaceProps> = (
                   </div>
                   {selectedProfile.followups.map((f: any) => (
                     <div key={f.id} style={{ padding: '0.45rem 0.6rem', background: '#0f172a', borderRadius: 6, marginBottom: '0.3rem', fontSize: '0.75rem', color: '#94a3b8' }}>
-                      <strong style={{ color: '#f8fafc' }}>{f.title}</strong> • {f.status} • Due {new Date(f.due_at).toLocaleDateString()}
-                    </div>
-                  ))}
-                </div>
-              )}
-
-              {Array.isArray(selectedProfile.activities) && selectedProfile.activities.length > 0 && (
-                <div>
-                  <div style={{ fontSize: '0.78rem', fontWeight: 700, color: '#cbd5e1', marginBottom: '0.4rem' }}>
-                    Relationship Timeline ({selectedProfile.activities.length})
-                  </div>
-                  {selectedProfile.activities.slice(0, 8).map((a: any) => (
-                    <div key={a.id} style={{ padding: '0.4rem 0.6rem', background: '#0f172a', borderRadius: 6, marginBottom: '0.3rem', fontSize: '0.75rem', color: '#94a3b8' }}>
-                      <strong style={{ color: '#e2e8f0' }}>{a.title}</strong> • {String(a.activity_type).replace(/_/g, ' ')} • {new Date(a.occurred_at).toLocaleDateString()}
+                      <strong style={{ color: '#f8fafc' }}>{f.title}</strong> · {f.status} · Due {new Date(f.due_at).toLocaleDateString()}
                     </div>
                   ))}
                 </div>

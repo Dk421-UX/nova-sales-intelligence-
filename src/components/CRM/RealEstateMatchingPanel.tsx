@@ -14,6 +14,12 @@ import { api } from '../../services/api.ts';
 interface RealEstateMatchingPanelProps {
   projectSummaries: Array<{ projectId: string; name: string; city?: string }>;
   inventoryLabel?: string;
+  initialCustomerId?: string | null;
+  onInitialCustomerConsumed?: () => void;
+  onAskAi?: (
+    prompt: string,
+    context?: { customerId?: string | null; projectId?: string | null; propertyIds?: string[]; contextLabel?: string | null }
+  ) => void;
 }
 
 const FRESHNESS_BADGE: Record<string, { color: string; bg: string; label: string }> = {
@@ -26,9 +32,13 @@ const FRESHNESS_BADGE: Record<string, { color: string; bg: string; label: string
 export const RealEstateMatchingPanel: React.FC<RealEstateMatchingPanelProps> = ({
   projectSummaries,
   inventoryLabel = 'Property',
+  initialCustomerId = null,
+  onInitialCustomerConsumed,
+  onAskAi,
 }) => {
   const [customers, setCustomers] = useState<any[]>([]);
-  const [selectedCustomerId, setSelectedCustomerId] = useState('');
+  const [selectedCustomerId, setSelectedCustomerId] = useState(initialCustomerId || '');
+  const [customerPrefs, setCustomerPrefs] = useState<any | null>(null);
   const [projectScopeId, setProjectScopeId] = useState('');
   const [maxBudgetHard, setMaxBudgetHard] = useState('');
   const [minAreaSqftHard, setMinAreaSqftHard] = useState('');
@@ -74,6 +84,32 @@ export const RealEstateMatchingPanel: React.FC<RealEstateMatchingPanelProps> = (
   useEffect(() => {
     loadInitial();
   }, []);
+
+  useEffect(() => {
+    if (initialCustomerId) {
+      setSelectedCustomerId(initialCustomerId);
+      onInitialCustomerConsumed?.();
+    }
+  }, [initialCustomerId]);
+
+  useEffect(() => {
+    if (!selectedCustomerId) {
+      setCustomerPrefs(null);
+      return;
+    }
+    let active = true;
+    api
+      .getCustomer360(selectedCustomerId)
+      .then(profile => {
+        if (active) setCustomerPrefs(profile?.preferences || null);
+      })
+      .catch(() => {
+        if (active) setCustomerPrefs(null);
+      });
+    return () => {
+      active = false;
+    };
+  }, [selectedCustomerId]);
 
   const handleRunMatching = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -189,7 +225,7 @@ export const RealEstateMatchingPanel: React.FC<RealEstateMatchingPanelProps> = (
           </div>
         ) : (
           <>
-            <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(190px, 1fr))', gap: '0.75rem' }}>
+            <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(min(180px, 100%), 1fr))', gap: '0.75rem' }}>
               <div>
                 <label style={{ display: 'block', fontSize: '0.75rem', color: '#94a3b8', marginBottom: '0.25rem' }}>Customer</label>
                 <select
@@ -260,6 +296,36 @@ export const RealEstateMatchingPanel: React.FC<RealEstateMatchingPanelProps> = (
               </div>
             </div>
 
+            {/* Recorded Preferences Preview */}
+            {selectedCustomerId && (
+              <div
+                style={{
+                  padding: '0.65rem 0.85rem',
+                  borderRadius: 8,
+                  background: 'rgba(15,23,42,0.55)',
+                  border: '1px solid rgba(148,163,184,0.18)',
+                  fontSize: '0.78rem',
+                  color: '#cbd5e1',
+                  display: 'flex',
+                  flexWrap: 'wrap',
+                  gap: '0.65rem',
+                  alignItems: 'center',
+                }}
+              >
+                <strong style={{ color: '#7dd3fc' }}>Recorded Customer Preferences:</strong>
+                {customerPrefs ? (
+                  <>
+                    <span>Budget Max: {customerPrefs.budget_max != null ? `₹${Number(customerPrefs.budget_max).toLocaleString()}` : 'Unspecified'}</span>
+                    <span>Min Area: {customerPrefs.preferred_area_min_sqft != null ? `${Number(customerPrefs.preferred_area_min_sqft).toLocaleString()} sq.ft.` : 'Unspecified'}</span>
+                    <span>Facing: {customerPrefs.preferred_facing || 'Unspecified'}</span>
+                    <span>Cities: {Array.isArray(customerPrefs.preferred_cities) && customerPrefs.preferred_cities.length > 0 ? customerPrefs.preferred_cities.join(', ') : 'Unspecified'}</span>
+                  </>
+                ) : (
+                  <span style={{ color: 'var(--text-muted)' }}>No explicit preferences recorded yet — missing fields will not be treated as negative preferences.</span>
+                )}
+              </div>
+            )}
+
             <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '0.75rem' }}>
               <label style={{ display: 'inline-flex', alignItems: 'center', gap: '0.45rem', fontSize: '0.82rem', color: '#cbd5e1', cursor: 'pointer' }}>
                 <input type="checkbox" checked={excludeStale} onChange={e => setExcludeStale(e.target.checked)} />
@@ -294,13 +360,47 @@ export const RealEstateMatchingPanel: React.FC<RealEstateMatchingPanelProps> = (
                 {matchOutput.result.rankingDisclaimer}
               </p>
             </div>
-            <button
-              type="button"
-              className="btn btn-secondary btn-sm"
-              onClick={() => setShowExcluded(v => !v)}
-            >
-              {showExcluded ? 'Hide Excluded' : `View Excluded (${excluded.length})`}
-            </button>
+            <div style={{ display: 'flex', gap: '0.45rem', flexWrap: 'wrap' }}>
+              {onAskAi && matches.length > 0 && (
+                <>
+                  <button
+                    type="button"
+                    className="btn btn-outline-gold btn-sm"
+                    onClick={() =>
+                      onAskAi('Why is the first property ranked higher for this customer?', {
+                        customerId: selectedCustomerId || null,
+                        projectId: projectScopeId || matches[0]?.property?.projectId || null,
+                        propertyIds: matches.slice(0, 5).map((m: any) => m.property.propertyId),
+                        contextLabel: `Matching Results: ${matchOutput.customerName}`,
+                      })
+                    }
+                  >
+                    <Sparkles size={13} /> Ask AI: Why #1 Ranked Higher?
+                  </button>
+                  <button
+                    type="button"
+                    className="btn btn-secondary btn-sm"
+                    onClick={() =>
+                      onAskAi('What information is missing from this property match?', {
+                        customerId: selectedCustomerId || null,
+                        projectId: projectScopeId || matches[0]?.property?.projectId || null,
+                        propertyIds: matches.slice(0, 5).map((m: any) => m.property.propertyId),
+                        contextLabel: `Matching Results: ${matchOutput.customerName}`,
+                      })
+                    }
+                  >
+                    Ask AI: What&apos;s Missing?
+                  </button>
+                </>
+              )}
+              <button
+                type="button"
+                className="btn btn-secondary btn-sm"
+                onClick={() => setShowExcluded(v => !v)}
+              >
+                {showExcluded ? 'Hide Excluded' : `View Excluded (${excluded.length})`}
+              </button>
+            </div>
           </div>
 
           {matches.length === 0 ? (
