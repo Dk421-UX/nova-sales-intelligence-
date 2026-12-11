@@ -130,54 +130,72 @@ export const AppShell: React.FC<AppShellProps> = ({
     setMobileOpen(false);
   };
 
-  const renderBrandBlock = (isCompact: boolean) => (
-    <div style={{ display: 'flex', alignItems: 'center', gap: '0.65rem', minWidth: 0 }}>
-      {companyLogoUrl ? (
-        <img
-          src={companyLogoUrl}
-          alt={organizationName}
-          style={{
-            width: 34,
-            height: 34,
-            borderRadius: 8,
-            objectFit: 'contain',
-            background: 'rgba(255,255,255,0.06)',
-            padding: 3,
-            flexShrink: 0,
-          }}
-        />
-      ) : isNovaTenant ? (
-        <div style={{ flexShrink: 0 }}>
-          <NovaLogo height={30} showSubtitle={false} />
+  const renderBrandBlock = (isCompact: boolean) => {
+    const isWideWordmark = !companyLogoUrl && Boolean(isNovaTenant);
+
+    if (isCompact) {
+      return (
+        <div
+          className="viyaan-brand-compact"
+          title={`${organizationName} — Powered by Viyaan AI`}
+          aria-label={organizationName}
+        >
+          {companyLogoUrl ? (
+            <img
+              src={companyLogoUrl}
+              alt={organizationName}
+              className="viyaan-brand-logo-sq"
+            />
+          ) : isNovaTenant ? (
+            <div className="viyaan-brand-logo-compact-pill">
+              <img
+                src="/nova-logo.png"
+                alt={organizationName}
+                className="viyaan-brand-logo-wide-mini"
+              />
+            </div>
+          ) : (
+            <img
+              src="/viyaan-ai-logo.png"
+              alt="Viyaan AI"
+              className="viyaan-brand-logo-sq"
+            />
+          )}
         </div>
-      ) : (
-        <img
-          src="/viyaan-ai-logo.png"
-          alt="Viyaan AI"
-          style={{ width: 32, height: 32, borderRadius: 8, objectFit: 'contain', flexShrink: 0 }}
-        />
-      )}
-      {!isCompact && (
-        <div style={{ minWidth: 0 }}>
-          <div
-            style={{
-              fontWeight: 700,
-              fontSize: '0.92rem',
-              color: '#f8fafc',
-              whiteSpace: 'nowrap',
-              overflow: 'hidden',
-              textOverflow: 'ellipsis',
-            }}
-          >
+      );
+    }
+
+    return (
+      <div
+        className={`viyaan-brand-block ${isWideWordmark ? 'is-stacked' : ''}`}
+        title={organizationName}
+      >
+        <div className="viyaan-brand-logo-wrap">
+          {companyLogoUrl ? (
+            <img
+              src={companyLogoUrl}
+              alt={organizationName}
+              className="viyaan-brand-logo-sq"
+            />
+          ) : isNovaTenant ? (
+            <NovaLogo height={26} showSubtitle={false} />
+          ) : (
+            <img
+              src="/viyaan-ai-logo.png"
+              alt="Viyaan AI"
+              className="viyaan-brand-logo-sq"
+            />
+          )}
+        </div>
+        <div className="viyaan-brand-text">
+          <div className="viyaan-brand-name" title={organizationName}>
             {organizationName}
           </div>
-          <div style={{ fontSize: '0.7rem', color: 'var(--text-muted)', whiteSpace: 'nowrap' }}>
-            Powered by Viyaan AI
-          </div>
+          <div className="viyaan-brand-sub">Powered by Viyaan AI</div>
         </div>
-      )}
-    </div>
-  );
+      </div>
+    );
+  };
 
   const renderNavList = (isCompact: boolean) => (
     <nav aria-label="Workspace Navigation" className="viyaan-nav-list">
@@ -218,7 +236,7 @@ export const AppShell: React.FC<AppShellProps> = ({
           {renderBrandBlock(collapsed)}
           <button
             type="button"
-            className="viyaan-icon-btn"
+            className="viyaan-icon-btn viyaan-sidebar-toggle"
             onClick={toggleCollapsed}
             aria-label={collapsed ? 'Expand sidebar' : 'Collapse sidebar'}
             title={collapsed ? 'Expand sidebar' : 'Collapse sidebar'}
@@ -311,51 +329,54 @@ export const AppShell: React.FC<AppShellProps> = ({
       {/* Main Content Column */}
       <div className="viyaan-main">
         <header className="viyaan-topbar">
-          <div className="viyaan-topbar-left">
-            <button
-              type="button"
-              className="viyaan-mobile-menu-btn"
-              onClick={() => setMobileOpen(true)}
-              aria-label="Open navigation menu"
-            >
-              <Menu size={20} />
-            </button>
-            {onOpenWorkspaceSelector && (
+          <div className="viyaan-topbar-inner">
+            <div className="viyaan-topbar-left">
               <button
                 type="button"
-                className="btn btn-secondary btn-sm"
-                onClick={onOpenWorkspaceSelector}
-                style={{ whiteSpace: 'nowrap' }}
+                className="viyaan-mobile-menu-btn"
+                onClick={() => setMobileOpen(true)}
+                aria-label="Open navigation menu"
               >
-                Workspaces
+                <Menu size={20} />
               </button>
-            )}
-            {organizations.length > 0 && (
-              <select
-                aria-label="Active Organization"
-                value={selectedOrganizationId}
-                onChange={e => onSelectOrganization(e.target.value)}
-                className="viyaan-org-select"
-              >
-                {organizations.map(org => (
-                  <option key={org.organizationId} value={org.organizationId}>
-                    {org.displayName} ({org.roleKeys.join(', ') || 'MEMBER'})
-                  </option>
-                ))}
-              </select>
-            )}
-          </div>
+              <div className="viyaan-workspace-controls">
+                {onOpenWorkspaceSelector && (
+                  <button
+                    type="button"
+                    className="btn btn-secondary btn-sm viyaan-workspaces-btn"
+                    onClick={onOpenWorkspaceSelector}
+                  >
+                    Workspaces
+                  </button>
+                )}
+                {organizations.length > 0 && (
+                  <select
+                    aria-label="Active Organization"
+                    value={selectedOrganizationId}
+                    onChange={e => onSelectOrganization(e.target.value)}
+                    className="viyaan-org-select"
+                    title={organizationName}
+                  >
+                    {organizations.map(org => (
+                      <option key={org.organizationId} value={org.organizationId}>
+                        {org.displayName} ({org.roleKeys.join(', ') || 'MEMBER'})
+                      </option>
+                    ))}
+                  </select>
+                )}
+              </div>
+            </div>
 
-          <div className="viyaan-topbar-right">
-            {headerActions}
-            <button
-              type="button"
-              className="btn btn-secondary btn-sm viyaan-desktop-logout"
-              onClick={onLogout}
-              style={{ color: 'var(--text-secondary)' }}
-            >
-              <LogOut size={14} /> Sign Out
-            </button>
+            <div className="viyaan-topbar-right">
+              {headerActions}
+              <button
+                type="button"
+                className="btn btn-secondary btn-sm viyaan-desktop-logout"
+                onClick={onLogout}
+              >
+                <LogOut size={14} /> Sign Out
+              </button>
+            </div>
           </div>
         </header>
 

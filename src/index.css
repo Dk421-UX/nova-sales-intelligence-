@@ -1365,7 +1365,7 @@ img {
 }
 
 .viyaan-sidebar {
-  width: 248px;
+  width: 264px;
   flex-shrink: 0;
   background: var(--bg-surface);
   border-right: 1px solid var(--border-subtle);
@@ -1384,12 +1384,119 @@ img {
 
 .viyaan-sidebar-header {
   display: flex;
-  align-items: center;
+  align-items: flex-start;
   justify-content: space-between;
-  gap: 0.5rem;
-  padding: 0.9rem 0.85rem;
+  gap: 0.6rem;
+  padding: 0.9rem 0.9rem 0.85rem;
   border-bottom: 1px solid var(--border-subtle);
-  min-height: 62px;
+  min-height: 64px;
+}
+
+.viyaan-shell.is-collapsed .viyaan-sidebar .viyaan-sidebar-header {
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 0.55rem;
+  padding: 0.75rem 0.5rem;
+}
+
+.viyaan-brand-block {
+  display: flex;
+  align-items: center;
+  gap: 0.65rem;
+  flex: 1;
+  min-width: 0;
+}
+
+.viyaan-brand-block.is-stacked {
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 0.45rem;
+}
+
+.viyaan-brand-logo-wrap {
+  display: flex;
+  align-items: center;
+  flex-shrink: 0;
+  max-width: 100%;
+}
+
+.viyaan-brand-logo-sq {
+  width: 36px;
+  height: 36px;
+  border-radius: 8px;
+  object-fit: contain;
+  background: rgba(255, 255, 255, 0.06);
+  padding: 3px;
+  flex-shrink: 0;
+  display: block;
+}
+
+.viyaan-brand-compact {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 100%;
+}
+
+.viyaan-brand-logo-compact-pill {
+  width: 48px;
+  height: 32px;
+  border-radius: 7px;
+  background: #ffffff;
+  padding: 3px 5px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  overflow: hidden;
+  flex-shrink: 0;
+  border: 1px solid rgba(255, 255, 255, 0.16);
+}
+
+.viyaan-brand-logo-wide-mini {
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+  display: block;
+}
+
+.viyaan-brand-text {
+  min-width: 0;
+  flex: 1;
+  width: 100%;
+}
+
+.viyaan-brand-name {
+  font-weight: 700;
+  font-size: 0.94rem;
+  line-height: 1.25;
+  color: #f8fafc;
+  overflow: hidden;
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  line-clamp: 2;
+  -webkit-box-orient: vertical;
+  word-break: break-word;
+}
+
+.viyaan-brand-sub {
+  margin-top: 0.16rem;
+  font-size: 0.72rem;
+  line-height: 1.3;
+  color: var(--text-muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.viyaan-sidebar-toggle {
+  align-self: flex-start;
+  margin-top: 0.05rem;
+}
+
+.viyaan-shell.is-collapsed .viyaan-sidebar .viyaan-sidebar-toggle {
+  align-self: center;
+  margin-top: 0;
 }
 
 .viyaan-sidebar-body {
@@ -1495,11 +1602,20 @@ img {
   position: sticky;
   top: 0;
   z-index: 25;
-  min-height: 62px;
-  padding: 0.65rem 1.25rem;
+  min-height: 64px;
+  padding: 0.65rem 1.5rem;
   background: var(--bg-glass);
   backdrop-filter: blur(10px);
   border-bottom: 1px solid var(--border-subtle);
+  display: flex;
+  align-items: center;
+}
+
+.viyaan-topbar-inner {
+  max-width: 1320px;
+  margin: 0 auto;
+  width: 100%;
+  min-width: 0;
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -1511,20 +1627,49 @@ img {
 .viyaan-topbar-right {
   display: flex;
   align-items: center;
-  gap: 0.55rem;
+  gap: 0.6rem;
   flex-wrap: wrap;
   min-width: 0;
 }
 
+.viyaan-topbar-left {
+  flex: 1 1 auto;
+}
+
+.viyaan-workspace-controls {
+  display: flex;
+  align-items: center;
+  gap: 0.55rem;
+  flex-wrap: wrap;
+  min-width: 0;
+  flex: 1 1 auto;
+}
+
+.viyaan-workspaces-btn {
+  height: 36px;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
 .viyaan-org-select {
-  padding: 0.45rem 0.75rem;
+  height: 36px;
+  padding: 0 2rem 0 0.75rem;
   font-size: 0.84rem;
   font-weight: 600;
   background: var(--bg-surface-raised);
   border: 1px solid var(--border-medium);
   border-radius: var(--radius-sm);
   color: #fff;
-  max-width: 280px;
+  width: auto;
+  min-width: 180px;
+  max-width: min(320px, 100%);
+  text-overflow: ellipsis;
+}
+
+.viyaan-desktop-logout {
+  height: 36px;
+  color: var(--text-secondary);
+  white-space: nowrap;
 }
 
 .viyaan-mobile-menu-btn {
@@ -1624,7 +1769,9 @@ img {
   }
 
   .viyaan-org-select {
-    max-width: 210px;
+    min-width: 0;
+    flex: 1 1 140px;
+    max-width: 100%;
   }
 }
 
