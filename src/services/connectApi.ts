@@ -125,4 +125,113 @@ export const connectApi = {
       'Failed to update conversation status'
     );
   },
+
+  listAttachments(conversationId: string) {
+    return req<{ success: boolean; attachments: any[] }>(
+      `/connect/conversations/${encodeURIComponent(conversationId)}/attachments`,
+      {},
+      'Failed to load attachments'
+    );
+  },
+
+  uploadAttachment(conversationId: string, file: File, visibility: 'PUBLIC' | 'INTERNAL_NOTE' = 'PUBLIC', caption?: string) {
+    const form = new FormData();
+    form.append('file', file);
+    form.append('visibility', visibility);
+    if (caption) form.append('caption', caption);
+    return req<{ success: boolean; message: any; attachment: any }>(
+      `/connect/conversations/${encodeURIComponent(conversationId)}/attachments`,
+      { method: 'POST', body: form },
+      'Failed to upload attachment'
+    );
+  },
+
+  async downloadAttachment(attachmentId: string, filename: string) {
+    const res = await fetch(`${API_BASE}/connect/attachments/${encodeURIComponent(attachmentId)}/download`, {
+      headers: headers(),
+    });
+    if (!res.ok) throw new Error('Unable to download attachment.');
+    const blob = await res.blob();
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = filename;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    URL.revokeObjectURL(url);
+  },
+
+  // Phase 4: Internal Team Messaging, Notifications & SMTP
+  listTeamChannels() {
+    return req<{ success: boolean; channels: any[] }>('/connect/team-channels', {}, 'Failed to load team channels');
+  },
+
+  createTeamChannel(payload: { name: string; channelType?: 'TEAM_CHANNEL' | 'DIRECT_MESSAGE'; teamId?: string | null; memberUserIds?: string[] }) {
+    return req<{ success: boolean; channel: any }>(
+      '/connect/team-channels',
+      { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload) },
+      'Failed to create team channel'
+    );
+  },
+
+  listTeamMessages(channelId: string) {
+    return req<{ success: boolean; channel: any; messages: any[] }>(
+      `/connect/team-channels/${encodeURIComponent(channelId)}/messages`,
+      {},
+      'Failed to load team messages'
+    );
+  },
+
+  postTeamMessage(channelId: string, bodyText: string) {
+    return req<{ success: boolean; message: any }>(
+      `/connect/team-channels/${encodeURIComponent(channelId)}/messages`,
+      { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ bodyText }) },
+      'Failed to send team message'
+    );
+  },
+
+  deleteTeamMessage(messageId: string) {
+    return req<{ success: boolean; message: any }>(
+      `/connect/team-messages/${encodeURIComponent(messageId)}`,
+      { method: 'DELETE' },
+      'Failed to delete team message'
+    );
+  },
+
+  listNotifications() {
+    return req<{ success: boolean; notifications: any[] }>('/connect/notifications', {}, 'Failed to load notifications');
+  },
+
+  markNotificationRead(notificationId: string, dismiss = false) {
+    return req<{ success: boolean }>(
+      `/connect/notifications/${encodeURIComponent(notificationId)}/read`,
+      { method: 'PATCH', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ dismiss }) },
+      'Failed to update notification'
+    );
+  },
+
+  getNotificationPreferences() {
+    return req<{ success: boolean; preferences: any }>('/connect/notification-preferences', {}, 'Failed to load notification preferences');
+  },
+
+  updateNotificationPreferences(payload: { inAppEnabled?: boolean; emailEnabled?: boolean; pushEnabled?: boolean; mutedCategories?: string[] }) {
+    return req<{ success: boolean; preferences: any }>(
+      '/connect/notification-preferences',
+      { method: 'PATCH', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload) },
+      'Failed to save notification preferences'
+    );
+  },
+
+  testSmtpConnection() {
+    return req<{ success: boolean; configured: boolean; connected: boolean; message: string; hostHint?: string | null; port?: number | null }>(
+      '/connect/email/test-connection',
+      { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' },
+      'Failed to verify SMTP connection'
+    );
+  },
+
+  listEmailLogs() {
+    return req<{ success: boolean; logs: any[] }>('/connect/email/logs', {}, 'Failed to load transactional email logs');
+  },
 };

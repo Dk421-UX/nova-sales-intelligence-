@@ -19,11 +19,12 @@ import {
 import { CampaignStudioWorkspace } from './CampaignStudioWorkspace.tsx';
 import { CommunicationExecutionWorkspace } from './CommunicationExecutionWorkspace.tsx';
 import { SharedInboxWorkspace } from './SharedInboxWorkspace.tsx';
+import { TeamChatAndNotificationsPanel } from './TeamChatAndNotificationsPanel.tsx';
 
 interface CommunicationsWorkspaceProps {
   organizationId?: string;
   projects: Project[];
-  initialSubTab?: 'INBOX' | 'EXECUTION' | 'CONSENTS' | 'TEMPLATES' | 'CHANNELS';
+  initialSubTab?: 'INBOX' | 'TEAM_CHAT' | 'EXECUTION' | 'CONSENTS' | 'TEMPLATES' | 'CHANNELS';
   isAdmin?: boolean;
 }
 
@@ -44,7 +45,7 @@ export const CommunicationsWorkspace: React.FC<CommunicationsWorkspaceProps> = (
   isAdmin = true,
 }) => {
   const loadEpochRef = useRef(0);
-  const [subTab, setSubTab] = useState<'INBOX' | 'STUDIO' | 'EXECUTION' | 'CAMPAIGNS' | 'CONSENTS' | 'TEMPLATES' | 'CHANNELS'>(initialSubTab);
+  const [subTab, setSubTab] = useState<'INBOX' | 'TEAM_CHAT' | 'STUDIO' | 'EXECUTION' | 'CAMPAIGNS' | 'CONSENTS' | 'TEMPLATES' | 'CHANNELS'>(initialSubTab);
 
   useEffect(() => {
     setSubTab(initialSubTab);
@@ -286,6 +287,7 @@ export const CommunicationsWorkspace: React.FC<CommunicationsWorkspaceProps> = (
           <div style={{ display: 'flex', gap: '0.45rem', flexWrap: 'wrap' }}>
             {[
               { key: 'INBOX', label: 'Shared Inbox', icon: Inbox, visible: true },
+              { key: 'TEAM_CHAT', label: 'Team Chat & Alerts', icon: MessageSquare, visible: true },
               { key: 'EXECUTION', label: 'Delivery Monitor', icon: Zap, visible: true },
               { key: 'CONSENTS', label: 'Consent & Opt-Outs', icon: ShieldCheck, visible: true },
               { key: 'TEMPLATES', label: `Templates (${templates.length})`, icon: FileText, visible: true },
@@ -340,6 +342,11 @@ export const CommunicationsWorkspace: React.FC<CommunicationsWorkspaceProps> = (
       {/* SUB-TAB: VIYAAN CONNECT SHARED BUSINESS INBOX (Phase 2) */}
       {subTab === 'INBOX' && (
         <SharedInboxWorkspace organizationId={organizationId} isAdmin={isAdmin} />
+      )}
+
+      {/* SUB-TAB: VIYAAN CONNECT INTERNAL TEAM CHAT & NOTIFICATIONS (Phase 4) */}
+      {subTab === 'TEAM_CHAT' && (
+        <TeamChatAndNotificationsPanel organizationId={organizationId} isAdmin={isAdmin} />
       )}
 
       {/* SUB-TAB 0: STAGE 5.5 INTELLIGENT CAMPAIGN STUDIO */}

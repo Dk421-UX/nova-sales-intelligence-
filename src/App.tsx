@@ -2,7 +2,6 @@ import React, { useState, useEffect, useCallback, lazy } from 'react';
 import { Project } from './types/models.ts';
 import { api } from './services/api.ts';
 import { Header, Footer } from './components/Header.tsx';
-import { SaasLandingView } from './views/SaasLandingView.tsx';
 import { LazyBoundary } from './components/CRM/LazyBoundary.tsx';
 import {
   navigateToRoute,
@@ -10,6 +9,10 @@ import {
   ParsedAppRoute,
   WorkspaceSectionKey,
 } from './utils/appRouter.ts';
+
+const SaasLandingView = lazy(() =>
+  import('./views/SaasLandingView.tsx').then(m => ({ default: m.SaasLandingView }))
+);
 
 const CustomerHomeView = lazy(() =>
   import('./views/CustomerHomeView.tsx').then(m => ({ default: m.CustomerHomeView }))
@@ -148,12 +151,14 @@ export const App: React.FC = () => {
 
   if (route.view === 'landing') {
     return (
-      <SaasLandingView
-        onGetStarted={() => go({ view: 'auth', authMode: 'onboarding' })}
-        onSignIn={() => go({ view: 'auth', authMode: 'login' })}
-        onAcceptInvite={() => go({ view: 'auth', authMode: 'invite' })}
-        onOpenTenantShowcase={handleOpenTenantShowcase}
-      />
+      <LazyBoundary label="VIYAAN AI">
+        <SaasLandingView
+          onGetStarted={() => go({ view: 'auth', authMode: 'onboarding' })}
+          onSignIn={() => go({ view: 'auth', authMode: 'login' })}
+          onAcceptInvite={() => go({ view: 'auth', authMode: 'invite' })}
+          onOpenTenantShowcase={handleOpenTenantShowcase}
+        />
+      </LazyBoundary>
     );
   }
 

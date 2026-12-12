@@ -1830,4 +1830,101 @@ export function runMigrations(db: DatabaseType = getDb()) {
     insertMigration.run(28, '028_viyaan_connect_customer_portal', new Date().toISOString());
     console.log('[Migration] Applied: 028_viyaan_connect_customer_portal');
   }
+
+  // Migration 29: VIYAAN CONNECT Phase 4 — Internal Team Messaging, Unified Notifications & Transactional Email Logs (Additive)
+  if (!appliedVersions.has(29)) {
+    db.exec(`
+      CREATE TABLE IF NOT EXISTS connect_team_channels (
+        id TEXT PRIMARY KEY,
+        organization_id TEXT NOT NULL,
+        channel_type TEXT NOT NULL DEFAULT 'TEAM_CHANNEL',
+        name TEXT NOT NULL,
+        team_id TEXT,
+        created_by TEXT NOT NULL,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS connect_team_channel_members (
+        channel_id TEXT NOT NULL,
+        organization_id TEXT NOT NULL,
+        user_id TEXT NOT NULL,
+        role TEXT NOT NULL DEFAULT 'MEMBER',
+        last_read_at TEXT,
+        joined_at TEXT NOT NULL,
+        PRIMARY KEY (channel_id, user_id)
+      );
+
+      CREATE TABLE IF NOT EXISTS connect_team_messages (
+        id TEXT PRIMARY KEY,
+        organization_id TEXT NOT NULL,
+        channel_id TEXT NOT NULL,
+        sender_user_id TEXT NOT NULL,
+        sender_name TEXT NOT NULL,
+        body_text TEXT NOT NULL,
+        edited_at TEXT,
+        deleted_at TEXT,
+        created_at TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS connect_notifications (
+        id TEXT PRIMARY KEY,
+        organization_id TEXT NOT NULL,
+        recipient_type TEXT NOT NULL,
+        recipient_id TEXT NOT NULL,
+        channel TEXT NOT NULL DEFAULT 'IN_APP',
+        category TEXT NOT NULL DEFAULT 'GENERAL',
+        title TEXT NOT NULL,
+        body_text TEXT NOT NULL,
+        action_url TEXT,
+        dedupe_key TEXT,
+        status TEXT NOT NULL DEFAULT 'DELIVERED',
+        retry_count INTEGER NOT NULL DEFAULT 0,
+        last_error TEXT,
+        expires_at TEXT,
+        read_at TEXT,
+        delivered_at TEXT,
+        created_at TEXT NOT NULL
+      );
+
+      CREATE UNIQUE INDEX IF NOT EXISTS idx_sq_connect_notif_dedupe
+        ON connect_notifications(organization_id, recipient_id, dedupe_key)
+        WHERE dedupe_key IS NOT NULL;
+
+      CREATE TABLE IF NOT EXISTS connect_notification_preferences (
+        id TEXT PRIMARY KEY,
+        organization_id TEXT NOT NULL,
+        subject_type TEXT NOT NULL,
+        subject_id TEXT NOT NULL,
+        in_app_enabled INTEGER NOT NULL DEFAULT 1,
+        email_enabled INTEGER NOT NULL DEFAULT 1,
+        push_enabled INTEGER NOT NULL DEFAULT 0,
+        muted_categories_json TEXT NOT NULL DEFAULT '[]',
+        updated_at TEXT NOT NULL,
+        UNIQUE(organization_id, subject_type, subject_id)
+      );
+
+      CREATE TABLE IF NOT EXISTS connect_email_logs (
+        id TEXT PRIMARY KEY,
+        organization_id TEXT NOT NULL,
+        template_key TEXT NOT NULL,
+        to_email TEXT NOT NULL,
+        subject TEXT NOT NULL,
+        status TEXT NOT NULL,
+        provider_message_id TEXT,
+        retry_count INTEGER NOT NULL DEFAULT 0,
+        error_message TEXT,
+        created_at TEXT NOT NULL,
+        sent_at TEXT
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_sq_team_msgs_chan ON connect_team_messages(organization_id, channel_id, created_at);
+      CREATE INDEX IF NOT EXISTS idx_sq_notif_recip ON connect_notifications(organization_id, recipient_type, recipient_id, created_at);
+      CREATE INDEX IF NOT EXISTS idx_sq_email_logs_org ON connect_email_logs(organization_id, created_at);
+    `);
+
+    const insertMigration = db.prepare('INSERT INTO schema_migrations (version, name, applied_at) VALUES (?, ?, ?)');
+    insertMigration.run(29, '029_viyaan_connect_phase4_email_team_notifications', new Date().toISOString());
+    console.log('[Migration] Applied: 029_viyaan_connect_phase4_email_team_notifications');
+  }
 }

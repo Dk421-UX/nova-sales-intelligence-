@@ -7,7 +7,9 @@ import { z } from 'zod';
 import { authenticateToken, AuthRequest } from '../middleware/auth.ts';
 import { rateLimit, validateBody } from '../middleware/security.ts';
 import { connectRepository } from '../repositories/connectRepository.ts';
+import { teamAndNotificationRepository } from '../repositories/teamAndNotificationRepository.ts';
 import { attachmentService, MAX_CONNECT_ATTACHMENT_BYTES } from '../services/connect/attachmentService.ts';
+import { transactionalEmailService } from '../services/connect/transactionalEmailService.ts';
 import { getConnectRealtimeStats, issueWsTicket } from '../services/connect/realtimeGateway.ts';
 import { TenantDomainError } from '../services/tenant/types.ts';
 import { withSaasTenant } from './saasApi.ts';
@@ -330,3 +332,138 @@ connectRouter.get(
     }
   }
 );
+
+// ==========================================================================
+// PHASE 4: INTERNAL TEAM CHANNELS, NOTIFICATIONS & TRANSACTIONAL EMAIL
+// ==========================================================================
+
+const createTeamChannelSchema = z.object({
+  name: z.string().trim().min(1).max(120),
+  channelType: z.enum(['TEAM_CHANNEL', 'DIRECT_MESSAGE']).optional(),
+  teamId: z.string().trim().max(120).nullable().optional(),
+  memberUserIds: z.array(z.string().trim().min(1).max(120)).max(50).optional(),
+}).strict();
+
+const teamMsgSchema = z.object({
+  bodyText: z.string().trim().min(1).max(4000),
+}).strict();
+
+const notifPrefsSchema = z.object({
+  inAppEnabled: z.boolean().optional(),
+  emailEnabled: z.boolean().optional(),
+  pushEnabled: z.boolean().optional(),
+  mutedCategories: z.array(z.string().trim().min(1).max(60)).max(25).optional(),
+}).strict();
+
+connectRouter.get('/team-channels', authenticateToken, withSaasTenant('org:read'), async (req: AuthRequest, res: Response) => {
+  try {
+    const channels = await teamAndNotificationRepository.listTeamChannels(req.tenantContext!);
+    res.json({ success: true, channels });
+  } catch (err) {
+    handleConnectError(res, err, 'Failed to list team channels.');
+  }
+});
+
+connectRouter.post('/team-channels', authenticateToken, withSaasTenant('properties:write'), validateBody(createTeamChannelSchema), async (req: AuthRequest, res: Response) => {
+  try {
+    const channel = await teamAndNotificationRepository.createTeamChannel(req.tenantContext!, req.body);
+    res.status(201).json({ success: true, channel });
+  } catch (err) {
+    handleConnectError(res, err, 'Failed to create team channel.');
+  }
+});
+
+connectRouter.get('/team-channels/:channelId/messages', authenticateToken, withSaasTenant('org:read'), async (req: AuthRequest, res: Response) => {
+  try {
+    const data = await teamAndNotificationRepository.listTeamMessages(req.tenantContext!, String(req.params.channelId));
+    res.json({ success: true, ...data });
+  } catch (err) {
+    handleConnectError(res, err, 'Failed to load team messages.');
+  }
+});
+
+connectRouter.post('/team-channels/:channelId/messages', rateLimit('team_msg', 60, 60_000), authenticateToken, withSaasTenant('properties:write'), validateBody(teamMsgSchema), async (req: AuthRequest, res: Response) => {
+  try {
+    const message = await teamAndNotificationRepository.postTeamMessage(
+      req.tenantContext!,
+      String(req.params.channelId),
+      req.body.bodyText,
+      req.user?.fullName || req.user?.username || 'Staff'
+    );
+    res.status(201).json({ success: true, message });
+  } catch (err) {
+    handleConnectError(res, err, 'Failed to post team message.');
+  }
+});
+
+connectRouter.patch('/team-messages/:messageId', authenticateToken, withSaasTenant('properties:write'), validateBody(teamMsgSchema), async (req: AuthRequest, res: Response) => {
+  try {
+    const message = await teamAndNotificationRepository.editOrDeleteTeamMessage(req.tenantContext!, String(req.params.messageId), { mode: 'EDIT', bodyText: req.body.bodyText });
+    res.json({ success: true, message });
+  } catch (err) {
+    handleConnectError(res, err, 'Failed to edit team message.');
+  }
+});
+
+connectRouter.delete('/team-messages/:messageId', authenticateToken, withSaasTenant('properties:write'), async (req: AuthRequest, res: Response) => {
+  try {
+    const message = await teamAndNotificationRepository.editOrDeleteTeamMessage(req.tenantContext!, String(req.params.messageId), { mode: 'DELETE' });
+    res.json({ success: true, message });
+  } catch (err) {
+    handleConnectError(res, err, 'Failed to delete team message.');
+  }
+});
+
+connectRouter.get('/notifications', authenticateToken, withSaasTenant('org:read'), async (req: AuthRequest, res: Response) => {
+  try {
+    const notifications = await teamAndNotificationRepository.listStaffNotifications(req.tenantContext!);
+    res.json({ success: true, notifications });
+  } catch (err) {
+    handleConnectError(res, err, 'Failed to load notifications.');
+  }
+});
+
+connectRouter.patch('/notifications/:id/read', authenticateToken, withSaasTenant('org:read'), async (req: AuthRequest, res: Response) => {
+  try {
+    await teamAndNotificationRepository.markNotificationRead(req.tenantContext!, String(req.params.id), Boolean(req.body?.dismiss));
+    res.json({ success: true });
+  } catch (err) {
+    handleConnectError(res, err, 'Failed to update notification.');
+  }
+});
+
+connectRouter.get('/notification-preferences', authenticateToken, withSaasTenant('org:read'), async (req: AuthRequest, res: Response) => {
+  try {
+    const preferences = await teamAndNotificationRepository.getNotificationPreferences(req.tenantContext!);
+    res.json({ success: true, preferences });
+  } catch (err) {
+    handleConnectError(res, err, 'Failed to load notification preferences.');
+  }
+});
+
+connectRouter.patch('/notification-preferences', authenticateToken, withSaasTenant('org:read'), validateBody(notifPrefsSchema), async (req: AuthRequest, res: Response) => {
+  try {
+    const preferences = await teamAndNotificationRepository.updateNotificationPreferences(req.tenantContext!, req.body);
+    res.json({ success: true, preferences });
+  } catch (err) {
+    handleConnectError(res, err, 'Failed to save notification preferences.');
+  }
+});
+
+connectRouter.post('/email/test-connection', rateLimit('smtp_test', 10, 60_000), authenticateToken, withSaasTenant('org:manage'), async (req: AuthRequest, res: Response) => {
+  try {
+    const result = await transactionalEmailService.testSmtpConnection(req.tenantContext!.organizationId);
+    res.json({ success: true, ...result });
+  } catch (err) {
+    handleConnectError(res, err, 'Failed to test SMTP connection.');
+  }
+});
+
+connectRouter.get('/email/logs', authenticateToken, withSaasTenant('org:read'), async (req: AuthRequest, res: Response) => {
+  try {
+    const logs = await transactionalEmailService.listEmailLogs(req.tenantContext!.organizationId);
+    res.json({ success: true, logs });
+  } catch (err) {
+    handleConnectError(res, err, 'Failed to load transactional email logs.');
+  }
+});
