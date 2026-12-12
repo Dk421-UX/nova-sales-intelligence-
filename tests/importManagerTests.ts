@@ -94,6 +94,7 @@ export async function runImportManagerTests(assert: AssertFn): Promise<void> {
     contacts: [{ contactType: 'EMAIL', value: 'manual.vip.impmgr@example.com', isPrimary: true }],
   });
   const manualCustId = ((manualCustRes as any).customer || manualCustRes).id;
+  const customerCountBeforeSolo = Number((db.prepare(`SELECT COUNT(*) AS c FROM customers WHERE organization_id = ?`).get(orgA) as any).c);
 
   // 3. Individual Upload -> Execute -> Progress -> Original File Download -> Safe Individual Deletion
   const csvSolo = makeCsvBuffer([
@@ -142,12 +143,85 @@ export async function runImportManagerTests(assert: AssertFn): Promise<void> {
   const soloCustLeft = db.prepare(`SELECT COUNT(*) AS c FROM customers WHERE organization_id = ? AND source_import_id = ?`).get(orgA, soloImportId) as any;
   assert(Number(soloCustLeft.c) === 0, 'Exclusive imported customers removed cleanly');
   assert(Boolean(db.prepare(`SELECT id FROM customers WHERE id = ?`).get(manualCustId)), 'Manually created CRM customer preserved untouched');
+  const customerCountAfterSoloDelete = Number((db.prepare(`SELECT COUNT(*) AS c FROM customers WHERE organization_id = ?`).get(orgA) as any).c);
+  assert(customerCountAfterSoloDelete === customerCountBeforeSolo, 'Actual tenant customer count returns to its pre-import value after safe deletion');
   if (storageKeySolo) {
     const localObjPath = path.resolve(process.cwd(), 'private_object_storage', storageKeySolo);
     assert(!fs.existsSync(localObjPath), 'Private object storage file cleaned up on import deletion');
   }
   const auditRow = db.prepare(`SELECT action FROM audit_logs WHERE entity_type = 'IMPORT' AND entity_id = ? AND action = 'DELETE_IMPORT'`).get(soloImportId);
   assert(Boolean(auditRow), 'Deletion recorded in audit_logs');
+
+  // 3b. Legacy provenance-only ownership: imports created before source_import_id
+  // was populated must still remove records when the immutable provenance ledger
+  // proves exclusive ownership. This intentionally does not use name matching.
+  const legacyStage = await analyzeAndStageIngestion(ctxA, {
+    buffer: makeCsvBuffer([['Customer Name'], ['Legacy Provenance Dataset']]),
+    filename: 'legacy_provenance_test.csv',
+    mimeType: 'text/csv',
+    explicitCategory: 'CUSTOMERS',
+  });
+  const legacyCustomerId = `cust_legacy_provenance_${Date.now()}`;
+  db.prepare(
+    `INSERT INTO customers (id, organization_id, customer_name, customer_status, verification_status, created_at, updated_at)
+     VALUES (?, ?, 'Legacy Provenance Only Buyer', 'ACTIVE', 'UNVERIFIED', ?, ?)`
+  ).run(legacyCustomerId, orgA, now, now);
+  db.prepare(
+    `INSERT INTO source_provenance (
+       id, organization_id, entity_type, entity_id, import_id, source_filename,
+       raw_values, normalized_values, verification_status, created_at
+     ) VALUES (?, ?, 'CUSTOMER', ?, ?, 'legacy_provenance_test.csv', '{}', '{}', 'UNVERIFIED', ?)`
+  ).run(`prov_legacy_${Date.now()}`, orgA, legacyCustomerId, legacyStage.importId, now);
+  const legacyPreview = await importCleanupService.previewImportDeletion(ctxA, { importIds: [legacyStage.importId], mode: 'SELECTED' });
+  assert(legacyPreview.totals.exclusiveRecordsToDelete >= 1, 'Preview recognizes a provenance-only legacy customer as import-owned');
+  await importCleanupService.executeImportDeletion(ctxA, { importIds: [legacyStage.importId], confirmed: true, reason: 'Legacy provenance ownership cleanup test' });
+  assert(!db.prepare(`SELECT 1 FROM customers WHERE id = ?`).get(legacyCustomerId), 'Exclusive provenance-only legacy customer is removed with its import');
+
+  // 3c. An imported customer changed manually becomes protected before deletion.
+  const editableStage = await analyzeAndStageIngestion(ctxA, {
+    buffer: makeCsvBuffer([['Customer Name', 'Email'], ['Imported Then Edited Buyer', 'edited.import@example.com']]),
+    filename: 'manual_edit_preservation_test.csv',
+    mimeType: 'text/csv',
+    explicitCategory: 'CUSTOMERS',
+  });
+  await approveAndExecuteIngestion(ctxA, editableStage.importId);
+  const editedCustomer = db.prepare(`SELECT id FROM customers WHERE organization_id = ? AND source_import_id = ?`).get(orgA, editableStage.importId) as any;
+  assert(Boolean(editedCustomer), 'Imported customer exists before a manual CRM edit');
+  await customerRepository.updateCustomer(ctxA, editedCustomer.id, { city: 'Updated manually after import' });
+  const editedPreview = await importCleanupService.previewImportDeletion(ctxA, { importIds: [editableStage.importId], mode: 'SELECTED' });
+  assert(editedPreview.totals.preservedSharedRecords >= 1, 'Preview preserves an imported customer changed manually after import');
+  await importCleanupService.executeImportDeletion(ctxA, { importIds: [editableStage.importId], confirmed: true, reason: 'Manual edit protection test' });
+  const preservedEditedCustomer = db.prepare(`SELECT source_import_id, city FROM customers WHERE id = ?`).get(editedCustomer.id) as any;
+  assert(Boolean(preservedEditedCustomer) && preservedEditedCustomer.source_import_id === null && preservedEditedCustomer.city === 'Updated manually after import', 'Manual CRM edit protects imported customer while import metadata is removed');
+
+  // 3d. A failure while writing the required audit record must roll back the
+  // entire SQLite deletion transaction; metadata and owned records cannot
+  // diverge after an error.
+  const rollbackStage = await analyzeAndStageIngestion(ctxA, {
+    buffer: makeCsvBuffer([['Customer Name', 'Email'], ['Atomic Rollback Buyer', 'atomic.rollback@example.com']]),
+    filename: 'atomic_rollback_cleanup_test.csv',
+    mimeType: 'text/csv',
+    explicitCategory: 'CUSTOMERS',
+  });
+  await approveAndExecuteIngestion(ctxA, rollbackStage.importId);
+  const rollbackCustomer = db.prepare(`SELECT id FROM customers WHERE organization_id = ? AND source_import_id = ?`).get(orgA, rollbackStage.importId) as any;
+  db.exec(`CREATE TEMP TRIGGER phase0_abort_import_cleanup_audit
+    BEFORE INSERT ON audit_logs
+    WHEN NEW.action = 'DELETE_IMPORT'
+    BEGIN SELECT RAISE(ABORT, 'phase0 forced audit failure'); END;`);
+  const failedCleanup = await importCleanupService.executeImportDeletion(ctxA, { importIds: [rollbackStage.importId], confirmed: true, reason: 'Atomic rollback verification' });
+  db.exec(`DROP TRIGGER phase0_abort_import_cleanup_audit`);
+  assert(failedCleanup.deletedCount === 0 && failedCleanup.failedCount === 1, 'Audit failure is reported as a failed cleanup, not success');
+  assert(Boolean(db.prepare(`SELECT id FROM imports WHERE id = ?`).get(rollbackStage.importId)), 'Audit failure rolls back import metadata deletion');
+  assert(Boolean(db.prepare(`SELECT id FROM customers WHERE id = ?`).get(rollbackCustomer.id)), 'Audit failure rolls back owned-customer deletion');
+  await importCleanupService.executeImportDeletion(ctxA, { importIds: [rollbackStage.importId], confirmed: true, reason: 'Atomic rollback verification retry' });
+  let repeatedDeletionSafe = false;
+  try {
+    await importCleanupService.executeImportDeletion(ctxA, { importIds: [rollbackStage.importId], confirmed: true });
+  } catch (e: any) {
+    repeatedDeletionSafe = e instanceof TenantDomainError && e.statusCode === 404;
+  }
+  assert(repeatedDeletionSafe && !db.prepare(`SELECT id FROM customers WHERE id = ?`).get(rollbackCustomer.id), 'Repeated deletion cannot remove additional records after the confirmed retry');
 
   // 4. Shared Customer Preservation Across Two Imports + Cross-Module Connect Conversation Preservation
   const csvSharedA = makeCsvBuffer([

@@ -1,5 +1,6 @@
 import fs from 'fs';
 import path from 'path';
+import crypto from 'crypto';
 import { config } from '../config.ts';
 import { getDb } from '../db/database.ts';
 import { recordAuditLog } from './auditService.ts';
@@ -226,7 +227,10 @@ export function uploadProjectLayout(
   const targetProjectId = project.id;
 
   const now = new Date().toISOString();
-  const layoutId = `lay_${targetProjectId.replace('proj_', '')}_${Date.now()}`;
+  // Timestamp-only IDs collide when an operator uploads two layouts inside the
+  // same millisecond. Preserve the readable prefix while making each insert
+  // collision-resistant.
+  const layoutId = `lay_${targetProjectId.replace('proj_', '')}_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`;
   const targetStatus = layoutData.status || 'PUBLISHED';
   const isActive = targetStatus === 'PUBLISHED' ? 1 : 0;
 

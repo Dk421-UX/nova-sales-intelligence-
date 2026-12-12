@@ -2055,4 +2055,22 @@ export function runMigrations(db: DatabaseType = getDb()) {
     insertMigration.run(31, '031_intelligent_import_manager', new Date().toISOString());
     console.log('[Migration] Applied: 031_intelligent_import_manager');
   }
+
+  // Migration 32: import provenance ownership lookup (additive). The cleanup
+  // service uses this index to safely find legacy normalized records that have
+  // immutable import provenance but predate source_import_id backfills.
+  if (!appliedVersions.has(32)) {
+    try {
+      db.exec(`CREATE INDEX IF NOT EXISTS idx_sq_source_provenance_org_import_entity
+        ON source_provenance(organization_id, import_id, entity_type, entity_id);`);
+      db.exec(`CREATE INDEX IF NOT EXISTS idx_sq_import_rows_org_import_target
+        ON import_rows(import_id, target_entity_type, target_entity_id);`);
+    } catch (err: any) {
+      const message = String(err?.message || '').toLowerCase();
+      if (!message.includes('no such table') && !message.includes('no such column')) throw err;
+    }
+    const insertMigration = db.prepare('INSERT INTO schema_migrations (version, name, applied_at) VALUES (?, ?, ?)');
+    insertMigration.run(32, '032_import_provenance_ownership_lookup', new Date().toISOString());
+    console.log('[Migration] Applied: 032_import_provenance_ownership_lookup');
+  }
 }

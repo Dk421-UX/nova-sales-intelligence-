@@ -162,6 +162,58 @@ export async function runImportManagerPgTests(): Promise<void> {
       assert(remaining.includes(manualId), 'PG: Manually created customer preserved');
     });
 
+    // 4b. Legacy normalized data may have a provenance link but no
+    // source_import_id. Ownership must come from the immutable ledger, never
+    // from a heuristic over customer names or contact values.
+    const legacyImport = await analyzeAndStageIngestion(ctxA, {
+      buffer: makeCsv([['Customer Name'], ['PG Legacy Provenance Dataset']]),
+      filename: 'pg_legacy_provenance_test.csv',
+      mimeType: 'text/csv',
+      explicitCategory: 'CUSTOMERS',
+    });
+    const legacyCustomerId = `cust_pg_legacy_${crypto.randomUUID().replace(/-/g, '')}`;
+    await withPostgresTransaction({}, async db => {
+      await db.query(
+        `INSERT INTO customers (id, organization_id, customer_name, customer_status, verification_status)
+         VALUES ($1, $2, 'PG Legacy Provenance Buyer', 'ACTIVE', 'UNVERIFIED')`,
+        [legacyCustomerId, orgA]
+      );
+      await db.query(
+        `INSERT INTO source_provenance (id, organization_id, entity_type, entity_id, import_id, source_filename, raw_values)
+         VALUES ($1, $2, 'CUSTOMER', $3, $4, 'pg_legacy_provenance_test.csv', '{}'::jsonb)`,
+        [`prov_legacy_${crypto.randomUUID()}`, orgA, legacyCustomerId, legacyImport.importId]
+      );
+    });
+    const legacyPreview = await importCleanupService.previewImportDeletion(ctxA, { importIds: [legacyImport.importId], mode: 'SELECTED' });
+    assert(legacyPreview.totals.exclusiveRecordsToDelete >= 1, 'PG: preview recognizes provenance-only legacy customer as import-owned');
+    await importCleanupService.executeImportDeletion(ctxA, { importIds: [legacyImport.importId], confirmed: true, reason: 'PG legacy provenance cleanup' });
+    await withPostgresTransaction({ readOnly: true }, async db => {
+      assert((await db.query(`SELECT 1 FROM customers WHERE id = $1`, [legacyCustomerId])).rows.length === 0, 'PG: exclusive provenance-only legacy customer removed');
+    });
+
+    // 4c. A manual CRM edit after import is a protected dependency, not an
+    // instruction to erase the customer with the source import.
+    const editedImport = await analyzeAndStageIngestion(ctxA, {
+      buffer: makeCsv([['Customer Name', 'Email'], ['PG Imported Then Edited', `edited.${orgA.slice(0, 6)}@example.com`]]),
+      filename: 'pg_manual_edit_preservation_test.csv',
+      mimeType: 'text/csv',
+      explicitCategory: 'CUSTOMERS',
+    });
+    await approveAndExecuteIngestion(ctxA, editedImport.importId, { batchSize: 10 });
+    let editedCustomerId = '';
+    await withPostgresTransaction({ readOnly: true }, async db => {
+      editedCustomerId = (await db.query<{ id: string }>(`SELECT id FROM customers WHERE organization_id = $1 AND source_import_id = $2`, [orgA, editedImport.importId])).rows[0]?.id || '';
+    });
+    assert(Boolean(editedCustomerId), 'PG: imported customer exists before manual edit');
+    await customerRepository.updateCustomer(ctxA, editedCustomerId, { city: 'Manually maintained city' });
+    const editedPreview = await importCleanupService.previewImportDeletion(ctxA, { importIds: [editedImport.importId], mode: 'SELECTED' });
+    assert(editedPreview.totals.preservedSharedRecords >= 1, 'PG: preview preserves manually edited imported customer');
+    await importCleanupService.executeImportDeletion(ctxA, { importIds: [editedImport.importId], confirmed: true, reason: 'PG manual edit preservation' });
+    await withPostgresTransaction({ readOnly: true }, async db => {
+      const row = (await db.query<{ source_import_id: string | null; city: string }>(`SELECT source_import_id, city FROM customers WHERE id = $1`, [editedCustomerId])).rows[0];
+      assert(Boolean(row) && row.source_import_id === null && row.city === 'Manually maintained city', 'PG: manual edit preserved while deleted import reference is cleared');
+    });
+
     // 5. Stuck-import recovery on PG
     const impStuck = await analyzeAndStageIngestion(ctxA, {
       buffer: makeCsv([['Customer Name', 'Email'], ['PG Stuck Buyer', `stuck.${orgA.slice(0, 6)}@example.com`]]),

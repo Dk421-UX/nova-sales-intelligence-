@@ -157,8 +157,33 @@ async function computeImportOwnershipPlan(ctx: ScopeContext, importId: string, d
         ? 'Import is actively running right now. Cancel it first before deleting.'
         : null;
 
-      // Candidate records tagged with source_import_id = importId
-      const custRows = (await pg.query<{ id: string }>(`SELECT id FROM customers WHERE organization_id = $1 AND source_import_id = $2`, [orgId, importId])).rows;
+      // Ownership can be recorded directly on the normalized record or in the
+      // immutable provenance ledger. The latter is required for data promoted
+      // before source_import_id was introduced; never guess ownership from
+      // customer names, contact values, or timestamps.
+      const custRows = (await pg.query<{ id: string }>(
+        `SELECT c.id
+           FROM customers c
+          WHERE c.organization_id = $1
+            AND (
+              c.source_import_id = $2
+              OR EXISTS (
+                SELECT 1 FROM source_provenance sp
+                 WHERE sp.organization_id = c.organization_id
+                   AND sp.entity_type = 'CUSTOMER'
+                   AND sp.entity_id = c.id
+                   AND sp.import_id = $2
+              )
+              OR EXISTS (
+                SELECT 1 FROM import_rows ir
+                 WHERE ir.organization_id = c.organization_id
+                   AND ir.import_id = $2
+                   AND ir.target_entity_type = 'CUSTOMER'
+                   AND ir.target_entity_id = c.id
+              )
+            )`,
+        [orgId, importId]
+      )).rows;
       const purchRows = (await pg.query<{ id: string }>(`SELECT id FROM customer_purchases WHERE organization_id = $1 AND source_import_id = $2`, [orgId, importId])).rows;
       const contactRows = (await pg.query<{ id: string }>(`SELECT id FROM customer_contacts WHERE organization_id = $1 AND source_import_id = $2`, [orgId, importId])).rows;
       const propRows = (await pg.query<{ id: string }>(`SELECT id FROM properties WHERE organization_id = $1 AND source_import_id = $2`, [orgId, importId])).rows;
@@ -188,6 +213,15 @@ async function computeImportOwnershipPlan(ctx: ScopeContext, importId: string, d
         );
         const hasExternalPurchase = otherPurchases.some(r => !r.source_import_id || !deletingBatchSet.has(String(r.source_import_id)));
 
+        const hasManualCorrection = (await safeTableQueryPg(
+          pg,
+          `SELECT id FROM source_provenance
+            WHERE organization_id = $1 AND entity_type = 'CUSTOMER' AND entity_id = $2
+              AND import_id IS NULL AND COALESCE(manual_corrections, '{}'::jsonb) <> '{}'::jsonb
+            LIMIT 1`,
+          [orgId, c.id]
+        )).length > 0;
+
         const merged = await safeTableQueryPg(
           pg,
           `SELECT id FROM entity_merge_history WHERE organization_id = $1 AND (target_entity_id = $2 OR source_entity_id = $2) LIMIT 1`,
@@ -199,9 +233,10 @@ async function computeImportOwnershipPlan(ctx: ScopeContext, importId: string, d
         const hasActivities = await safeTableQueryPg(pg, `SELECT id FROM customer_activities WHERE organization_id = $1 AND customer_id = $2 LIMIT 1`, [orgId, c.id]);
         const hasFollowups = await safeTableQueryPg(pg, `SELECT id FROM customer_followups WHERE organization_id = $1 AND customer_id = $2 LIMIT 1`, [orgId, c.id]);
 
-        if (hasOtherImportProv || hasExternalPurchase || merged.length > 0 || hasConnect.length > 0 || hasPortal.length > 0 || hasComm.length > 0 || hasActivities.length > 0 || hasFollowups.length > 0) {
+        if (hasOtherImportProv || hasExternalPurchase || hasManualCorrection || merged.length > 0 || hasConnect.length > 0 || hasPortal.length > 0 || hasComm.length > 0 || hasActivities.length > 0 || hasFollowups.length > 0) {
           preservedCustomers++;
           if (hasOtherImportProv || merged.length > 0) preservedReasons.push('Shared/merged customer linked to another import preserved');
+          if (hasManualCorrection) preservedReasons.push('Customer changed manually after import preserved');
           if (hasExternalPurchase) preservedReasons.push('Customer with manual or other-import purchase history preserved');
           if (hasConnect.length > 0 || hasPortal.length > 0 || hasComm.length > 0) preservedReasons.push('Customer referenced by VIYAAN CONNECT conversations, portal, or communications preserved');
           if (hasActivities.length > 0 || hasFollowups.length > 0) preservedReasons.push('Customer with CRM activities or follow-ups preserved');
@@ -313,7 +348,29 @@ async function computeImportOwnershipPlan(ctx: ScopeContext, importId: string, d
     ? 'Import is actively running right now. Cancel it first before deleting.'
     : null;
 
-  const custRows = safeTableQuerySqlite(db, `SELECT id FROM customers WHERE organization_id = ? AND source_import_id = ?`, [orgId, importId]);
+  const custRows = safeTableQuerySqlite(
+    db,
+    `SELECT c.id
+       FROM customers c
+      WHERE c.organization_id = ?
+        AND (
+          c.source_import_id = ?
+          OR EXISTS (
+            SELECT 1 FROM source_provenance sp
+             WHERE sp.organization_id = c.organization_id
+               AND sp.entity_type = 'CUSTOMER'
+               AND sp.entity_id = c.id
+               AND sp.import_id = ?
+          )
+          OR EXISTS (
+            SELECT 1 FROM import_rows ir
+             WHERE ir.import_id = ?
+               AND ir.target_entity_type = 'CUSTOMER'
+               AND ir.target_entity_id = c.id
+          )
+        )`,
+    [orgId, importId, importId, importId]
+  );
   const purchRows = safeTableQuerySqlite(db, `SELECT id FROM customer_purchases WHERE organization_id = ? AND source_import_id = ?`, [orgId, importId]);
   const contactRows = safeTableQuerySqlite(db, `SELECT id FROM customer_contacts WHERE organization_id = ? AND source_import_id = ?`, [orgId, importId]);
   const propRows = safeTableQuerySqlite(db, `SELECT id FROM properties WHERE organization_id = ? AND source_import_id = ?`, [orgId, importId]);
@@ -343,6 +400,15 @@ async function computeImportOwnershipPlan(ctx: ScopeContext, importId: string, d
     );
     const hasExternalPurchase = otherPurchases.some(r => !r.source_import_id || !deletingBatchSet.has(String(r.source_import_id)));
 
+    const hasManualCorrection = safeTableQuerySqlite(
+      db,
+      `SELECT id FROM source_provenance
+        WHERE organization_id = ? AND entity_type = 'CUSTOMER' AND entity_id = ?
+          AND import_id IS NULL AND COALESCE(manual_corrections, '{}') <> '{}'
+        LIMIT 1`,
+      [orgId, c.id]
+    ).length > 0;
+
     const merged = safeTableQuerySqlite(
       db,
       `SELECT id FROM entity_merge_history WHERE organization_id = ? AND (target_entity_id = ? OR source_entity_id = ?) LIMIT 1`,
@@ -354,9 +420,10 @@ async function computeImportOwnershipPlan(ctx: ScopeContext, importId: string, d
     const hasActivities = safeTableQuerySqlite(db, `SELECT id FROM customer_activities WHERE organization_id = ? AND customer_id = ? LIMIT 1`, [orgId, c.id]);
     const hasFollowups = safeTableQuerySqlite(db, `SELECT id FROM customer_followups WHERE organization_id = ? AND customer_id = ? LIMIT 1`, [orgId, c.id]);
 
-    if (hasOtherImportProv || hasExternalPurchase || merged.length > 0 || hasConnect.length > 0 || hasPortal.length > 0 || hasComm.length > 0 || hasActivities.length > 0 || hasFollowups.length > 0) {
+    if (hasOtherImportProv || hasExternalPurchase || hasManualCorrection || merged.length > 0 || hasConnect.length > 0 || hasPortal.length > 0 || hasComm.length > 0 || hasActivities.length > 0 || hasFollowups.length > 0) {
       preservedCustomers++;
       if (hasOtherImportProv || merged.length > 0) preservedReasons.push('Shared/merged customer linked to another import preserved');
+      if (hasManualCorrection) preservedReasons.push('Customer changed manually after import preserved');
       if (hasExternalPurchase) preservedReasons.push('Customer with manual or other-import purchase history preserved');
       if (hasConnect.length > 0 || hasPortal.length > 0 || hasComm.length > 0) preservedReasons.push('Customer referenced by VIYAAN CONNECT conversations, portal, or communications preserved');
       if (hasActivities.length > 0 || hasFollowups.length > 0) preservedReasons.push('Customer with CRM activities or follow-ups preserved');
@@ -988,22 +1055,24 @@ export const importCleanupService = {
             try { db.prepare(`DELETE FROM dataset_relationships WHERE organization_id = ? AND (source_import_id = ? OR target_import_id = ?)`).run(orgId, importId, importId); } catch {}
             db.prepare(`DELETE FROM import_rows WHERE import_id = ?`).run(importId);
             db.prepare(`DELETE FROM imports WHERE organization_id = ? AND id = ?`).run(orgId, importId);
+            // The audit record is part of the same SQLite transaction. If it
+            // cannot be persisted, rollback the deletion rather than showing a
+            // failed operation after data has already disappeared.
+            recordAuditLog({
+              entity_type: 'IMPORT',
+              entity_id: importId,
+              action: targetIds.length > 1 ? 'BULK_DELETE_IMPORT' : 'DELETE_IMPORT',
+              old_values: { filename: plan.filename, datasetCategory: plan.datasetCategory, isTestImport: plan.isTestImport },
+              new_values: {
+                reason: options.reason || 'Authorized import cleanup',
+                deletedCounts: plan.exclusiveDeleteCounts,
+                preservedSharedCount: plan.preservedSharedCounts.totalPreserved,
+              },
+              performed_by: ctx.userId,
+              user_role: ctx.roleKeys[0] || 'ADMIN',
+            });
           });
           tx();
-
-          recordAuditLog({
-            entity_type: 'IMPORT',
-            entity_id: importId,
-            action: targetIds.length > 1 ? 'BULK_DELETE_IMPORT' : 'DELETE_IMPORT',
-            old_values: { filename: plan.filename, datasetCategory: plan.datasetCategory, isTestImport: plan.isTestImport },
-            new_values: {
-              reason: options.reason || 'Authorized import cleanup',
-              deletedCounts: plan.exclusiveDeleteCounts,
-              preservedSharedCount: plan.preservedSharedCounts.totalPreserved,
-            },
-            performed_by: ctx.userId,
-            user_role: ctx.roleKeys[0] || 'ADMIN',
-          });
         }
 
         let storageCleaned = false;

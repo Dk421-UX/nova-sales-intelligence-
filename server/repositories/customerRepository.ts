@@ -1084,6 +1084,22 @@ export const customerRepository = {
           ]
         );
         if (!res.rows[0]) throw new TenantDomainError(404, 'CUSTOMER_NOT_FOUND', 'Customer not found in organization.');
+        // A manual edit must remain distinguishable from import-owned data so
+        // later import cleanup preserves this customer instead of treating it
+        // as an untouched disposable import row.
+        await db.query(
+          `INSERT INTO source_provenance (
+             id, organization_id, entity_type, entity_id, source_filename,
+             manual_corrections, verification_status, created_at
+           ) VALUES ($1, $2, 'CUSTOMER', $3, 'MANUAL_CRM_EDIT', $4::jsonb, $5, now())`,
+          [
+            `prov_manual_${Date.now()}_${crypto.randomBytes(2).toString('hex')}`,
+            ctx.organizationId,
+            customerId,
+            JSON.stringify({ fields: Object.keys(updates).sort() }),
+            res.rows[0].verification_status || 'UNVERIFIED',
+          ]
+        );
         return res.rows[0];
       });
     }
@@ -1111,6 +1127,19 @@ export const customerRepository = {
       now,
       ctx.organizationId,
       customerId
+    );
+    db.prepare(
+      `INSERT INTO source_provenance (
+         id, organization_id, entity_type, entity_id, source_filename,
+         manual_corrections, verification_status, created_at
+       ) VALUES (?, ?, 'CUSTOMER', ?, 'MANUAL_CRM_EDIT', ?, ?, ?)`
+    ).run(
+      `prov_manual_${Date.now()}_${crypto.randomBytes(2).toString('hex')}`,
+      ctx.organizationId,
+      customerId,
+      JSON.stringify({ fields: Object.keys(updates).sort() }),
+      existing.verification_status || 'UNVERIFIED',
+      now
     );
     return db.prepare(`SELECT * FROM customers WHERE organization_id = ? AND id = ?`).get(ctx.organizationId, customerId) as any;
   },
