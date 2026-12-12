@@ -25,6 +25,7 @@ import { campaignStudioRouter } from './routes/campaignStudioApi.ts';
 import { executionRouter } from './routes/executionApi.ts';
 import { webhookRouter } from './routes/webhookApi.ts';
 import { connectRouter } from './routes/connectApi.ts';
+import { portalRouter } from './routes/portalApi.ts';
 import { attachConnectWebSocketServer, closeConnectWebSocketServer } from './services/connect/realtimeGateway.ts';
 import { dataIntelligenceRouter } from './routes/dataIntelligenceApi.ts';
 import { aiRouter } from './routes/aiApi.ts';
@@ -253,7 +254,7 @@ const readinessMiddleware = async (req: express.Request, res: express.Response, 
   }
 };
 
-app.use(['/api/public', '/public', '/api/crm', '/crm', '/api/ai', '/ai', '/api/connect', '/connect'], readinessMiddleware);
+app.use(['/api/public', '/public', '/api/crm', '/crm', '/api/ai', '/ai', '/api/connect', '/connect', '/api/portal', '/portal'], readinessMiddleware);
 
 
 // API Routers (mounted with and without /api prefix to support all proxy/Vercel rewrites)
@@ -289,6 +290,9 @@ app.use('/crm/execution', executionRouter);
 
 app.use('/api/connect', connectRouter);
 app.use('/connect', connectRouter);
+
+app.use('/api/portal', portalRouter);
+app.use('/portal', portalRouter);
 
 app.use('/api/crm/data-intelligence', dataIntelligenceRouter);
 app.use('/crm/data-intelligence', dataIntelligenceRouter);

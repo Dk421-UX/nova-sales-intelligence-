@@ -118,7 +118,8 @@ export type ParsedAppRoute =
   | { view: 'workspaces' }
   | { view: 'crm'; organizationId: string; section: WorkspaceSectionKey; projectId?: string }
   | { view: 'home'; showcaseSlug: string }
-  | { view: 'project'; showcaseSlug: string; projectSlug: string };
+  | { view: 'project'; showcaseSlug: string; projectSlug: string }
+  | { view: 'portal'; orgSlug: string };
 
 export function parseAppLocation(loc: { pathname: string; search: string } = window.location): ParsedAppRoute {
   const pathname = (loc.pathname || '/').replace(/\/+$/, '') || '/';
@@ -177,6 +178,12 @@ export function parseAppLocation(loc: { pathname: string; search: string } = win
     };
   }
 
+  // /portal/:orgSlug (VIYAAN CONNECT Customer Portal)
+  const portalMatch = pathname.match(/^\/portal\/([^/]+)$/);
+  if (portalMatch) {
+    return { view: 'portal', orgSlug: decodeURIComponent(portalMatch[1]) };
+  }
+
   // /showcase/:slug
   const showMatch = pathname.match(/^\/showcase\/([^/]+)$/);
   if (showMatch) {
@@ -214,6 +221,8 @@ export function buildAppPath(route: ParsedAppRoute): string {
       return `/showcase/${encodeURIComponent(route.showcaseSlug)}`;
     case 'project':
       return `/showcase/${encodeURIComponent(route.showcaseSlug)}/projects/${encodeURIComponent(route.projectSlug)}`;
+    case 'portal':
+      return `/portal/${encodeURIComponent(route.orgSlug)}`;
   }
 }
 

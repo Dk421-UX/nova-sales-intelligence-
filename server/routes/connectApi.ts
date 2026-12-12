@@ -2,13 +2,20 @@
 // Enforces server-derived TenantContext, RBAC permissions, and strict Zod body validation.
 
 import { Response, Router } from 'express';
+import multer from 'multer';
 import { z } from 'zod';
 import { authenticateToken, AuthRequest } from '../middleware/auth.ts';
 import { rateLimit, validateBody } from '../middleware/security.ts';
 import { connectRepository } from '../repositories/connectRepository.ts';
+import { attachmentService, MAX_CONNECT_ATTACHMENT_BYTES } from '../services/connect/attachmentService.ts';
 import { getConnectRealtimeStats, issueWsTicket } from '../services/connect/realtimeGateway.ts';
 import { TenantDomainError } from '../services/tenant/types.ts';
 import { withSaasTenant } from './saasApi.ts';
+
+const staffAttachmentUpload = multer({
+  storage: multer.memoryStorage(),
+  limits: { fileSize: MAX_CONNECT_ATTACHMENT_BYTES, files: 1 },
+});
 
 function handleConnectError(res: Response, err: unknown, fallback = 'Connect request failed.') {
   if (err instanceof TenantDomainError) {
@@ -226,6 +233,100 @@ connectRouter.patch(
       res.json({ success: true, conversation });
     } catch (err) {
       handleConnectError(res, err, 'Failed to update conversation status.');
+    }
+  }
+);
+
+// List Attachments on a Conversation (Staff)
+connectRouter.get(
+  '/conversations/:id/attachments',
+  authenticateToken,
+  withSaasTenant('org:read'),
+  async (req: AuthRequest, res: Response) => {
+    try {
+      const attachments = await attachmentService.listConversationAttachments({
+        organizationId: req.tenantContext!.organizationId,
+        conversationId: String(req.params.id),
+        tenantTxContext: req.tenantContext,
+      });
+      res.json({ success: true, attachments });
+    } catch (err) {
+      handleConnectError(res, err, 'Failed to load attachments.');
+    }
+  }
+);
+
+// Upload Staff Attachment to Conversation (PUBLIC or INTERNAL_NOTE visibility)
+connectRouter.post(
+  '/conversations/:id/attachments',
+  rateLimit('connect_upload', 30, 60_000),
+  authenticateToken,
+  withSaasTenant('properties:write'),
+  staffAttachmentUpload.single('file'),
+  async (req: AuthRequest, res: Response) => {
+    try {
+      const file = (req as any).file as Express.Multer.File | undefined;
+      if (!file) return res.status(400).json({ error: 'Attachment file is required.', code: 'FILE_REQUIRED' });
+      const convId = String(req.params.id);
+      const visibility = req.body?.visibility === 'INTERNAL_NOTE' ? 'INTERNAL_NOTE' : 'PUBLIC';
+      const caption = String(req.body?.caption || '').trim().slice(0, 500) || `Attached file: ${file.originalname}`;
+
+      attachmentService.validateFileBuffer(file.originalname, file.buffer);
+      const message = await connectRepository.postMessage(req.tenantContext!, convId, {
+        bodyText: caption,
+        visibility,
+        senderName: req.user?.fullName || req.user?.username || 'Staff',
+      });
+      const saved = await attachmentService.saveAttachment({
+        organizationId: req.tenantContext!.organizationId,
+        conversationId: convId,
+        messageId: message.id,
+        uploadedByType: 'STAFF',
+        uploadedById: req.tenantContext!.userId,
+        originalFilename: file.originalname,
+        buffer: file.buffer,
+        tenantTxContext: req.tenantContext,
+      });
+      res.status(201).json({
+        success: true,
+        message,
+        attachment: {
+          id: saved.id,
+          conversationId: convId,
+          messageId: saved.message_id,
+          originalFilename: saved.original_filename,
+          mimeType: saved.mime_type,
+          sizeBytes: saved.byte_size,
+          uploadedByType: saved.uploaded_by_type,
+          createdAt: saved.created_at,
+        },
+      });
+    } catch (err) {
+      handleConnectError(res, err, 'Failed to upload attachment.');
+    }
+  }
+);
+
+// Download Authorized Private Attachment (Staff)
+connectRouter.get(
+  '/attachments/:attachmentId/download',
+  authenticateToken,
+  withSaasTenant('org:read'),
+  async (req: AuthRequest, res: Response) => {
+    try {
+      const result = await attachmentService.readAuthorizedAttachment({
+        organizationId: req.tenantContext!.organizationId,
+        attachmentId: String(req.params.attachmentId),
+        tenantTxContext: req.tenantContext,
+      });
+      if (!result) return res.status(404).json({ error: 'Attachment not found.', code: 'ATTACHMENT_NOT_FOUND' });
+      res.setHeader('Content-Type', result.record.mime_type);
+      res.setHeader('Content-Disposition', `attachment; filename="${result.record.original_filename.replace(/"/g, '')}"`);
+      res.setHeader('X-Content-Type-Options', 'nosniff');
+      res.setHeader('Cache-Control', 'private, no-store');
+      res.send(result.buffer);
+    } catch (err) {
+      handleConnectError(res, err, 'Failed to download attachment.');
     }
   }
 );

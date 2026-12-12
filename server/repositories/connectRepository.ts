@@ -10,6 +10,7 @@
 import crypto from 'crypto';
 import { getDb } from '../db/database.ts';
 import { isPostgresEnabled } from '../db/postgres/pool.ts';
+import { withPostgresTransaction } from '../db/postgres/transaction.ts';
 import { publishConnectEvent } from '../services/connect/realtimeGateway.ts';
 import { TenantDomainError } from '../services/tenant/types.ts';
 import { auditRepository } from './auditRepository.ts';
@@ -957,5 +958,280 @@ export const connectRepository = {
     });
 
     return { conversationId: convId, messageId: msgId, deduplicated: false };
+  },
+
+  // ==========================================================================
+  // PHASE 3: CUSTOMER PORTAL CONVERSATIONS & MESSAGING (STRICT PUBLIC BOUNDARY)
+  // ==========================================================================
+
+  async listCustomerPortalConversations(organizationId: string, customerId: string) {
+    let rows: any[] = [];
+    if (isPostgresEnabled()) {
+      rows = await withPostgresTransaction(
+        { readOnly: true, tenantContext: { organizationId, source: 'system' } },
+        async pg => {
+          const res = await pg.query<any>(
+            `SELECT c.id, c.subject, c.status, c.channel_type, c.unread_customer_count,
+                    c.last_message_at, c.created_at, c.updated_at,
+                    (SELECT m.body_text FROM connect_messages m
+                     WHERE m.organization_id = c.organization_id AND m.conversation_id = c.id AND m.visibility = 'PUBLIC'
+                     ORDER BY m.created_at DESC LIMIT 1) AS last_public_message
+             FROM connect_conversations c
+             WHERE c.organization_id = $1 AND c.customer_id = $2
+             ORDER BY COALESCE(c.last_message_at, c.created_at) DESC
+             LIMIT 100`,
+            [organizationId, customerId]
+          );
+          return res.rows;
+        }
+      );
+    } else {
+      rows = getDb()
+        .prepare(
+          `SELECT c.id, c.subject, c.status, c.channel_type, c.unread_customer_count,
+                  c.last_message_at, c.created_at, c.updated_at,
+                  (SELECT m.body_text FROM connect_messages m
+                   WHERE m.organization_id = c.organization_id AND m.conversation_id = c.id AND m.visibility = 'PUBLIC'
+                   ORDER BY m.created_at DESC LIMIT 1) AS last_public_message
+           FROM connect_conversations c
+           WHERE c.organization_id = ? AND c.customer_id = ?
+           ORDER BY COALESCE(c.last_message_at, c.created_at) DESC
+           LIMIT 100`
+        )
+        .all(organizationId, customerId) as any[];
+    }
+
+    return rows.map(r => ({
+      id: r.id,
+      subject: r.subject || 'Conversation',
+      status: r.status,
+      channelType: r.channel_type,
+      unreadCount: Number(r.unread_customer_count || 0),
+      lastMessagePreview: previewText(r.last_public_message || ''),
+      lastMessageAt: r.last_message_at || r.created_at,
+      createdAt: r.created_at,
+    }));
+  },
+
+  async createCustomerPortalConversation(input: {
+    organizationId: string;
+    customerId: string;
+    customerName: string;
+    subject: string;
+    initialMessage: string;
+    clientMessageId?: string | null;
+  }) {
+    const subject = String(input.subject || '').trim().slice(0, 180);
+    const body = String(input.initialMessage || '').trim().slice(0, 4000);
+    if (!subject) throw new TenantDomainError(400, 'SUBJECT_REQUIRED', 'Conversation subject is required.');
+    if (!body) throw new TenantDomainError(400, 'MESSAGE_REQUIRED', 'Initial message is required.');
+
+    const now = new Date().toISOString();
+    const convId = `conv_${Date.now()}_${crypto.randomBytes(4).toString('hex')}`;
+    const msgId = `cmsg_${Date.now()}_${crypto.randomBytes(4).toString('hex')}`;
+
+    if (isPostgresEnabled()) {
+      await withPostgresTransaction(
+        { tenantContext: { organizationId: input.organizationId, source: 'system' } },
+        async pg => {
+          await pg.query(
+            `INSERT INTO connect_conversations (
+               id, organization_id, customer_id, channel_type, subject, status, priority,
+               last_message_at, last_message_preview, unread_staff_count, unread_customer_count,
+               created_by, created_at, updated_at
+             ) VALUES ($1,$2,$3,'PORTAL_CHAT',$4,'OPEN','NORMAL',$5::timestamptz,$6,1,0,$3,$5::timestamptz,$5::timestamptz)`,
+            [convId, input.organizationId, input.customerId, subject, now, previewText(body)]
+          );
+          await pg.query(
+            `INSERT INTO connect_messages (
+               id, organization_id, conversation_id, sender_type, sender_id, sender_name,
+               visibility, channel_type, body_text, client_message_id, delivery_state, metadata_json, created_at
+             ) VALUES ($1,$2,$3,'CUSTOMER',$4,$5,'PUBLIC','PORTAL_CHAT',$6,$7,'DELIVERED','{}'::jsonb,$8::timestamptz)`,
+            [msgId, input.organizationId, convId, input.customerId, input.customerName, body, input.clientMessageId || null, now]
+          );
+        }
+      );
+    } else {
+      const db = getDb();
+      const tx = db.transaction(() => {
+        db.prepare(
+          `INSERT INTO connect_conversations (
+             id, organization_id, customer_id, channel_type, subject, status, priority,
+             last_message_at, last_message_preview, unread_staff_count, unread_customer_count,
+             created_by, created_at, updated_at
+           ) VALUES (?,?,?,'PORTAL_CHAT',?,'OPEN','NORMAL',?,?,1,0,?,?,?)`
+        ).run(convId, input.organizationId, input.customerId, subject, now, previewText(body), input.customerId, now, now);
+        db.prepare(
+          `INSERT INTO connect_messages (
+             id, organization_id, conversation_id, sender_type, sender_id, sender_name,
+             visibility, channel_type, body_text, client_message_id, delivery_state, metadata_json, created_at
+           ) VALUES (?,?,?,'CUSTOMER',?,?,'PUBLIC','PORTAL_CHAT',?,?,'DELIVERED','{}',?)`
+        ).run(msgId, input.organizationId, convId, input.customerId, input.customerName, body, input.clientMessageId || null, now);
+      });
+      tx();
+    }
+
+    publishConnectEvent({
+      type: 'conversation.updated',
+      organizationId: input.organizationId,
+      audience: 'STAFF_AND_CUSTOMER',
+      customerId: input.customerId,
+      conversationId: convId,
+      payload: { conversationId: convId, status: 'OPEN', subject, lastMessagePreview: previewText(body) },
+    });
+
+    return {
+      conversation: { id: convId, subject, status: 'OPEN', channelType: 'PORTAL_CHAT', unreadCount: 0, lastMessagePreview: previewText(body), lastMessageAt: now, createdAt: now },
+      message: { id: msgId, conversationId: convId, senderType: 'CUSTOMER', senderName: input.customerName, channelType: 'PORTAL_CHAT', bodyText: body, deliveryState: 'DELIVERED', createdAt: now },
+    };
+  },
+
+  async postCustomerPortalMessage(input: {
+    organizationId: string;
+    customerId: string;
+    customerName: string;
+    conversationId: string;
+    bodyText: string;
+    clientMessageId?: string | null;
+  }) {
+    const body = String(input.bodyText || '').trim().slice(0, 4000);
+    if (!body) throw new TenantDomainError(400, 'MESSAGE_REQUIRED', 'Message text cannot be empty.');
+    const now = new Date().toISOString();
+    const msgId = `cmsg_${Date.now()}_${crypto.randomBytes(4).toString('hex')}`;
+
+    let resolvedMsg: any = null;
+    let deduplicated = false;
+
+    if (isPostgresEnabled()) {
+      await withPostgresTransaction(
+        { tenantContext: { organizationId: input.organizationId, source: 'system' } },
+        async pg => {
+          const conv = await pg.query<any>(
+            `SELECT id, channel_type FROM connect_conversations WHERE organization_id = $1 AND id = $2 AND customer_id = $3 LIMIT 1`,
+            [input.organizationId, input.conversationId, input.customerId]
+          );
+          if (!conv.rows[0]) {
+            throw new TenantDomainError(404, 'CONVERSATION_NOT_FOUND', 'Conversation not found.');
+          }
+          if (input.clientMessageId) {
+            const dup = await pg.query<any>(
+              `SELECT id, conversation_id, sender_type, sender_name, channel_type, body_text, delivery_state, created_at
+               FROM connect_messages
+               WHERE organization_id = $1 AND conversation_id = $2 AND client_message_id = $3 LIMIT 1`,
+              [input.organizationId, input.conversationId, input.clientMessageId]
+            );
+            if (dup.rows[0]) {
+              resolvedMsg = dup.rows[0];
+              deduplicated = true;
+              return;
+            }
+          }
+          await pg.query(
+            `INSERT INTO connect_messages (
+               id, organization_id, conversation_id, sender_type, sender_id, sender_name,
+               visibility, channel_type, body_text, client_message_id, delivery_state, metadata_json, created_at
+             ) VALUES ($1,$2,$3,'CUSTOMER',$4,$5,'PUBLIC',$6,$7,$8,'DELIVERED','{}'::jsonb,$9::timestamptz)`,
+            [msgId, input.organizationId, input.conversationId, input.customerId, input.customerName, conv.rows[0].channel_type || 'PORTAL_CHAT', body, input.clientMessageId || null, now]
+          );
+          await pg.query(
+            `UPDATE connect_conversations
+             SET status = CASE WHEN status IN ('PENDING_CUSTOMER', 'RESOLVED') THEN 'OPEN' ELSE status END,
+                 last_message_at = $1::timestamptz,
+                 last_message_preview = $2,
+                 unread_staff_count = unread_staff_count + 1,
+                 unread_customer_count = 0,
+                 updated_at = NOW()
+             WHERE organization_id = $3 AND id = $4 AND customer_id = $5`,
+            [now, previewText(body), input.organizationId, input.conversationId, input.customerId]
+          );
+          resolvedMsg = {
+            id: msgId,
+            conversation_id: input.conversationId,
+            sender_type: 'CUSTOMER',
+            sender_name: input.customerName,
+            channel_type: conv.rows[0].channel_type || 'PORTAL_CHAT',
+            body_text: body,
+            delivery_state: 'DELIVERED',
+            created_at: now,
+          };
+        }
+      );
+    } else {
+      const db = getDb();
+      const conv = db
+        .prepare(`SELECT id, channel_type FROM connect_conversations WHERE organization_id = ? AND id = ? AND customer_id = ? LIMIT 1`)
+        .get(input.organizationId, input.conversationId, input.customerId) as any;
+      if (!conv) {
+        throw new TenantDomainError(404, 'CONVERSATION_NOT_FOUND', 'Conversation not found.');
+      }
+      if (input.clientMessageId) {
+        const dup = db
+          .prepare(
+            `SELECT id, conversation_id, sender_type, sender_name, channel_type, body_text, delivery_state, created_at
+             FROM connect_messages
+             WHERE organization_id = ? AND conversation_id = ? AND client_message_id = ? LIMIT 1`
+          )
+          .get(input.organizationId, input.conversationId, input.clientMessageId) as any;
+        if (dup) {
+          resolvedMsg = dup;
+          deduplicated = true;
+        }
+      }
+      if (!deduplicated) {
+        const tx = db.transaction(() => {
+          db.prepare(
+            `INSERT INTO connect_messages (
+               id, organization_id, conversation_id, sender_type, sender_id, sender_name,
+               visibility, channel_type, body_text, client_message_id, delivery_state, metadata_json, created_at
+             ) VALUES (?,?,?,'CUSTOMER',?,?,'PUBLIC',?,?,?,'DELIVERED','{}',?)`
+          ).run(msgId, input.organizationId, input.conversationId, input.customerId, input.customerName, conv.channel_type || 'PORTAL_CHAT', body, input.clientMessageId || null, now);
+          db.prepare(
+            `UPDATE connect_conversations
+             SET status = CASE WHEN status IN ('PENDING_CUSTOMER', 'RESOLVED') THEN 'OPEN' ELSE status END,
+                 last_message_at = ?,
+                 last_message_preview = ?,
+                 unread_staff_count = unread_staff_count + 1,
+                 unread_customer_count = 0,
+                 updated_at = ?
+             WHERE organization_id = ? AND id = ? AND customer_id = ?`
+          ).run(now, previewText(body), now, input.organizationId, input.conversationId, input.customerId);
+        });
+        tx();
+        resolvedMsg = {
+          id: msgId,
+          conversation_id: input.conversationId,
+          sender_type: 'CUSTOMER',
+          sender_name: input.customerName,
+          channel_type: conv.channel_type || 'PORTAL_CHAT',
+          body_text: body,
+          delivery_state: 'DELIVERED',
+          created_at: now,
+        };
+      }
+    }
+
+    const dto = {
+      id: resolvedMsg.id,
+      conversationId: resolvedMsg.conversation_id,
+      senderType: resolvedMsg.sender_type,
+      senderName: resolvedMsg.sender_name,
+      channelType: resolvedMsg.channel_type,
+      bodyText: resolvedMsg.body_text,
+      deliveryState: resolvedMsg.delivery_state,
+      createdAt: resolvedMsg.created_at,
+    };
+
+    if (!deduplicated) {
+      publishConnectEvent({
+        type: 'message.created',
+        organizationId: input.organizationId,
+        audience: 'STAFF_AND_CUSTOMER',
+        customerId: input.customerId,
+        conversationId: input.conversationId,
+        payload: { conversationId: input.conversationId, message: dto },
+      });
+    }
+
+    return dto;
   },
 };

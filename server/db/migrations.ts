@@ -1770,4 +1770,64 @@ export function runMigrations(db: DatabaseType = getDb()) {
     insertMigration.run(27, '027_viyaan_connect_core', new Date().toISOString());
     console.log('[Migration] Applied: 027_viyaan_connect_core');
   }
+
+  // Migration 28: VIYAAN CONNECT Phase 3 — Customer Portal Accounts, Sessions & Auth Tokens (Additive)
+  if (!appliedVersions.has(28)) {
+    db.exec(`
+      CREATE TABLE IF NOT EXISTS portal_customer_accounts (
+        id TEXT PRIMARY KEY,
+        organization_id TEXT NOT NULL,
+        customer_id TEXT NOT NULL,
+        email TEXT NOT NULL,
+        password_hash TEXT NOT NULL,
+        display_name TEXT NOT NULL,
+        email_verified INTEGER NOT NULL DEFAULT 0,
+        is_active INTEGER NOT NULL DEFAULT 1,
+        notification_prefs_json TEXT NOT NULL DEFAULT '{"emailReplies":true,"portalAlerts":true,"campaignUpdates":false}',
+        last_login_at TEXT,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        UNIQUE(organization_id, email),
+        UNIQUE(organization_id, customer_id)
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_sq_portal_accounts_org_email
+        ON portal_customer_accounts(organization_id, email);
+
+      CREATE TABLE IF NOT EXISTS portal_customer_sessions (
+        id TEXT PRIMARY KEY,
+        organization_id TEXT NOT NULL,
+        portal_account_id TEXT NOT NULL,
+        customer_id TEXT NOT NULL,
+        refresh_token_hash TEXT NOT NULL UNIQUE,
+        user_agent_hint TEXT,
+        ip_hash TEXT,
+        expires_at TEXT NOT NULL,
+        revoked_at TEXT,
+        replaced_by_session_id TEXT,
+        created_at TEXT NOT NULL
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_sq_portal_sessions_account
+        ON portal_customer_sessions(organization_id, portal_account_id, revoked_at);
+
+      CREATE TABLE IF NOT EXISTS portal_auth_tokens (
+        id TEXT PRIMARY KEY,
+        organization_id TEXT NOT NULL,
+        portal_account_id TEXT NOT NULL,
+        token_type TEXT NOT NULL,
+        token_hash TEXT NOT NULL UNIQUE,
+        expires_at TEXT NOT NULL,
+        consumed_at TEXT,
+        created_at TEXT NOT NULL
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_sq_portal_tokens_account
+        ON portal_auth_tokens(organization_id, portal_account_id, token_type);
+    `);
+
+    const insertMigration = db.prepare('INSERT INTO schema_migrations (version, name, applied_at) VALUES (?, ?, ?)');
+    insertMigration.run(28, '028_viyaan_connect_customer_portal', new Date().toISOString());
+    console.log('[Migration] Applied: 028_viyaan_connect_customer_portal');
+  }
 }

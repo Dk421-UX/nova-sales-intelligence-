@@ -26,6 +26,9 @@ const SaasAuthOnboardingView = lazy(() =>
 const AskNovaAI = lazy(() =>
   import('./components/Customer/AskNovaAI.tsx').then(m => ({ default: m.AskNovaAI }))
 );
+const CustomerPortalView = lazy(() =>
+  import('./components/Portal/CustomerPortalView.tsx').then(m => ({ default: m.CustomerPortalView }))
+);
 
 function resolveInitialRoute(): ParsedAppRoute {
   const parsed = parseAppLocation(window.location);
@@ -208,6 +211,20 @@ export const App: React.FC = () => {
             onLogout={handleLogout}
             onOpenPublicShowcase={slug => handleOpenTenantShowcase(slug)}
             onOpenWorkspaceSelector={() => go({ view: 'workspaces' })}
+          />
+        </LazyBoundary>
+      </div>
+    );
+  }
+
+  // Layer C — Customer Communication Portal (/portal/:orgSlug)
+  if (route.view === 'portal') {
+    return (
+      <div className="app-container">
+        <LazyBoundary label="Customer Portal">
+          <CustomerPortalView
+            orgSlug={route.orgSlug}
+            onReturnHome={() => go({ view: 'landing' })}
           />
         </LazyBoundary>
       </div>
