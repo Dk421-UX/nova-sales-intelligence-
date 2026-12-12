@@ -76,7 +76,7 @@ function assertValidPassword(raw: unknown): string {
   return pwd;
 }
 
-function signUserJwt(user: PublicSaasUser, legacyRole: 'ADMIN' | 'CRM_STAFF' = 'ADMIN'): string {
+export function signUserJwt(user: PublicSaasUser, legacyRole: 'ADMIN' | 'CRM_STAFF' = 'ADMIN'): string {
   if (!config.jwtSecret) {
     throw new TenantDomainError(503, 'AUTH_NOT_CONFIGURED', 'Authentication is not configured.');
   }
@@ -89,8 +89,46 @@ function signUserJwt(user: PublicSaasUser, legacyRole: 'ADMIN' | 'CRM_STAFF' = '
       fullName: user.displayName,
     },
     config.jwtSecret,
-    { algorithm: 'HS256', expiresIn: config.jwtExpiresIn as jwt.SignOptions['expiresIn'] }
+    { algorithm: 'HS256', expiresIn: config.accessTokenExpiresIn as jwt.SignOptions['expiresIn'] }
   );
+}
+
+export async function issueAccessTokenForSubject(authSubject: string): Promise<{ token: string; user: PublicSaasUser; organizations: UserOrganizationSummary[] }> {
+  let row: any = null;
+  if (isPostgresEnabled()) {
+    row = await withPostgresTransaction({ readOnly: true }, async pg => {
+      const res = await pg.query<any>(
+        `SELECT id, auth_subject, username, email, display_name, email_verified, is_active
+         FROM platform_users WHERE auth_subject = $1 OR id::text = $1 LIMIT 1`,
+        [authSubject]
+      );
+      return res.rows[0] || null;
+    });
+  } else {
+    row = getDb()
+      .prepare(
+        `SELECT id, auth_subject, username, email, display_name, email_verified, is_active
+         FROM saas_users WHERE auth_subject = ? OR id = ? LIMIT 1`
+      )
+      .get(authSubject, authSubject) as any;
+  }
+
+  if (!row || row.is_active === 0 || row.is_active === false) {
+    throw new TenantDomainError(401, 'USER_INACTIVE', 'Account is inactive or no longer exists.');
+  }
+
+  const user: PublicSaasUser = {
+    id: String(row.id),
+    authSubject: String(row.auth_subject || row.id),
+    username: row.username || null,
+    email: String(row.email || ''),
+    displayName: String(row.display_name || row.username || row.email || 'User'),
+    emailVerified: Boolean(row.email_verified),
+    isActive: true,
+  };
+  const organizations = await listWorkspacesForSubject(user.authSubject);
+  const token = signUserJwt(user, 'ADMIN');
+  return { token, user, organizations };
 }
 
 function getSqlitePermissionsForRoles(roleKeys: string[]): PermissionKey[] {

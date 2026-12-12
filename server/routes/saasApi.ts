@@ -22,6 +22,7 @@ import {
   DEFAULT_ENABLED_MODULES,
   getWorkspaceLogoKey,
   initiatePasswordReset,
+  issueAccessTokenForSubject,
   setWorkspaceLogoKey,
   inspectInvitationByToken,
   listOrganizationInvitations,
@@ -31,6 +32,16 @@ import {
   revokeInvitation,
   verifyUserEmailToken,
 } from '../services/tenant/saasAuthService.ts';
+import {
+  buildClearRefreshCookieHeader,
+  buildRefreshCookieHeader,
+  extractCookieValue,
+  issueRefreshSession,
+  revokeAllUserRefreshSessions,
+  revokeRefreshSession,
+  rotateRefreshSession,
+} from '../services/tenant/sessionStore.ts';
+import { config } from '../config.ts';
 import {
   listOrganizationMembers,
   revokeMembership,
@@ -178,18 +189,61 @@ saasRouter.get('/platform-meta', async (_req: Request, res: Response) => {
   }
 });
 
-// Server-side session revocation on logout
+// Server-side session revocation on logout (persisted in DB + clears refresh cookie)
 saasRouter.post('/auth/logout', authenticateToken, async (req: AuthRequest, res: Response) => {
   const authHeader = req.headers['authorization'];
   const token = authHeader && authHeader.split(' ')[1];
   if (token) {
     const expSec = typeof (req.user as any)?.exp === 'number' ? (req.user as any).exp : undefined;
-    revokeSessionToken(token, expSec ? expSec * 1000 : undefined);
+    revokeSessionToken(token, expSec ? expSec * 1000 : undefined, req.user?.id);
   }
+  const rawRefresh = extractCookieValue(req.headers.cookie, 'viyaan_refresh_token') || (typeof req.body?.refreshToken === 'string' ? req.body.refreshToken : null);
+  if (rawRefresh) {
+    await revokeRefreshSession(rawRefresh);
+  }
+  res.setHeader('Set-Cookie', buildClearRefreshCookieHeader(config.nodeEnv === 'production'));
   res.json({ success: true, message: 'Signed out cleanly.' });
 });
 
-// First-login or voluntary authenticated password change (revokes prior token and issues fresh session)
+// Revoke ALL active refresh sessions across all devices for this user
+saasRouter.post('/auth/logout-all', authenticateToken, async (req: AuthRequest, res: Response) => {
+  const authHeader = req.headers['authorization'];
+  const token = authHeader && authHeader.split(' ')[1];
+  if (token) {
+    const expSec = typeof (req.user as any)?.exp === 'number' ? (req.user as any).exp : undefined;
+    revokeSessionToken(token, expSec ? expSec * 1000 : undefined, req.user?.id);
+  }
+  await revokeAllUserRefreshSessions(req.user!.id);
+  res.setHeader('Set-Cookie', buildClearRefreshCookieHeader(config.nodeEnv === 'production'));
+  res.json({ success: true, message: 'Signed out across all devices.' });
+});
+
+// Rotate persistent refresh session and mint fresh short-lived access JWT (15m)
+saasRouter.post('/auth/refresh', rateLimit('refresh', 60, 15 * 60_000), async (req: Request, res: Response) => {
+  try {
+    const rawRefresh = extractCookieValue(req.headers.cookie, 'viyaan_refresh_token') || (typeof req.body?.refreshToken === 'string' ? req.body.refreshToken : '');
+    const rotated = await rotateRefreshSession(rawRefresh, {
+      userAgent: req.headers['user-agent'],
+      ip: req.ip,
+    });
+    const issued = await issueAccessTokenForSubject(rotated.userId);
+    res.setHeader('Set-Cookie', buildRefreshCookieHeader(rotated.nextSession.refreshToken, config.nodeEnv === 'production'));
+    res.json({
+      success: true,
+      token: issued.token,
+      accessTokenExpiresIn: config.accessTokenExpiresIn,
+      refreshToken: rotated.nextSession.refreshToken,
+      refreshExpiresAt: rotated.nextSession.expiresAt,
+      user: issued.user,
+      organizations: issued.organizations,
+    });
+  } catch (err) {
+    res.setHeader('Set-Cookie', buildClearRefreshCookieHeader(config.nodeEnv === 'production'));
+    handleSaasError(res, err, 'Session refresh failed.');
+  }
+});
+
+// First-login or voluntary authenticated password change (revokes prior token & all refresh sessions, issues fresh session)
 saasRouter.post('/auth/change-password', authenticateToken, validateBody(changePasswordSchema), async (req: AuthRequest, res: Response) => {
   try {
     const result = await changeUserPassword({
@@ -201,9 +255,12 @@ saasRouter.post('/auth/change-password', authenticateToken, validateBody(changeP
     const oldToken = authHeader && authHeader.split(' ')[1];
     if (oldToken) {
       const expSec = typeof (req.user as any)?.exp === 'number' ? (req.user as any).exp : undefined;
-      revokeSessionToken(oldToken, expSec ? expSec * 1000 : undefined);
+      revokeSessionToken(oldToken, expSec ? expSec * 1000 : undefined, req.user?.id);
     }
-    res.json({ success: true, ...result });
+    await revokeAllUserRefreshSessions(req.user!.id);
+    const freshRefresh = await issueRefreshSession(req.user!.id, null, { userAgent: req.headers['user-agent'], ip: req.ip });
+    res.setHeader('Set-Cookie', buildRefreshCookieHeader(freshRefresh.refreshToken, config.nodeEnv === 'production'));
+    res.json({ success: true, ...result, refreshToken: freshRefresh.refreshToken, accessTokenExpiresIn: config.accessTokenExpiresIn });
   } catch (err) {
     handleSaasError(res, err, 'Failed to update password.');
   }
@@ -213,7 +270,9 @@ saasRouter.post('/auth/change-password', authenticateToken, validateBody(changeP
 saasRouter.post('/auth/register', rateLimit('register', 20, 15 * 60_000), validateBody(registerSchema), async (req: Request, res: Response) => {
   try {
     const result = await registerIndividualUser(req.body);
-    res.status(201).json({ success: true, ...result, organizations: [] });
+    const refresh = await issueRefreshSession(result.user.authSubject, null, { userAgent: req.headers['user-agent'], ip: req.ip });
+    res.setHeader('Set-Cookie', buildRefreshCookieHeader(refresh.refreshToken, config.nodeEnv === 'production'));
+    res.status(201).json({ success: true, ...result, refreshToken: refresh.refreshToken, accessTokenExpiresIn: config.accessTokenExpiresIn, organizations: [] });
   } catch (err) {
     handleSaasError(res, err, 'Registration failed.');
   }
@@ -222,7 +281,9 @@ saasRouter.post('/auth/register', rateLimit('register', 20, 15 * 60_000), valida
 saasRouter.post('/auth/login', rateLimit('login', Number(process.env.LOGIN_RATE_LIMIT || 15), 15 * 60_000), validateBody(loginSchema), async (req: Request, res: Response) => {
   try {
     const result = await authenticateIndividualUser(req.body);
-    res.json({ success: true, ...result });
+    const refresh = await issueRefreshSession(result.user.authSubject, result.organizations?.[0]?.organizationId || null, { userAgent: req.headers['user-agent'], ip: req.ip });
+    res.setHeader('Set-Cookie', buildRefreshCookieHeader(refresh.refreshToken, config.nodeEnv === 'production'));
+    res.json({ success: true, ...result, refreshToken: refresh.refreshToken, accessTokenExpiresIn: config.accessTokenExpiresIn });
   } catch (err) {
     handleSaasError(res, err, 'Login failed.');
   }

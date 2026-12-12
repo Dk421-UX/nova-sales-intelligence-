@@ -1,0 +1,231 @@
+// VIYAAN CONNECT Phase 2 — Unified Shared Business Inbox & Realtime Ticket Router
+// Enforces server-derived TenantContext, RBAC permissions, and strict Zod body validation.
+
+import { Response, Router } from 'express';
+import { z } from 'zod';
+import { authenticateToken, AuthRequest } from '../middleware/auth.ts';
+import { rateLimit, validateBody } from '../middleware/security.ts';
+import { connectRepository } from '../repositories/connectRepository.ts';
+import { getConnectRealtimeStats, issueWsTicket } from '../services/connect/realtimeGateway.ts';
+import { TenantDomainError } from '../services/tenant/types.ts';
+import { withSaasTenant } from './saasApi.ts';
+
+function handleConnectError(res: Response, err: unknown, fallback = 'Connect request failed.') {
+  if (err instanceof TenantDomainError) {
+    return res.status(err.statusCode).json({ error: err.message, code: err.code });
+  }
+  console.error('[VIYAAN CONNECT API Error]', { message: err instanceof Error ? err.message : 'unknown error' });
+  return res.status(500).json({ error: fallback });
+}
+
+const channelEnum = z.enum(['PORTAL_CHAT', 'EMAIL_SMTP', 'WHATSAPP_OFFICIAL', 'SMS_DLT', 'TELEGRAM_BOT']);
+const statusEnum = z.enum(['OPEN', 'PENDING_CUSTOMER', 'SNOOZED', 'RESOLVED']);
+const priorityEnum = z.enum(['LOW', 'NORMAL', 'HIGH', 'URGENT']);
+
+const createTeamSchema = z.object({
+  name: z.string().trim().min(2).max(100),
+  description: z.string().trim().max(400).nullable().optional(),
+  slaFirstResponseMinutes: z.number().int().min(1).max(10080).nullable().optional(),
+  slaResolutionMinutes: z.number().int().min(1).max(43200).nullable().optional(),
+  memberUserIds: z.array(z.string().trim().min(1).max(160)).max(100).optional(),
+}).strict();
+
+const createConversationSchema = z.object({
+  customerId: z.string().trim().min(1).max(160),
+  channelType: channelEnum.optional(),
+  subject: z.string().trim().max(240).nullable().optional(),
+  priority: priorityEnum.optional(),
+  assignedTeamId: z.string().trim().max(160).nullable().optional(),
+  assignedUserId: z.string().trim().max(160).nullable().optional(),
+  linkedCampaignId: z.string().trim().max(160).nullable().optional(),
+  linkedProjectId: z.string().trim().max(160).nullable().optional(),
+  initialMessage: z.string().trim().max(8000).nullable().optional(),
+}).strict();
+
+const messageBodySchema = z.object({
+  bodyText: z.string().trim().min(1).max(8000),
+  clientMessageId: z.string().trim().min(2).max(160).nullable().optional(),
+}).strict();
+
+const assignSchema = z.object({
+  assignedUserId: z.string().trim().max(160).nullable().optional(),
+  assignedTeamId: z.string().trim().max(160).nullable().optional(),
+  expectedUpdatedAt: z.string().trim().max(64).nullable().optional(),
+}).strict();
+
+const updateStatusSchema = z.object({
+  status: statusEnum,
+  priority: priorityEnum.optional(),
+}).strict();
+
+export const connectRouter = Router();
+
+// Single-use 30-second WebSocket handshake ticket (prevents JWT exposure in WS URL query strings)
+connectRouter.post(
+  '/ws-ticket',
+  rateLimit('connect_ws_ticket', 60, 60_000),
+  authenticateToken,
+  withSaasTenant('org:read'),
+  (req: AuthRequest, res: Response) => {
+    try {
+      const ctx = req.tenantContext!;
+      const issued = issueWsTicket({
+        organizationId: ctx.organizationId,
+        subjectType: 'STAFF',
+        subjectId: ctx.userId || req.user!.id,
+        displayName: req.user?.fullName || req.user?.username || 'Staff',
+      });
+      res.json({ success: true, ...issued, wsPath: '/ws/connect' });
+    } catch (err) {
+      handleConnectError(res, err, 'Failed to issue WebSocket ticket.');
+    }
+  }
+);
+
+// Hub Summary & Realtime Status
+connectRouter.get('/hub/summary', authenticateToken, withSaasTenant('org:read'), async (req: AuthRequest, res: Response) => {
+  try {
+    const summary = await connectRepository.getHubSummary(req.tenantContext!);
+    res.json({ success: true, summary, realtime: getConnectRealtimeStats() });
+  } catch (err) {
+    handleConnectError(res, err, 'Failed to load Communication Hub summary.');
+  }
+});
+
+// Team Queues
+connectRouter.get('/teams', authenticateToken, withSaasTenant('org:read'), async (req: AuthRequest, res: Response) => {
+  try {
+    const teams = await connectRepository.listTeams(req.tenantContext!);
+    res.json({ success: true, teams });
+  } catch (err) {
+    handleConnectError(res, err, 'Failed to load teams.');
+  }
+});
+
+connectRouter.post('/teams', authenticateToken, withSaasTenant('org:manage'), validateBody(createTeamSchema), async (req: AuthRequest, res: Response) => {
+  try {
+    const team = await connectRepository.createTeam(req.tenantContext!, req.body);
+    res.status(201).json({ success: true, team });
+  } catch (err) {
+    handleConnectError(res, err, 'Failed to create team.');
+  }
+});
+
+// Unified Shared Business Inbox Listing
+connectRouter.get('/inbox', authenticateToken, withSaasTenant('org:read'), async (req: AuthRequest, res: Response) => {
+  try {
+    const conversations = await connectRepository.listConversations(req.tenantContext!, {
+      status: req.query.status ? String(req.query.status) : undefined,
+      channelType: req.query.channelType ? String(req.query.channelType) : undefined,
+      assignedTo: req.query.assignedTo ? String(req.query.assignedTo) : undefined,
+      teamId: req.query.teamId ? String(req.query.teamId) : undefined,
+      priority: req.query.priority ? String(req.query.priority) : undefined,
+      q: req.query.q ? String(req.query.q) : undefined,
+      limit: req.query.limit ? Number(req.query.limit) : 50,
+      offset: req.query.offset ? Number(req.query.offset) : 0,
+    });
+    res.json({ success: true, conversations });
+  } catch (err) {
+    handleConnectError(res, err, 'Failed to load Shared Business Inbox.');
+  }
+});
+
+// Create New Conversation
+connectRouter.post('/conversations', authenticateToken, withSaasTenant('properties:write'), validateBody(createConversationSchema), async (req: AuthRequest, res: Response) => {
+  try {
+    const created = await connectRepository.createConversation(req.tenantContext!, {
+      ...req.body,
+      senderName: req.user?.fullName || req.user?.username || 'Staff',
+    });
+    res.status(201).json({ success: true, ...created });
+  } catch (err) {
+    handleConnectError(res, err, 'Failed to create conversation.');
+  }
+});
+
+// Get Conversation Detail (includes PUBLIC messages & staff-only INTERNAL_NOTE messages)
+connectRouter.get('/conversations/:id', authenticateToken, withSaasTenant('org:read'), async (req: AuthRequest, res: Response) => {
+  try {
+    const detail = await connectRepository.getConversationDetail(req.tenantContext!, String(req.params.id));
+    if (!detail) return res.status(404).json({ error: 'Conversation not found in this organization.', code: 'CONVERSATION_NOT_FOUND' });
+    res.json({ success: true, ...detail });
+  } catch (err) {
+    handleConnectError(res, err, 'Failed to load conversation.');
+  }
+});
+
+// Send Customer-Facing PUBLIC Reply (requires properties:write — VIEWER denied!)
+connectRouter.post(
+  '/conversations/:id/reply',
+  rateLimit('connect_reply', 60, 60_000),
+  authenticateToken,
+  withSaasTenant('properties:write'),
+  validateBody(messageBodySchema),
+  async (req: AuthRequest, res: Response) => {
+    try {
+      const message = await connectRepository.postMessage(req.tenantContext!, String(req.params.id), {
+        bodyText: req.body.bodyText,
+        visibility: 'PUBLIC',
+        senderName: req.user?.fullName || req.user?.username || 'Staff',
+        clientMessageId: req.body.clientMessageId || null,
+      });
+      res.status(201).json({ success: true, message });
+    } catch (err) {
+      handleConnectError(res, err, 'Failed to send reply.');
+    }
+  }
+);
+
+// Add Staff-Only INTERNAL_NOTE (NEVER exposed to customer portal!)
+connectRouter.post(
+  '/conversations/:id/internal-notes',
+  rateLimit('connect_note', 60, 60_000),
+  authenticateToken,
+  withSaasTenant('properties:write'),
+  validateBody(messageBodySchema),
+  async (req: AuthRequest, res: Response) => {
+    try {
+      const message = await connectRepository.postMessage(req.tenantContext!, String(req.params.id), {
+        bodyText: req.body.bodyText,
+        visibility: 'INTERNAL_NOTE',
+        senderName: req.user?.fullName || req.user?.username || 'Staff',
+        clientMessageId: req.body.clientMessageId || null,
+      });
+      res.status(201).json({ success: true, message });
+    } catch (err) {
+      handleConnectError(res, err, 'Failed to save internal note.');
+    }
+  }
+);
+
+// Assign Conversation to Agent or Team (Optimistic concurrency supported via expectedUpdatedAt)
+connectRouter.patch(
+  '/conversations/:id/assign',
+  authenticateToken,
+  withSaasTenant('properties:write'),
+  validateBody(assignSchema),
+  async (req: AuthRequest, res: Response) => {
+    try {
+      const conversation = await connectRepository.assignConversation(req.tenantContext!, String(req.params.id), req.body);
+      res.json({ success: true, conversation });
+    } catch (err) {
+      handleConnectError(res, err, 'Failed to assign conversation.');
+    }
+  }
+);
+
+// Update Conversation Status / Priority
+connectRouter.patch(
+  '/conversations/:id/status',
+  authenticateToken,
+  withSaasTenant('properties:write'),
+  validateBody(updateStatusSchema),
+  async (req: AuthRequest, res: Response) => {
+    try {
+      const conversation = await connectRepository.updateConversationStatus(req.tenantContext!, String(req.params.id), req.body);
+      res.json({ success: true, conversation });
+    } catch (err) {
+      handleConnectError(res, err, 'Failed to update conversation status.');
+    }
+  }
+);

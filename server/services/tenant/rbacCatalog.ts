@@ -25,6 +25,10 @@ export const PERMISSION_CATALOG: readonly PermissionDefinition[] = Object.freeze
   { key: 'imports:apply', description: 'Upload, preview, and apply bulk Excel/document inventory imports' },
   { key: 'drafts:publish', description: 'Publish or discard staged inventory and layout draft changes' },
   { key: 'audit:read', description: 'View immutable organization audit trails and activity logs' },
+  { key: 'connect:read', description: 'View Shared Business Inbox conversations, teams, and internal notes' },
+  { key: 'connect:reply', description: 'Send customer replies and update conversation statuses in Shared Inbox' },
+  { key: 'connect:assign', description: 'Assign conversations to agents or teams in Shared Inbox' },
+  { key: 'connect:manage', description: 'Configure VIYAAN CONNECT teams, routing rules, and inbox administration' },
 ]);
 
 export const KNOWN_PERMISSIONS: ReadonlySet<string> = new Set(PERMISSION_CATALOG.map(item => item.key));
@@ -51,6 +55,10 @@ export const SYSTEM_ROLE_TEMPLATES: readonly SystemRoleTemplate[] = Object.freez
       'imports:apply',
       'drafts:publish',
       'audit:read',
+      'connect:read',
+      'connect:reply',
+      'connect:assign',
+      'connect:manage',
     ]),
   },
   {
@@ -64,6 +72,9 @@ export const SYSTEM_ROLE_TEMPLATES: readonly SystemRoleTemplate[] = Object.freez
       'properties:write',
       'imports:apply',
       'drafts:publish',
+      'connect:read',
+      'connect:reply',
+      'connect:assign',
     ]),
   },
   {
@@ -74,6 +85,9 @@ export const SYSTEM_ROLE_TEMPLATES: readonly SystemRoleTemplate[] = Object.freez
       'projects:read',
       'properties:read',
       'properties:write',
+      'connect:read',
+      'connect:reply',
+      'connect:assign',
     ]),
   },
   {
@@ -84,6 +98,7 @@ export const SYSTEM_ROLE_TEMPLATES: readonly SystemRoleTemplate[] = Object.freez
       'projects:read',
       'properties:read',
       'audit:read',
+      'connect:read',
     ]),
   },
   {
@@ -93,6 +108,7 @@ export const SYSTEM_ROLE_TEMPLATES: readonly SystemRoleTemplate[] = Object.freez
       'org:read',
       'projects:read',
       'properties:read',
+      'connect:read',
     ]),
   },
 ]);

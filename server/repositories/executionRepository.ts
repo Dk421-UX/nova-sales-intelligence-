@@ -32,6 +32,7 @@ import { TenantDomainError } from '../services/tenant/types.ts';
 import { auditRepository } from './auditRepository.ts';
 import { campaignStudioRepository } from './campaignStudioRepository.ts';
 import { communicationRepository } from './communicationRepository.ts';
+import { connectRepository } from './connectRepository.ts';
 import { customerRepository } from './customerRepository.ts';
 import { assertStaffContext, runScopedRead, runScopedWrite, ScopeContext } from './types.ts';
 
@@ -1848,6 +1849,19 @@ export const executionRepository = {
           continue;
         }
         inboundRecorded++;
+
+        // VIYAAN CONNECT Phase 2: Stitch verified inbound customer message into Unified Shared Business Inbox + Realtime WS
+        await connectRepository
+          .stitchInboundWebhookMessage(ctx, {
+            customerId: matchedCustId,
+            channelType: ev.channelType as any,
+            senderLabel: masked,
+            bodyText: ev.textBody.slice(0, 2000),
+            externalMessageId: ev.providerMessageId,
+            isOptOut: ev.isOptOutCommand,
+            receivedAt: ev.receivedAt,
+          })
+          .catch(() => undefined);
 
         if (ev.isOptOutCommand) {
           await this.addSuppression(ctx, {

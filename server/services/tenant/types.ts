@@ -15,7 +15,11 @@ export type PermissionKey =
   | 'properties:write'
   | 'imports:apply'
   | 'drafts:publish'
-  | 'audit:read';
+  | 'audit:read'
+  | 'connect:read'
+  | 'connect:reply'
+  | 'connect:assign'
+  | 'connect:manage';
 
 export type SystemRoleKey =
   | 'OWNER'

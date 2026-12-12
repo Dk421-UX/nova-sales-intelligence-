@@ -500,8 +500,8 @@ async function runSuite() {
   // TEST GROUP 15: Stage 3.5 RBAC Catalog & TenantContext Unit Contracts
   // -------------------------------------------------------------
   console.log('\n--- TEST GROUP 15: Stage 3.5 RBAC & TenantContext Unit Contracts ---');
-  assert(PERMISSION_CATALOG.length === 13, 'Permission catalog defines 13 canonical Stage 3.5 permissions');
-  assert(SYSTEM_ROLE_TEMPLATE_MAP.get('OWNER')?.permissions.length === 13, 'OWNER template includes all 13 permissions');
+  assert(PERMISSION_CATALOG.length === 17, 'Permission catalog defines 17 canonical permissions (13 Stage 3.5 + 4 VIYAAN CONNECT)');
+  assert(SYSTEM_ROLE_TEMPLATE_MAP.get('OWNER')?.permissions.length === PERMISSION_CATALOG.length, 'OWNER template includes all canonical permissions');
   assert(!SYSTEM_ROLE_TEMPLATE_MAP.get('ADMIN')?.permissions.includes('roles:manage'), 'ADMIN template excludes roles:manage');
   assert(!SYSTEM_ROLE_TEMPLATE_MAP.get('VIEWER')?.permissions.includes('properties:write'), 'VIEWER template excludes write permissions');
 
@@ -895,6 +895,10 @@ async function runSuite() {
   // Stage 6.7 Customer Intelligence, Campaign Strategy/Journeys, Plot Geometry & Bulk Admin
   const { runStage67Tests } = await import('./stage67Tests.ts');
   await runStage67Tests(assert);
+
+  // VIYAAN CONNECT Phase 2: Shared Business Inbox, Native WebSocket Gateway & Security Hardening
+  const { runViyaanConnectPhase2Tests } = await import('./viyaanConnectPhase2Tests.ts');
+  await runViyaanConnectPhase2Tests(assert);
 
   // -------------------------------------------------------------
   // SUMMARY & CLEANUP

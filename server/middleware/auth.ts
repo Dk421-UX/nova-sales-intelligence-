@@ -4,6 +4,12 @@ import jwt from 'jsonwebtoken';
 import { config } from '../config.ts';
 import { isPostgresEnabled } from '../db/postgres/pool.ts';
 import {
+  clearSessionMemoryCacheForTests,
+  isAccessTokenRevokedPersistent,
+  isAccessTokenRevokedSqliteSync,
+  persistRevokedAccessToken,
+} from '../services/tenant/sessionStore.ts';
+import {
   isValidUuid,
   PermissionKey,
   resolveTenantContextForSubject,
@@ -32,7 +38,7 @@ function hashSessionToken(token: string): string {
   return crypto.createHash('sha256').update(token).digest('hex');
 }
 
-export function revokeSessionToken(token: string, expiresAtMs?: number): void {
+export function revokeSessionToken(token: string, expiresAtMs?: number, userId?: string): void {
   if (!token) return;
   const now = Date.now();
   // Prune expired entries opportunistically
@@ -42,6 +48,7 @@ export function revokeSessionToken(token: string, expiresAtMs?: number): void {
     }
   }
   revokedTokenHashes.set(hashSessionToken(token), expiresAtMs || now + 24 * 3600_000);
+  void persistRevokedAccessToken(token, userId || null, expiresAtMs);
 }
 
 export function isSessionTokenRevoked(token: string): boolean {
@@ -53,6 +60,25 @@ export function isSessionTokenRevoked(token: string): boolean {
     return false;
   }
   return true;
+}
+
+export function clearAuthRevocationMemoryForTests(): void {
+  revokedTokenHashes.clear();
+  clearSessionMemoryCacheForTests();
+}
+
+function verifyAndAttachJwt(token: string, req: AuthRequest, res: Response, next: NextFunction) {
+  if (!config.jwtSecret) return res.status(503).json({ error: 'Authentication is not configured.' });
+  jwt.verify(token, config.jwtSecret, { algorithms: ['HS256'] }, (err, decoded) => {
+    if (err) {
+      return res.status(403).json({ error: 'Invalid or expired session token.' });
+    }
+    if (!decoded || typeof decoded !== 'object' || !(decoded as any).id || !(decoded as any).role) {
+      return res.status(403).json({ error: 'Invalid session token.' });
+    }
+    req.user = decoded as AuthenticatedUser;
+    next();
+  });
 }
 
 export function authenticateToken(req: AuthRequest, res: Response, next: NextFunction) {
@@ -67,17 +93,21 @@ export function authenticateToken(req: AuthRequest, res: Response, next: NextFun
     return res.status(401).json({ error: 'Session has been signed out. Please sign in again.', code: 'SESSION_REVOKED' });
   }
 
-  if (!config.jwtSecret) return res.status(503).json({ error: 'Authentication is not configured.' });
-  jwt.verify(token, config.jwtSecret, { algorithms: ['HS256'] }, (err, decoded) => {
-    if (err) {
-      return res.status(403).json({ error: 'Invalid or expired session token.' });
+  if (!isPostgresEnabled()) {
+    if (isAccessTokenRevokedSqliteSync(token)) {
+      return res.status(401).json({ error: 'Session has been signed out. Please sign in again.', code: 'SESSION_REVOKED' });
     }
-    if (!decoded || typeof decoded !== 'object' || !(decoded as any).id || !(decoded as any).role) {
-      return res.status(403).json({ error: 'Invalid session token.' });
-    }
-    req.user = decoded as AuthenticatedUser;
-    next();
-  });
+    return verifyAndAttachJwt(token, req, res, next);
+  }
+
+  return isAccessTokenRevokedPersistent(token)
+    .then(revoked => {
+      if (revoked) {
+        return res.status(401).json({ error: 'Session has been signed out. Please sign in again.', code: 'SESSION_REVOKED' });
+      }
+      return verifyAndAttachJwt(token, req, res, next);
+    })
+    .catch(() => verifyAndAttachJwt(token, req, res, next));
 }
 
 export function requireRole(allowedRoles: ('ADMIN' | 'CRM_STAFF')[]) {

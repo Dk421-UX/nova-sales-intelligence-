@@ -27,6 +27,8 @@ export const config = {
   // Test mode has an explicit non-production key so isolated tests do not weaken deploys.
   jwtSecret: process.env.JWT_SECRET || (process.env.NODE_ENV === 'test' ? 'test-only-jwt-secret-not-for-production-0123456789' : ''),
   jwtExpiresIn: process.env.JWT_EXPIRES_IN || '7d',
+  accessTokenExpiresIn: process.env.ACCESS_TOKEN_EXPIRES_IN || '15m',
+  refreshTokenTtlDays: positiveInt(process.env.REFRESH_TOKEN_TTL_DAYS, 14),
   dbPath: process.env.DB_PATH || defaultDbPath,
   uploadsDir: defaultUploadsDir,
   nodeEnv: process.env.NODE_ENV || 'development',

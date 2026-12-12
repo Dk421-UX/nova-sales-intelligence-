@@ -1651,4 +1651,123 @@ export function runMigrations(db: DatabaseType = getDb()) {
     insertMigration.run(26, '026_stage67_intelligence_campaigns_plots', new Date().toISOString());
     console.log('[Migration] Applied: 026_stage67_intelligence_campaigns_plots');
   }
+
+  // Migration 27: VIYAAN CONNECT Phase 2 — Persistent Refresh Sessions, Token Revocation,
+  // Teams, Unified Shared Inbox Conversations, Messages (PUBLIC vs INTERNAL_NOTE) & Attachments (Additive)
+  if (!appliedVersions.has(27)) {
+    db.exec(`
+      CREATE TABLE IF NOT EXISTS staff_refresh_sessions (
+        id TEXT PRIMARY KEY,
+        user_id TEXT NOT NULL,
+        organization_id TEXT,
+        refresh_token_hash TEXT NOT NULL UNIQUE,
+        user_agent_hint TEXT,
+        ip_hash TEXT,
+        expires_at TEXT NOT NULL,
+        revoked_at TEXT,
+        replaced_by_session_id TEXT,
+        created_at TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS revoked_access_tokens (
+        token_hash TEXT PRIMARY KEY,
+        user_id TEXT,
+        expires_at TEXT NOT NULL,
+        revoked_at TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS connect_teams (
+        id TEXT PRIMARY KEY,
+        organization_id TEXT NOT NULL,
+        name TEXT NOT NULL,
+        slug TEXT NOT NULL,
+        description TEXT,
+        sla_first_response_minutes INTEGER,
+        sla_resolution_minutes INTEGER,
+        created_by TEXT,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        UNIQUE(organization_id, slug)
+      );
+
+      CREATE TABLE IF NOT EXISTS connect_team_members (
+        team_id TEXT NOT NULL,
+        organization_id TEXT NOT NULL,
+        user_id TEXT NOT NULL,
+        role TEXT NOT NULL DEFAULT 'MEMBER',
+        added_at TEXT NOT NULL,
+        PRIMARY KEY (team_id, user_id)
+      );
+
+      CREATE TABLE IF NOT EXISTS connect_conversations (
+        id TEXT PRIMARY KEY,
+        organization_id TEXT NOT NULL,
+        customer_id TEXT NOT NULL,
+        channel_type TEXT NOT NULL DEFAULT 'PORTAL_CHAT',
+        subject TEXT,
+        status TEXT NOT NULL DEFAULT 'OPEN',
+        priority TEXT NOT NULL DEFAULT 'NORMAL',
+        assigned_team_id TEXT,
+        assigned_user_id TEXT,
+        linked_campaign_id TEXT,
+        linked_project_id TEXT,
+        external_thread_ref TEXT,
+        first_response_at TEXT,
+        resolved_at TEXT,
+        last_message_at TEXT,
+        last_message_preview TEXT,
+        unread_staff_count INTEGER NOT NULL DEFAULT 0,
+        unread_customer_count INTEGER NOT NULL DEFAULT 0,
+        created_by TEXT,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS connect_messages (
+        id TEXT PRIMARY KEY,
+        organization_id TEXT NOT NULL,
+        conversation_id TEXT NOT NULL,
+        sender_type TEXT NOT NULL,
+        sender_id TEXT,
+        sender_name TEXT,
+        visibility TEXT NOT NULL DEFAULT 'PUBLIC',
+        channel_type TEXT NOT NULL DEFAULT 'PORTAL_CHAT',
+        body_text TEXT NOT NULL,
+        client_message_id TEXT,
+        external_message_id TEXT,
+        execution_item_id TEXT,
+        delivery_state TEXT NOT NULL DEFAULT 'SENT',
+        metadata_json TEXT NOT NULL DEFAULT '{}',
+        created_at TEXT NOT NULL,
+        UNIQUE(organization_id, conversation_id, client_message_id)
+      );
+
+      CREATE TABLE IF NOT EXISTS connect_attachments (
+        id TEXT PRIMARY KEY,
+        organization_id TEXT NOT NULL,
+        message_id TEXT NOT NULL,
+        original_filename TEXT NOT NULL,
+        mime_type TEXT NOT NULL,
+        byte_size INTEGER NOT NULL,
+        sha256_hash TEXT NOT NULL,
+        storage_key TEXT NOT NULL,
+        uploaded_by_type TEXT NOT NULL,
+        uploaded_by_id TEXT,
+        created_at TEXT NOT NULL
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_sq_refresh_sessions_user ON staff_refresh_sessions(user_id, revoked_at, expires_at);
+      CREATE INDEX IF NOT EXISTS idx_sq_revoked_tokens_exp ON revoked_access_tokens(expires_at);
+      CREATE INDEX IF NOT EXISTS idx_sq_connect_conv_inbox ON connect_conversations(organization_id, status, last_message_at);
+      CREATE INDEX IF NOT EXISTS idx_sq_connect_conv_customer ON connect_conversations(organization_id, customer_id, last_message_at);
+      CREATE INDEX IF NOT EXISTS idx_sq_connect_conv_assign ON connect_conversations(organization_id, assigned_user_id, assigned_team_id, status);
+      CREATE INDEX IF NOT EXISTS idx_sq_connect_msg_thread ON connect_messages(organization_id, conversation_id, created_at);
+      CREATE INDEX IF NOT EXISTS idx_sq_connect_msg_ext ON connect_messages(organization_id, external_message_id);
+      CREATE INDEX IF NOT EXISTS idx_sq_connect_att_msg ON connect_attachments(organization_id, message_id);
+    `);
+
+    const insertMigration = db.prepare('INSERT INTO schema_migrations (version, name, applied_at) VALUES (?, ?, ?)');
+    insertMigration.run(27, '027_viyaan_connect_core', new Date().toISOString());
+    console.log('[Migration] Applied: 027_viyaan_connect_core');
+  }
 }

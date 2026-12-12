@@ -14,14 +14,16 @@ import {
   RefreshCw,
   Sparkles,
   Zap,
+  Inbox,
 } from 'lucide-react';
 import { CampaignStudioWorkspace } from './CampaignStudioWorkspace.tsx';
 import { CommunicationExecutionWorkspace } from './CommunicationExecutionWorkspace.tsx';
+import { SharedInboxWorkspace } from './SharedInboxWorkspace.tsx';
 
 interface CommunicationsWorkspaceProps {
   organizationId?: string;
   projects: Project[];
-  initialSubTab?: 'EXECUTION' | 'CONSENTS' | 'TEMPLATES' | 'CHANNELS';
+  initialSubTab?: 'INBOX' | 'EXECUTION' | 'CONSENTS' | 'TEMPLATES' | 'CHANNELS';
   isAdmin?: boolean;
 }
 
@@ -38,11 +40,11 @@ const PURPOSES = [
 export const CommunicationsWorkspace: React.FC<CommunicationsWorkspaceProps> = ({
   organizationId,
   projects,
-  initialSubTab = 'EXECUTION',
+  initialSubTab = 'INBOX',
   isAdmin = true,
 }) => {
   const loadEpochRef = useRef(0);
-  const [subTab, setSubTab] = useState<'STUDIO' | 'EXECUTION' | 'CAMPAIGNS' | 'CONSENTS' | 'TEMPLATES' | 'CHANNELS'>(initialSubTab);
+  const [subTab, setSubTab] = useState<'INBOX' | 'STUDIO' | 'EXECUTION' | 'CAMPAIGNS' | 'CONSENTS' | 'TEMPLATES' | 'CHANNELS'>(initialSubTab);
 
   useEffect(() => {
     setSubTab(initialSubTab);
@@ -283,7 +285,8 @@ export const CommunicationsWorkspace: React.FC<CommunicationsWorkspaceProps> = (
           </div>
           <div style={{ display: 'flex', gap: '0.45rem', flexWrap: 'wrap' }}>
             {[
-              { key: 'EXECUTION', label: 'Delivery Monitor & Inbox', icon: Zap, visible: true },
+              { key: 'INBOX', label: 'Shared Inbox', icon: Inbox, visible: true },
+              { key: 'EXECUTION', label: 'Delivery Monitor', icon: Zap, visible: true },
               { key: 'CONSENTS', label: 'Consent & Opt-Outs', icon: ShieldCheck, visible: true },
               { key: 'TEMPLATES', label: `Templates (${templates.length})`, icon: FileText, visible: true },
               { key: 'CHANNELS', label: 'Channel Setup', icon: Settings, visible: isAdmin },
@@ -332,6 +335,11 @@ export const CommunicationsWorkspace: React.FC<CommunicationsWorkspaceProps> = (
         <div style={{ padding: '0.75rem 1rem', borderRadius: 'var(--radius-sm)', background: 'rgba(239, 68, 68, 0.14)', border: '1px solid rgba(239, 68, 68, 0.35)', color: '#fca5a5', fontSize: '0.84rem' }}>
           {errorMsg}
         </div>
+      )}
+
+      {/* SUB-TAB: VIYAAN CONNECT SHARED BUSINESS INBOX (Phase 2) */}
+      {subTab === 'INBOX' && (
+        <SharedInboxWorkspace organizationId={organizationId} isAdmin={isAdmin} />
       )}
 
       {/* SUB-TAB 0: STAGE 5.5 INTELLIGENT CAMPAIGN STUDIO */}

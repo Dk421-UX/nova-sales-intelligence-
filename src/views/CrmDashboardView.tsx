@@ -147,7 +147,7 @@ export const CrmDashboardView: React.FC<CrmDashboardViewProps> = ({
     contextLabel?: string | null;
   } | null>(null);
   const [pendingMatchCustomerId, setPendingMatchCustomerId] = useState<string | null>(null);
-  const [commInitialSubTab, setCommInitialSubTab] = useState<'EXECUTION' | 'CONSENTS' | 'TEMPLATES' | 'CHANNELS'>('EXECUTION');
+  const [commInitialSubTab, setCommInitialSubTab] = useState<'INBOX' | 'EXECUTION' | 'CONSENTS' | 'TEMPLATES' | 'CHANNELS'>('INBOX');
   const [propertiesSubTab, setPropertiesSubTab] = useState<'EXPLORER' | 'DISCOVERY' | 'INVENTORY' | 'MATCHING' | 'HEALTH'>('EXPLORER');
   const loadEpochRef = useRef(0);
 
@@ -810,7 +810,7 @@ export const CrmDashboardView: React.FC<CrmDashboardViewProps> = ({
         selectedOrganizationId={selectedOrganizationId}
         customerCount={workspaceAnalytics?.total_customers}
         onSelectNav={nav => {
-          setCommInitialSubTab('EXECUTION');
+          setCommInitialSubTab('INBOX');
           handleTabChange(mapPrimaryNavToSection(nav));
         }}
         onSelectOrganization={orgId => void handleOrganizationChange(orgId)}

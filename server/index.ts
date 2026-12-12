@@ -24,6 +24,8 @@ import { communicationRouter } from './routes/communicationApi.ts';
 import { campaignStudioRouter } from './routes/campaignStudioApi.ts';
 import { executionRouter } from './routes/executionApi.ts';
 import { webhookRouter } from './routes/webhookApi.ts';
+import { connectRouter } from './routes/connectApi.ts';
+import { attachConnectWebSocketServer, closeConnectWebSocketServer } from './services/connect/realtimeGateway.ts';
 import { dataIntelligenceRouter } from './routes/dataIntelligenceApi.ts';
 import { aiRouter } from './routes/aiApi.ts';
 import { organizationRouter } from './routes/organizationApi.ts';
@@ -251,7 +253,7 @@ const readinessMiddleware = async (req: express.Request, res: express.Response, 
   }
 };
 
-app.use(['/api/public', '/public', '/api/crm', '/crm', '/api/ai', '/ai'], readinessMiddleware);
+app.use(['/api/public', '/public', '/api/crm', '/crm', '/api/ai', '/ai', '/api/connect', '/connect'], readinessMiddleware);
 
 
 // API Routers (mounted with and without /api prefix to support all proxy/Vercel rewrites)
@@ -284,6 +286,9 @@ app.use('/crm/campaign-studio', campaignStudioRouter);
 
 app.use('/api/crm/execution', executionRouter);
 app.use('/crm/execution', executionRouter);
+
+app.use('/api/connect', connectRouter);
+app.use('/connect', connectRouter);
 
 app.use('/api/crm/data-intelligence', dataIntelligenceRouter);
 app.use('/crm/data-intelligence', dataIntelligenceRouter);
@@ -337,6 +342,7 @@ if (process.env.NODE_ENV !== 'test' && !process.env.VERCEL) {
   const httpServer = app.listen(config.port, '0.0.0.0', () => {
     console.log(`[Server] Live on http://0.0.0.0:${config.port}`);
   });
+  attachConnectWebSocketServer(httpServer);
 
   let shuttingDown = false;
   const gracefulShutdown = (signal: string) => {
@@ -351,6 +357,7 @@ if (process.env.NODE_ENV !== 'test' && !process.env.VERCEL) {
 
     httpServer.close(async () => {
       try {
+        await closeConnectWebSocketServer();
         if (isPostgresEnabled()) {
           await closePostgresPool();
         } else {
