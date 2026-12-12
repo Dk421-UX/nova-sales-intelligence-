@@ -11,6 +11,7 @@ export const CANONICAL_FIELDS: Record<string, CanonicalFieldDefinition> = {
       'customer name', 'client name', 'buyer name', 'customer', 'client', 'buyer',
       'applicant name', 'lead name', 'allottee name', 'owner name', 'full name',
       'prospect name', 'contact person', 'party name', 'purchaser', 'purchaser name',
+      'cust name', 'name', 'customer full name', 'contact name',
     ],
   },
   customer_code: {
@@ -22,6 +23,7 @@ export const CANONICAL_FIELDS: Record<string, CanonicalFieldDefinition> = {
     synonyms: [
       'customer id', 'client id', 'buyer id', 'customer code', 'client code',
       'folio no', 'folio number', 'crm id', 'account code', 'allottee id',
+      'cust id', 'cust code', 'customer unique id', 'member id', 'reference id',
     ],
   },
   phone: {
@@ -34,6 +36,7 @@ export const CANONICAL_FIELDS: Record<string, CanonicalFieldDefinition> = {
       'phone', 'mobile', 'mobile no', 'mobile number', 'contact number', 'contact no',
       'phone number', 'phone no', 'cell', 'telephone', 'whatsapp', 'whatsapp number',
       'primary mobile', 'customer phone', 'client phone', 'ph no', 'tel',
+      'ph number', 'mob no', 'cell no', 'primary phone',
     ],
   },
   alternate_phone: {
@@ -44,7 +47,7 @@ export const CANONICAL_FIELDS: Record<string, CanonicalFieldDefinition> = {
     description: 'Secondary or alternate contact phone number.',
     synonyms: [
       'alternate phone', 'alt phone', 'secondary phone', 'alt mobile',
-      'alternate mobile', 'phone 2', 'mobile 2', 'other phone',
+      'alternate mobile', 'phone 2', 'mobile 2', 'other phone', 'secondary mobile',
     ],
   },
   email: {
@@ -55,7 +58,7 @@ export const CANONICAL_FIELDS: Record<string, CanonicalFieldDefinition> = {
     description: 'Primary email address for customer or lead.',
     synonyms: [
       'email', 'email id', 'email address', 'e mail', 'customer email',
-      'client email', 'mail', 'mail id', 'contact email',
+      'client email', 'mail', 'mail id', 'contact email', 'primary email', 'emailaddr',
     ],
   },
   project_name: {
@@ -87,17 +90,38 @@ export const CANONICAL_FIELDS: Record<string, CanonicalFieldDefinition> = {
   },
   location: {
     key: 'location',
-    label: 'Location / Locality',
+    label: 'Location / Locality / Address',
     dataType: 'string',
-    synonyms: ['location', 'locality', 'address', 'area', 'micro market', 'landmark'],
-    description: 'Micro-market, locality, or project address.',
+    synonyms: ['location', 'locality', 'address', 'area', 'micro market', 'landmark', 'street', 'street address', 'mailing address', 'customer address'],
+    description: 'Micro-market, locality, or residential/project address.',
   },
   city: {
     key: 'city',
     label: 'City',
     dataType: 'string',
-    synonyms: ['city', 'town', 'district', 'municipality'],
+    synonyms: ['city', 'town', 'district', 'municipality', 'customer city', 'city name'],
     description: 'City or district.',
+  },
+  state: {
+    key: 'state',
+    label: 'State / Province',
+    dataType: 'string',
+    synonyms: ['state', 'province', 'region', 'customer state', 'state name'],
+    description: 'State or province.',
+  },
+  country: {
+    key: 'country',
+    label: 'Country',
+    dataType: 'string',
+    synonyms: ['country', 'nation', 'customer country'],
+    description: 'Country name or ISO code.',
+  },
+  postal_code: {
+    key: 'postal_code',
+    label: 'Postal / ZIP / PIN Code',
+    dataType: 'string',
+    synonyms: ['postal code', 'zip code', 'zip', 'pincode', 'pin code', 'customer zip code prefix', 'postcode'],
+    description: 'Postal code, ZIP, or PIN code.',
   },
   property_number: {
     key: 'property_number',
@@ -246,7 +270,7 @@ export const CATEGORY_SCHEMAS: Record<DatasetCategory, CategorySchemaDefinition>
     description: 'Customer / buyer / allottee master records.',
     requiredFields: ['customer_name'],
     recommendedFields: ['phone', 'email', 'customer_code', 'city', 'location'],
-    optionalFields: ['alternate_phone', 'project_name', 'property_number', 'status', 'notes', 'source_reference', 'is_active'],
+    optionalFields: ['alternate_phone', 'state', 'country', 'postal_code', 'project_name', 'property_number', 'status', 'notes', 'source_reference', 'is_active'],
   },
   CUSTOMER_CONTACTS: {
     category: 'CUSTOMER_CONTACTS',
@@ -254,7 +278,7 @@ export const CATEGORY_SCHEMAS: Record<DatasetCategory, CategorySchemaDefinition>
     description: 'Contact numbers, emails, and reachability lists.',
     requiredFields: ['customer_name'],
     recommendedFields: ['phone', 'email', 'alternate_phone'],
-    optionalFields: ['customer_code', 'city', 'location', 'notes', 'is_active'],
+    optionalFields: ['customer_code', 'city', 'state', 'country', 'postal_code', 'location', 'notes', 'is_active'],
   },
   PROJECTS: {
     category: 'PROJECTS',

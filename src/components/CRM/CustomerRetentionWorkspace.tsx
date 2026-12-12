@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   Activity,
   CalendarClock,
@@ -24,7 +24,7 @@ const FOLLOWUP_BADGE: Record<string, { color: string; bg: string }> = {
   CANCELLED: { color: '#94a3b8', bg: 'rgba(148,163,184,0.14)' },
 };
 
-export const CustomerRetentionWorkspace: React.FC<{ organizationId: string }> = ({ organizationId }) => {
+export const CustomerRetentionWorkspace: React.FC<{ organizationId: string; dataVersion?: number }> = ({ organizationId, dataVersion = 0 }) => {
   const [subTab, setSubTab] = useState<RetentionSubTab>('overview');
   const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
@@ -66,8 +66,9 @@ export const CustomerRetentionWorkspace: React.FC<{ organizationId: string }> = 
   const [actCustomerId, setActCustomerId] = useState('');
   const [actType, setActType] = useState('FOLLOWUP_CALL');
   const [actTitle, setActTitle] = useState('');
+  const loadRequestRef = useRef(0);
 
-  const loadAll = async () => {
+  const loadAll = async (requestVersion = ++loadRequestRef.current) => {
     setLoading(true);
     setError(null);
     try {
@@ -80,6 +81,7 @@ export const CustomerRetentionWorkspace: React.FC<{ organizationId: string }> = 
         api.listCustomers().catch(() => ({ customers: [] })),
         organizationId ? api.listWorkspaceMembers(organizationId).catch(() => ({ members: [] })) : Promise.resolve({ members: [] }),
       ]);
+      if (requestVersion !== loadRequestRef.current) return;
       setDashboard(dashRes.dashboard);
       if (dashRes.dashboard?.config) {
         setIndustryAdapter(dashRes.dashboard.config.industryAdapter || 'universal');
@@ -92,15 +94,16 @@ export const CustomerRetentionWorkspace: React.FC<{ organizationId: string }> = 
       setCustomers(custRes.customers || []);
       setTeamMembers((memRes.members || []).filter((m: any) => m.status === 'ACTIVE'));
     } catch (err: any) {
+      if (requestVersion !== loadRequestRef.current) return;
       setError(err?.message || 'Unable to load customer insights.');
     } finally {
-      setLoading(false);
+      if (requestVersion === loadRequestRef.current) setLoading(false);
     }
   };
 
   useEffect(() => {
-    loadAll();
-  }, [organizationId]);
+    void loadAll(++loadRequestRef.current);
+  }, [organizationId, dataVersion]);
 
   const handleRefreshInsights = async () => {
     setRefreshing(true);
@@ -259,7 +262,7 @@ export const CustomerRetentionWorkspace: React.FC<{ organizationId: string }> = 
           </p>
         </div>
         <div style={{ display: 'flex', gap: '0.55rem', flexWrap: 'wrap' }}>
-          <button className="btn btn-secondary btn-sm" onClick={loadAll} disabled={loading || refreshing}>
+          <button className="btn btn-secondary btn-sm" onClick={() => void loadAll()} disabled={loading || refreshing}>
             <RefreshCw size={14} /> Reload
           </button>
           <button className="btn btn-primary btn-sm" onClick={handleRefreshInsights} disabled={refreshing}>
@@ -492,7 +495,7 @@ export const CustomerRetentionWorkspace: React.FC<{ organizationId: string }> = 
                       <button className="btn btn-secondary btn-sm" onClick={() => handleViewSegmentMembers(seg)}>
                         <Users size={13} /> View Members
                       </button>
-                      <button className="btn btn-secondary btn-sm" onClick={() => api.deleteCustomerSegment(seg.id).then(loadAll)}>
+                      <button className="btn btn-secondary btn-sm" onClick={() => api.deleteCustomerSegment(seg.id).then(() => loadAll())}>
                         <Trash2 size={13} />
                       </button>
                     </div>

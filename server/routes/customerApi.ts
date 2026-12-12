@@ -156,15 +156,22 @@ customerRouter.post('/purchases', authenticateToken, withSaasTenant('properties:
 
 customerRouter.get('/', authenticateToken, withSaasTenant('properties:read'), async (req: AuthRequest, res: Response) => {
   try {
-    const customers = await customerRepository.listCustomers(req.tenantContext!, {
+    const limit = req.query.limit ? Number(req.query.limit) : 50;
+    const offset = req.query.offset ? Number(req.query.offset) : 0;
+    const filters = {
       q: req.query.q ? String(req.query.q) : undefined,
       city: req.query.city ? String(req.query.city) : undefined,
       status: req.query.status ? String(req.query.status) : undefined,
       verificationStatus: req.query.verificationStatus ? String(req.query.verificationStatus) : undefined,
-      limit: req.query.limit ? Number(req.query.limit) : 50,
-      offset: req.query.offset ? Number(req.query.offset) : 0,
-    });
-    res.json({ success: true, customers });
+      sortBy: req.query.sortBy ? String(req.query.sortBy) : undefined,
+      limit,
+      offset,
+    };
+    const [customers, totalCount] = await Promise.all([
+      customerRepository.listCustomers(req.tenantContext!, filters),
+      customerRepository.countCustomers(req.tenantContext!, filters),
+    ]);
+    res.json({ success: true, customers, totalCount, limit: Math.max(1, Math.min(200, limit || 50)), offset: Math.max(0, offset || 0) });
   } catch (err) {
     handleCustomerError(res, err, 'Failed to load customer directory.');
   }

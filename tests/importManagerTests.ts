@@ -13,6 +13,7 @@ import { connectRepository } from '../server/repositories/connectRepository.ts';
 import {
   analyzeAndStageIngestion,
   approveAndExecuteIngestion,
+  buildSanitizedValidationReportCsv,
   downloadAuthorizedSourceFile,
 } from '../server/services/ingestion/orchestrator.ts';
 import {
@@ -145,6 +146,16 @@ export async function runImportManagerTests(assert: AssertFn): Promise<void> {
   assert(Boolean(db.prepare(`SELECT id FROM customers WHERE id = ?`).get(manualCustId)), 'Manually created CRM customer preserved untouched');
   const customerCountAfterSoloDelete = Number((db.prepare(`SELECT COUNT(*) AS c FROM customers WHERE organization_id = ?`).get(orgA) as any).c);
   assert(customerCountAfterSoloDelete === customerCountBeforeSolo, 'Actual tenant customer count returns to its pre-import value after safe deletion');
+  // These are the same authoritative repository reads used by the sidebar /
+  // overview and Customer Intelligence cards after the frontend invalidates
+  // its workspace snapshot. They must agree with the database after cleanup,
+  // rather than relying on the deletion response for any displayed total.
+  const analyticsAfterSoloDelete = await customerRepository.getWorkspaceAnalytics(ctxA);
+  const intelligenceAfterSoloDelete = await customerRepository.getCustomerIntelligenceSummary(ctxA);
+  const directoryAfterSoloDelete = await customerRepository.listCustomers(ctxA, { limit: 200 });
+  assert(Number(analyticsAfterSoloDelete.total_customers) === customerCountBeforeSolo, 'Workspace analytics refresh source reports the post-cleanup customer total');
+  assert(intelligenceAfterSoloDelete.metrics.totalCustomers === customerCountBeforeSolo, 'Customer intelligence refresh source reports the same post-cleanup total');
+  assert(directoryAfterSoloDelete.length === customerCountBeforeSolo && directoryAfterSoloDelete.some(c => c.id === manualCustId), 'Directory refresh source excludes deleted import customers and retains manual customers');
   if (storageKeySolo) {
     const localObjPath = path.resolve(process.cwd(), 'private_object_storage', storageKeySolo);
     assert(!fs.existsSync(localObjPath), 'Private object storage file cleaned up on import deletion');
@@ -214,6 +225,8 @@ export async function runImportManagerTests(assert: AssertFn): Promise<void> {
   assert(failedCleanup.deletedCount === 0 && failedCleanup.failedCount === 1, 'Audit failure is reported as a failed cleanup, not success');
   assert(Boolean(db.prepare(`SELECT id FROM imports WHERE id = ?`).get(rollbackStage.importId)), 'Audit failure rolls back import metadata deletion');
   assert(Boolean(db.prepare(`SELECT id FROM customers WHERE id = ?`).get(rollbackCustomer.id)), 'Audit failure rolls back owned-customer deletion');
+  const analyticsAfterRollback = await customerRepository.getWorkspaceAnalytics(ctxA);
+  assert(Number(analyticsAfterRollback.total_customers) === Number((db.prepare(`SELECT COUNT(*) AS c FROM customers WHERE organization_id = ?`).get(orgA) as any).c), 'Failed cleanup leaves the analytics refresh source aligned with unchanged database records');
   await importCleanupService.executeImportDeletion(ctxA, { importIds: [rollbackStage.importId], confirmed: true, reason: 'Atomic rollback verification retry' });
   let repeatedDeletionSafe = false;
   try {
@@ -404,4 +417,98 @@ export async function runImportManagerTests(assert: AssertFn): Promise<void> {
   // Cleanup test imports created in this suite
   await importCleanupService.updateImportFlags(ctxA, stagedB.importId, { isProtected: false });
   await importCleanupService.executeImportDeletion(ctxA, { importIds: [stagedB.importId, dupRun.importId, cancelStaged.importId], confirmed: true });
+
+  // 10. Large Import (>1,100 rows exceeding SQLite 999-param limit), Pagination, Sorting & Chunked Deletion
+  const largeRows: string[][] = [['Customer Name', 'Email', 'Phone', 'City', 'State']];
+  for (let i = 1; i <= 1150; i++) {
+    largeRows.push([
+      `bulk buyer ${String(i).padStart(4, '0')}`,
+      `bulk.buyer.${i}@example.com`,
+      `9840${String(100000 + i)}`,
+      'Chennai',
+      'Tamil Nadu',
+    ]);
+  }
+  const largeCsv = makeCsvBuffer(largeRows);
+  const largeStaged = await analyzeAndStageIngestion(ctxA, {
+    buffer: largeCsv,
+    filename: 'large_1150_customers.csv',
+    mimeType: 'text/csv',
+    explicitCategory: 'CUSTOMERS',
+  });
+  assert(largeStaged.mapping.mappings.some(m => m.canonicalField === 'state'), 'Intelligent mapping maps State column for customer imports');
+  const largeExec = await approveAndExecuteIngestion(ctxA, largeStaged.importId, { batchSize: 250, timeoutMs: 60_000 });
+  assert(largeExec.lifecycleStatus === 'COMPLETED' && largeExec.appliedCount === 1150, `Large 1,150-row import applied cleanly (applied=${largeExec.appliedCount})`);
+
+  const totalAfterLarge = await customerRepository.countCustomers(ctxA);
+  const page1 = await customerRepository.listCustomers(ctxA, { limit: 50, offset: 0, sortBy: 'NAME_ASC' });
+  const page2 = await customerRepository.listCustomers(ctxA, { limit: 50, offset: 50, sortBy: 'NAME_ASC' });
+  assert(totalAfterLarge >= 1151 && page1.length === 50 && page2.length === 50 && page1[0].id !== page2[0].id, 'Server-side pagination & sorting work across >1,100 customers');
+  const sampleLargeCust = db.prepare(`SELECT state, normalized_name, quality_score FROM customers WHERE organization_id = ? AND source_import_id = ? LIMIT 1`).get(orgA, largeStaged.importId) as any;
+  assert(sampleLargeCust?.state === 'Tamil Nadu' && Boolean(sampleLargeCust?.normalized_name) && Number(sampleLargeCust?.quality_score) > 0, 'Customer state, normalized_name, and quality_score persisted');
+
+  const largeImportRowSample = db.prepare(`SELECT target_entity_type, target_entity_id FROM import_rows WHERE import_id = ? AND outcome_status = 'APPLIED' LIMIT 1`).get(largeStaged.importId) as any;
+  assert(largeImportRowSample?.target_entity_type === 'CUSTOMER' && String(largeImportRowSample?.target_entity_id || '').startsWith('cust_'), 'import_rows.target_entity_id directly references normalized customer record');
+
+  const largeReportCsv = await buildSanitizedValidationReportCsv(ctxA, largeStaged.importId);
+  assert(largeReportCsv.split('\n').length >= 1151, `Validation CSV report exports all 1,150+ rows without 500-row truncation (lines=${largeReportCsv.split('\n').length})`);
+
+  const largeDel = await importCleanupService.executeImportDeletion(ctxA, {
+    importIds: [largeStaged.importId],
+    confirmed: true,
+    reason: 'Large chunked SQLite cleanup verification',
+  });
+  assert(largeDel.success && largeDel.deletedImports[0]?.deletedCounts.customers === 1150, `Chunked deletion cleanly deleted all 1,150 customers (deleted=${largeDel.deletedImports[0]?.deletedCounts.customers})`);
+
+  // 11. Merged Identity Protection & Missing-Provenance Classification
+  const mergeStage = await analyzeAndStageIngestion(ctxA, {
+    buffer: makeCsvBuffer([
+      ['Customer Name', 'Phone'],
+      ['Merge Survivor', '9840555001'],
+      ['Merge Duplicate', '9840555002'],
+    ]),
+    filename: 'merge_protection_test.csv',
+    mimeType: 'text/csv',
+    explicitCategory: 'CUSTOMERS',
+  });
+  await approveAndExecuteIngestion(ctxA, mergeStage.importId);
+  const mergeCusts = db.prepare(`SELECT id FROM customers WHERE organization_id = ? AND source_import_id = ? ORDER BY source_row_index ASC`).all(orgA, mergeStage.importId) as Array<{ id: string }>;
+  assert(mergeCusts.length === 2, 'Two imported customers staged for merge protection test');
+  db.prepare(`UPDATE customers SET customer_status = 'MERGED', merged_into_customer_id = ? WHERE id = ?`).run(mergeCusts[0].id, mergeCusts[1].id);
+  db.prepare(
+    `INSERT INTO entity_merge_history (id, organization_id, surviving_customer_id, merged_customer_id, idempotency_key, status, merged_at)
+     VALUES (?, ?, ?, ?, ?, 'COMPLETED', ?)`
+  ).run(`mrg_${Date.now()}`, orgA, mergeCusts[0].id, mergeCusts[1].id, `idem_${Date.now()}`, now);
+
+  const analyticsWithMerge = await customerRepository.getWorkspaceAnalytics(ctxA);
+  const intelWithMerge = await customerRepository.getCustomerIntelligenceSummary(ctxA);
+  assert(Number(analyticsWithMerge.total_customers) === intelWithMerge.metrics.totalCustomers, 'Workspace analytics excludes MERGED shadow rows and matches Customer Intelligence total');
+
+  const mergeDelPreview = await importCleanupService.previewImportDeletion(ctxA, { importIds: [mergeStage.importId], mode: 'SELECTED' });
+  assert(mergeDelPreview.totals.preservedSharedRecords === 2 && mergeDelPreview.totals.exclusiveRecordsToDelete === 0, 'Merged surviving and source identities are both protected during import cleanup');
+  await importCleanupService.executeImportDeletion(ctxA, { importIds: [mergeStage.importId], confirmed: true, reason: 'Verify merged customer preservation' });
+  assert(Boolean(db.prepare(`SELECT id FROM customers WHERE id = ?`).get(mergeCusts[0].id)), 'Surviving merged customer preserved after import deletion');
+
+  const missingProvCustId = `cust_missing_prov_${Date.now()}`;
+  db.prepare(`INSERT INTO customers (id, organization_id, customer_name, customer_status, verification_status, created_at, updated_at) VALUES (?, ?, 'Missing Provenance Record', 'ACTIVE', 'UNVERIFIED', ?, ?)`).run(missingProvCustId, orgA, now, now);
+  const provAudit = await importCleanupService.auditCustomerProvenance(ctxA);
+  assert(provAudit.missingOrAmbiguousProvenance >= 1, 'auditCustomerProvenance identifies records with missing provenance separately');
+
+  // 12. Fuzzy Header Mapping & Malformed CSV Row Detection + UI Contract Checks
+  const fuzzyMalformedCsv = Buffer.from('custmer_name,ph_num,emial\n"Rohan Verma","9840777888","rohan@example.com","extra_col"\n', 'utf-8');
+  const fuzzyStage = await analyzeAndStageIngestion(ctxA, {
+    buffer: fuzzyMalformedCsv,
+    filename: 'fuzzy_malformed_test.csv',
+    mimeType: 'text/csv',
+    explicitCategory: 'CUSTOMERS',
+  });
+  assert(fuzzyStage.mapping.mappings.some(m => m.canonicalField === 'customer_name'), 'Fuzzy header mapping recognizes inconsistent customer name header');
+  assert(fuzzyStage.rows[0]?.issues.some(i => i.code === 'MALFORMED_ROW_STRUCTURE'), 'Malformed CSV row column mismatch is flagged as MALFORMED_ROW_STRUCTURE warning');
+  await importCleanupService.executeImportDeletion(ctxA, { importIds: [fuzzyStage.importId], confirmed: true });
+
+  const appShellCode = fs.readFileSync(path.resolve(process.cwd(), 'src/components/CRM/AppShell.tsx'), 'utf-8');
+  const customersNavBlock = appShellCode.slice(appShellCode.indexOf("key: 'CUSTOMERS'"), appShellCode.indexOf("key: 'PROPERTIES'"));
+  assert(!customersNavBlock.includes('badge:'), 'Customers sidebar nav item has no numerical badge');
+  const custMasterCode = fs.readFileSync(path.resolve(process.cwd(), 'src/components/CRM/CustomerMasterWorkspace.tsx'), 'utf-8');
+  assert(custMasterCode.includes('totalCount > pageSize') && custMasterCode.includes('Previous') && custMasterCode.includes('Next'), 'CustomerMasterWorkspace implements server-backed pagination controls');
 }

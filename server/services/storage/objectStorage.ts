@@ -16,7 +16,7 @@ export interface StoredObjectDescriptor {
   mimeType: string;
 }
 
-const ALLOWED_EXTENSION_SET = new Set(['.xlsx', '.xls', '.csv']);
+const ALLOWED_EXTENSION_SET = new Set(['.xlsx', '.xls', '.csv', '.tsv']);
 
 function sanitizeSegment(value: string, fallback = 'item'): string {
   const cleaned = String(value || '')

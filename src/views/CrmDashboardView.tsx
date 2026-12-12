@@ -86,6 +86,10 @@ export const CrmDashboardView: React.FC<CrmDashboardViewProps> = ({
   const [companyLogoUrl, setCompanyLogoUrl] = useState<string | null>(null);
   const [workspaceConfig, setWorkspaceConfig] = useState<any | null>(null);
   const [workspaceAnalytics, setWorkspaceAnalytics] = useState<any | null>(null);
+  // Incremented only after a committed Data Hub change has been reconciled
+  // against the server. Mounted customer workspaces use this to discard their
+  // local directory/intelligence snapshots without trusting client counts.
+  const [workspaceDataVersion, setWorkspaceDataVersion] = useState(0);
   const [permissionError, setPermissionError] = useState<string | null>(null);
   const [projects, setProjects] = useState<Project[]>([]);
   const [selectedProjectId, setSelectedProjectId] = useState<string>(routeProjectId || '');
@@ -150,6 +154,10 @@ export const CrmDashboardView: React.FC<CrmDashboardViewProps> = ({
   const [commInitialSubTab, setCommInitialSubTab] = useState<'INBOX' | 'EXECUTION' | 'CONSENTS' | 'TEMPLATES' | 'CHANNELS'>('INBOX');
   const [propertiesSubTab, setPropertiesSubTab] = useState<'EXPLORER' | 'DISCOVERY' | 'INVENTORY' | 'MATCHING' | 'HEALTH'>('EXPLORER');
   const loadEpochRef = useRef(0);
+  // Multiple analytics reads can overlap (for example an initial load and an
+  // import cleanup). Only the newest response may update sidebar/overview
+  // counts, so an earlier request cannot restore deleted totals.
+  const analyticsRequestRef = useRef(0);
 
   useEffect(() => {
     void initializeWorkspace();
@@ -261,13 +269,14 @@ export const CrmDashboardView: React.FC<CrmDashboardViewProps> = ({
   };
 
   const loadAnalytics = async (epoch = loadEpochRef.current) => {
+    const requestVersion = ++analyticsRequestRef.current;
     try {
       const res = await api.getWorkspaceAnalytics();
-      if (epoch !== loadEpochRef.current) return;
+      if (epoch !== loadEpochRef.current || requestVersion !== analyticsRequestRef.current) return;
       setWorkspaceAnalytics(res.analytics || null);
       setAnalyticsWarning(null);
     } catch (err: any) {
-      if (epoch !== loadEpochRef.current) return;
+      if (epoch !== loadEpochRef.current || requestVersion !== analyticsRequestRef.current) return;
       setWorkspaceAnalytics(null);
       setAnalyticsWarning(err?.message || 'Optional workspace analytics are temporarily unavailable.');
     }
@@ -808,7 +817,6 @@ export const CrmDashboardView: React.FC<CrmDashboardViewProps> = ({
         propertiesLabel={isNovaTenant ? 'Properties' : 'Properties'}
         organizations={organizations}
         selectedOrganizationId={selectedOrganizationId}
-        customerCount={workspaceAnalytics?.total_customers}
         onSelectNav={nav => {
           setCommInitialSubTab('INBOX');
           handleTabChange(mapPrimaryNavToSection(nav));
@@ -869,6 +877,7 @@ export const CrmDashboardView: React.FC<CrmDashboardViewProps> = ({
             <CustomersHubWorkspace
               key={`custhub-${selectedOrganizationId}`}
               organizationId={selectedOrganizationId}
+              dataVersion={workspaceDataVersion}
               projects={projects}
               propertiesEnabled={propertiesEnabled}
               initialTab={
@@ -908,6 +917,11 @@ export const CrmDashboardView: React.FC<CrmDashboardViewProps> = ({
                 if (selectedProjectId) {
                   await loadProjectInventory(selectedProjectId);
                 }
+                // Customer, follow-up, and retention modules retain their own
+                // local response state. Signal them only after the cleanup API
+                // has confirmed a committed deletion and the shell analytics
+                // have been requested again from the authoritative database.
+                setWorkspaceDataVersion(version => version + 1);
               }}
               onAskAi={(prompt, ctx) => {
                 setPendingQuickAsk(prompt);

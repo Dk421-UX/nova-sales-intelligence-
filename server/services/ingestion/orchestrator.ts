@@ -289,35 +289,44 @@ export async function downloadAuthorizedSourceFile(ctx: ScopeContext, importId: 
 }
 
 export async function buildSanitizedValidationReportCsv(ctx: ScopeContext, importId: string): Promise<string> {
-  const detail = await ingestionRepository.getImportDetail(ctx, importId, { limit: 500 });
-  if (!detail) {
-    throw new Error(`Import '${importId}' not found.`);
-  }
-
   const lines: string[] = [
     ['RowIndex', 'ValidationTier', 'DuplicateStatus', 'OutcomeStatus', 'IssuesSummary', 'TargetEntityType', 'TargetEntityId']
       .map(escapeCsvCell)
       .join(','),
   ];
 
-  for (const r of detail.rows) {
-    const issuesText = Array.isArray(r.issues)
-      ? r.issues.map((i: any) => `[${i.severity}] ${i.code} (${i.canonicalField}): ${i.message} (val=${i.maskedValue || ''})`).join(' | ')
-      : String(r.validation_message || '');
+  const pageSize = 500;
+  let offset = 0;
+  let foundImport = false;
+  while (offset < 50_000) {
+    const detail = await ingestionRepository.getImportDetail(ctx, importId, { limit: pageSize, offset });
+    if (!detail) {
+      if (!foundImport) throw new Error(`Import '${importId}' not found.`);
+      break;
+    }
+    foundImport = true;
+    const batchRows = detail.rows || [];
+    for (const r of batchRows) {
+      const issuesText = Array.isArray(r.issues)
+        ? r.issues.map((i: any) => `[${i.severity}] ${i.code} (${i.canonicalField}): ${i.message} (val=${i.maskedValue || ''})`).join(' | ')
+        : String(r.validation_message || '');
 
-    lines.push(
-      [
-        r.row_index,
-        r.validation_tier || r.validation_status,
-        r.duplicate_status || 'NO_MATCH',
-        r.outcome_status || 'PENDING',
-        issuesText,
-        r.target_entity_type || '',
-        r.target_entity_id || '',
-      ]
-        .map(escapeCsvCell)
-        .join(',')
-    );
+      lines.push(
+        [
+          r.row_index,
+          r.validation_tier || r.validation_status,
+          r.duplicate_status || 'NO_MATCH',
+          r.outcome_status || 'PENDING',
+          issuesText,
+          r.target_entity_type || '',
+          r.target_entity_id || '',
+        ]
+          .map(escapeCsvCell)
+          .join(',')
+      );
+    }
+    if (batchRows.length < pageSize) break;
+    offset += pageSize;
   }
 
   return lines.join('\r\n');

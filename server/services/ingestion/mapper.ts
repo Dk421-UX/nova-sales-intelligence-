@@ -51,6 +51,23 @@ function inferColumnValueType(values: unknown[]): FieldDataType | 'empty' | 'mix
   return 'string';
 }
 
+function headerLevenshtein(a: string, b: string): number {
+  if (a === b) return 0;
+  if (!a.length) return b.length;
+  if (!b.length) return a.length;
+  const prev = Array.from({ length: b.length + 1 }, (_, i) => i);
+  const curr = new Array<number>(b.length + 1);
+  for (let i = 1; i <= a.length; i++) {
+    curr[0] = i;
+    for (let j = 1; j <= b.length; j++) {
+      const cost = a[i - 1] === b[j - 1] ? 0 : 1;
+      curr[j] = Math.min(prev[j] + 1, curr[j - 1] + 1, prev[j - 1] + cost);
+    }
+    for (let j = 0; j <= b.length; j++) prev[j] = curr[j];
+  }
+  return prev[b.length];
+}
+
 function scoreHeaderAgainstField(normHeader: string, fieldKey: string, inferredType: FieldDataType | 'empty' | 'mixed'): number {
   const field = CANONICAL_FIELDS[fieldKey];
   if (!field || !normHeader) return 0;
@@ -71,6 +88,13 @@ function scoreHeaderAgainstField(normHeader: string, fieldKey: string, inferredT
         score = Math.max(score, 0.78);
       } else if (sTokens.length >= 2 && overlap >= 1) {
         score = Math.max(score, 0.45 * (overlap / sTokens.length));
+      } else if (normHeader.length >= 4 && syn.length >= 4) {
+        const dist = headerLevenshtein(normHeader.replace(/\s+/g, ''), syn.replace(/\s+/g, ''));
+        const maxLen = Math.max(normHeader.replace(/\s+/g, '').length, syn.replace(/\s+/g, '').length);
+        const sim = maxLen > 0 ? 1 - dist / maxLen : 0;
+        if (sim >= 0.78) {
+          score = Math.max(score, 0.55 + (sim - 0.78) * 0.8);
+        }
       }
     }
   }

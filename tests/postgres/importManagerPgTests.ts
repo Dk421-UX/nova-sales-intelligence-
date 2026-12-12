@@ -161,6 +161,12 @@ export async function runImportManagerPgTests(): Promise<void> {
       assert(remaining.includes(connId), 'PG: Connect-referenced customer preserved');
       assert(remaining.includes(manualId), 'PG: Manually created customer preserved');
     });
+    const pgAnalyticsAfterCleanup = await customerRepository.getWorkspaceAnalytics(ctxA);
+    const pgIntelligenceAfterCleanup = await customerRepository.getCustomerIntelligenceSummary(ctxA);
+    const pgDirectoryAfterCleanup = await customerRepository.listCustomers(ctxA, { limit: 200 });
+    assert(Number(pgAnalyticsAfterCleanup.total_customers) === 3, 'PG: workspace analytics refresh source reports the post-cleanup customer total');
+    assert(pgIntelligenceAfterCleanup.metrics.totalCustomers === 3, 'PG: customer intelligence refresh source reports the same post-cleanup total');
+    assert(pgDirectoryAfterCleanup.length === 3 && !pgDirectoryAfterCleanup.some(c => c.id === exclId), 'PG: directory refresh source excludes deleted import customers');
 
     // 4b. Legacy normalized data may have a provenance link but no
     // source_import_id. Ownership must come from the immutable ledger, never
@@ -229,9 +235,43 @@ export async function runImportManagerPgTests(): Promise<void> {
     const cancelPg = await ingestionRepository.cancelImport(ctxA, impStuck.importId);
     assert((cancelPg as any).lifecycle_status === 'CANCELLED', 'PG: cancelImport transitioned import cleanly to CANCELLED');
 
+    // 6. Merged Identity Protection & Missing Provenance Audit on PG
+    const mergeImp = await analyzeAndStageIngestion(ctxA, {
+      buffer: makeCsv([
+        ['Customer Name', 'Phone'],
+        ['PG Merge Survivor', '9840555111'],
+        ['PG Merge Duplicate', '9840555112'],
+      ]),
+      filename: 'pg_merge_protection_test.csv',
+      mimeType: 'text/csv',
+      explicitCategory: 'CUSTOMERS',
+    });
+    await approveAndExecuteIngestion(ctxA, mergeImp.importId, { batchSize: 10 });
+    let mergeCustIds: string[] = [];
+    await withPostgresTransaction({}, async db => {
+      const r = await db.query<{ id: string }>(`SELECT id FROM customers WHERE organization_id = $1 AND source_import_id = $2 ORDER BY source_row_index ASC`, [orgA, mergeImp.importId]);
+      mergeCustIds = r.rows.map(x => x.id);
+      await db.query(`UPDATE customers SET customer_status = 'MERGED', merged_into_customer_id = $1 WHERE id = $2`, [mergeCustIds[0], mergeCustIds[1]]);
+      await db.query(
+        `INSERT INTO entity_merge_history (id, organization_id, surviving_customer_id, merged_customer_id, idempotency_key, status, merged_at)
+         VALUES ($1, $2, $3, $4, $5, 'COMPLETED', now())`,
+        [`mrg_pg_${crypto.randomUUID().slice(0, 8)}`, orgA, mergeCustIds[0], mergeCustIds[1], `idem_${crypto.randomUUID()}`]
+      );
+    });
+    const pgMergePreview = await importCleanupService.previewImportDeletion(ctxA, { importIds: [mergeImp.importId], mode: 'SELECTED' });
+    assert(pgMergePreview.totals.preservedSharedRecords === 2 && pgMergePreview.totals.exclusiveRecordsToDelete === 0, 'PG: merged identities are preserved during import cleanup');
+    await importCleanupService.executeImportDeletion(ctxA, { importIds: [mergeImp.importId], confirmed: true, reason: 'PG merged identity preservation test' });
+    await withPostgresTransaction({ readOnly: true }, async db => {
+      const surv = await db.query(`SELECT 1 FROM customers WHERE id = $1`, [mergeCustIds[0]]);
+      assert(surv.rows.length === 1, 'PG: surviving merged customer remains intact after source import deletion');
+    });
+    const pgProvAudit = await importCleanupService.auditCustomerProvenance(ctxA);
+    assert(pgProvAudit.mergedIdentities >= 1, 'PG: auditCustomerProvenance reports merged identities accurately');
+
     console.log('PASS: Import Manager & Safe Cleanup PG 16 + FORCE RLS suite verified.');
   } finally {
     await withPostgresTransaction({}, async db => {
+      await db.query(`DELETE FROM entity_merge_history WHERE organization_id IN ($1, $2)`, [orgA, orgB]);
       await db.query(`DELETE FROM connect_conversations WHERE organization_id IN ($1, $2)`, [orgA, orgB]);
       await db.query(`DELETE FROM source_provenance WHERE organization_id IN ($1, $2)`, [orgA, orgB]);
       await db.query(`DELETE FROM ingestion_duplicate_candidates WHERE organization_id IN ($1, $2)`, [orgA, orgB]);

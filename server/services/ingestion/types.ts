@@ -61,6 +61,13 @@ export interface CategorySchemaDefinition {
   optionalFields: readonly string[];
 }
 
+export interface MalformedRowNotice {
+  rowIndex: number;
+  columnCount: number;
+  expectedColumnCount: number;
+  reason: string;
+}
+
 export interface ParsedTabularFile {
   format: 'xlsx' | 'xls' | 'csv';
   encoding: string;
@@ -74,6 +81,7 @@ export interface ParsedTabularFile {
   normalizedHeaders: string[];
   totalRawRows: number;
   rows: Array<{ rowIndex: number; values: unknown[]; rawObject: Record<string, unknown> }>;
+  malformedRows?: MalformedRowNotice[];
 }
 
 export interface DatasetClassificationResult {

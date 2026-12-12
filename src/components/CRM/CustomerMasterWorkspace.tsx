@@ -32,6 +32,8 @@ const TRUST_BADGE_MAP: Record<string, { label: string; color: string; bg: string
 
 interface CustomerMasterWorkspaceProps {
   organizationId: string;
+  /** A committed upstream data mutation invalidates this workspace snapshot. */
+  dataVersion?: number;
   projects: Project[];
   initialSubTab?: 'CUSTOMERS' | 'PURCHASES';
   embeddedInHub?: boolean;
@@ -48,6 +50,7 @@ interface CustomerMasterWorkspaceProps {
 
 export const CustomerMasterWorkspace: React.FC<CustomerMasterWorkspaceProps> = ({
   organizationId,
+  dataVersion = 0,
   projects,
   initialSubTab = 'CUSTOMERS',
   embeddedInHub = false,
@@ -61,10 +64,13 @@ export const CustomerMasterWorkspace: React.FC<CustomerMasterWorkspaceProps> = (
   const loadEpochRef = useRef(0);
   const [subTab, setSubTab] = useState<'CUSTOMERS' | 'PURCHASES'>(initialSubTab);
   const [customers, setCustomers] = useState<any[]>([]);
+  const [totalCount, setTotalCount] = useState<number>(0);
+  const [page, setPage] = useState<number>(0);
+  const pageSize = 50;
   const [purchases, setPurchases] = useState<any[]>([]);
   const [searchQ, setSearchQ] = useState('');
   const [statusFilter, setStatusFilter] = useState('');
-  const [sortBy, setSortBy] = useState<'NAME_ASC' | 'PURCHASES_DESC' | 'RECENT'>('NAME_ASC');
+  const [sortBy, setSortBy] = useState<'NAME_ASC' | 'PURCHASES_DESC' | 'RECENT'>('RECENT');
   const [isLoading, setIsLoading] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [noticeMsg, setNoticeMsg] = useState<string | null>(null);
@@ -110,16 +116,31 @@ export const CustomerMasterWorkspace: React.FC<CustomerMasterWorkspaceProps> = (
   const [purchDate, setPurchDate] = useState('');
   const [purchRef, setPurchRef] = useState('');
 
-  const loadData = async (epoch = loadEpochRef.current) => {
+  const loadData = async (
+    epoch = loadEpochRef.current,
+    overrides?: { page?: number; q?: string; status?: string; sortBy?: 'NAME_ASC' | 'PURCHASES_DESC' | 'RECENT' }
+  ) => {
     setIsLoading(true);
     setErrorMsg(null);
+    const activePage = overrides?.page ?? page;
+    const activeQ = overrides?.q !== undefined ? overrides.q : searchQ;
+    const activeStatus = overrides?.status !== undefined ? overrides.status : statusFilter;
+    const activeSort = overrides?.sortBy ?? sortBy;
     try {
       const [cRes, pRes] = await Promise.all([
-        api.listCustomers({ q: searchQ || undefined, status: statusFilter || undefined }),
+        api.listCustomers({
+          q: activeQ || undefined,
+          status: activeStatus || undefined,
+          sortBy: activeSort,
+          limit: pageSize,
+          offset: activePage * pageSize,
+        }),
         api.listPurchases(),
       ]);
       if (epoch !== loadEpochRef.current) return;
-      setCustomers(cRes.customers || []);
+      const list = cRes.customers || [];
+      setCustomers(list);
+      setTotalCount(typeof cRes.totalCount === 'number' ? cRes.totalCount : list.length);
       setPurchases(pRes.purchases || []);
     } catch (err: any) {
       if (epoch !== loadEpochRef.current) return;
@@ -129,16 +150,21 @@ export const CustomerMasterWorkspace: React.FC<CustomerMasterWorkspaceProps> = (
     }
   };
 
+  // Preserve the user's active search/filter/sort choices, but drop a selected
+  // profile and reload both directory and purchase records after a committed
+  // import cleanup. This avoids keeping a deleted Customer 360 record open.
   useEffect(() => {
     loadEpochRef.current += 1;
     setSelectedProfile(null);
     setIsEditingCustomer(false);
     setNoticeMsg(null);
     setErrorMsg(null);
+    setPage(0);
     setCustomers([]);
+    setTotalCount(0);
     setPurchases([]);
-    void loadData(loadEpochRef.current);
-  }, [organizationId]);
+    void loadData(loadEpochRef.current, { page: 0 });
+  }, [organizationId, dataVersion]);
 
   const handleOpenProfile = async (customerId: string) => {
     setErrorMsg(null);
@@ -307,17 +333,7 @@ export const CustomerMasterWorkspace: React.FC<CustomerMasterWorkspaceProps> = (
     }
   }, [initialCustomerId]);
 
-  const sortedCustomers = useMemo(() => {
-    const list = [...customers];
-    if (sortBy === 'PURCHASES_DESC') {
-      list.sort((a, b) => Number(b.purchase_count || 0) - Number(a.purchase_count || 0));
-    } else if (sortBy === 'RECENT') {
-      list.sort((a, b) => String(b.updated_at || b.created_at || '').localeCompare(String(a.updated_at || a.created_at || '')));
-    } else {
-      list.sort((a, b) => String(a.customer_name || '').localeCompare(String(b.customer_name || '')));
-    }
-    return list;
-  }, [customers, sortBy]);
+  const sortedCustomers = customers;
 
   const handleLogQuickInteraction = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -389,7 +405,14 @@ export const CustomerMasterWorkspace: React.FC<CustomerMasterWorkspaceProps> = (
         subTab === 'CUSTOMERS' && (
           <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '0.65rem' }}>
             <div style={{ fontSize: '0.84rem', color: 'var(--text-muted)' }}>
-              Showing <strong style={{ color: '#fff' }}>{sortedCustomers.length}</strong> customer record(s) in this workspace. Select any customer to open their unified 360° profile.
+              {totalCount === 0 ? (
+                <>Showing <strong style={{ color: '#fff' }}>0</strong> customer record(s) in this workspace.</>
+              ) : (
+                <>
+                  Showing <strong style={{ color: '#fff' }}>{page * pageSize + 1}–{Math.min(totalCount, page * pageSize + sortedCustomers.length)}</strong> of{' '}
+                  <strong style={{ color: '#fff' }}>{totalCount}</strong> customer record(s). Select any customer to open their unified 360° profile.
+                </>
+              )}
             </div>
             <div style={{ display: 'flex', gap: '0.5rem', flexWrap: 'wrap' }}>
               {onAskAi && (
@@ -440,33 +463,68 @@ export const CustomerMasterWorkspace: React.FC<CustomerMasterWorkspaceProps> = (
                   aria-label="Search customers"
                   value={searchQ}
                   onChange={e => setSearchQ(e.target.value)}
-                  onKeyDown={e => e.key === 'Enter' && loadData()}
+                  onKeyDown={e => {
+                    if (e.key === 'Enter') {
+                      setPage(0);
+                      void loadData(loadEpochRef.current, { page: 0 });
+                    }
+                  }}
                   placeholder="Search by name, code, phone, or email..."
                   style={{ width: '100%', paddingLeft: '2.2rem' }}
                 />
               </div>
-              <select aria-label="Filter by customer status" value={statusFilter} onChange={e => setStatusFilter(e.target.value)} style={{ padding: '0.45rem 0.65rem', background: 'var(--bg-surface-raised)', color: '#fff', border: '1px solid var(--border-medium)', borderRadius: 6 }}>
+              <select
+                aria-label="Filter by customer status"
+                value={statusFilter}
+                onChange={e => {
+                  const nextStatus = e.target.value;
+                  setStatusFilter(nextStatus);
+                  setPage(0);
+                  void loadData(loadEpochRef.current, { page: 0, status: nextStatus });
+                }}
+                style={{ padding: '0.45rem 0.65rem', background: 'var(--bg-surface-raised)', color: '#fff', border: '1px solid var(--border-medium)', borderRadius: 6 }}
+              >
                 <option value="">All Statuses</option>
                 <option value="ACTIVE">Active</option>
                 <option value="PROSPECT">Prospect</option>
                 <option value="INACTIVE">Inactive</option>
                 <option value="ARCHIVED">Archived</option>
               </select>
-              <select aria-label="Sort customers" value={sortBy} onChange={e => setSortBy(e.target.value as any)} style={{ padding: '0.45rem 0.65rem', background: 'var(--bg-surface-raised)', color: '#fff', border: '1px solid var(--border-medium)', borderRadius: 6 }}>
+              <select
+                aria-label="Sort customers"
+                value={sortBy}
+                onChange={e => {
+                  const nextSort = e.target.value as 'NAME_ASC' | 'PURCHASES_DESC' | 'RECENT';
+                  setSortBy(nextSort);
+                  setPage(0);
+                  void loadData(loadEpochRef.current, { page: 0, sortBy: nextSort });
+                }}
+                style={{ padding: '0.45rem 0.65rem', background: 'var(--bg-surface-raised)', color: '#fff', border: '1px solid var(--border-medium)', borderRadius: 6 }}
+              >
+                <option value="RECENT">Sort: Recently Added</option>
                 <option value="NAME_ASC">Sort: Name (A–Z)</option>
                 <option value="PURCHASES_DESC">Sort: Most Purchases</option>
-                <option value="RECENT">Sort: Recently Updated</option>
               </select>
-              <button type="button" className="btn btn-secondary btn-sm" onClick={() => void loadData()}>
+              <button
+                type="button"
+                className="btn btn-secondary btn-sm"
+                onClick={() => {
+                  setPage(0);
+                  void loadData(loadEpochRef.current, { page: 0 });
+                }}
+              >
                 <RefreshCw size={14} /> {isLoading ? 'Loading...' : 'Search'}
               </button>
             </div>
 
             {sortedCustomers.length === 0 ? (
               <p style={{ color: 'var(--text-muted)', margin: '1rem 0', fontSize: '0.86rem' }}>
-                No customers in this organization yet. Upload a Customer or Purchase dataset in <strong>Data Hub</strong> or add one manually above.
+                {searchQ.trim() || statusFilter
+                  ? 'No customers match the current search or status filter.'
+                  : <>No customers in this organization yet. Upload a Customer or Purchase dataset in <strong>Data Hub</strong> or add one manually above.</>}
               </p>
             ) : (
+              <>
               <div className="saas-table-wrap">
                 <table className="inventory-table" style={{ width: '100%' }}>
                   <thead>
@@ -520,6 +578,40 @@ export const CustomerMasterWorkspace: React.FC<CustomerMasterWorkspaceProps> = (
                   </tbody>
                 </table>
               </div>
+              {totalCount > pageSize && (
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginTop: '0.85rem', paddingTop: '0.75rem', borderTop: '1px solid var(--border-subtle)', fontSize: '0.8rem', color: 'var(--text-muted)' }}>
+                  <span>
+                    Page {page + 1} of {Math.max(1, Math.ceil(totalCount / pageSize))}
+                  </span>
+                  <div style={{ display: 'flex', gap: '0.45rem' }}>
+                    <button
+                      type="button"
+                      className="btn btn-secondary btn-sm"
+                      disabled={page === 0 || isLoading}
+                      onClick={() => {
+                        const prev = Math.max(0, page - 1);
+                        setPage(prev);
+                        void loadData(loadEpochRef.current, { page: prev });
+                      }}
+                    >
+                      Previous
+                    </button>
+                    <button
+                      type="button"
+                      className="btn btn-secondary btn-sm"
+                      disabled={(page + 1) * pageSize >= totalCount || isLoading}
+                      onClick={() => {
+                        const next = page + 1;
+                        setPage(next);
+                        void loadData(loadEpochRef.current, { page: next });
+                      }}
+                    >
+                      Next
+                    </button>
+                  </div>
+                </div>
+              )}
+              </>
             )}
           </div>
 

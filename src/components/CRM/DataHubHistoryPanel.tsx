@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
   CheckCircle2,
@@ -98,8 +98,12 @@ export const DataHubHistoryPanel: React.FC<DataHubHistoryPanelProps> = ({
   const [confirmChecked, setConfirmChecked] = useState(false);
   const [cleanupReason, setCleanupReason] = useState('');
   const [executingCleanup, setExecutingCleanup] = useState(false);
+  // History filters and cleanup can start overlapping reads. Keep a deleted
+  // import from returning when an older history response resolves late.
+  const loadRequestRef = useRef(0);
 
   const loadAll = useCallback(async () => {
+    const requestVersion = ++loadRequestRef.current;
     setLoading(true);
     setError(null);
     try {
@@ -114,6 +118,7 @@ export const DataHubHistoryPanel: React.FC<DataHubHistoryPanelProps> = ({
         }),
         api.listDatasetRelationships().catch(() => ({ relationships: [] })),
       ]);
+      if (requestVersion !== loadRequestRef.current) return;
       const items = histRes.imports || [];
       setHistory(items);
       if (histRes.summary) setSummary(histRes.summary);
@@ -122,9 +127,10 @@ export const DataHubHistoryPanel: React.FC<DataHubHistoryPanelProps> = ({
       const visibleIds = new Set(items.filter(i => !i.is_protected && !i.is_actively_running).map(i => i.id));
       setSelectedIds(prev => prev.filter(id => visibleIds.has(id)));
     } catch (err: any) {
+      if (requestVersion !== loadRequestRef.current) return;
       setError(err?.message || 'Unable to load import manager data.');
     } finally {
-      setLoading(false);
+      if (requestVersion === loadRequestRef.current) setLoading(false);
     }
   }, [searchQuery, statusFilter, categoryFilter, onlyTest]);
 
@@ -334,8 +340,15 @@ export const DataHubHistoryPanel: React.FC<DataHubHistoryPanelProps> = ({
 
       const deletedBiz = result.deletedImports.reduce((a, d) => a + (d.deletedCounts?.totalBusinessRecords || 0), 0);
       const preserved = result.deletedImports.reduce((a, d) => a + (d.preservedCount || 0), 0);
+      if (result.deletedCount === 0 && result.failedCount > 0) {
+        setError(
+          `No imports were deleted. ${result.failedCount} cleanup request(s) failed; customer records and dashboard totals were left unchanged.`
+        );
+        return;
+      }
+
       setNotice(
-        `Cleanup complete: ${result.deletedCount} import(s) deleted (${deletedBiz} exclusive record(s) removed, ${preserved} shared/cross-module record(s) preserved` +
+        `${result.failedCount > 0 ? 'Cleanup partly completed' : 'Cleanup complete'}: ${result.deletedCount} import(s) deleted (${deletedBiz} exclusive record(s) removed, ${preserved} shared/cross-module record(s) preserved` +
           (result.skippedCount > 0 ? `, ${result.skippedCount} skipped` : '') +
           (result.failedCount > 0 ? `, ${result.failedCount} failed` : '') +
           ').'
@@ -349,7 +362,12 @@ export const DataHubHistoryPanel: React.FC<DataHubHistoryPanelProps> = ({
       setConfirmChecked(false);
       setSelectedIds([]);
       await loadAll();
-      await onDataChanged();
+      // Do not invalidate customer workspaces for an all-failed request. A
+      // successful or partial deletion is refreshed from server-backed APIs;
+      // no counts are inferred from the response in the browser.
+      if (result.deletedCount > 0) {
+        await onDataChanged();
+      }
     } catch (err: any) {
       setError(err?.message || 'Safe deletion failed. No unconfirmed records were removed.');
     } finally {

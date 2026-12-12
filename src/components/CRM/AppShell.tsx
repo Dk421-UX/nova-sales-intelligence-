@@ -105,7 +105,6 @@ export const AppShell: React.FC<AppShellProps> = ({
       label: 'Customers',
       description: 'Directory, 360° profiles, purchases, follow-ups, and segments',
       icon: Users,
-      badge: typeof customerCount === 'number' && customerCount > 0 ? customerCount : null,
     },
     ...(propertiesEnabled
       ? [

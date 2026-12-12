@@ -17,6 +17,10 @@ function buildHeaders(extra: Record<string, string> = {}): Record<string, string
 async function fetchJson<T>(path: string, init: RequestInit = {}, fallback = 'Request failed'): Promise<T> {
   const res = await fetch(`${API_BASE}${path}`, {
     ...init,
+    // Import history and deletion previews must always come from the server.
+    // A stale history response could otherwise reintroduce a deleted import in
+    // the Data Manager immediately after a successful cleanup.
+    cache: init.cache ?? 'no-store',
     headers: buildHeaders((init.headers as Record<string, string>) || {}),
   });
   const contentType = res.headers.get('content-type') || '';

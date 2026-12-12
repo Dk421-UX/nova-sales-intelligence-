@@ -312,3 +312,35 @@ export function normalizeFacingField(raw: unknown): NormalizedFieldResult<string
   };
   return { raw, normalized: map[compact] || rawClean, status: 'OK' };
 }
+
+export function normalizeNameField(raw: unknown): NormalizedFieldResult<string> {
+  const base = normalizeStringField(raw);
+  if (base.status !== 'OK' || !base.normalized) return base;
+  const cleaned = base.normalized
+    .replace(/\s*[,;]+\s*$/g, '')
+    .replace(/\s{2,}/g, ' ')
+    .trim();
+  if (!cleaned) return { raw, normalized: null, status: 'EMPTY' };
+  // Preserve hex hashes / codes / mixed-case business names, only title-case all-lowercase or all-uppercase multi-letter human names
+  const isHexLike = /^[0-9a-f]{16,}$/i.test(cleaned);
+  if (!isHexLike && (cleaned === cleaned.toLowerCase() || cleaned === cleaned.toUpperCase()) && /[a-z]/i.test(cleaned)) {
+    const titleCased = cleaned
+      .toLowerCase()
+      .replace(/(^|\s|[-.])([a-z])/g, (_, sep, ch) => `${sep}${ch.toUpperCase()}`);
+    return { raw, normalized: titleCased, status: 'OK' };
+  }
+  return { raw, normalized: cleaned, status: 'OK' };
+}
+
+export function normalizeAddressField(raw: unknown): NormalizedFieldResult<string> {
+  const base = normalizeStringField(raw);
+  if (base.status !== 'OK' || !base.normalized) return base;
+  const cleaned = base.normalized
+    .replace(/\s*,\s*/g, ', ')
+    .replace(/,{2,}/g, ',')
+    .replace(/^,\s*|,\s*$/g, '')
+    .replace(/\s{2,}/g, ' ')
+    .trim();
+  if (!cleaned) return { raw, normalized: null, status: 'EMPTY' };
+  return { raw, normalized: cleaned, status: 'OK' };
+}

@@ -10,6 +10,8 @@ export type CustomersHubTab = 'DIRECTORY' | 'FOLLOWUPS' | 'PURCHASES' | 'SEGMENT
 
 interface CustomersHubWorkspaceProps {
   organizationId: string;
+  /** Bumped by the shell after a committed import/data cleanup. */
+  dataVersion?: number;
   projects: Project[];
   initialTab?: CustomersHubTab;
   propertiesEnabled?: boolean;
@@ -23,6 +25,7 @@ interface CustomersHubWorkspaceProps {
 
 export const CustomersHubWorkspace: React.FC<CustomersHubWorkspaceProps> = ({
   organizationId,
+  dataVersion = 0,
   projects,
   initialTab = 'DIRECTORY',
   propertiesEnabled = false,
@@ -52,7 +55,7 @@ export const CustomersHubWorkspace: React.FC<CustomersHubWorkspaceProps> = ({
     return () => {
       active = false;
     };
-  }, [organizationId]);
+  }, [organizationId, dataVersion]);
 
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: '1rem', minWidth: 0, width: '100%' }}>
@@ -133,6 +136,7 @@ export const CustomersHubWorkspace: React.FC<CustomersHubWorkspaceProps> = ({
         <CustomerMasterWorkspace
           key={`cust-dir-${organizationId}`}
           organizationId={organizationId}
+          dataVersion={dataVersion}
           projects={projects}
           initialSubTab="CUSTOMERS"
           embeddedInHub
@@ -149,6 +153,7 @@ export const CustomersHubWorkspace: React.FC<CustomersHubWorkspaceProps> = ({
         <CustomerFollowupsPanel
           key={`cust-fup-${organizationId}`}
           organizationId={organizationId}
+          dataVersion={dataVersion}
           onOpenCustomer360={cid => {
             setPendingCustomerId(cid);
             setTab('DIRECTORY');
@@ -161,6 +166,7 @@ export const CustomersHubWorkspace: React.FC<CustomersHubWorkspaceProps> = ({
         <CustomerMasterWorkspace
           key={`cust-purch-${organizationId}`}
           organizationId={organizationId}
+          dataVersion={dataVersion}
           projects={projects}
           initialSubTab="PURCHASES"
           embeddedInHub
@@ -172,6 +178,7 @@ export const CustomersHubWorkspace: React.FC<CustomersHubWorkspaceProps> = ({
         <CustomerRetentionWorkspace
           key={`cust-ret-${organizationId}`}
           organizationId={organizationId}
+          dataVersion={dataVersion}
         />
       )}
     </div>

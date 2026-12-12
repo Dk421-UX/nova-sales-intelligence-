@@ -2073,4 +2073,35 @@ export function runMigrations(db: DatabaseType = getDb()) {
     insertMigration.run(32, '032_import_provenance_ownership_lookup', new Date().toISOString());
     console.log('[Migration] Applied: 032_import_provenance_ownership_lookup');
   }
+
+  // Migration 33: High-throughput customer, provenance, contact, purchase & import_rows indexes
+  if (!appliedVersions.has(33)) {
+    const safeExecIdx = (sql: string) => {
+      try {
+        db.exec(sql);
+      } catch (err: any) {
+        const message = String(err?.message || '').toLowerCase();
+        if (!message.includes('no such table') && !message.includes('no such column')) throw err;
+      }
+    };
+    safeExecIdx(`CREATE INDEX IF NOT EXISTS idx_sq_customers_org_src_imp ON customers(organization_id, source_import_id);`);
+    safeExecIdx(`CREATE INDEX IF NOT EXISTS idx_sq_customers_org_status_created ON customers(organization_id, customer_status, created_at DESC);`);
+    safeExecIdx(`CREATE INDEX IF NOT EXISTS idx_sq_customers_org_norm_name ON customers(organization_id, normalized_name);`);
+    safeExecIdx(`CREATE INDEX IF NOT EXISTS idx_sq_customers_org_ext_code ON customers(organization_id, external_customer_code);`);
+    safeExecIdx(`CREATE INDEX IF NOT EXISTS idx_sq_customer_contacts_org_cust ON customer_contacts(organization_id, customer_id);`);
+    safeExecIdx(`CREATE INDEX IF NOT EXISTS idx_sq_customer_contacts_org_src_imp ON customer_contacts(organization_id, source_import_id);`);
+    safeExecIdx(`CREATE INDEX IF NOT EXISTS idx_sq_customer_contacts_org_norm_val ON customer_contacts(organization_id, normalized_value);`);
+    safeExecIdx(`CREATE INDEX IF NOT EXISTS idx_sq_customer_purchases_org_cust ON customer_purchases(organization_id, customer_id);`);
+    safeExecIdx(`CREATE INDEX IF NOT EXISTS idx_sq_customer_purchases_org_src_imp ON customer_purchases(organization_id, source_import_id);`);
+    safeExecIdx(`CREATE INDEX IF NOT EXISTS idx_sq_source_prov_org_entity ON source_provenance(organization_id, entity_type, entity_id);`);
+    safeExecIdx(`CREATE INDEX IF NOT EXISTS idx_sq_import_rows_target_id ON import_rows(target_entity_id);`);
+    safeExecIdx(`CREATE INDEX IF NOT EXISTS idx_sq_import_rows_imp_outcome ON import_rows(import_id, outcome_status, row_index);`);
+    safeExecIdx(`CREATE INDEX IF NOT EXISTS idx_sq_merge_history_merged_cust ON entity_merge_history(organization_id, merged_customer_id);`);
+    safeExecIdx(`CREATE INDEX IF NOT EXISTS idx_sq_ing_rec_org_imp ON ingestion_records(organization_id, import_id);`);
+    safeExecIdx(`CREATE INDEX IF NOT EXISTS idx_sq_ing_dup_org_imp ON ingestion_duplicate_candidates(organization_id, import_id);`);
+
+    const insertMigration = db.prepare('INSERT INTO schema_migrations (version, name, applied_at) VALUES (?, ?, ?)');
+    insertMigration.run(33, '033_data_foundation_performance_indexes', new Date().toISOString());
+    console.log('[Migration] Applied: 033_data_foundation_performance_indexes');
+  }
 }

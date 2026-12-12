@@ -85,6 +85,35 @@ export const ingestionRepository = {
           }
         }
 
+        const custCodeRes = await db.query<{ id: string; external_customer_code: string }>(
+          `SELECT id, external_customer_code FROM customers
+           WHERE organization_id = $1 AND customer_status <> 'MERGED' AND external_customer_code IS NOT NULL
+           LIMIT 50000`,
+          [ctx.organizationId]
+        );
+        for (const c of custCodeRes.rows) {
+          ingestionSignals.set(hashDuplicateSignal('customer_code', c.external_customer_code), {
+            recordId: c.id,
+            summary: 'CUSTOMER',
+          });
+        }
+
+        const contactSigRes = await db.query<{ customer_id: string; contact_type: string; normalized_value: string }>(
+          `SELECT cc.customer_id, cc.contact_type, cc.normalized_value
+           FROM customer_contacts cc
+           JOIN customers c ON c.organization_id = cc.organization_id AND c.id = cc.customer_id
+           WHERE cc.organization_id = $1 AND c.customer_status <> 'MERGED' AND cc.normalized_value IS NOT NULL
+           LIMIT 50000`,
+          [ctx.organizationId]
+        );
+        for (const ct of contactSigRes.rows) {
+          const sigType = ct.contact_type === 'EMAIL' || ct.contact_type === 'ALTERNATE_EMAIL' ? 'email' : 'phone';
+          ingestionSignals.set(hashDuplicateSignal(sigType, ct.normalized_value), {
+            recordId: ct.customer_id,
+            summary: 'CUSTOMER',
+          });
+        }
+
         const sigRes = await db.query<{ id: string; dataset_category: string; normalized_data: Record<string, unknown> }>(
           `SELECT id, dataset_category, normalized_data
            FROM ingestion_records
@@ -96,13 +125,16 @@ export const ingestionRepository = {
         for (const rec of sigRes.rows) {
           const norm = rec.normalized_data || {};
           if (typeof norm.phone === 'string' && norm.phone) {
-            ingestionSignals.set(hashDuplicateSignal('phone', norm.phone), { recordId: rec.id, summary: rec.dataset_category });
+            const k = hashDuplicateSignal('phone', norm.phone);
+            if (!ingestionSignals.has(k)) ingestionSignals.set(k, { recordId: rec.id, summary: rec.dataset_category });
           }
           if (typeof norm.email === 'string' && norm.email) {
-            ingestionSignals.set(hashDuplicateSignal('email', norm.email), { recordId: rec.id, summary: rec.dataset_category });
+            const k = hashDuplicateSignal('email', norm.email);
+            if (!ingestionSignals.has(k)) ingestionSignals.set(k, { recordId: rec.id, summary: rec.dataset_category });
           }
           if (typeof norm.customer_code === 'string' && norm.customer_code) {
-            ingestionSignals.set(hashDuplicateSignal('customer_code', norm.customer_code), { recordId: rec.id, summary: rec.dataset_category });
+            const k = hashDuplicateSignal('customer_code', norm.customer_code);
+            if (!ingestionSignals.has(k)) ingestionSignals.set(k, { recordId: rec.id, summary: rec.dataset_category });
           }
         }
 
@@ -128,19 +160,43 @@ export const ingestionRepository = {
         propertyKeys.set(pNum, { id: row.id, propertyNumber: row.property_number, status: row.status });
       }
     }
+    const custCodes = db
+      .prepare(`SELECT id, external_customer_code FROM customers WHERE organization_id = ? AND customer_status <> 'MERGED' AND external_customer_code IS NOT NULL LIMIT 50000`)
+      .all(orgId) as Array<{ id: string; external_customer_code: string }>;
+    for (const c of custCodes) {
+      ingestionSignals.set(hashDuplicateSignal('customer_code', c.external_customer_code), { recordId: c.id, summary: 'CUSTOMER' });
+    }
+    try {
+      const contactSigs = db
+        .prepare(
+          `SELECT cc.customer_id, cc.contact_type, cc.normalized_value
+           FROM customer_contacts cc
+           JOIN customers c ON c.organization_id = cc.organization_id AND c.id = cc.customer_id
+           WHERE cc.organization_id = ? AND c.customer_status <> 'MERGED' AND cc.normalized_value IS NOT NULL
+           LIMIT 50000`
+        )
+        .all(orgId) as Array<{ customer_id: string; contact_type: string; normalized_value: string }>;
+      for (const ct of contactSigs) {
+        const sigType = ct.contact_type === 'EMAIL' || ct.contact_type === 'ALTERNATE_EMAIL' ? 'email' : 'phone';
+        ingestionSignals.set(hashDuplicateSignal(sigType, ct.normalized_value), { recordId: ct.customer_id, summary: 'CUSTOMER' });
+      }
+    } catch {}
     const recs = db
       .prepare(`SELECT id, dataset_category, normalized_data FROM ingestion_records WHERE organization_id = ? ORDER BY created_at DESC LIMIT 5000`)
       .all(getSqlOrgId(ctx)) as Array<{ id: string; dataset_category: string; normalized_data: string }>;
     for (const rec of recs) {
       const norm = parseJsonCol<Record<string, unknown>>(rec.normalized_data, {});
       if (typeof norm.phone === 'string' && norm.phone) {
-        ingestionSignals.set(hashDuplicateSignal('phone', norm.phone), { recordId: rec.id, summary: rec.dataset_category });
+        const k = hashDuplicateSignal('phone', norm.phone);
+        if (!ingestionSignals.has(k)) ingestionSignals.set(k, { recordId: rec.id, summary: rec.dataset_category });
       }
       if (typeof norm.email === 'string' && norm.email) {
-        ingestionSignals.set(hashDuplicateSignal('email', norm.email), { recordId: rec.id, summary: rec.dataset_category });
+        const k = hashDuplicateSignal('email', norm.email);
+        if (!ingestionSignals.has(k)) ingestionSignals.set(k, { recordId: rec.id, summary: rec.dataset_category });
       }
       if (typeof norm.customer_code === 'string' && norm.customer_code) {
-        ingestionSignals.set(hashDuplicateSignal('customer_code', norm.customer_code), { recordId: rec.id, summary: rec.dataset_category });
+        const k = hashDuplicateSignal('customer_code', norm.customer_code);
+        if (!ingestionSignals.has(k)) ingestionSignals.set(k, { recordId: rec.id, summary: rec.dataset_category });
       }
     }
 
@@ -416,55 +472,75 @@ export const ingestionRepository = {
           );
         }
 
-        // Batch insert import_rows (chunk size 100) for memory & round-trip efficiency
+        // Batch insert import_rows & duplicate candidates (chunk size 100) for memory & round-trip efficiency
         const chunkSize = 100;
         for (let i = 0; i < input.rows.length; i += chunkSize) {
           const chunk = input.rows.slice(i, i + chunkSize);
+          const rowValuesSql: string[] = [];
+          const rowParams: unknown[] = [];
+          const dupValuesSql: string[] = [];
+          const dupParams: unknown[] = [];
+
           for (const r of chunk) {
             const summaryMsg = r.issues.map(iss => `${iss.code}: ${iss.message}`).slice(0, 3).join('; ') || null;
+            const base = rowParams.length;
+            rowValuesSql.push(
+              `($${base + 1}, $${base + 2}, $${base + 3}, $${base + 4}, $${base + 5}::jsonb, $${base + 6}::jsonb, $${base + 7}, $${base + 8}, $${base + 9}, $${base + 10}::jsonb, $${base + 11}, $${base + 12}::jsonb, 'PENDING')`
+            );
+            rowParams.push(
+              `irow_${input.importId}_${r.rowIndex}_${crypto.randomBytes(2).toString('hex')}`,
+              ctx.organizationId,
+              input.importId,
+              r.rowIndex,
+              JSON.stringify(r.rawObject),
+              JSON.stringify(r.normalizedObject),
+              r.legacyValidationStatus,
+              summaryMsg,
+              r.validationTier,
+              JSON.stringify(r.issues),
+              r.duplicateStatus,
+              JSON.stringify(r.duplicateMatches)
+            );
+
+            for (const m of r.duplicateMatches) {
+              const dBase = dupParams.length;
+              dupValuesSql.push(
+                `($${dBase + 1}, $${dBase + 2}, $${dBase + 3}, $${dBase + 4}, $${dBase + 5}, $${dBase + 6}, $${dBase + 7}, $${dBase + 8}, $${dBase + 9}, $${dBase + 10}, $${dBase + 11}::jsonb)`
+              );
+              dupParams.push(
+                `dup_${input.importId}_${r.rowIndex}_${crypto.randomBytes(2).toString('hex')}`,
+                ctx.organizationId,
+                input.importId,
+                r.rowIndex,
+                input.classification.category,
+                m.matchTier,
+                m.signalType,
+                m.matchKey,
+                m.existingEntityType || null,
+                m.existingEntityId || null,
+                JSON.stringify({ summary: m.summary, conflictingRowIndex: m.conflictingRowIndex || null })
+              );
+            }
+          }
+
+          if (rowValuesSql.length > 0) {
             await db.query(
               `INSERT INTO import_rows (
                  id, organization_id, import_id, row_index, raw_data, normalized_data,
                  validation_status, validation_message, validation_tier, issues,
                  duplicate_status, duplicate_matches, outcome_status
-               ) VALUES ($1, $2, $3, $4, $5::jsonb, $6::jsonb, $7, $8, $9, $10::jsonb, $11, $12::jsonb, 'PENDING')`,
-              [
-                `irow_${input.importId}_${r.rowIndex}_${crypto.randomBytes(2).toString('hex')}`,
-                ctx.organizationId,
-                input.importId,
-                r.rowIndex,
-                JSON.stringify(r.rawObject),
-                JSON.stringify(r.normalizedObject),
-                r.legacyValidationStatus,
-                summaryMsg,
-                r.validationTier,
-                JSON.stringify(r.issues),
-                r.duplicateStatus,
-                JSON.stringify(r.duplicateMatches),
-              ]
+               ) VALUES ${rowValuesSql.join(', ')}`,
+              rowParams
             );
-
-            for (const m of r.duplicateMatches) {
-              await db.query(
-                `INSERT INTO ingestion_duplicate_candidates (
-                   id, organization_id, import_id, row_index, dataset_category,
-                   match_tier, signal_type, match_key, existing_entity_type, existing_entity_id, summary
-                 ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11::jsonb)`,
-                [
-                  `dup_${input.importId}_${r.rowIndex}_${crypto.randomBytes(2).toString('hex')}`,
-                  ctx.organizationId,
-                  input.importId,
-                  r.rowIndex,
-                  input.classification.category,
-                  m.matchTier,
-                  m.signalType,
-                  m.matchKey,
-                  m.existingEntityType || null,
-                  m.existingEntityId || null,
-                  JSON.stringify({ summary: m.summary, conflictingRowIndex: m.conflictingRowIndex || null }),
-                ]
-              );
-            }
+          }
+          if (dupValuesSql.length > 0) {
+            await db.query(
+              `INSERT INTO ingestion_duplicate_candidates (
+                 id, organization_id, import_id, row_index, dataset_category,
+                 match_tier, signal_type, match_key, existing_entity_type, existing_entity_id, summary
+               ) VALUES ${dupValuesSql.join(', ')}`,
+              dupParams
+            );
           }
         }
 
@@ -1111,8 +1187,14 @@ export const ingestionRepository = {
          WHERE organization_id = ? AND id = ?`
       ).run(batchSize, timeoutMs, startIso, startIso, sqlOrgId, importId);
 
+      const checkCancelStmt = db.prepare(`SELECT cancel_requested FROM imports WHERE organization_id = ? AND id = ?`);
+      const markSkipStmt = db.prepare(`UPDATE import_rows SET outcome_status = 'SKIPPED', outcome_message = ? WHERE id = ?`);
+      const markAppliedStmt = db.prepare(`UPDATE import_rows SET outcome_status = 'APPLIED', target_entity_type = ?, target_entity_id = ?, outcome_message = NULL WHERE id = ?`);
+      const markFailedStmt = db.prepare(`UPDATE import_rows SET outcome_status = 'FAILED', outcome_message = ? WHERE id = ?`);
+      const updateProgressStmt = db.prepare(`UPDATE imports SET processed_rows = ?, progress_percent = ?, last_heartbeat_at = ? WHERE organization_id = ? AND id = ?`);
+
       for (let b = 0; b < rows.length; b += batchSize) {
-        const dbCancelRow = db.prepare(`SELECT cancel_requested FROM imports WHERE organization_id = ? AND id = ?`).get(sqlOrgId, importId) as any;
+        const dbCancelRow = checkCancelStmt.get(sqlOrgId, importId) as any;
         if (activeHandle.cancelRequested || Boolean(dbCancelRow?.cancel_requested)) {
           throw new TenantDomainError(409, 'IMPORT_CANCELLED_MID_RUN', 'Import cancelled cleanly mid-execution; uncommitted changes rolled back.');
         }
@@ -1127,13 +1209,13 @@ export const ingestionRepository = {
             if (!skipInvalid && tier === 'INVALID') {
               throw new TenantDomainError(400, 'IMPORT_HAS_INVALID_ROWS', `Row ${row.row_index} failed validation.`);
             }
-            db.prepare(`UPDATE import_rows SET outcome_status = 'SKIPPED', outcome_message = ? WHERE id = ?`).run(row.validation_message || 'Skipped invalid row', row.id);
+            markSkipStmt.run(row.validation_message || 'Skipped invalid row', row.id);
             skippedCount++;
             processedCount++;
             continue;
           }
           if (row.duplicate_status === 'EXACT_DUPLICATE' && category !== 'PROPERTIES' && category !== 'INVENTORY' && category !== 'PROJECTS') {
-            db.prepare(`UPDATE import_rows SET outcome_status = 'SKIPPED', outcome_message = 'Skipped exact duplicate candidate' WHERE id = ?`).run(row.id);
+            markSkipStmt.run('Skipped exact duplicate candidate', row.id);
             skippedCount++;
             processedCount++;
             continue;
@@ -1143,19 +1225,17 @@ export const ingestionRepository = {
           const raw = parseJsonCol<Record<string, unknown>>(row.raw_data, {});
           try {
             const target = persistRowSqlite(db, sqlOrgId, imp, row, category, norm, raw);
-            db.prepare(`UPDATE import_rows SET outcome_status = 'APPLIED', target_entity_type = ?, target_entity_id = ?, outcome_message = NULL WHERE id = ?`)
-              .run(target.entityType, target.entityId, row.id);
+            markAppliedStmt.run(target.entityType, target.entityId, row.id);
             appliedCount++;
           } catch (err: any) {
-            db.prepare(`UPDATE import_rows SET outcome_status = 'FAILED', outcome_message = ? WHERE id = ?`).run(err?.message || 'Row persistence failure', row.id);
+            markFailedStmt.run(err?.message || 'Row persistence failure', row.id);
             failedCount++;
           }
           processedCount++;
         }
 
         const pct = Math.min(100, Math.round((processedCount / totalToProcess) * 100));
-        db.prepare(`UPDATE imports SET processed_rows = ?, progress_percent = ?, last_heartbeat_at = ? WHERE organization_id = ? AND id = ?`)
-          .run(processedCount, pct, new Date().toISOString(), sqlOrgId, importId);
+        updateProgressStmt.run(processedCount, pct, new Date().toISOString(), sqlOrgId, importId);
       }
 
       const durationMs = Date.now() - startMs;
@@ -1405,25 +1485,51 @@ async function persistRowPostgres(
     }
   }
 
+  let normalizedTargetType: string | null = null;
+  let normalizedTargetId: string | null = null;
+
   // CUSTOMERS, CUSTOMER_CONTACTS, PURCHASE_RECORDS -> promote to normalized Customer Master / Purchases + Provenance (zero auto-merging)
   if (category === 'CUSTOMERS' || category === 'CUSTOMER_CONTACTS' || category === 'PURCHASE_RECORDS') {
     const custName = String(norm.customer_name || '').trim() || 'Unnamed Customer';
+    const normalizedName = custName.toLowerCase().replace(/[^a-z0-9\s.'-]/g, ' ').replace(/\s+/g, ' ').trim() || null;
     const nameParts = custName.split(/\s+/);
     const firstName = nameParts[0] || null;
     const lastName = nameParts.length > 1 ? nameParts.slice(1).join(' ') : null;
+    const qualityScore = norm.phone || norm.email ? (row.validation_tier === 'VALID' ? 100 : 85) : 70;
 
-    // Idempotent within same (import_id, row_index) only; never merges across distinct customers automatically
-    const existingCust = await db.query<{ id: string }>(
+    // Idempotent within same (import_id, row_index); for PURCHASE_RECORDS also link to existing authoritative customer if code/contact matches
+    let existingCust = await db.query<{ id: string }>(
       `SELECT id FROM customers WHERE organization_id = $1 AND source_import_id = $2 AND source_row_index = $3 LIMIT 1`,
       [organizationId, imp.id, row.row_index]
     );
+    if (!existingCust.rows[0] && category === 'PURCHASE_RECORDS') {
+      if (norm.customer_code) {
+        existingCust = await db.query<{ id: string }>(
+          `SELECT id FROM customers WHERE organization_id = $1 AND customer_status <> 'MERGED' AND LOWER(external_customer_code) = LOWER($2) LIMIT 1`,
+          [organizationId, String(norm.customer_code)]
+        );
+      }
+      if (!existingCust.rows[0] && (norm.phone || norm.email)) {
+        const contactVals = [norm.phone, norm.email].filter((v): v is string => typeof v === 'string' && v.length > 0);
+        if (contactVals.length > 0) {
+          existingCust = await db.query<{ id: string }>(
+            `SELECT c.id FROM customers c
+             JOIN customer_contacts cc ON cc.organization_id = c.organization_id AND cc.customer_id = c.id
+             WHERE c.organization_id = $1 AND c.customer_status <> 'MERGED' AND cc.normalized_value = ANY($2::text[])
+             LIMIT 1`,
+            [organizationId, contactVals]
+          );
+        }
+      }
+    }
     const custId = existingCust.rows[0]?.id || `cust_${Date.now()}_${row.row_index}_${crypto.randomBytes(2).toString('hex')}`;
     if (!existingCust.rows[0]) {
       await db.query(
         `INSERT INTO customers (
            id, organization_id, external_customer_code, customer_name, first_name, last_name,
-           address, city, customer_status, verification_status, notes, source_import_id, source_row_index
-         ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'ACTIVE', 'UNVERIFIED', $9, $10, $11)`,
+           normalized_name, quality_score, address, city, state, country,
+           customer_status, verification_status, notes, source_import_id, source_row_index
+         ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, 'ACTIVE', 'UNVERIFIED', $13, $14, $15)`,
         [
           custId,
           organizationId,
@@ -1431,8 +1537,12 @@ async function persistRowPostgres(
           custName,
           firstName,
           lastName,
+          normalizedName,
+          qualityScore,
           norm.location ? String(norm.location) : null,
           norm.city ? String(norm.city) : null,
+          norm.state ? String(norm.state) : null,
+          norm.country ? String(norm.country) : null,
           norm.notes ? String(norm.notes) : null,
           imp.id,
           row.row_index,
@@ -1458,9 +1568,9 @@ async function persistRowPostgres(
           ]
         );
       };
-      await addContactPg('PHONE', raw.Mobile || raw.Phone || norm.phone, norm.phone, true);
-      await addContactPg('ALTERNATE_PHONE', norm.alternate_phone, norm.alternate_phone, false);
-      await addContactPg('EMAIL', raw.Email || raw.Mail || norm.email, norm.email, !norm.phone);
+      await addContactPg('PHONE', raw.Mobile || raw.Phone || raw['Phone Number'] || norm.phone, norm.phone, true);
+      await addContactPg('ALTERNATE_PHONE', raw['Alternate Phone'] || norm.alternate_phone, norm.alternate_phone, false);
+      await addContactPg('EMAIL', raw.Email || raw.Mail || raw['Email Address'] || norm.email, norm.email, !norm.phone);
     }
 
     let finalEntityType: string = 'CUSTOMER';
@@ -1508,6 +1618,9 @@ async function persistRowPostgres(
       finalEntityType = 'PURCHASE';
       finalEntityId = purchId;
     }
+
+    normalizedTargetType = finalEntityType;
+    normalizedTargetId = finalEntityId;
 
     await db.query(
       `INSERT INTO source_provenance (
@@ -1557,6 +1670,9 @@ async function persistRowPostgres(
       imp.source_sha256 || null,
     ]
   );
+  if (normalizedTargetType && normalizedTargetId) {
+    return { entityType: normalizedTargetType, entityId: normalizedTargetId };
+  }
   return { entityType: `INGESTION_${category}`, entityId: res.rows[0]?.id || id };
 }
 
@@ -1661,19 +1777,49 @@ function persistRowSqlite(
     }
   }
 
+  let normalizedTargetType: string | null = null;
+  let normalizedTargetId: string | null = null;
+
   if (category === 'CUSTOMERS' || category === 'CUSTOMER_CONTACTS' || category === 'PURCHASE_RECORDS') {
     const custName = String(norm.customer_name || '').trim() || 'Unnamed Customer';
+    const normalizedName = custName.toLowerCase().replace(/[^a-z0-9\s.'-]/g, ' ').replace(/\s+/g, ' ').trim() || null;
     const parts = custName.split(/\s+/);
-    const existingCust = db
+    const qualityScore = norm.phone || norm.email ? (row.validation_tier === 'VALID' ? 100 : 85) : 70;
+
+    let existingCust = db
       .prepare(`SELECT id FROM customers WHERE organization_id = ? AND source_import_id = ? AND source_row_index = ? LIMIT 1`)
       .get(organizationId, imp.id, row.row_index) as { id: string } | undefined;
+
+    if (!existingCust && category === 'PURCHASE_RECORDS') {
+      if (norm.customer_code) {
+        existingCust = db
+          .prepare(`SELECT id FROM customers WHERE organization_id = ? AND customer_status <> 'MERGED' AND LOWER(external_customer_code) = LOWER(?) LIMIT 1`)
+          .get(organizationId, String(norm.customer_code)) as { id: string } | undefined;
+      }
+      if (!existingCust && (norm.phone || norm.email)) {
+        const contactVals = [norm.phone, norm.email].filter((v): v is string => typeof v === 'string' && v.length > 0);
+        if (contactVals.length > 0) {
+          const ph = contactVals.map(() => '?').join(',');
+          existingCust = db
+            .prepare(
+              `SELECT c.id FROM customers c
+               JOIN customer_contacts cc ON cc.organization_id = c.organization_id AND cc.customer_id = c.id
+               WHERE c.organization_id = ? AND c.customer_status <> 'MERGED' AND cc.normalized_value IN (${ph})
+               LIMIT 1`
+            )
+            .get(organizationId, ...contactVals) as { id: string } | undefined;
+        }
+      }
+    }
+
     const custId = existingCust?.id || `cust_${Date.now()}_${row.row_index}_${crypto.randomBytes(2).toString('hex')}`;
     if (!existingCust) {
       db.prepare(
         `INSERT INTO customers (
            id, organization_id, external_customer_code, customer_name, first_name, last_name,
-           address, city, customer_status, verification_status, notes, source_import_id, source_row_index, created_at, updated_at
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'ACTIVE', 'UNVERIFIED', ?, ?, ?, ?, ?)`
+           normalized_name, quality_score, address, city, state, country,
+           customer_status, verification_status, notes, source_import_id, source_row_index, created_at, updated_at
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'ACTIVE', 'UNVERIFIED', ?, ?, ?, ?, ?)`
       ).run(
         custId,
         organizationId,
@@ -1681,8 +1827,12 @@ function persistRowSqlite(
         custName,
         parts[0] || null,
         parts.length > 1 ? parts.slice(1).join(' ') : null,
+        normalizedName,
+        qualityScore,
         norm.location ? String(norm.location) : null,
         norm.city ? String(norm.city) : null,
+        norm.state ? String(norm.state) : null,
+        norm.country ? String(norm.country) : null,
         norm.notes ? String(norm.notes) : null,
         imp.id,
         row.row_index,
@@ -1709,9 +1859,9 @@ function persistRowSqlite(
           now
         );
       };
-      addContactSql('PHONE', norm.phone, norm.phone, true);
-      addContactSql('ALTERNATE_PHONE', norm.alternate_phone, norm.alternate_phone, false);
-      addContactSql('EMAIL', norm.email, norm.email, !norm.phone);
+      addContactSql('PHONE', raw.Mobile || raw.Phone || raw['Phone Number'] || norm.phone, norm.phone, true);
+      addContactSql('ALTERNATE_PHONE', raw['Alternate Phone'] || norm.alternate_phone, norm.alternate_phone, false);
+      addContactSql('EMAIL', raw.Email || raw.Mail || raw['Email Address'] || norm.email, norm.email, !norm.phone);
     }
 
     let finalEntityType = 'CUSTOMER';
@@ -1758,6 +1908,9 @@ function persistRowSqlite(
       finalEntityId = purchId;
     }
 
+    normalizedTargetType = finalEntityType;
+    normalizedTargetId = finalEntityId;
+
     db.prepare(
       `INSERT INTO source_provenance (
          id, organization_id, entity_type, entity_id, import_id, import_row_id,
@@ -1791,6 +1944,9 @@ function persistRowSqlite(
       `INSERT INTO ingestion_records (id, organization_id, import_id, import_row_id, dataset_category, entity_key, raw_data, normalized_data, duplicate_status, source_checksum, created_at, updated_at)
        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
     ).run(id, organizationId, imp.id, row.id, category, entityKey, JSON.stringify(raw), JSON.stringify(norm), row.duplicate_status || 'NO_MATCH', imp.source_sha256 || null, now, now);
+  }
+  if (normalizedTargetType && normalizedTargetId) {
+    return { entityType: normalizedTargetType, entityId: normalizedTargetId };
   }
   return { entityType: `INGESTION_${category}`, entityId: id };
 }

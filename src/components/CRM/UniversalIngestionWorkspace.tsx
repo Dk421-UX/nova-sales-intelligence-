@@ -573,7 +573,7 @@ export const UniversalIngestionWorkspace: React.FC<UniversalIngestionWorkspacePr
             >
               <input
                 type="file"
-                accept=".xlsx,.xls,.csv"
+                accept=".xlsx,.xls,.csv,.tsv"
                 style={{ display: 'none' }}
                 onChange={e => {
                   const chosen = e.target.files?.[0];
@@ -583,7 +583,7 @@ export const UniversalIngestionWorkspace: React.FC<UniversalIngestionWorkspacePr
               />
               {isAnalyzing ? <RefreshCw size={28} className="animate-spin" color="var(--brand-gold)" /> : <FileSpreadsheet size={28} color="var(--brand-gold)" />}
               <div style={{ fontWeight: 700, color: '#fff' }}>
-                {isAnalyzing ? 'Analyzing file contents, headers & quality...' : 'Drop .xlsx, .xls, or .csv here or click to browse'}
+                {isAnalyzing ? 'Analyzing file contents, headers & quality...' : 'Drop .xlsx, .xls, .csv, or .tsv here or click to browse'}
               </div>
               <div style={{ fontSize: '0.78rem', color: 'var(--text-muted)' }}>
                 Max 15MB • Private tenant-scoped storage • Zero automatic entity merging

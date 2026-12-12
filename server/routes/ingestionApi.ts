@@ -30,10 +30,10 @@ const ingestionUpload = multer({
   storage: multer.memoryStorage(),
   limits: { fileSize: MAX_INGESTION_FILE_BYTES, files: 1 },
   fileFilter: (_req, file, cb) => {
-    if (/\.(xlsx|xls|csv)$/i.test(file.originalname)) {
+    if (/\.(xlsx|xls|csv|tsv)$/i.test(file.originalname)) {
       return cb(null, true);
     }
-    return cb(new Error('Unsupported file extension. Allowed formats: .xlsx, .xls, .csv'));
+    return cb(new Error('Unsupported file extension. Allowed formats: .xlsx, .xls, .csv, .tsv'));
   },
 });
 

@@ -3,11 +3,13 @@ import { DeterministicDuplicateDetector, ExistingDuplicateLookup } from './dupli
 import {
   isEmptyCellValue,
   maskSensitiveValue,
+  normalizeAddressField,
   normalizeBooleanField,
   normalizeCurrencyField,
   normalizeDateField,
   normalizeEmailField,
   normalizeFacingField,
+  normalizeNameField,
   normalizeNumberField,
   normalizePhoneField,
   normalizeStatusField,
@@ -61,6 +63,10 @@ function normalizeByField(fieldKey: string, rawValue: unknown): NormalizedFieldR
     case 'string':
     default: {
       if (fieldKey === 'facing') return normalizeFacingField(rawValue);
+      if (fieldKey === 'customer_name') return normalizeNameField(rawValue);
+      if (fieldKey === 'location' || fieldKey === 'city' || fieldKey === 'state' || fieldKey === 'country') {
+        return normalizeAddressField(rawValue);
+      }
       return normalizeStringField(rawValue);
     }
   }
@@ -101,6 +107,11 @@ export function profileAndValidateDataset(
   }));
 
   const analyzedRows: AnalyzedRowResult[] = [];
+  const malformedMap = new Map<number, string>();
+  for (const mf of parsed.malformedRows || []) {
+    const prev = malformedMap.get(mf.rowIndex);
+    malformedMap.set(mf.rowIndex, prev ? `${prev} ${mf.reason}` : mf.reason);
+  }
   let emptyRows = 0;
   let validRows = 0;
   let warningRows = 0;
@@ -122,6 +133,19 @@ export function profileAndValidateDataset(
     const normalizedObject: Record<string, unknown> = {};
     const issues: ValidationIssue[] = [];
     const mappedSourceByField = new Map<string, string>();
+
+    const malformedReason = malformedMap.get(row.rowIndex);
+    if (malformedReason) {
+      issues.push({
+        rowIndex: row.rowIndex,
+        sourceColumn: '(row-structure)',
+        canonicalField: 'row_structure',
+        maskedValue: '',
+        severity: 'WARNING',
+        code: 'MALFORMED_ROW_STRUCTURE',
+        message: malformedReason,
+      });
+    }
 
     for (let i = 0; i < mappings.length; i++) {
       const mapping = mappings[i];

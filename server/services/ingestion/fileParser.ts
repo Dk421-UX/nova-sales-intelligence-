@@ -58,23 +58,23 @@ export function detectFileFormatFromContent(buffer: Buffer, originalFilename: st
     return 'xls';
   }
 
-  if (ext === '.csv') {
+  if (ext === '.csv' || ext === '.tsv') {
     if (isZip || isOle2) {
-      throw new Error('Invalid .csv file: binary Excel container uploaded with .csv extension.');
+      throw new Error(`Invalid ${ext} file: binary Excel container uploaded with ${ext} extension.`);
     }
     const sample = buffer.subarray(0, 1024);
     const hasUtf16Bom = (sample[0] === 0xff && sample[1] === 0xfe) || (sample[0] === 0xfe && sample[1] === 0xff);
     if (!hasUtf16Bom && sample.includes(0x00)) {
-      throw new Error('Invalid .csv file: binary NUL bytes detected.');
+      throw new Error(`Invalid ${ext} file: binary NUL bytes detected.`);
     }
     const headLower = sample.toString('utf-8').trimStart().toLowerCase();
     if (headLower.startsWith('<!doctype html') || headLower.startsWith('<html') || headLower.startsWith('<script')) {
-      throw new Error('Invalid .csv file: HTML or script payload detected instead of delimited text.');
+      throw new Error(`Invalid ${ext} file: HTML or script payload detected instead of delimited text.`);
     }
     return 'csv';
   }
 
-  throw new Error('Unsupported file extension. Only .xlsx, .xls, and .csv files are permitted.');
+  throw new Error('Unsupported file extension. Only .xlsx, .xls, .csv, and .tsv files are permitted.');
 }
 
 function decodeTextBuffer(buffer: Buffer): { text: string; encoding: string } {
@@ -140,8 +140,9 @@ export function detectCsvDelimiter(sampleText: string): string {
   return bestDelimiter;
 }
 
-function parseCsvRows(text: string, delimiter: string): unknown[][] {
+function parseCsvRows(text: string, delimiter: string): { rows: unknown[][]; unclosedQuoteRowIndices: number[] } {
   const rows: unknown[][] = [];
+  const unclosedQuoteRowIndices: number[] = [];
   let row: string[] = [];
   let field = '';
   let inQuotes = false;
@@ -190,12 +191,15 @@ function parseCsvRows(text: string, delimiter: string): unknown[][] {
     }
   }
 
+  if (inQuotes) {
+    unclosedQuoteRowIndices.push(rows.length + 1);
+  }
   if (field.length > 0 || row.length > 0) {
     row.push(field);
     rows.push(row);
   }
 
-  return rows;
+  return { rows, unclosedQuoteRowIndices };
 }
 
 export function detectUniversalHeaderRowIndex(matrix: unknown[][]): number {
@@ -275,13 +279,18 @@ export function parseTabularBuffer(
   let encoding = 'binary-ooxml';
   let delimiter: string | undefined;
 
+  let unclosedQuoteRowIndices: number[] = [];
+
   if (format === 'csv') {
     const decoded = decodeTextBuffer(buffer);
     encoding = decoded.encoding;
-    delimiter = detectCsvDelimiter(decoded.text.slice(0, 8192));
-    matrix = parseCsvRows(decoded.text, delimiter);
-    sheets = ['CSV'];
-    selectedSheet = 'CSV';
+    const ext = path.extname(String(originalFilename || '')).toLowerCase();
+    delimiter = ext === '.tsv' ? '\t' : detectCsvDelimiter(decoded.text.slice(0, 8192));
+    const parsedCsv = parseCsvRows(decoded.text, delimiter);
+    matrix = parsedCsv.rows;
+    unclosedQuoteRowIndices = parsedCsv.unclosedQuoteRowIndices;
+    sheets = [ext === '.tsv' ? 'TSV' : 'CSV'];
+    selectedSheet = sheets[0];
   } else {
     encoding = format === 'xlsx' ? 'ooxml-xlsx' : 'ole2-xls';
     const wb = xlsx.read(buffer, { type: 'buffer', cellDates: false });
@@ -370,16 +379,38 @@ export function parseTabularBuffer(
     throw new Error(`Dataset contains ${dataRowCount} rows, exceeding maximum limit of ${MAX_INGESTION_ROWS} rows.`);
   }
 
+  const unclosedSet = new Set(unclosedQuoteRowIndices);
+  const malformedRows: Array<{ rowIndex: number; columnCount: number; expectedColumnCount: number; reason: string }> = [];
   const rows: Array<{ rowIndex: number; values: unknown[]; rawObject: Record<string, unknown> }> = [];
   for (let r = headerRowIndex + 1; r < matrix.length; r++) {
     const rowArr = Array.isArray(matrix[r]) ? matrix[r] : [];
+    const oneBasedRow = r + 1;
+    const isNonEmpty = rowArr.some(c => c !== null && c !== undefined && String(c).trim() !== '');
+    if (format === 'csv' && isNonEmpty && rowArr.length !== rawHeaderRow.length) {
+      malformedRows.push({
+        rowIndex: oneBasedRow,
+        columnCount: rowArr.length,
+        expectedColumnCount: rawHeaderRow.length,
+        reason: rowArr.length < rawHeaderRow.length
+          ? `Row has fewer columns (${rowArr.length}) than header (${rawHeaderRow.length}); missing trailing cells padded with null.`
+          : `Row has more columns (${rowArr.length}) than header (${rawHeaderRow.length}); extra trailing cells beyond mapped columns were ignored.`,
+      });
+    }
+    if (unclosedSet.has(oneBasedRow)) {
+      malformedRows.push({
+        rowIndex: oneBasedRow,
+        columnCount: rowArr.length,
+        expectedColumnCount: rawHeaderRow.length,
+        reason: 'Unclosed quotation mark detected at end of delimited file.',
+      });
+    }
     const values = activeColIndices.map(colIdx => (colIdx < rowArr.length ? rowArr[colIdx] ?? null : null));
     const rawObject: Record<string, unknown> = {};
     for (let i = 0; i < rawHeaders.length; i++) {
       rawObject[rawHeaders[i]] = values[i];
     }
     rows.push({
-      rowIndex: r + 1, // 1-based spreadsheet row number
+      rowIndex: oneBasedRow, // 1-based spreadsheet row number
       values,
       rawObject,
     });
@@ -398,5 +429,6 @@ export function parseTabularBuffer(
     normalizedHeaders,
     totalRawRows: rows.length,
     rows,
+    malformedRows: malformedRows.length > 0 ? malformedRows : undefined,
   };
 }

@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   CalendarClock,
   CheckCircle2,
@@ -14,6 +14,7 @@ type FollowupFilter = 'ALL' | 'OVERDUE' | 'DUE_TODAY' | 'UPCOMING' | 'COMPLETED'
 
 interface CustomerFollowupsPanelProps {
   organizationId: string;
+  dataVersion?: number;
   onOpenCustomer360?: (customerId: string) => void;
   onAskAi?: (prompt: string, context?: { customerId?: string | null; contextLabel?: string | null }) => void;
 }
@@ -48,6 +49,7 @@ function classifyFollowup(f: any): 'OVERDUE' | 'DUE_TODAY' | 'UPCOMING' | 'COMPL
 
 export const CustomerFollowupsPanel: React.FC<CustomerFollowupsPanelProps> = ({
   organizationId,
+  dataVersion = 0,
   onOpenCustomer360,
   onAskAi,
 }) => {
@@ -65,8 +67,9 @@ export const CustomerFollowupsPanel: React.FC<CustomerFollowupsPanelProps> = ({
   const [title, setTitle] = useState('');
   const [dueAt, setDueAt] = useState(() => new Date(Date.now() + 86_400_000).toISOString().slice(0, 16));
   const [notes, setNotes] = useState('');
+  const loadRequestRef = useRef(0);
 
-  const loadData = async () => {
+  const loadData = async (requestVersion = ++loadRequestRef.current) => {
     setLoading(true);
     setError(null);
     try {
@@ -77,19 +80,21 @@ export const CustomerFollowupsPanel: React.FC<CustomerFollowupsPanelProps> = ({
           ? api.listWorkspaceMembers(organizationId).catch(() => ({ members: [] }))
           : Promise.resolve({ members: [] }),
       ]);
+      if (requestVersion !== loadRequestRef.current) return;
       setFollowups(fupRes.followups || []);
       setCustomers(custRes.customers || []);
       setTeamMembers((memRes.members || []).filter((m: any) => m.status === 'ACTIVE'));
     } catch (err: any) {
+      if (requestVersion !== loadRequestRef.current) return;
       setError(err?.message || 'Unable to load follow-ups.');
     } finally {
-      setLoading(false);
+      if (requestVersion === loadRequestRef.current) setLoading(false);
     }
   };
 
   useEffect(() => {
-    void loadData();
-  }, [organizationId]);
+    void loadData(++loadRequestRef.current);
+  }, [organizationId, dataVersion]);
 
   const classified = useMemo(
     () => followups.map(f => ({ ...f, bucket: classifyFollowup(f) })),

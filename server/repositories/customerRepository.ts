@@ -30,66 +30,47 @@ function parseJsonSafe<T>(val: unknown, fallback: T): T {
   return fallback;
 }
 
-export const customerRepository = {
-  async listCustomers(
-    ctx: ScopeContext,
-    filters: { q?: string; city?: string; status?: string; verificationStatus?: string; limit?: number; offset?: number } = {}
-  ) {
-    assertStaffContext(ctx);
-    const limit = Math.max(1, Math.min(200, filters.limit || 50));
-    const offset = Math.max(0, filters.offset || 0);
+function buildCustomerWhereSql(
+  ctx: ScopeContext,
+  filters: { q?: string; city?: string; status?: string; verificationStatus?: string },
+  dialect: 'pg' | 'sqlite'
+): { whereSql: string; params: unknown[] } {
+  const clauses: string[] = [];
+  const params: unknown[] = [];
 
-    if (isPostgresEnabled()) {
-      return runScopedRead(ctx, async db => {
-        const clauses = ['c.organization_id = $1'];
-        const params: unknown[] = [ctx.organizationId];
-        if (filters.q?.trim()) {
-          params.push(`%${filters.q.trim().toLowerCase()}%`);
-          const pIdx = params.length;
-          clauses.push(`(LOWER(c.customer_name) LIKE $${pIdx} OR LOWER(COALESCE(c.external_customer_code, '')) LIKE $${pIdx} OR EXISTS (SELECT 1 FROM customer_contacts cc WHERE cc.organization_id = c.organization_id AND cc.customer_id = c.id AND (LOWER(cc.raw_value) LIKE $${pIdx} OR LOWER(COALESCE(cc.normalized_value, '')) LIKE $${pIdx})))`);
-        }
-        if (filters.city?.trim()) {
-          params.push(filters.city.trim().toLowerCase());
-          clauses.push(`LOWER(COALESCE(c.city, '')) = $${params.length}`);
-        }
-        if (filters.status) {
-          params.push(filters.status);
-          clauses.push(`c.customer_status = $${params.length}`);
-        } else {
-          clauses.push(`c.customer_status <> 'MERGED'`);
-        }
-        if (filters.verificationStatus) {
-          params.push(filters.verificationStatus);
-          clauses.push(`c.verification_status = $${params.length}`);
-        }
-        params.push(limit, offset);
-
-        const res = await db.query<any>(
-          `SELECT c.*,
-                  (SELECT json_agg(json_build_object('id', cc.id, 'contactType', cc.contact_type, 'rawValue', cc.raw_value, 'normalizedValue', cc.normalized_value, 'isPrimary', cc.is_primary, 'verificationStatus', cc.verification_status))
-                   FROM customer_contacts cc WHERE cc.organization_id = c.organization_id AND cc.customer_id = c.id) AS contacts,
-                  (SELECT COUNT(*)::int FROM customer_purchases cp WHERE cp.organization_id = c.organization_id AND cp.customer_id = c.id) AS purchase_count,
-                  (SELECT COALESCE(SUM(cp.amount), 0)::float8 FROM customer_purchases cp WHERE cp.organization_id = c.organization_id AND cp.customer_id = c.id) AS total_purchase_amount
-           FROM customers c
-           WHERE ${clauses.join(' AND ')}
-           ORDER BY c.created_at DESC
-           LIMIT $${params.length - 1} OFFSET $${params.length}`,
-          params
-        );
-        return res.rows.map(r => ({
-          ...r,
-          contacts: Array.isArray(r.contacts) ? r.contacts : [],
-        }));
-      });
+  if (dialect === 'pg') {
+    params.push(ctx.organizationId);
+    clauses.push(`c.organization_id = $${params.length}`);
+    if (filters.q?.trim()) {
+      params.push(`%${filters.q.trim().toLowerCase()}%`);
+      const pIdx = params.length;
+      clauses.push(
+        `(LOWER(c.customer_name) LIKE $${pIdx} OR LOWER(COALESCE(c.external_customer_code, '')) LIKE $${pIdx} OR LOWER(COALESCE(c.city, '')) LIKE $${pIdx} OR EXISTS (SELECT 1 FROM customer_contacts cc WHERE cc.organization_id = c.organization_id AND cc.customer_id = c.id AND (LOWER(cc.raw_value) LIKE $${pIdx} OR LOWER(COALESCE(cc.normalized_value, '')) LIKE $${pIdx})))`
+      );
     }
-
-    const db = getDb();
-    const clauses = ['c.organization_id = ?'];
-    const params: unknown[] = [ctx.organizationId];
+    if (filters.city?.trim()) {
+      params.push(filters.city.trim().toLowerCase());
+      clauses.push(`LOWER(COALESCE(c.city, '')) = $${params.length}`);
+    }
+    if (filters.status) {
+      params.push(filters.status);
+      clauses.push(`c.customer_status = $${params.length}`);
+    } else {
+      clauses.push(`c.customer_status <> 'MERGED'`);
+    }
+    if (filters.verificationStatus) {
+      params.push(filters.verificationStatus);
+      clauses.push(`c.verification_status = $${params.length}`);
+    }
+  } else {
+    params.push(ctx.organizationId);
+    clauses.push('c.organization_id = ?');
     if (filters.q?.trim()) {
       const like = `%${filters.q.trim().toLowerCase()}%`;
-      clauses.push(`(LOWER(c.customer_name) LIKE ? OR LOWER(COALESCE(c.external_customer_code, '')) LIKE ? OR EXISTS (SELECT 1 FROM customer_contacts cc WHERE cc.organization_id = c.organization_id AND cc.customer_id = c.id AND (LOWER(cc.raw_value) LIKE ? OR LOWER(COALESCE(cc.normalized_value, '')) LIKE ?)))`);
-      params.push(like, like, like, like);
+      clauses.push(
+        `(LOWER(c.customer_name) LIKE ? OR LOWER(COALESCE(c.external_customer_code, '')) LIKE ? OR LOWER(COALESCE(c.city, '')) LIKE ? OR EXISTS (SELECT 1 FROM customer_contacts cc WHERE cc.organization_id = c.organization_id AND cc.customer_id = c.id AND (LOWER(cc.raw_value) LIKE ? OR LOWER(COALESCE(cc.normalized_value, '')) LIKE ?)))`
+      );
+      params.push(like, like, like, like, like);
     }
     if (filters.city?.trim()) {
       clauses.push(`LOWER(COALESCE(c.city, '')) = ?`);
@@ -105,22 +86,130 @@ export const customerRepository = {
       clauses.push(`c.verification_status = ?`);
       params.push(filters.verificationStatus);
     }
+  }
+
+  return { whereSql: clauses.join(' AND '), params };
+}
+
+export const customerRepository = {
+  async countCustomers(
+    ctx: ScopeContext,
+    filters: { q?: string; city?: string; status?: string; verificationStatus?: string } = {}
+  ): Promise<number> {
+    assertStaffContext(ctx);
+    if (isPostgresEnabled()) {
+      return runScopedRead(ctx, async db => {
+        const { whereSql, params } = buildCustomerWhereSql(ctx, filters, 'pg');
+        const res = await db.query<{ c: number }>(`SELECT COUNT(*)::int AS c FROM customers c WHERE ${whereSql}`, params);
+        return Number(res.rows[0]?.c || 0);
+      });
+    }
+    const db = getDb();
+    const { whereSql, params } = buildCustomerWhereSql(ctx, filters, 'sqlite');
+    const row = db.prepare(`SELECT COUNT(*) AS c FROM customers c WHERE ${whereSql}`).get(...params) as { c: number } | undefined;
+    return Number(row?.c || 0);
+  },
+
+  async listCustomers(
+    ctx: ScopeContext,
+    filters: { q?: string; city?: string; status?: string; verificationStatus?: string; sortBy?: string; limit?: number; offset?: number } = {}
+  ) {
+    assertStaffContext(ctx);
+    const limit = Math.max(1, Math.min(200, filters.limit || 50));
+    const offset = Math.max(0, filters.offset || 0);
+    const sortBy = String(filters.sortBy || 'RECENT').toUpperCase();
+
+    if (isPostgresEnabled()) {
+      return runScopedRead(ctx, async db => {
+        const { whereSql, params } = buildCustomerWhereSql(ctx, filters, 'pg');
+        params.push(limit, offset);
+        const orderSql =
+          sortBy === 'NAME_ASC'
+            ? `LOWER(c.customer_name) ASC, c.created_at DESC`
+            : sortBy === 'PURCHASES_DESC'
+            ? `purchase_count DESC, c.created_at DESC`
+            : `c.created_at DESC`;
+
+        const res = await db.query<any>(
+          `SELECT c.*,
+                  (SELECT json_agg(json_build_object('id', cc.id, 'contactType', cc.contact_type, 'rawValue', cc.raw_value, 'normalizedValue', cc.normalized_value, 'isPrimary', cc.is_primary, 'verificationStatus', cc.verification_status))
+                   FROM customer_contacts cc WHERE cc.organization_id = c.organization_id AND cc.customer_id = c.id) AS contacts,
+                  (SELECT COUNT(*)::int FROM customer_purchases cp WHERE cp.organization_id = c.organization_id AND cp.customer_id = c.id) AS purchase_count,
+                  (SELECT COALESCE(SUM(cp.amount), 0)::float8 FROM customer_purchases cp WHERE cp.organization_id = c.organization_id AND cp.customer_id = c.id) AS total_purchase_amount
+           FROM customers c
+           WHERE ${whereSql}
+           ORDER BY ${orderSql}
+           LIMIT $${params.length - 1} OFFSET $${params.length}`,
+          params
+        );
+        return res.rows.map(r => ({
+          ...r,
+          contacts: Array.isArray(r.contacts) ? r.contacts : [],
+        }));
+      });
+    }
+
+    const db = getDb();
+    const { whereSql, params } = buildCustomerWhereSql(ctx, filters, 'sqlite');
     params.push(limit, offset);
 
+    const orderSql =
+      sortBy === 'NAME_ASC'
+        ? `LOWER(c.customer_name) ASC, c.created_at DESC`
+        : sortBy === 'PURCHASES_DESC'
+        ? `(SELECT COUNT(*) FROM customer_purchases cp WHERE cp.organization_id = c.organization_id AND cp.customer_id = c.id) DESC, c.created_at DESC`
+        : `c.created_at DESC`;
+
     const rows = db
-      .prepare(`SELECT c.* FROM customers c WHERE ${clauses.join(' AND ')} ORDER BY c.created_at DESC LIMIT ? OFFSET ?`)
+      .prepare(`SELECT c.* FROM customers c WHERE ${whereSql} ORDER BY ${orderSql} LIMIT ? OFFSET ?`)
       .all(...params) as any[];
 
+    if (rows.length === 0) return [];
+
+    // Batch fetch contacts and purchase aggregates to avoid N+1 queries
+    const custIds = rows.map(r => String(r.id));
+    const ph = custIds.map(() => '?').join(',');
+    const contactRows = db
+      .prepare(
+        `SELECT customer_id, id, contact_type AS contactType, raw_value AS rawValue, normalized_value AS normalizedValue, is_primary AS isPrimary, verification_status AS verificationStatus
+         FROM customer_contacts
+         WHERE organization_id = ? AND customer_id IN (${ph})`
+      )
+      .all(ctx.organizationId, ...custIds) as any[];
+    const purchaseAggRows = db
+      .prepare(
+        `SELECT customer_id, COUNT(*) AS cnt, COALESCE(SUM(amount), 0) AS total
+         FROM customer_purchases
+         WHERE organization_id = ? AND customer_id IN (${ph})
+         GROUP BY customer_id`
+      )
+      .all(ctx.organizationId, ...custIds) as any[];
+
+    const contactsByCust = new Map<string, any[]>();
+    for (const ct of contactRows) {
+      const cid = String(ct.customer_id);
+      const list = contactsByCust.get(cid) || [];
+      list.push({
+        id: ct.id,
+        contactType: ct.contactType,
+        rawValue: ct.rawValue,
+        normalizedValue: ct.normalizedValue,
+        isPrimary: Boolean(ct.isPrimary),
+        verificationStatus: ct.verificationStatus,
+      });
+      contactsByCust.set(cid, list);
+    }
+
+    const purchByCust = new Map<string, { cnt: number; total: number }>();
+    for (const pa of purchaseAggRows) {
+      purchByCust.set(String(pa.customer_id), { cnt: Number(pa.cnt || 0), total: Number(pa.total || 0) });
+    }
+
     return rows.map(c => {
-      const contacts = db
-        .prepare(`SELECT id, contact_type AS contactType, raw_value AS rawValue, normalized_value AS normalizedValue, is_primary AS isPrimary, verification_status AS verificationStatus FROM customer_contacts WHERE organization_id = ? AND customer_id = ?`)
-        .all(ctx.organizationId, c.id) as any[];
-      const pStats = db
-        .prepare(`SELECT COUNT(*) AS cnt, COALESCE(SUM(amount), 0) AS total FROM customer_purchases WHERE organization_id = ? AND customer_id = ?`)
-        .get(ctx.organizationId, c.id) as { cnt: number; total: number };
+      const pStats = purchByCust.get(String(c.id));
       return {
         ...c,
-        contacts: contacts.map(ct => ({ ...ct, isPrimary: Boolean(ct.isPrimary) })),
+        contacts: contactsByCust.get(String(c.id)) || [],
         purchase_count: pStats?.cnt || 0,
         total_purchase_amount: pStats?.total || 0,
       };
@@ -1453,8 +1542,10 @@ export const customerRepository = {
     let highPriorityRelationships = 0;
     let requiringFollowup = 0;
     let noRecordedInteraction = 0;
+    let totalMatching = 0;
+    const boundedFiltered: any[] = [];
 
-    const enriched = customers.map(c => {
+    for (const c of customers) {
       const cPurchases = purchByCust.get(c.id) || [];
       const cohort = classifyPurchaseCohort(
         cPurchases.map(p => ({
@@ -1505,31 +1596,34 @@ export const customerRepository = {
       if (fup.open > 0) requiringFollowup++;
       if (act.cnt === 0) noRecordedInteraction++;
 
-      return {
-        customerId: c.id,
-        customerName: c.customer_name,
-        externalCustomerCode: c.external_customer_code || null,
-        city: c.city || null,
-        customerStatus: c.customer_status,
-        verificationStatus: c.verification_status,
-        purchaseCount: cPurchases.length,
-        totalRecordedPurchaseValue: totalVal > 0 ? totalVal : null,
-        hasIncompletePurchase,
-        openFollowupCount: fup.open,
-        interactionCount: act.cnt,
-        purchaseCohort: cohort,
-        relationshipPriority: priority,
-      };
-    });
+      const matchesFilter =
+        (!filters.cohortKey || cohort.cohortKey === filters.cohortKey) &&
+        (!filters.priorityLevel || priority.priorityLevel === filters.priorityLevel) &&
+        (!filters.onlyRepeat || cPurchases.length >= 2) &&
+        (!filters.onlyIncompletePurchases || hasIncompletePurchase) &&
+        (!filters.onlyNoInteraction || act.cnt === 0);
 
-    const filtered = enriched.filter(item => {
-      if (filters.cohortKey && item.purchaseCohort.cohortKey !== filters.cohortKey) return false;
-      if (filters.priorityLevel && item.relationshipPriority.priorityLevel !== filters.priorityLevel) return false;
-      if (filters.onlyRepeat && item.purchaseCount < 2) return false;
-      if (filters.onlyIncompletePurchases && !item.hasIncompletePurchase) return false;
-      if (filters.onlyNoInteraction && item.interactionCount > 0) return false;
-      return true;
-    });
+      if (matchesFilter) {
+        totalMatching++;
+        if (boundedFiltered.length < MAX_RETURNED_INTELLIGENCE_CUSTOMERS) {
+          boundedFiltered.push({
+            customerId: c.id,
+            customerName: c.customer_name,
+            externalCustomerCode: c.external_customer_code || null,
+            city: c.city || null,
+            customerStatus: c.customer_status,
+            verificationStatus: c.verification_status,
+            purchaseCount: cPurchases.length,
+            totalRecordedPurchaseValue: totalVal > 0 ? totalVal : null,
+            hasIncompletePurchase,
+            openFollowupCount: fup.open,
+            interactionCount: act.cnt,
+            purchaseCohort: cohort,
+            relationshipPriority: priority,
+          });
+        }
+      }
+    }
 
     return {
       config,
@@ -1552,11 +1646,11 @@ export const customerRepository = {
       // Do not send an unbounded customer dataset to a workspace or campaign
       // caller. Metrics above are exhaustive; detail records are deliberately
       // capped and callers can use the paginated directory API for browsing.
-      customers: filtered.slice(0, MAX_RETURNED_INTELLIGENCE_CUSTOMERS),
+      customers: boundedFiltered,
       detailResult: {
-        returned: Math.min(filtered.length, MAX_RETURNED_INTELLIGENCE_CUSTOMERS),
-        totalMatching: filtered.length,
-        truncated: filtered.length > MAX_RETURNED_INTELLIGENCE_CUSTOMERS,
+        returned: boundedFiltered.length,
+        totalMatching,
+        truncated: totalMatching > MAX_RETURNED_INTELLIGENCE_CUSTOMERS,
         limit: MAX_RETURNED_INTELLIGENCE_CUSTOMERS,
       },
     };
@@ -1568,8 +1662,8 @@ export const customerRepository = {
       return runScopedRead(ctx, async db => {
         const res = await db.query<any>(
           `SELECT
-             (SELECT COUNT(*)::int FROM customers WHERE organization_id = $1) AS total_customers,
-             (SELECT COUNT(*)::int FROM customers WHERE organization_id = $1 AND verification_status = 'VERIFIED') AS verified_customers,
+             (SELECT COUNT(*)::int FROM customers WHERE organization_id = $1 AND customer_status <> 'MERGED') AS total_customers,
+             (SELECT COUNT(*)::int FROM customers WHERE organization_id = $1 AND customer_status <> 'MERGED' AND verification_status = 'VERIFIED') AS verified_customers,
              (SELECT COUNT(*)::int FROM customer_contacts WHERE organization_id = $1) AS total_contacts,
              (SELECT COUNT(*)::int FROM customer_purchases WHERE organization_id = $1) AS total_purchases,
              (SELECT COALESCE(SUM(amount), 0)::float8 FROM customer_purchases WHERE organization_id = $1) AS total_purchase_value,
@@ -1588,8 +1682,8 @@ export const customerRepository = {
     const db = getDb();
     const qCount = (sql: string, ...args: unknown[]) => Number((db.prepare(sql).get(...args) as any)?.c || 0);
     return {
-      total_customers: qCount(`SELECT COUNT(*) AS c FROM customers WHERE organization_id = ?`, ctx.organizationId),
-      verified_customers: qCount(`SELECT COUNT(*) AS c FROM customers WHERE organization_id = ? AND verification_status = 'VERIFIED'`, ctx.organizationId),
+      total_customers: qCount(`SELECT COUNT(*) AS c FROM customers WHERE organization_id = ? AND customer_status <> 'MERGED'`, ctx.organizationId),
+      verified_customers: qCount(`SELECT COUNT(*) AS c FROM customers WHERE organization_id = ? AND customer_status <> 'MERGED' AND verification_status = 'VERIFIED'`, ctx.organizationId),
       total_contacts: qCount(`SELECT COUNT(*) AS c FROM customer_contacts WHERE organization_id = ?`, ctx.organizationId),
       total_purchases: qCount(`SELECT COUNT(*) AS c FROM customer_purchases WHERE organization_id = ?`, ctx.organizationId),
       total_purchase_value: Number((db.prepare(`SELECT COALESCE(SUM(amount), 0) AS s FROM customer_purchases WHERE organization_id = ?`).get(ctx.organizationId) as any)?.s || 0),

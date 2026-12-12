@@ -120,11 +120,31 @@ export interface ImportOwnershipPlan {
   };
 }
 
+const ID_CHUNK_SIZE = 400;
+
+function chunkArray<T>(items: T[], size = ID_CHUNK_SIZE): T[][] {
+  if (items.length <= size) return items.length ? [items] : [];
+  const chunks: T[][] = [];
+  for (let i = 0; i < items.length; i += size) {
+    chunks.push(items.slice(i, i + size));
+  }
+  return chunks;
+}
+
 function safeTableQuerySqlite(db: any, sql: string, params: unknown[]): any[] {
   try {
     return db.prepare(sql).all(...params) as any[];
   } catch {
     return [];
+  }
+}
+
+function safeExecSqlite(db: any, sql: string, params: unknown[]): number {
+  try {
+    const res = db.prepare(sql).run(...params);
+    return Number(res?.changes || 0);
+  } catch {
+    return 0;
   }
 }
 
@@ -137,6 +157,18 @@ async function safeTableQueryPg(pg: any, sql: string, params: unknown[]): Promis
   } catch {
     try { await pg.query('ROLLBACK TO SAVEPOINT sp_cleanup_probe'); } catch {}
     return [];
+  }
+}
+
+async function safeExecPg(pg: any, sql: string, params: unknown[]): Promise<number> {
+  try {
+    await pg.query('SAVEPOINT sp_cleanup_exec');
+    const res = await pg.query(sql, params);
+    await pg.query('RELEASE SAVEPOINT sp_cleanup_exec');
+    return Number(res?.rowCount || 0);
+  } catch {
+    try { await pg.query('ROLLBACK TO SAVEPOINT sp_cleanup_exec'); } catch {}
+    return 0;
   }
 }
 
@@ -157,12 +189,11 @@ async function computeImportOwnershipPlan(ctx: ScopeContext, importId: string, d
         ? 'Import is actively running right now. Cancel it first before deleting.'
         : null;
 
-      // Ownership can be recorded directly on the normalized record or in the
-      // immutable provenance ledger. The latter is required for data promoted
-      // before source_import_id was introduced; never guess ownership from
-      // customer names, contact values, or timestamps.
-      const custRows = (await pg.query<{ id: string }>(
-        `SELECT c.id
+      // Ownership can be recorded directly on the normalized record, in the
+      // immutable provenance ledger, or via import_rows target links. Never
+      // guess ownership from customer names, contact values, or timestamps.
+      const custRows = (await pg.query<{ id: string; customer_status: string; merged_into_customer_id: string | null }>(
+        `SELECT c.id, c.customer_status, c.merged_into_customer_id
            FROM customers c
           WHERE c.organization_id = $1
             AND (
@@ -178,12 +209,13 @@ async function computeImportOwnershipPlan(ctx: ScopeContext, importId: string, d
                 SELECT 1 FROM import_rows ir
                  WHERE ir.organization_id = c.organization_id
                    AND ir.import_id = $2
-                   AND ir.target_entity_type = 'CUSTOMER'
                    AND ir.target_entity_id = c.id
+                   AND ir.target_entity_type IN ('CUSTOMER', 'PURCHASE', 'INGESTION_CUSTOMERS', 'INGESTION_CUSTOMER_CONTACTS', 'INGESTION_PURCHASE_RECORDS')
               )
             )`,
         [orgId, importId]
       )).rows;
+
       const purchRows = (await pg.query<{ id: string }>(`SELECT id FROM customer_purchases WHERE organization_id = $1 AND source_import_id = $2`, [orgId, importId])).rows;
       const contactRows = (await pg.query<{ id: string }>(`SELECT id FROM customer_contacts WHERE organization_id = $1 AND source_import_id = $2`, [orgId, importId])).rows;
       const propRows = (await pg.query<{ id: string }>(`SELECT id FROM properties WHERE organization_id = $1 AND source_import_id = $2`, [orgId, importId])).rows;
@@ -198,86 +230,162 @@ async function computeImportOwnershipPlan(ctx: ScopeContext, importId: string, d
       const exclusiveCustomers: string[] = [];
       let preservedCustomers = 0;
 
-      for (const c of custRows) {
-        const otherProv = await safeTableQueryPg(
-          pg,
-          `SELECT import_id FROM source_provenance WHERE organization_id = $1 AND entity_id = $2 AND import_id IS NOT NULL AND import_id <> $3 LIMIT 5`,
-          [orgId, c.id, importId]
-        );
-        const hasOtherImportProv = otherProv.some(r => !deletingBatchSet.has(String(r.import_id)));
+      if (custRows.length > 0) {
+        const custIds = custRows.map(r => r.id);
+        const batchArr = Array.from(deletingBatchSet);
 
-        const otherPurchases = await safeTableQueryPg(
-          pg,
-          `SELECT source_import_id FROM customer_purchases WHERE organization_id = $1 AND customer_id = $2 AND (source_import_id IS NULL OR source_import_id <> $3) LIMIT 5`,
-          [orgId, c.id, importId]
-        );
-        const hasExternalPurchase = otherPurchases.some(r => !r.source_import_id || !deletingBatchSet.has(String(r.source_import_id)));
+        const [
+          otherProvRows,
+          manualProvRows,
+          extPurchRows,
+          mergeRows,
+          connectRows,
+          portalRows,
+          commMsgRows,
+          commExecRows,
+          commInbRows,
+          actRows,
+          fupRows,
+          prefRows,
+          consentRows,
+          oppRows,
+        ] = await Promise.all([
+          safeTableQueryPg(
+            pg,
+            `SELECT DISTINCT entity_id AS cid FROM source_provenance
+              WHERE organization_id = $1 AND entity_type = 'CUSTOMER' AND entity_id = ANY($2::text[])
+                AND import_id IS NOT NULL AND import_id <> $3
+                AND NOT (import_id = ANY($4::text[]))`,
+            [orgId, custIds, importId, batchArr]
+          ),
+          safeTableQueryPg(
+            pg,
+            `SELECT DISTINCT entity_id AS cid FROM source_provenance
+              WHERE organization_id = $1 AND entity_type = 'CUSTOMER' AND entity_id = ANY($2::text[])
+                AND (
+                  (import_id IS NULL AND COALESCE(manual_corrections, '{}'::jsonb) <> '{}'::jsonb)
+                  OR source_filename IN ('MANUAL_CRM_EDIT', 'MANUAL_CRM_ENTRY')
+                )`,
+            [orgId, custIds]
+          ),
+          safeTableQueryPg(
+            pg,
+            `SELECT DISTINCT customer_id AS cid FROM customer_purchases
+              WHERE organization_id = $1 AND customer_id = ANY($2::text[])
+                AND (source_import_id IS NULL OR (source_import_id <> $3 AND NOT (source_import_id = ANY($4::text[]))))`,
+            [orgId, custIds, importId, batchArr]
+          ),
+          safeTableQueryPg(
+            pg,
+            `SELECT surviving_customer_id, merged_customer_id FROM entity_merge_history
+              WHERE organization_id = $1 AND (surviving_customer_id = ANY($2::text[]) OR merged_customer_id = ANY($2::text[]))`,
+            [orgId, custIds]
+          ),
+          safeTableQueryPg(pg, `SELECT DISTINCT customer_id AS cid FROM connect_conversations WHERE organization_id = $1 AND customer_id = ANY($2::text[])`, [orgId, custIds]),
+          safeTableQueryPg(pg, `SELECT DISTINCT customer_id AS cid FROM portal_customer_accounts WHERE organization_id = $1 AND customer_id = ANY($2::text[])`, [orgId, custIds]),
+          safeTableQueryPg(pg, `SELECT DISTINCT customer_id AS cid FROM comm_messages WHERE organization_id = $1 AND customer_id = ANY($2::text[])`, [orgId, custIds]),
+          safeTableQueryPg(pg, `SELECT DISTINCT customer_id AS cid FROM comm_execution_items WHERE organization_id = $1 AND customer_id = ANY($2::text[])`, [orgId, custIds]),
+          safeTableQueryPg(pg, `SELECT DISTINCT customer_id AS cid FROM comm_inbound_messages WHERE organization_id = $1 AND customer_id = ANY($2::text[])`, [orgId, custIds]),
+          safeTableQueryPg(pg, `SELECT DISTINCT customer_id AS cid FROM customer_activities WHERE organization_id = $1 AND customer_id = ANY($2::text[])`, [orgId, custIds]),
+          safeTableQueryPg(pg, `SELECT DISTINCT customer_id AS cid FROM customer_followups WHERE organization_id = $1 AND customer_id = ANY($2::text[])`, [orgId, custIds]),
+          safeTableQueryPg(pg, `SELECT DISTINCT customer_id AS cid FROM customer_preferences WHERE organization_id = $1 AND customer_id = ANY($2::text[])`, [orgId, custIds]),
+          safeTableQueryPg(pg, `SELECT DISTINCT customer_id AS cid FROM customer_comm_consents WHERE organization_id = $1 AND customer_id = ANY($2::text[])`, [orgId, custIds]),
+          safeTableQueryPg(pg, `SELECT DISTINCT customer_id AS cid FROM business_opportunities WHERE organization_id = $1 AND customer_id = ANY($2::text[])`, [orgId, custIds]),
+        ]);
 
-        const hasManualCorrection = (await safeTableQueryPg(
-          pg,
-          `SELECT id FROM source_provenance
-            WHERE organization_id = $1 AND entity_type = 'CUSTOMER' AND entity_id = $2
-              AND import_id IS NULL AND COALESCE(manual_corrections, '{}'::jsonb) <> '{}'::jsonb
-            LIMIT 1`,
-          [orgId, c.id]
-        )).length > 0;
+        const otherProvSet = new Set(otherProvRows.map(r => String(r.cid)));
+        const manualSet = new Set(manualProvRows.map(r => String(r.cid)));
+        const extPurchSet = new Set(extPurchRows.map(r => String(r.cid)));
+        const mergedSet = new Set<string>();
+        for (const m of mergeRows) {
+          if (m.surviving_customer_id) mergedSet.add(String(m.surviving_customer_id));
+          if (m.merged_customer_id) mergedSet.add(String(m.merged_customer_id));
+        }
+        const connectSet = new Set([
+          ...connectRows.map(r => String(r.cid)),
+          ...portalRows.map(r => String(r.cid)),
+          ...commMsgRows.map(r => String(r.cid)),
+          ...commExecRows.map(r => String(r.cid)),
+          ...commInbRows.map(r => String(r.cid)),
+        ]);
+        const crmSet = new Set([
+          ...actRows.map(r => String(r.cid)),
+          ...fupRows.map(r => String(r.cid)),
+          ...prefRows.map(r => String(r.cid)),
+          ...consentRows.map(r => String(r.cid)),
+          ...oppRows.map(r => String(r.cid)),
+        ]);
 
-        const merged = await safeTableQueryPg(
-          pg,
-          `SELECT id FROM entity_merge_history WHERE organization_id = $1 AND (target_entity_id = $2 OR source_entity_id = $2) LIMIT 1`,
-          [orgId, c.id]
-        );
-        const hasConnect = await safeTableQueryPg(pg, `SELECT id FROM connect_conversations WHERE organization_id = $1 AND customer_id = $2 LIMIT 1`, [orgId, c.id]);
-        const hasPortal = await safeTableQueryPg(pg, `SELECT id FROM portal_customer_accounts WHERE organization_id = $1 AND customer_id = $2 LIMIT 1`, [orgId, c.id]);
-        const hasComm = await safeTableQueryPg(pg, `SELECT id FROM comm_messages WHERE organization_id = $1 AND customer_id = $2 LIMIT 1`, [orgId, c.id]);
-        const hasActivities = await safeTableQueryPg(pg, `SELECT id FROM customer_activities WHERE organization_id = $1 AND customer_id = $2 LIMIT 1`, [orgId, c.id]);
-        const hasFollowups = await safeTableQueryPg(pg, `SELECT id FROM customer_followups WHERE organization_id = $1 AND customer_id = $2 LIMIT 1`, [orgId, c.id]);
+        for (const c of custRows) {
+          const isMerged = Boolean(c.merged_into_customer_id) || c.customer_status === 'MERGED' || mergedSet.has(c.id);
+          const hasOther = otherProvSet.has(c.id);
+          const hasManual = manualSet.has(c.id);
+          const hasExtPurch = extPurchSet.has(c.id);
+          const hasConnect = connectSet.has(c.id);
+          const hasCrm = crmSet.has(c.id);
 
-        if (hasOtherImportProv || hasExternalPurchase || hasManualCorrection || merged.length > 0 || hasConnect.length > 0 || hasPortal.length > 0 || hasComm.length > 0 || hasActivities.length > 0 || hasFollowups.length > 0) {
-          preservedCustomers++;
-          if (hasOtherImportProv || merged.length > 0) preservedReasons.push('Shared/merged customer linked to another import preserved');
-          if (hasManualCorrection) preservedReasons.push('Customer changed manually after import preserved');
-          if (hasExternalPurchase) preservedReasons.push('Customer with manual or other-import purchase history preserved');
-          if (hasConnect.length > 0 || hasPortal.length > 0 || hasComm.length > 0) preservedReasons.push('Customer referenced by VIYAAN CONNECT conversations, portal, or communications preserved');
-          if (hasActivities.length > 0 || hasFollowups.length > 0) preservedReasons.push('Customer with CRM activities or follow-ups preserved');
-        } else {
-          exclusiveCustomers.push(c.id);
+          if (hasOther || isMerged || hasManual || hasExtPurch || hasConnect || hasCrm) {
+            preservedCustomers++;
+            if (hasOther || isMerged) preservedReasons.push('Shared/merged customer linked to another import or merge history preserved');
+            if (hasManual) preservedReasons.push('Customer changed manually after import preserved');
+            if (hasExtPurch) preservedReasons.push('Customer with manual or other-import purchase history preserved');
+            if (hasConnect) preservedReasons.push('Customer referenced by VIYAAN CONNECT conversations, portal, or communications preserved');
+            if (hasCrm) preservedReasons.push('Customer with CRM activities, follow-ups, preferences, consents, or opportunities preserved');
+          } else {
+            exclusiveCustomers.push(c.id);
+          }
         }
       }
 
       const exclusiveProperties: string[] = [];
       let preservedProperties = 0;
-      for (const p of propRows) {
-        const extPurch = await safeTableQueryPg(
-          pg,
-          `SELECT source_import_id FROM customer_purchases WHERE organization_id = $1 AND property_id = $2 AND (source_import_id IS NULL OR source_import_id <> $3) LIMIT 5`,
-          [orgId, p.id, importId]
-        );
-        const hasExtPurch = extPurch.some(r => !r.source_import_id || !deletingBatchSet.has(String(r.source_import_id)));
-        const drafts = await safeTableQueryPg(pg, `SELECT id FROM draft_changes WHERE organization_id = $1 AND property_id = $2 AND status = 'PENDING' LIMIT 1`, [orgId, p.id]);
-        if (hasExtPurch || drafts.length > 0) {
-          preservedProperties++;
-          preservedReasons.push('Property referenced by customer purchase or pending draft preserved');
-        } else {
-          exclusiveProperties.push(p.id);
+      if (propRows.length > 0) {
+        const propIds = propRows.map(r => r.id);
+        const batchArr = Array.from(deletingBatchSet);
+        const [extPropPurch, draftRows] = await Promise.all([
+          safeTableQueryPg(
+            pg,
+            `SELECT DISTINCT property_id AS pid FROM customer_purchases
+              WHERE organization_id = $1 AND property_id = ANY($2::text[])
+                AND (source_import_id IS NULL OR (source_import_id <> $3 AND NOT (source_import_id = ANY($4::text[]))))`,
+            [orgId, propIds, importId, batchArr]
+          ),
+          safeTableQueryPg(pg, `SELECT DISTINCT property_id AS pid FROM draft_changes WHERE organization_id = $1 AND property_id = ANY($2::text[]) AND status = 'PENDING'`, [orgId, propIds]),
+        ]);
+        const protectedPropSet = new Set([...extPropPurch.map(r => String(r.pid)), ...draftRows.map(r => String(r.pid))]);
+        for (const p of propRows) {
+          if (protectedPropSet.has(p.id)) {
+            preservedProperties++;
+            preservedReasons.push('Property referenced by customer purchase or pending draft preserved');
+          } else {
+            exclusiveProperties.push(p.id);
+          }
         }
       }
 
       const exclusiveProjects: string[] = [];
       let preservedProjects = 0;
-      for (const pr of projRows) {
-        const extProps = await safeTableQueryPg(
-          pg,
-          `SELECT source_import_id FROM properties WHERE organization_id = $1 AND project_id = $2 AND (source_import_id IS NULL OR source_import_id <> $3) LIMIT 5`,
-          [orgId, pr.id, importId]
-        );
-        const hasExtProp = extProps.some(r => !r.source_import_id || !deletingBatchSet.has(String(r.source_import_id)));
-        const layouts = await safeTableQueryPg(pg, `SELECT id FROM layouts WHERE organization_id = $1 AND project_id = $2 LIMIT 1`, [orgId, pr.id]);
-        if (hasExtProp || layouts.length > 0) {
-          preservedProjects++;
-          preservedReasons.push('Project with manual properties or uploaded layouts preserved');
-        } else {
-          exclusiveProjects.push(pr.id);
+      if (projRows.length > 0) {
+        const projIds = projRows.map(r => r.id);
+        const batchArr = Array.from(deletingBatchSet);
+        const [extProjProps, layoutRows] = await Promise.all([
+          safeTableQueryPg(
+            pg,
+            `SELECT DISTINCT project_id AS prid FROM properties
+              WHERE organization_id = $1 AND project_id = ANY($2::text[])
+                AND (source_import_id IS NULL OR (source_import_id <> $3 AND NOT (source_import_id = ANY($4::text[]))))`,
+            [orgId, projIds, importId, batchArr]
+          ),
+          safeTableQueryPg(pg, `SELECT DISTINCT project_id AS prid FROM layouts WHERE organization_id = $1 AND project_id = ANY($2::text[])`, [orgId, projIds]),
+        ]);
+        const protectedProjSet = new Set([...extProjProps.map(r => String(r.prid)), ...layoutRows.map(r => String(r.prid))]);
+        for (const pr of projRows) {
+          if (protectedProjSet.has(pr.id)) {
+            preservedProjects++;
+            preservedReasons.push('Project with manual properties or uploaded layouts preserved');
+          } else {
+            exclusiveProjects.push(pr.id);
+          }
         }
       }
 
@@ -335,7 +443,7 @@ async function computeImportOwnershipPlan(ctx: ScopeContext, importId: string, d
     });
   }
 
-  // SQLite path
+  // SQLite path (set-based batched queries so 25k+ rows evaluate in milliseconds)
   const db = getDb();
   const imp = db.prepare(`SELECT * FROM imports WHERE organization_id = ? AND id = ? LIMIT 1`).get(orgId, importId) as any;
   if (!imp) return null;
@@ -350,7 +458,7 @@ async function computeImportOwnershipPlan(ctx: ScopeContext, importId: string, d
 
   const custRows = safeTableQuerySqlite(
     db,
-    `SELECT c.id
+    `SELECT c.id, c.customer_status, c.merged_into_customer_id
        FROM customers c
       WHERE c.organization_id = ?
         AND (
@@ -365,8 +473,8 @@ async function computeImportOwnershipPlan(ctx: ScopeContext, importId: string, d
           OR EXISTS (
             SELECT 1 FROM import_rows ir
              WHERE ir.import_id = ?
-               AND ir.target_entity_type = 'CUSTOMER'
                AND ir.target_entity_id = c.id
+               AND ir.target_entity_type IN ('CUSTOMER', 'PURCHASE', 'INGESTION_CUSTOMERS', 'INGESTION_CUSTOMER_CONTACTS', 'INGESTION_PURCHASE_RECORDS')
           )
         )`,
     [orgId, importId, importId, importId]
@@ -385,50 +493,95 @@ async function computeImportOwnershipPlan(ctx: ScopeContext, importId: string, d
   const exclusiveCustomers: string[] = [];
   let preservedCustomers = 0;
 
-  for (const c of custRows) {
-    const otherProv = safeTableQuerySqlite(
-      db,
-      `SELECT import_id FROM source_provenance WHERE organization_id = ? AND entity_id = ? AND import_id IS NOT NULL AND import_id <> ? LIMIT 5`,
-      [orgId, c.id, importId]
-    );
-    const hasOtherImportProv = otherProv.some(r => !deletingBatchSet.has(String(r.import_id)));
+  if (custRows.length > 0) {
+    const custIds = custRows.map(r => String(r.id));
+    const otherProvSet = new Set<string>();
+    const manualSet = new Set<string>();
+    const extPurchSet = new Set<string>();
+    const mergedSet = new Set<string>();
+    const connectSet = new Set<string>();
+    const crmSet = new Set<string>();
 
-    const otherPurchases = safeTableQuerySqlite(
-      db,
-      `SELECT source_import_id FROM customer_purchases WHERE organization_id = ? AND customer_id = ? AND (source_import_id IS NULL OR source_import_id <> ?) LIMIT 5`,
-      [orgId, c.id, importId]
-    );
-    const hasExternalPurchase = otherPurchases.some(r => !r.source_import_id || !deletingBatchSet.has(String(r.source_import_id)));
+    for (const chunk of chunkArray(custIds, ID_CHUNK_SIZE)) {
+      const ph = chunk.map(() => '?').join(',');
 
-    const hasManualCorrection = safeTableQuerySqlite(
-      db,
-      `SELECT id FROM source_provenance
-        WHERE organization_id = ? AND entity_type = 'CUSTOMER' AND entity_id = ?
-          AND import_id IS NULL AND COALESCE(manual_corrections, '{}') <> '{}'
-        LIMIT 1`,
-      [orgId, c.id]
-    ).length > 0;
+      for (const r of safeTableQuerySqlite(
+        db,
+        `SELECT entity_id AS cid, import_id FROM source_provenance
+          WHERE organization_id = ? AND entity_type = 'CUSTOMER' AND entity_id IN (${ph})
+            AND import_id IS NOT NULL AND import_id <> ?`,
+        [orgId, ...chunk, importId]
+      )) {
+        if (!deletingBatchSet.has(String(r.import_id))) otherProvSet.add(String(r.cid));
+      }
 
-    const merged = safeTableQuerySqlite(
-      db,
-      `SELECT id FROM entity_merge_history WHERE organization_id = ? AND (target_entity_id = ? OR source_entity_id = ?) LIMIT 1`,
-      [orgId, c.id, c.id]
-    );
-    const hasConnect = safeTableQuerySqlite(db, `SELECT id FROM connect_conversations WHERE organization_id = ? AND customer_id = ? LIMIT 1`, [orgId, c.id]);
-    const hasPortal = safeTableQuerySqlite(db, `SELECT id FROM portal_customer_accounts WHERE organization_id = ? AND customer_id = ? LIMIT 1`, [orgId, c.id]);
-    const hasComm = safeTableQuerySqlite(db, `SELECT id FROM comm_messages WHERE organization_id = ? AND customer_id = ? LIMIT 1`, [orgId, c.id]);
-    const hasActivities = safeTableQuerySqlite(db, `SELECT id FROM customer_activities WHERE organization_id = ? AND customer_id = ? LIMIT 1`, [orgId, c.id]);
-    const hasFollowups = safeTableQuerySqlite(db, `SELECT id FROM customer_followups WHERE organization_id = ? AND customer_id = ? LIMIT 1`, [orgId, c.id]);
+      for (const r of safeTableQuerySqlite(
+        db,
+        `SELECT DISTINCT entity_id AS cid FROM source_provenance
+          WHERE organization_id = ? AND entity_type = 'CUSTOMER' AND entity_id IN (${ph})
+            AND (
+              (import_id IS NULL AND COALESCE(manual_corrections, '{}') NOT IN ('{}', '[]', ''))
+              OR source_filename IN ('MANUAL_CRM_EDIT', 'MANUAL_CRM_ENTRY')
+            )`,
+        [orgId, ...chunk]
+      )) {
+        manualSet.add(String(r.cid));
+      }
 
-    if (hasOtherImportProv || hasExternalPurchase || hasManualCorrection || merged.length > 0 || hasConnect.length > 0 || hasPortal.length > 0 || hasComm.length > 0 || hasActivities.length > 0 || hasFollowups.length > 0) {
-      preservedCustomers++;
-      if (hasOtherImportProv || merged.length > 0) preservedReasons.push('Shared/merged customer linked to another import preserved');
-      if (hasManualCorrection) preservedReasons.push('Customer changed manually after import preserved');
-      if (hasExternalPurchase) preservedReasons.push('Customer with manual or other-import purchase history preserved');
-      if (hasConnect.length > 0 || hasPortal.length > 0 || hasComm.length > 0) preservedReasons.push('Customer referenced by VIYAAN CONNECT conversations, portal, or communications preserved');
-      if (hasActivities.length > 0 || hasFollowups.length > 0) preservedReasons.push('Customer with CRM activities or follow-ups preserved');
-    } else {
-      exclusiveCustomers.push(c.id);
+      for (const r of safeTableQuerySqlite(
+        db,
+        `SELECT customer_id AS cid, source_import_id FROM customer_purchases
+          WHERE organization_id = ? AND customer_id IN (${ph})
+            AND (source_import_id IS NULL OR source_import_id <> ?)`,
+        [orgId, ...chunk, importId]
+      )) {
+        if (!r.source_import_id || !deletingBatchSet.has(String(r.source_import_id))) {
+          extPurchSet.add(String(r.cid));
+        }
+      }
+
+      for (const m of safeTableQuerySqlite(
+        db,
+        `SELECT surviving_customer_id, merged_customer_id FROM entity_merge_history
+          WHERE organization_id = ? AND (surviving_customer_id IN (${ph}) OR merged_customer_id IN (${ph}))`,
+        [orgId, ...chunk, ...chunk]
+      )) {
+        if (m.surviving_customer_id) mergedSet.add(String(m.surviving_customer_id));
+        if (m.merged_customer_id) mergedSet.add(String(m.merged_customer_id));
+      }
+
+      for (const tbl of ['connect_conversations', 'portal_customer_accounts', 'comm_messages', 'comm_execution_items', 'comm_inbound_messages']) {
+        for (const r of safeTableQuerySqlite(db, `SELECT DISTINCT customer_id AS cid FROM ${tbl} WHERE organization_id = ? AND customer_id IN (${ph})`, [orgId, ...chunk])) {
+          connectSet.add(String(r.cid));
+        }
+      }
+
+      for (const tbl of ['customer_activities', 'customer_followups', 'customer_preferences', 'customer_comm_consents', 'business_opportunities']) {
+        for (const r of safeTableQuerySqlite(db, `SELECT DISTINCT customer_id AS cid FROM ${tbl} WHERE organization_id = ? AND customer_id IN (${ph})`, [orgId, ...chunk])) {
+          crmSet.add(String(r.cid));
+        }
+      }
+    }
+
+    for (const c of custRows) {
+      const cid = String(c.id);
+      const isMerged = Boolean(c.merged_into_customer_id) || c.customer_status === 'MERGED' || mergedSet.has(cid);
+      const hasOther = otherProvSet.has(cid);
+      const hasManual = manualSet.has(cid);
+      const hasExtPurch = extPurchSet.has(cid);
+      const hasConnect = connectSet.has(cid);
+      const hasCrm = crmSet.has(cid);
+
+      if (hasOther || isMerged || hasManual || hasExtPurch || hasConnect || hasCrm) {
+        preservedCustomers++;
+        if (hasOther || isMerged) preservedReasons.push('Shared/merged customer linked to another import or merge history preserved');
+        if (hasManual) preservedReasons.push('Customer changed manually after import preserved');
+        if (hasExtPurch) preservedReasons.push('Customer with manual or other-import purchase history preserved');
+        if (hasConnect) preservedReasons.push('Customer referenced by VIYAAN CONNECT conversations, portal, or communications preserved');
+        if (hasCrm) preservedReasons.push('Customer with CRM activities, follow-ups, preferences, consents, or opportunities preserved');
+      } else {
+        exclusiveCustomers.push(cid);
+      }
     }
   }
 
@@ -970,42 +1123,77 @@ export const importCleanupService = {
       }
 
       try {
+        const committedCounts = { ...plan.exclusiveDeleteCounts };
         if (isPostgresEnabled()) {
           await runScopedWrite(ctx, async pg => {
             const orgId = ctx.organizationId;
             await pg.query(`DELETE FROM source_provenance WHERE organization_id = $1 AND import_id = $2`, [orgId, importId]);
             await pg.query(`DELETE FROM ingestion_duplicate_candidates WHERE organization_id = $1 AND import_id = $2`, [orgId, importId]);
-            await pg.query(`DELETE FROM ingestion_records WHERE organization_id = $1 AND import_id = $2`, [orgId, importId]);
+            const ingDel = await pg.query(`DELETE FROM ingestion_records WHERE organization_id = $1 AND import_id = $2`, [orgId, importId]);
+            committedCounts.ingestionRecords = Number(ingDel.rowCount || 0);
+
+            if (plan.exclusiveIds.customers.length > 0) {
+              const custIds = plan.exclusiveIds.customers;
+              await safeExecPg(pg, `DELETE FROM source_provenance WHERE organization_id = $1 AND entity_type = 'CUSTOMER' AND entity_id = ANY($2::text[])`, [orgId, custIds]);
+              await safeExecPg(pg, `DELETE FROM data_quality_issues WHERE organization_id = $1 AND entity_id = ANY($2::text[])`, [orgId, custIds]);
+              await safeExecPg(pg, `DELETE FROM entity_match_candidates WHERE organization_id = $1 AND (left_customer_id = ANY($2::text[]) OR right_customer_id = ANY($2::text[]))`, [orgId, custIds]);
+              await safeExecPg(pg, `DELETE FROM field_conflicts WHERE organization_id = $1 AND (entity_id = ANY($2::text[]) OR related_entity_id = ANY($2::text[]))`, [orgId, custIds]);
+              await safeExecPg(pg, `DELETE FROM customer_lifecycle_events WHERE organization_id = $1 AND customer_id = ANY($2::text[])`, [orgId, custIds]);
+              await safeExecPg(pg, `DELETE FROM customer_aliases WHERE organization_id = $1 AND customer_id = ANY($2::text[])`, [orgId, custIds]);
+              await safeExecPg(pg, `DELETE FROM customer_segments WHERE organization_id = $1 AND customer_id = ANY($2::text[])`, [orgId, custIds]);
+              await safeExecPg(pg, `DELETE FROM retention_recommendations WHERE organization_id = $1 AND customer_id = ANY($2::text[])`, [orgId, custIds]);
+              await safeExecPg(pg, `DELETE FROM property_matching_runs WHERE organization_id = $1 AND customer_id = ANY($2::text[])`, [orgId, custIds]);
+              await safeExecPg(pg, `DELETE FROM connect_privacy_requests WHERE organization_id = $1 AND customer_id = ANY($2::text[])`, [orgId, custIds]);
+              await safeExecPg(pg, `DELETE FROM customer_contacts WHERE organization_id = $1 AND customer_id = ANY($2::text[])`, [orgId, custIds]);
+            }
             if (plan.exclusiveIds.customerContacts.length > 0) {
-              await pg.query(`DELETE FROM customer_contacts WHERE organization_id = $1 AND id = ANY($2::text[])`, [orgId, plan.exclusiveIds.customerContacts]);
+              const cntDel = await pg.query(`DELETE FROM customer_contacts WHERE organization_id = $1 AND id = ANY($2::text[])`, [orgId, plan.exclusiveIds.customerContacts]);
+              committedCounts.customerContacts = Number(cntDel.rowCount || 0);
             }
             if (plan.exclusiveIds.customerPurchases.length > 0) {
-              await pg.query(`DELETE FROM customer_purchases WHERE organization_id = $1 AND id = ANY($2::text[])`, [orgId, plan.exclusiveIds.customerPurchases]);
+              await safeExecPg(pg, `DELETE FROM source_provenance WHERE organization_id = $1 AND entity_type = 'PURCHASE' AND entity_id = ANY($2::text[])`, [orgId, plan.exclusiveIds.customerPurchases]);
+              const purchDel = await pg.query(`DELETE FROM customer_purchases WHERE organization_id = $1 AND id = ANY($2::text[])`, [orgId, plan.exclusiveIds.customerPurchases]);
+              committedCounts.customerPurchases = Number(purchDel.rowCount || 0);
             }
             if (plan.exclusiveIds.customers.length > 0) {
-              await pg.query(`DELETE FROM customers WHERE organization_id = $1 AND id = ANY($2::text[])`, [orgId, plan.exclusiveIds.customers]);
+              const custDel = await pg.query(`DELETE FROM customers WHERE organization_id = $1 AND id = ANY($2::text[])`, [orgId, plan.exclusiveIds.customers]);
+              committedCounts.customers = Number(custDel.rowCount || 0);
             }
             if (plan.exclusiveIds.enquiries.length > 0) {
-              await pg.query(`DELETE FROM enquiries WHERE organization_id = $1 AND id = ANY($2::text[])`, [orgId, plan.exclusiveIds.enquiries]);
+              const enqDel = await pg.query(`DELETE FROM enquiries WHERE organization_id = $1 AND id = ANY($2::text[])`, [orgId, plan.exclusiveIds.enquiries]);
+              committedCounts.enquiries = Number(enqDel.rowCount || 0);
             }
             if (plan.exclusiveIds.properties.length > 0) {
-              await pg.query(`DELETE FROM properties WHERE organization_id = $1 AND id = ANY($2::text[])`, [orgId, plan.exclusiveIds.properties]);
+              const propDel = await pg.query(`DELETE FROM properties WHERE organization_id = $1 AND id = ANY($2::text[])`, [orgId, plan.exclusiveIds.properties]);
+              committedCounts.properties = Number(propDel.rowCount || 0);
             }
             if (plan.exclusiveIds.floors.length > 0) {
-              await pg.query(`DELETE FROM floors WHERE organization_id = $1 AND id = ANY($2::text[])`, [orgId, plan.exclusiveIds.floors]);
+              const flrDel = await pg.query(`DELETE FROM floors WHERE organization_id = $1 AND id = ANY($2::text[])`, [orgId, plan.exclusiveIds.floors]);
+              committedCounts.floors = Number(flrDel.rowCount || 0);
             }
             if (plan.exclusiveIds.buildings.length > 0) {
-              await pg.query(`DELETE FROM buildings WHERE organization_id = $1 AND id = ANY($2::text[])`, [orgId, plan.exclusiveIds.buildings]);
+              const bldDel = await pg.query(`DELETE FROM buildings WHERE organization_id = $1 AND id = ANY($2::text[])`, [orgId, plan.exclusiveIds.buildings]);
+              committedCounts.buildings = Number(bldDel.rowCount || 0);
             }
             if (plan.exclusiveIds.projects.length > 0) {
-              await pg.query(`DELETE FROM projects WHERE organization_id = $1 AND id = ANY($2::text[])`, [orgId, plan.exclusiveIds.projects]);
+              const projDel = await pg.query(`DELETE FROM projects WHERE organization_id = $1 AND id = ANY($2::text[])`, [orgId, plan.exclusiveIds.projects]);
+              committedCounts.projects = Number(projDel.rowCount || 0);
             }
             // Clear dangling source_import_id references on preserved shared/cross-module records
             for (const tbl of ['customers', 'customer_purchases', 'customer_contacts', 'properties', 'projects', 'buildings', 'floors', 'enquiries']) {
               await safeTableQueryPg(pg, `UPDATE ${tbl} SET source_import_id = NULL WHERE organization_id = $1 AND source_import_id = $2`, [orgId, importId]);
             }
             await safeTableQueryPg(pg, `DELETE FROM dataset_relationships WHERE organization_id = $1 AND (source_import_id = $2 OR target_import_id = $2)`, [orgId, importId]);
-            await pg.query(`DELETE FROM import_rows WHERE organization_id = $1 AND import_id = $2`, [orgId, importId]);
+            const rowDel = await pg.query(`DELETE FROM import_rows WHERE organization_id = $1 AND import_id = $2`, [orgId, importId]);
+            committedCounts.importRows = Number(rowDel.rowCount || 0);
+            committedCounts.totalBusinessRecords =
+              committedCounts.customers +
+              committedCounts.customerPurchases +
+              committedCounts.properties +
+              committedCounts.projects +
+              committedCounts.buildings +
+              committedCounts.floors +
+              committedCounts.enquiries;
             await pg.query(`DELETE FROM imports WHERE organization_id = $1 AND id = $2`, [orgId, importId]);
 
             await auditRepository.recordAuditLog(ctx, {
@@ -1015,7 +1203,7 @@ export const importCleanupService = {
               oldValues: { filename: plan.filename, datasetCategory: plan.datasetCategory, isTestImport: plan.isTestImport },
               newValues: {
                 reason: options.reason || 'Authorized import cleanup',
-                deletedCounts: plan.exclusiveDeleteCounts,
+                deletedCounts: committedCounts,
                 preservedSharedCount: plan.preservedSharedCounts.totalPreserved,
               },
             }, pg);
@@ -1023,28 +1211,72 @@ export const importCleanupService = {
         } else {
           const db = getDb();
           const orgId = ctx.organizationId;
-          const deleteByIds = (table: string, ids: string[], hasOrgCol = true) => {
-            if (ids.length === 0) return;
-            const placeholders = ids.map(() => '?').join(',');
-            if (hasOrgCol) {
-              db.prepare(`DELETE FROM ${table} WHERE organization_id = ? AND id IN (${placeholders})`).run(orgId, ...ids);
-            } else {
-              db.prepare(`DELETE FROM ${table} WHERE id IN (${placeholders})`).run(...ids);
+          const deleteByIds = (table: string, ids: string[], hasOrgCol = true, strict = true): number => {
+            if (ids.length === 0) return 0;
+            let deleted = 0;
+            for (const chunk of chunkArray(ids, ID_CHUNK_SIZE)) {
+              const placeholders = chunk.map(() => '?').join(',');
+              const sql = hasOrgCol
+                ? `DELETE FROM ${table} WHERE organization_id = ? AND id IN (${placeholders})`
+                : `DELETE FROM ${table} WHERE id IN (${placeholders})`;
+              const params = hasOrgCol ? [orgId, ...chunk] : chunk;
+              if (strict) {
+                deleted += Number(db.prepare(sql).run(...params)?.changes || 0);
+              } else {
+                deleted += safeExecSqlite(db, sql, params);
+              }
+            }
+            return deleted;
+          };
+
+          const deleteByCustomerIds = (table: string, custIds: string[], col = 'customer_id') => {
+            if (custIds.length === 0) return;
+            for (const chunk of chunkArray(custIds, ID_CHUNK_SIZE)) {
+              const ph = chunk.map(() => '?').join(',');
+              safeExecSqlite(db, `DELETE FROM ${table} WHERE organization_id = ? AND ${col} IN (${ph})`, [orgId, ...chunk]);
             }
           };
 
           const tx = db.transaction(() => {
             db.prepare(`DELETE FROM source_provenance WHERE organization_id = ? AND import_id = ?`).run(orgId, importId);
             db.prepare(`DELETE FROM ingestion_duplicate_candidates WHERE organization_id = ? AND import_id = ?`).run(orgId, importId);
-            db.prepare(`DELETE FROM ingestion_records WHERE organization_id = ? AND import_id = ?`).run(orgId, importId);
-            deleteByIds('customer_contacts', plan.exclusiveIds.customerContacts, true);
-            deleteByIds('customer_purchases', plan.exclusiveIds.customerPurchases, true);
-            deleteByIds('customers', plan.exclusiveIds.customers, true);
-            deleteByIds('enquiries', plan.exclusiveIds.enquiries, false);
-            deleteByIds('properties', plan.exclusiveIds.properties, true);
-            deleteByIds('floors', plan.exclusiveIds.floors, false);
-            deleteByIds('buildings', plan.exclusiveIds.buildings, false);
-            deleteByIds('projects', plan.exclusiveIds.projects, true);
+            const ingDel = db.prepare(`DELETE FROM ingestion_records WHERE organization_id = ? AND import_id = ?`).run(orgId, importId);
+            committedCounts.ingestionRecords = Number(ingDel?.changes || 0);
+
+            if (plan.exclusiveIds.customers.length > 0) {
+              const custIds = plan.exclusiveIds.customers;
+              for (const chunk of chunkArray(custIds, ID_CHUNK_SIZE)) {
+                const ph = chunk.map(() => '?').join(',');
+                safeExecSqlite(db, `DELETE FROM source_provenance WHERE organization_id = ? AND entity_type = 'CUSTOMER' AND entity_id IN (${ph})`, [orgId, ...chunk]);
+                safeExecSqlite(db, `DELETE FROM entity_match_candidates WHERE organization_id = ? AND (left_customer_id IN (${ph}) OR right_customer_id IN (${ph}))`, [orgId, ...chunk, ...chunk]);
+                safeExecSqlite(db, `DELETE FROM field_conflicts WHERE organization_id = ? AND (entity_id IN (${ph}) OR related_entity_id IN (${ph}))`, [orgId, ...chunk, ...chunk]);
+              }
+              deleteByCustomerIds('data_quality_issues', custIds, 'entity_id');
+              deleteByCustomerIds('customer_lifecycle_events', custIds);
+              deleteByCustomerIds('customer_aliases', custIds);
+              deleteByCustomerIds('customer_segments', custIds);
+              deleteByCustomerIds('retention_recommendations', custIds);
+              deleteByCustomerIds('property_matching_runs', custIds);
+              deleteByCustomerIds('connect_privacy_requests', custIds);
+              deleteByCustomerIds('customer_contacts', custIds);
+            }
+
+            if (plan.exclusiveIds.customerPurchases.length > 0) {
+              for (const chunk of chunkArray(plan.exclusiveIds.customerPurchases, ID_CHUNK_SIZE)) {
+                const ph = chunk.map(() => '?').join(',');
+                safeExecSqlite(db, `DELETE FROM source_provenance WHERE organization_id = ? AND entity_type = 'PURCHASE' AND entity_id IN (${ph})`, [orgId, ...chunk]);
+              }
+            }
+
+            committedCounts.customerContacts = deleteByIds('customer_contacts', plan.exclusiveIds.customerContacts, true);
+            committedCounts.customerPurchases = deleteByIds('customer_purchases', plan.exclusiveIds.customerPurchases, true);
+            committedCounts.customers = deleteByIds('customers', plan.exclusiveIds.customers, true);
+            committedCounts.enquiries = deleteByIds('enquiries', plan.exclusiveIds.enquiries, false);
+            committedCounts.properties = deleteByIds('properties', plan.exclusiveIds.properties, true);
+            committedCounts.floors = deleteByIds('floors', plan.exclusiveIds.floors, false);
+            committedCounts.buildings = deleteByIds('buildings', plan.exclusiveIds.buildings, false);
+            committedCounts.projects = deleteByIds('projects', plan.exclusiveIds.projects, true);
+
             // Clear dangling source_import_id references on preserved shared/cross-module records
             for (const tbl of ['customers', 'customer_purchases', 'customer_contacts', 'properties', 'projects']) {
               try { db.prepare(`UPDATE ${tbl} SET source_import_id = NULL WHERE organization_id = ? AND source_import_id = ?`).run(orgId, importId); } catch {}
@@ -1053,7 +1285,16 @@ export const importCleanupService = {
               try { db.prepare(`UPDATE ${tbl} SET source_import_id = NULL WHERE source_import_id = ?`).run(importId); } catch {}
             }
             try { db.prepare(`DELETE FROM dataset_relationships WHERE organization_id = ? AND (source_import_id = ? OR target_import_id = ?)`).run(orgId, importId, importId); } catch {}
-            db.prepare(`DELETE FROM import_rows WHERE import_id = ?`).run(importId);
+            const rowDel = db.prepare(`DELETE FROM import_rows WHERE import_id = ?`).run(importId);
+            committedCounts.importRows = Number(rowDel?.changes || 0);
+            committedCounts.totalBusinessRecords =
+              committedCounts.customers +
+              committedCounts.customerPurchases +
+              committedCounts.properties +
+              committedCounts.projects +
+              committedCounts.buildings +
+              committedCounts.floors +
+              committedCounts.enquiries;
             db.prepare(`DELETE FROM imports WHERE organization_id = ? AND id = ?`).run(orgId, importId);
             // The audit record is part of the same SQLite transaction. If it
             // cannot be persisted, rollback the deletion rather than showing a
@@ -1065,7 +1306,7 @@ export const importCleanupService = {
               old_values: { filename: plan.filename, datasetCategory: plan.datasetCategory, isTestImport: plan.isTestImport },
               new_values: {
                 reason: options.reason || 'Authorized import cleanup',
-                deletedCounts: plan.exclusiveDeleteCounts,
+                deletedCounts: committedCounts,
                 preservedSharedCount: plan.preservedSharedCounts.totalPreserved,
               },
               performed_by: ctx.userId,
@@ -1088,7 +1329,7 @@ export const importCleanupService = {
         deletedImports.push({
           importId,
           filename: plan.filename,
-          deletedCounts: plan.exclusiveDeleteCounts,
+          deletedCounts: committedCounts,
           preservedCount: plan.preservedSharedCounts.totalPreserved,
           storageCleaned,
         });
@@ -1113,6 +1354,109 @@ export const importCleanupService = {
       deletedImports,
       skippedImports,
       failedImports,
+    };
+  },
+
+  async auditCustomerProvenance(ctx: ScopeContext): Promise<{
+    totalCustomers: number;
+    importOwnedActiveImport: number;
+    orphanedImportReferences: number;
+    manualOrProtectedCustomers: number;
+    missingOrAmbiguousProvenance: number;
+    mergedIdentities: number;
+    orphanedImportIds: Array<{ sourceImportId: string; count: number }>;
+  }> {
+    assertStaffContext(ctx);
+    const orgId = ctx.organizationId;
+
+    if (isPostgresEnabled()) {
+      return runScopedRead(ctx, async pg => {
+        const res = await pg.query<any>(
+          `SELECT
+             COUNT(*)::int AS total_customers,
+             COUNT(*) FILTER (WHERE c.customer_status = 'MERGED' OR c.merged_into_customer_id IS NOT NULL)::int AS merged_identities,
+             COUNT(*) FILTER (
+               WHERE c.source_import_id IS NOT NULL
+                 AND EXISTS (SELECT 1 FROM imports i WHERE i.organization_id = c.organization_id AND i.id = c.source_import_id)
+             )::int AS import_owned_active,
+             COUNT(*) FILTER (
+               WHERE c.source_import_id IS NOT NULL
+                 AND NOT EXISTS (SELECT 1 FROM imports i WHERE i.organization_id = c.organization_id AND i.id = c.source_import_id)
+             )::int AS orphaned_import_refs,
+             COUNT(*) FILTER (
+               WHERE c.source_import_id IS NULL
+                 AND EXISTS (
+                   SELECT 1 FROM source_provenance sp
+                    WHERE sp.organization_id = c.organization_id AND sp.entity_type = 'CUSTOMER' AND sp.entity_id = c.id
+                 )
+             )::int AS manual_or_protected,
+             COUNT(*) FILTER (
+               WHERE c.source_import_id IS NULL
+                 AND NOT EXISTS (
+                   SELECT 1 FROM source_provenance sp
+                    WHERE sp.organization_id = c.organization_id AND sp.entity_type = 'CUSTOMER' AND sp.entity_id = c.id
+                 )
+                 AND NOT EXISTS (
+                   SELECT 1 FROM import_rows ir
+                    WHERE ir.organization_id = c.organization_id AND ir.target_entity_id = c.id
+                 )
+             )::int AS missing_provenance
+           FROM customers c
+          WHERE c.organization_id = $1`,
+          [orgId]
+        );
+        const orphRows = await pg.query<{ source_import_id: string; c: number }>(
+          `SELECT c.source_import_id, COUNT(*)::int AS c
+             FROM customers c
+            WHERE c.organization_id = $1
+              AND c.source_import_id IS NOT NULL
+              AND NOT EXISTS (SELECT 1 FROM imports i WHERE i.organization_id = c.organization_id AND i.id = c.source_import_id)
+            GROUP BY c.source_import_id`,
+          [orgId]
+        );
+        const r = res.rows[0] || {};
+        return {
+          totalCustomers: Number(r.total_customers || 0),
+          importOwnedActiveImport: Number(r.import_owned_active || 0),
+          orphanedImportReferences: Number(r.orphaned_import_refs || 0),
+          manualOrProtectedCustomers: Number(r.manual_or_protected || 0),
+          missingOrAmbiguousProvenance: Number(r.missing_provenance || 0),
+          mergedIdentities: Number(r.merged_identities || 0),
+          orphanedImportIds: orphRows.rows.map(x => ({ sourceImportId: x.source_import_id, count: Number(x.c) })),
+        };
+      });
+    }
+
+    const db = getDb();
+    const stats = db.prepare(
+      `SELECT
+         COUNT(*) AS total_customers,
+         SUM(CASE WHEN c.customer_status = 'MERGED' OR c.merged_into_customer_id IS NOT NULL THEN 1 ELSE 0 END) AS merged_identities,
+         SUM(CASE WHEN c.source_import_id IS NOT NULL AND EXISTS (SELECT 1 FROM imports i WHERE i.organization_id = c.organization_id AND i.id = c.source_import_id) THEN 1 ELSE 0 END) AS import_owned_active,
+         SUM(CASE WHEN c.source_import_id IS NOT NULL AND NOT EXISTS (SELECT 1 FROM imports i WHERE i.organization_id = c.organization_id AND i.id = c.source_import_id) THEN 1 ELSE 0 END) AS orphaned_import_refs,
+         SUM(CASE WHEN c.source_import_id IS NULL AND EXISTS (SELECT 1 FROM source_provenance sp WHERE sp.organization_id = c.organization_id AND sp.entity_type = 'CUSTOMER' AND sp.entity_id = c.id) THEN 1 ELSE 0 END) AS manual_or_protected,
+         SUM(CASE WHEN c.source_import_id IS NULL AND NOT EXISTS (SELECT 1 FROM source_provenance sp WHERE sp.organization_id = c.organization_id AND sp.entity_type = 'CUSTOMER' AND sp.entity_id = c.id) AND NOT EXISTS (SELECT 1 FROM import_rows ir WHERE ir.target_entity_id = c.id) THEN 1 ELSE 0 END) AS missing_provenance
+       FROM customers c
+      WHERE c.organization_id = ?`
+    ).get(orgId) as any;
+
+    const orphRows = db.prepare(
+      `SELECT c.source_import_id, COUNT(*) AS c
+         FROM customers c
+        WHERE c.organization_id = ?
+          AND c.source_import_id IS NOT NULL
+          AND NOT EXISTS (SELECT 1 FROM imports i WHERE i.organization_id = c.organization_id AND i.id = c.source_import_id)
+        GROUP BY c.source_import_id`
+    ).all(orgId) as Array<{ source_import_id: string; c: number }>;
+
+    return {
+      totalCustomers: Number(stats?.total_customers || 0),
+      importOwnedActiveImport: Number(stats?.import_owned_active || 0),
+      orphanedImportReferences: Number(stats?.orphaned_import_refs || 0),
+      manualOrProtectedCustomers: Number(stats?.manual_or_protected || 0),
+      missingOrAmbiguousProvenance: Number(stats?.missing_provenance || 0),
+      mergedIdentities: Number(stats?.merged_identities || 0),
+      orphanedImportIds: orphRows.map(x => ({ sourceImportId: x.source_import_id, count: Number(x.c) })),
     };
   },
 };

@@ -37,7 +37,10 @@ async function request<T = any>(
 
   let res: Response;
   try {
-    res = await fetch(url, options);
+    // Workspace data is private and mutable. In particular, an import cleanup
+    // must be reflected by the next directory/analytics request rather than a
+    // browser cache entry from before the cleanup transaction committed.
+    res = await fetch(url, { ...options, cache: options.cache ?? 'no-store' });
   } catch (netErr: any) {
     // Polite bounded single retry for GET requests during server cold-wake
     const method = (options.method || 'GET').toUpperCase();
@@ -1074,14 +1077,17 @@ export const api = {
     );
   },
 
-  async listCustomers(filters?: { q?: string; city?: string; status?: string; verificationStatus?: string }) {
+  async listCustomers(filters?: { q?: string; city?: string; status?: string; verificationStatus?: string; sortBy?: string; limit?: number; offset?: number }) {
     const params = new URLSearchParams();
     if (filters?.q) params.set('q', filters.q);
     if (filters?.city) params.set('city', filters.city);
     if (filters?.status) params.set('status', filters.status);
     if (filters?.verificationStatus) params.set('verificationStatus', filters.verificationStatus);
+    if (filters?.sortBy) params.set('sortBy', filters.sortBy);
+    if (typeof filters?.limit === 'number') params.set('limit', String(filters.limit));
+    if (typeof filters?.offset === 'number') params.set('offset', String(filters.offset));
     const qs = params.toString();
-    return request<{ success: boolean; customers: any[] }>(
+    return request<{ success: boolean; customers: any[]; totalCount?: number; limit?: number; offset?: number }>(
       `/crm/customers${qs ? `?${qs}` : ''}`,
       { headers: getCrmHeaders() },
       'Failed to load customers'
