@@ -113,4 +113,3 @@ VIYAAN AI intentionally does not use unofficial WhatsApp Web automation, QR-sess
 - Keep real credentials in the private server environment or encrypted tenant channel settings, never in source control.
 - Do not send campaigns until consent, opt-out/suppression rules, and the delivery channel have been tested.
 - Do not treat a local mock-adapter test as proof that an external provider will deliver production messages.
-
