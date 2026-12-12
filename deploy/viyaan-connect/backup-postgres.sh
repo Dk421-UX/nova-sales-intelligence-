@@ -13,6 +13,11 @@ STAMP="$(date -u +%Y%m%dT%H%M%SZ)"
 mkdir -p "$BACKUP_DIR"
 OUT_FILE="$BACKUP_DIR/${PG_DB}_${STAMP}.dump"
 
+if [ "${BACKUP_REQUIRE_ENCRYPTION:-false}" = "true" ] && [ -z "${BACKUP_ENCRYPTION_PASSPHRASE:-}" ]; then
+  echo "[Backup] Refusing unencrypted backup because BACKUP_REQUIRE_ENCRYPTION=true." >&2
+  exit 2
+fi
+
 echo "[Backup] Dumping PostgreSQL database '$PG_DB'..."
 docker exec "$CONTAINER" pg_dump -U "$PG_USER" -d "$PG_DB" -Fc --no-owner --no-acl > "$OUT_FILE"
 

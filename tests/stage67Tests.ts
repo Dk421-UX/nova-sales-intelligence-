@@ -300,6 +300,33 @@ export async function runStage67Tests(
   const intelSummary = await customerRepository.getCustomerIntelligenceSummary(qaCtx);
   assert(intelSummary.metrics.totalCustomers >= 1 && intelSummary.metrics.longTermBuyers >= 1, 'Stage 6.7 B7 Integration: Customer intelligence summary aggregates real cohort metrics');
 
+  // Regression: dashboard totals are tenant-wide, not silently capped at the
+  // 500 rows returned by bounded intelligence-detail responses.
+  const dbForSummaryRegression = getDb();
+  const bulkInsertCustomer = dbForSummaryRegression.prepare(
+    `INSERT INTO customers (id, organization_id, customer_name, customer_status, verification_status, created_at, updated_at)
+     VALUES (?, ?, ?, 'ACTIVE', 'UNVERIFIED', ?, ?)`
+  );
+  // Keep the regression fixture older than the actively exercised QA customer.
+  // This preserves the later campaign-strategy assertion, whose deliberately
+  // bounded detail list should still contain the newest QA profile.
+  const bulkNow = new Date(Date.now() - 365 * 24 * 60 * 60 * 1000).toISOString();
+  const insertSummaryRegressionCustomers = dbForSummaryRegression.transaction(() => {
+    for (let i = 0; i < 501; i += 1) {
+      bulkInsertCustomer.run(`s67_summary_${i}_${s67Ts}`, qaOrgId, `Stage67 Summary Customer ${i}`, bulkNow, bulkNow);
+    }
+  });
+  insertSummaryRegressionCustomers();
+  const largeIntelSummary = await customerRepository.getCustomerIntelligenceSummary(qaCtx);
+  assert(
+    largeIntelSummary.metrics.totalCustomers === 502 &&
+      largeIntelSummary.metrics.noRecordedInteraction === 502 &&
+      largeIntelSummary.detailResult.returned === 500 &&
+      largeIntelSummary.detailResult.totalMatching === 502 &&
+      largeIntelSummary.detailResult.truncated === true,
+    'Stage 6.7 Regression: tenant-wide customer metrics remain exact beyond 500 records while intelligence detail stays bounded'
+  );
+
   // Rival org isolation check on intelligence summary
   const rivalSummary = await customerRepository.getCustomerIntelligenceSummary(rivalCtx);
   assert(!rivalSummary.customers.some(c => c.customerId === custId), 'Stage 6.7 Security: Cross-tenant customer intelligence summary isolates QA buyer from rival org');

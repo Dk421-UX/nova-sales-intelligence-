@@ -1078,7 +1078,9 @@ export class AiIntentRouter {
    * Internal Development Logging for Context & Search Scope Decisions
    */
   private logContextDebug(rawUserMessage: string, plan: QueryPlan, previousContext: ConversationContext): void {
-    if (process.env.NODE_ENV !== 'production' || true) {
+    // Context plans can include customer-facing questions and identifiers.
+    // Keep diagnostic output opt-in and never emit it from a production worker.
+    if (process.env.NODE_ENV !== 'production' && process.env.AI_CONTEXT_DEBUG === 'true') {
       console.log(
         `\n[Nova AI Context Debug]\n` +
         `  USER MESSAGE: "${rawUserMessage}"\n` +

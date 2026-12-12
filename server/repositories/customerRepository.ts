@@ -1365,6 +1365,11 @@ export const customerRepository = {
     assertStaffContext(ctx);
     const config = await this.getCustomerIntelligenceConfig(ctx);
 
+    // The summary cards must be calculated across the whole tenant.  The former
+    // 500-row read made the cards disagree with the workspace total as soon as
+    // a tenant had more than 500 customers.  This processing remains server
+    // side; only a bounded detail set is returned to callers below.
+    const MAX_RETURNED_INTELLIGENCE_CUSTOMERS = 500;
     let customers: any[] = [];
     let purchases: any[] = [];
     let activities: any[] = [];
@@ -1375,7 +1380,7 @@ export const customerRepository = {
     if (isPostgresEnabled()) {
       await runScopedRead(ctx, async db => {
         const [cR, pR, aR, fR, prefR, inbR] = await Promise.all([
-          db.query<any>(`SELECT id, customer_name, external_customer_code, city, customer_status, verification_status, created_at FROM customers WHERE organization_id = $1 AND customer_status <> 'MERGED' ORDER BY created_at DESC LIMIT 500`, [ctx.organizationId]),
+          db.query<any>(`SELECT id, customer_name, external_customer_code, city, customer_status, verification_status, created_at FROM customers WHERE organization_id = $1 AND customer_status <> 'MERGED' ORDER BY created_at DESC`, [ctx.organizationId]),
           db.query<any>(`SELECT id, customer_id, project_id, project_name_raw, property_id, property_number_raw, purchase_date, purchase_date_raw, purchase_date_precision, purchase_year, purchase_month, amount, transaction_status FROM customer_purchases WHERE organization_id = $1`, [ctx.organizationId]),
           db.query<any>(`SELECT customer_id, MAX(occurred_at) AS last_at, COUNT(*)::int AS cnt FROM customer_activities WHERE organization_id = $1 GROUP BY customer_id`, [ctx.organizationId]),
           db.query<any>(`SELECT customer_id, COUNT(*)::int AS total_cnt, SUM(CASE WHEN status = 'PENDING' THEN 1 ELSE 0 END)::int AS open_cnt FROM customer_followups WHERE organization_id = $1 GROUP BY customer_id`, [ctx.organizationId]),
@@ -1391,7 +1396,7 @@ export const customerRepository = {
       });
     } else {
       const db = getDb();
-      customers = db.prepare(`SELECT id, customer_name, external_customer_code, city, customer_status, verification_status, created_at FROM customers WHERE organization_id = ? AND customer_status <> 'MERGED' ORDER BY created_at DESC LIMIT 500`).all(ctx.organizationId) as any[];
+      customers = db.prepare(`SELECT id, customer_name, external_customer_code, city, customer_status, verification_status, created_at FROM customers WHERE organization_id = ? AND customer_status <> 'MERGED' ORDER BY created_at DESC`).all(ctx.organizationId) as any[];
       purchases = db.prepare(`SELECT id, customer_id, project_id, project_name_raw, property_id, property_number_raw, purchase_date, purchase_date_raw, purchase_date_precision, purchase_year, purchase_month, amount, transaction_status FROM customer_purchases WHERE organization_id = ?`).all(ctx.organizationId) as any[];
       activities = db.prepare(`SELECT customer_id, MAX(occurred_at) AS last_at, COUNT(*) AS cnt FROM customer_activities WHERE organization_id = ? GROUP BY customer_id`).all(ctx.organizationId) as any[];
       followups = db.prepare(`SELECT customer_id, COUNT(*) AS total_cnt, SUM(CASE WHEN status = 'PENDING' THEN 1 ELSE 0 END) AS open_cnt FROM customer_followups WHERE organization_id = ? GROUP BY customer_id`).all(ctx.organizationId) as any[];
@@ -1515,7 +1520,16 @@ export const customerRepository = {
         requiringFollowup,
         noRecordedInteraction,
       },
-      customers: filtered,
+      // Do not send an unbounded customer dataset to a workspace or campaign
+      // caller. Metrics above are exhaustive; detail records are deliberately
+      // capped and callers can use the paginated directory API for browsing.
+      customers: filtered.slice(0, MAX_RETURNED_INTELLIGENCE_CUSTOMERS),
+      detailResult: {
+        returned: Math.min(filtered.length, MAX_RETURNED_INTELLIGENCE_CUSTOMERS),
+        totalMatching: filtered.length,
+        truncated: filtered.length > MAX_RETURNED_INTELLIGENCE_CUSTOMERS,
+        limit: MAX_RETURNED_INTELLIGENCE_CUSTOMERS,
+      },
     };
   },
 

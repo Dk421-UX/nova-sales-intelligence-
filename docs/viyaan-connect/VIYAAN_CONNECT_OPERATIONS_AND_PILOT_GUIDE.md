@@ -108,8 +108,8 @@ Historical PostgreSQL migrations `0001–0020` remain untouched with verified ch
 
 ## 6. Backup & Restore Runbook
 
-- **Automated Backup:** `BACKUP_ENCRYPTION_PASSPHRASE="..." ./deploy/viyaan-connect/backup-postgres.sh` (schedule daily via host cron + sync `.dump.enc` offsite to object storage).
-- **Restore:** `BACKUP_ENCRYPTION_PASSPHRASE="..." ./deploy/viyaan-connect/restore-postgres.sh <file.dump.enc> <target_db>`.
+- **Automated Backup:** `BACKUP_REQUIRE_ENCRYPTION=true BACKUP_ENCRYPTION_PASSPHRASE="..." ./deploy/viyaan-connect/backup-postgres.sh` (schedule daily via host cron + sync `.dump.enc` offsite to object storage).
+- **Restore rehearsal:** `BACKUP_ENCRYPTION_PASSPHRASE="..." RESTORE_CONFIRM_TARGET=viyaan_staging ./deploy/viyaan-connect/restore-postgres.sh <file.dump.enc> viyaan_staging`. The script rejects system databases and non-test/non-staging targets by default. A production restore requires both an exact target confirmation and an explicit, approved `ALLOW_PRODUCTION_RESTORE=true` break-glass flag.
 - **Target RPO / RTO:** Daily encrypted backups give RPO ≤ 24h (or ≤ 1h with hourly WAL/dump cron); full restore RTO ~5–15 minutes on a standard VPS.
 
 ---

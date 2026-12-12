@@ -57,18 +57,18 @@ export const CustomersHubWorkspace: React.FC<CustomersHubWorkspaceProps> = ({
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: '1rem', minWidth: 0, width: '100%' }}>
       {intelMetrics && (
-        <div
-          aria-label="Customer Intelligence Cohorts & Relationship Priority Summary"
-          style={{
-            display: 'grid',
-            gridTemplateColumns: 'repeat(auto-fit, minmax(125px, 1fr))',
-            gap: '0.55rem',
-            background: 'var(--bg-surface)',
-            border: '1px solid var(--border-subtle)',
-            borderRadius: 'var(--radius-md)',
-            padding: '0.7rem 0.85rem',
-          }}
-        >
+        <section aria-label="Customer Intelligence Cohorts & Relationship Priority Summary">
+          <div
+            style={{
+              display: 'grid',
+              gridTemplateColumns: 'repeat(auto-fit, minmax(125px, 1fr))',
+              gap: '0.55rem',
+              background: 'var(--bg-surface)',
+              border: '1px solid var(--border-subtle)',
+              borderRadius: 'var(--radius-md)',
+              padding: '0.7rem 0.85rem',
+            }}
+          >
           {[
             { label: 'Total Customers', value: intelMetrics.totalCustomers },
             { label: 'Recent Buyers', value: intelMetrics.recentBuyers },
@@ -78,7 +78,7 @@ export const CustomersHubWorkspace: React.FC<CustomersHubWorkspaceProps> = ({
             { label: 'Important Relations', value: intelMetrics.importantRelationships },
             { label: 'Follow-ups Due', value: intelMetrics.requiringFollowup },
             { label: 'No Interaction', value: intelMetrics.noRecordedInteraction },
-          ].map(card => (
+            ].map(card => (
             <div
               key={card.label}
               style={{
@@ -96,8 +96,12 @@ export const CustomersHubWorkspace: React.FC<CustomersHubWorkspaceProps> = ({
                 {card.value}
               </div>
             </div>
-          ))}
-        </div>
+            ))}
+          </div>
+          <p style={{ margin: '0.45rem 0 0', color: 'var(--text-muted)', fontSize: '0.72rem' }}>
+            Customer totals and intelligence metrics are calculated across this workspace. The directory itself stays paginated for performance.
+          </p>
+        </section>
       )}
 
       <div className="viyaan-subtabs" role="tablist" aria-label="Customers Workspace Sections">
