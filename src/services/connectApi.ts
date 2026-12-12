@@ -234,4 +234,89 @@ export const connectApi = {
   listEmailLogs() {
     return req<{ success: boolean; logs: any[] }>('/connect/email/logs', {}, 'Failed to load transactional email logs');
   },
+
+  // Phase 5: AI Intelligence (Human-Approval Gated), Workflows, Analytics & Privacy
+  analyzeConversation(conversationId: string) {
+    return req<{ success: boolean; suggestion: any }>(
+      `/connect/conversations/${encodeURIComponent(conversationId)}/ai-analyze`,
+      { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' },
+      'Failed to generate AI conversation summary and draft'
+    );
+  },
+
+  listAiSuggestions(conversationId: string) {
+    return req<{ success: boolean; suggestions: any[] }>(
+      `/connect/conversations/${encodeURIComponent(conversationId)}/ai-suggestions`,
+      {},
+      'Failed to load AI suggestions'
+    );
+  },
+
+  approveAndSendAiDraft(suggestionId: string, editedReplyText?: string) {
+    return req<{ success: boolean; status: string; message: any }>(
+      `/connect/ai-suggestions/${encodeURIComponent(suggestionId)}/approve-send`,
+      { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(editedReplyText ? { editedReplyText } : {}) },
+      'Failed to approve and send AI reply'
+    );
+  },
+
+  dismissAiSuggestion(suggestionId: string) {
+    return req<{ success: boolean }>(
+      `/connect/ai-suggestions/${encodeURIComponent(suggestionId)}/dismiss`,
+      { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' },
+      'Failed to dismiss AI suggestion'
+    );
+  },
+
+  listWorkflows() {
+    return req<{ success: boolean; workflows: any[] }>('/connect/workflows', {}, 'Failed to load automation workflows');
+  },
+
+  createWorkflow(payload: { name: string; description?: string; triggerEvent: string; actions: Array<{ type: string; params?: Record<string, any> }>; maxExecutionsPerConversation?: number }) {
+    return req<{ success: boolean; workflow: any }>(
+      '/connect/workflows',
+      { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload) },
+      'Failed to create automation workflow'
+    );
+  },
+
+  toggleWorkflow(workflowId: string, isEnabled: boolean) {
+    return req<{ success: boolean }>(
+      `/connect/workflows/${encodeURIComponent(workflowId)}`,
+      { method: 'PATCH', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ isEnabled }) },
+      'Failed to update workflow'
+    );
+  },
+
+  executeWorkflow(workflowId: string, payload: { conversationId?: string | null; triggerEvent: string; idempotencyKey: string }) {
+    return req<{ success: boolean; runId: string; status: string; actionsExecuted: any[] }>(
+      `/connect/workflows/${encodeURIComponent(workflowId)}/execute`,
+      { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload) },
+      'Failed to execute workflow'
+    );
+  },
+
+  listWorkflowRuns() {
+    return req<{ success: boolean; runs: any[] }>('/connect/workflow-runs', {}, 'Failed to load workflow execution history');
+  },
+
+  getAnalytics() {
+    return req<{ success: boolean; analytics: any }>('/connect/analytics', {}, 'Failed to load communication analytics');
+  },
+
+  exportCustomerData(customerId: string, reason?: string) {
+    return req<{ success: boolean; exportData: any }>(
+      `/connect/privacy/customers/${encodeURIComponent(customerId)}/export`,
+      { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ reason: reason || 'Authorized customer export' }) },
+      'Failed to export customer data'
+    );
+  },
+
+  anonymizeCustomer(customerId: string, reason: string, confirmed: boolean) {
+    return req<{ success: boolean; anonymizedLabel: string }>(
+      `/connect/privacy/customers/${encodeURIComponent(customerId)}/anonymize`,
+      { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ reason, confirmed }) },
+      'Failed to anonymize customer'
+    );
+  },
 };

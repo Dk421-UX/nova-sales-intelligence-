@@ -9,6 +9,12 @@ import { rateLimit, validateBody } from '../middleware/security.ts';
 import { connectRepository } from '../repositories/connectRepository.ts';
 import { teamAndNotificationRepository } from '../repositories/teamAndNotificationRepository.ts';
 import { attachmentService, MAX_CONNECT_ATTACHMENT_BYTES } from '../services/connect/attachmentService.ts';
+import { connectIntelligenceService } from '../services/connect/connectIntelligenceService.ts';
+import {
+  ALLOWED_WORKFLOW_ACTIONS,
+  ALLOWED_WORKFLOW_TRIGGERS,
+  connectWorkflowAndAnalyticsService,
+} from '../services/connect/connectWorkflowAndAnalyticsService.ts';
 import { transactionalEmailService } from '../services/connect/transactionalEmailService.ts';
 import { getConnectRealtimeStats, issueWsTicket } from '../services/connect/realtimeGateway.ts';
 import { TenantDomainError } from '../services/tenant/types.ts';
@@ -465,5 +471,161 @@ connectRouter.get('/email/logs', authenticateToken, withSaasTenant('org:read'), 
     res.json({ success: true, logs });
   } catch (err) {
     handleConnectError(res, err, 'Failed to load transactional email logs.');
+  }
+});
+
+// ==========================================================================
+// PHASE 5: AI CONVERSATION INTELLIGENCE (HUMAN-APPROVED), WORKFLOWS, ANALYTICS & PRIVACY
+// ==========================================================================
+
+const approveDraftSchema = z.object({
+  editedReplyText: z.string().trim().min(1).max(4000).optional(),
+}).strict();
+
+const createWorkflowSchema = z.object({
+  name: z.string().trim().min(1).max(140),
+  description: z.string().trim().max(500).optional(),
+  triggerEvent: z.enum(ALLOWED_WORKFLOW_TRIGGERS),
+  conditions: z.record(z.string(), z.any()).optional(),
+  actions: z.array(z.object({
+    type: z.enum(ALLOWED_WORKFLOW_ACTIONS),
+    params: z.record(z.string(), z.any()).optional(),
+  }).strict()).min(1).max(5),
+  maxExecutionsPerConversation: z.number().int().min(1).max(20).optional(),
+}).strict();
+
+const executeWorkflowSchema = z.object({
+  conversationId: z.string().trim().max(120).nullable().optional(),
+  triggerEvent: z.enum(ALLOWED_WORKFLOW_TRIGGERS),
+  idempotencyKey: z.string().trim().min(4).max(160),
+}).strict();
+
+const privacyAnonymizeSchema = z.object({
+  reason: z.string().trim().min(5).max(300),
+  confirmed: z.boolean(),
+}).strict();
+
+connectRouter.post('/conversations/:id/ai-analyze', rateLimit('connect_ai', 30, 60_000), authenticateToken, withSaasTenant('org:read'), async (req: AuthRequest, res: Response) => {
+  try {
+    const suggestion = await connectIntelligenceService.analyzeConversationAndDraft(req.tenantContext!, String(req.params.id));
+    res.status(201).json({ success: true, suggestion });
+  } catch (err) {
+    handleConnectError(res, err, 'Failed to analyze conversation.');
+  }
+});
+
+connectRouter.get('/conversations/:id/ai-suggestions', authenticateToken, withSaasTenant('org:read'), async (req: AuthRequest, res: Response) => {
+  try {
+    const suggestions = await connectIntelligenceService.listConversationSuggestions(req.tenantContext!, String(req.params.id));
+    res.json({ success: true, suggestions });
+  } catch (err) {
+    handleConnectError(res, err, 'Failed to load AI suggestions.');
+  }
+});
+
+connectRouter.post('/ai-suggestions/:id/approve-send', authenticateToken, withSaasTenant('properties:write'), validateBody(approveDraftSchema), async (req: AuthRequest, res: Response) => {
+  try {
+    const result = await connectIntelligenceService.approveAndSendAiDraft(req.tenantContext!, String(req.params.id), {
+      editedReplyText: req.body.editedReplyText,
+      senderName: req.user?.fullName || req.user?.username || 'Staff',
+    });
+    res.json({ success: true, ...result });
+  } catch (err) {
+    handleConnectError(res, err, 'Failed to approve and send AI draft.');
+  }
+});
+
+connectRouter.post('/ai-suggestions/:id/dismiss', authenticateToken, withSaasTenant('properties:write'), async (req: AuthRequest, res: Response) => {
+  try {
+    await connectIntelligenceService.dismissAiSuggestion(req.tenantContext!, String(req.params.id));
+    res.json({ success: true });
+  } catch (err) {
+    handleConnectError(res, err, 'Failed to dismiss AI suggestion.');
+  }
+});
+
+connectRouter.get('/workflows', authenticateToken, withSaasTenant('org:read'), async (req: AuthRequest, res: Response) => {
+  try {
+    const workflows = await connectWorkflowAndAnalyticsService.listWorkflows(req.tenantContext!);
+    res.json({ success: true, workflows });
+  } catch (err) {
+    handleConnectError(res, err, 'Failed to load workflows.');
+  }
+});
+
+connectRouter.post('/workflows', authenticateToken, withSaasTenant('org:manage'), validateBody(createWorkflowSchema), async (req: AuthRequest, res: Response) => {
+  try {
+    const workflow = await connectWorkflowAndAnalyticsService.createWorkflow(req.tenantContext!, req.body);
+    res.status(201).json({ success: true, workflow });
+  } catch (err) {
+    handleConnectError(res, err, 'Failed to create workflow.');
+  }
+});
+
+connectRouter.patch('/workflows/:id', authenticateToken, withSaasTenant('org:manage'), async (req: AuthRequest, res: Response) => {
+  try {
+    await connectWorkflowAndAnalyticsService.toggleWorkflow(req.tenantContext!, String(req.params.id), Boolean(req.body?.isEnabled));
+    res.json({ success: true });
+  } catch (err) {
+    handleConnectError(res, err, 'Failed to update workflow.');
+  }
+});
+
+connectRouter.post('/workflows/:id/execute', authenticateToken, withSaasTenant('properties:write'), validateBody(executeWorkflowSchema), async (req: AuthRequest, res: Response) => {
+  try {
+    const result = await connectWorkflowAndAnalyticsService.executeWorkflowForEvent(req.tenantContext!, {
+      workflowId: String(req.params.id),
+      conversationId: req.body.conversationId || null,
+      triggerEvent: req.body.triggerEvent,
+      idempotencyKey: req.body.idempotencyKey,
+    });
+    res.json({ success: true, ...result });
+  } catch (err) {
+    handleConnectError(res, err, 'Failed to execute workflow.');
+  }
+});
+
+connectRouter.get('/workflow-runs', authenticateToken, withSaasTenant('org:read'), async (req: AuthRequest, res: Response) => {
+  try {
+    const runs = await connectWorkflowAndAnalyticsService.listWorkflowRuns(req.tenantContext!);
+    res.json({ success: true, runs });
+  } catch (err) {
+    handleConnectError(res, err, 'Failed to load workflow audit runs.');
+  }
+});
+
+connectRouter.get('/analytics', authenticateToken, withSaasTenant('org:read'), async (req: AuthRequest, res: Response) => {
+  try {
+    const analytics = await connectWorkflowAndAnalyticsService.getCommunicationAnalytics(req.tenantContext!);
+    res.json({ success: true, analytics });
+  } catch (err) {
+    handleConnectError(res, err, 'Failed to calculate communication analytics.');
+  }
+});
+
+connectRouter.post('/privacy/customers/:customerId/export', authenticateToken, withSaasTenant('org:manage'), async (req: AuthRequest, res: Response) => {
+  try {
+    const data = await connectWorkflowAndAnalyticsService.exportCustomerConnectData(
+      req.tenantContext!,
+      String(req.params.customerId),
+      String(req.body?.reason || 'Authorized customer data export')
+    );
+    res.json({ success: true, exportData: data });
+  } catch (err) {
+    handleConnectError(res, err, 'Failed to export customer data.');
+  }
+});
+
+connectRouter.post('/privacy/customers/:customerId/anonymize', authenticateToken, withSaasTenant('org:manage'), validateBody(privacyAnonymizeSchema), async (req: AuthRequest, res: Response) => {
+  try {
+    const result = await connectWorkflowAndAnalyticsService.anonymizeCustomerConnectData(
+      req.tenantContext!,
+      String(req.params.customerId),
+      req.body.reason,
+      req.body.confirmed
+    );
+    res.json({ success: true, ...result });
+  } catch (err) {
+    handleConnectError(res, err, 'Failed to anonymize customer record.');
   }
 });

@@ -1927,4 +1927,81 @@ export function runMigrations(db: DatabaseType = getDb()) {
     insertMigration.run(29, '029_viyaan_connect_phase4_email_team_notifications', new Date().toISOString());
     console.log('[Migration] Applied: 029_viyaan_connect_phase4_email_team_notifications');
   }
+
+  // Migration 30: VIYAAN CONNECT Phase 5 — AI Suggestions, Bounded Automation Workflows & Privacy Governance (Additive)
+  if (!appliedVersions.has(30)) {
+    db.exec(`
+      CREATE TABLE IF NOT EXISTS connect_ai_suggestions (
+        id TEXT PRIMARY KEY,
+        organization_id TEXT NOT NULL,
+        conversation_id TEXT NOT NULL,
+        suggestion_type TEXT NOT NULL DEFAULT 'SUMMARY_AND_DRAFT',
+        intent TEXT NOT NULL DEFAULT 'GENERAL_ENQUIRY',
+        sentiment TEXT NOT NULL DEFAULT 'NEUTRAL',
+        urgency TEXT NOT NULL DEFAULT 'NORMAL',
+        topics_json TEXT NOT NULL DEFAULT '[]',
+        summary_text TEXT NOT NULL,
+        draft_reply_text TEXT NOT NULL,
+        evidence_json TEXT NOT NULL DEFAULT '[]',
+        status TEXT NOT NULL DEFAULT 'PENDING_REVIEW',
+        generated_by_model TEXT NOT NULL DEFAULT 'deterministic-grounded',
+        reviewed_by TEXT,
+        reviewed_at TEXT,
+        sent_message_id TEXT,
+        created_at TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS connect_workflows (
+        id TEXT PRIMARY KEY,
+        organization_id TEXT NOT NULL,
+        name TEXT NOT NULL,
+        description TEXT,
+        trigger_event TEXT NOT NULL,
+        conditions_json TEXT NOT NULL DEFAULT '{}',
+        actions_json TEXT NOT NULL DEFAULT '[]',
+        is_enabled INTEGER NOT NULL DEFAULT 1,
+        max_executions_per_conversation INTEGER NOT NULL DEFAULT 3,
+        created_by TEXT NOT NULL,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS connect_workflow_runs (
+        id TEXT PRIMARY KEY,
+        organization_id TEXT NOT NULL,
+        workflow_id TEXT NOT NULL,
+        conversation_id TEXT,
+        trigger_event TEXT NOT NULL,
+        idempotency_key TEXT NOT NULL,
+        status TEXT NOT NULL,
+        actions_executed_json TEXT NOT NULL DEFAULT '[]',
+        error_message TEXT,
+        started_at TEXT NOT NULL,
+        finished_at TEXT,
+        UNIQUE(organization_id, workflow_id, idempotency_key)
+      );
+
+      CREATE TABLE IF NOT EXISTS connect_privacy_requests (
+        id TEXT PRIMARY KEY,
+        organization_id TEXT NOT NULL,
+        customer_id TEXT NOT NULL,
+        request_type TEXT NOT NULL,
+        status TEXT NOT NULL DEFAULT 'COMPLETED',
+        requested_by TEXT NOT NULL,
+        reason TEXT,
+        summary_json TEXT NOT NULL DEFAULT '{}',
+        created_at TEXT NOT NULL,
+        completed_at TEXT
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_sq_ai_sugg_conv ON connect_ai_suggestions(organization_id, conversation_id, created_at);
+      CREATE INDEX IF NOT EXISTS idx_sq_wf_org ON connect_workflows(organization_id, trigger_event, is_enabled);
+      CREATE INDEX IF NOT EXISTS idx_sq_wf_runs_org ON connect_workflow_runs(organization_id, started_at);
+      CREATE INDEX IF NOT EXISTS idx_sq_priv_req_org ON connect_privacy_requests(organization_id, created_at);
+    `);
+
+    const insertMigration = db.prepare('INSERT INTO schema_migrations (version, name, applied_at) VALUES (?, ?, ?)');
+    insertMigration.run(30, '030_viyaan_connect_phase5_ai_workflows_privacy', new Date().toISOString());
+    console.log('[Migration] Applied: 030_viyaan_connect_phase5_ai_workflows_privacy');
+  }
 }
