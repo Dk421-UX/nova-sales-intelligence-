@@ -1,0 +1,25 @@
+# VIYAAN CONNECT Production Reverse Proxy (Caddy 2 — Apache-2.0)
+# Automatic TLS (HTTPS), native WebSocket (WSS) forwarding, HSTS & compression.
+
+{$VIYAAN_DOMAIN} {
+  encode zstd gzip
+
+  header {
+    Strict-Transport-Security "max-age=31536000; includeSubDomains"
+    X-Content-Type-Options "nosniff"
+    X-Frame-Options "DENY"
+    Referrer-Policy "strict-origin-when-cross-origin"
+    -Server
+  }
+
+  # Block any direct attempt to probe private storage paths
+  @private_paths path /private_object_storage/* /uploads/*
+  respond @private_paths 404
+
+  # Native WebSocket gateway (/ws/connect) + REST API + SPA
+  reverse_proxy viyaan-app:3001 {
+    header_up X-Real-IP {remote_host}
+    header_up X-Forwarded-Proto {scheme}
+    flush_interval -1
+  }
+}

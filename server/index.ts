@@ -26,7 +26,7 @@ import { executionRouter } from './routes/executionApi.ts';
 import { webhookRouter } from './routes/webhookApi.ts';
 import { connectRouter } from './routes/connectApi.ts';
 import { portalRouter } from './routes/portalApi.ts';
-import { attachConnectWebSocketServer, closeConnectWebSocketServer } from './services/connect/realtimeGateway.ts';
+import { attachConnectWebSocketServer, closeConnectWebSocketServer, getConnectRealtimeStats } from './services/connect/realtimeGateway.ts';
 import { dataIntelligenceRouter } from './routes/dataIntelligenceApi.ts';
 import { aiRouter } from './routes/aiApi.ts';
 import { organizationRouter } from './routes/organizationApi.ts';
@@ -41,6 +41,16 @@ const rootDir = path.resolve(__dirname, '..');
 const app = express();
 app.disable('x-powered-by');
 app.use(applySecurityHeaders(config.nodeEnv === 'production'));
+
+// Structured request correlation ID middleware (never logs tokens, passwords, or message bodies)
+app.use((req, res, next) => {
+  const incoming = typeof req.headers['x-request-id'] === 'string' && /^[a-zA-Z0-9._-]{8,64}$/.test(req.headers['x-request-id'])
+    ? req.headers['x-request-id']
+    : `req_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
+  res.setHeader('X-Request-Id', incoming);
+  (req as any).requestId = incoming;
+  next();
+});
 
 // Validate Environment on Startup
 const envValidation = validateEnvironment();
@@ -187,7 +197,7 @@ try {
 app.get(['/api/health', '/health', '/api/liveness', '/liveness'], async (req, res) => {
   try {
     const health = await getSystemHealth();
-    res.json(health);
+    res.json({ ...health, connectRealtime: getConnectRealtimeStats(), requestId: (req as any).requestId || null });
   } catch (err: any) {
     res.status(500).json({
       status: 'error',

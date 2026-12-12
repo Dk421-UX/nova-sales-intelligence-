@@ -178,7 +178,7 @@ async function isEmailSuppressed(organizationId: string, toEmail: string): Promi
         const res = await pg.query(
           `SELECT id FROM comm_suppressions
            WHERE organization_id = $1 AND channel_type = 'EMAIL_SMTP'
-             AND lower(contact_value) = $2 AND is_active = true
+             AND lower(normalized_contact) = $2
            LIMIT 1`,
           [organizationId, norm]
         );
@@ -189,7 +189,7 @@ async function isEmailSuppressed(organizationId: string, toEmail: string): Promi
       .prepare(
         `SELECT id FROM comm_suppressions
          WHERE organization_id = ? AND channel_type = 'EMAIL_SMTP'
-           AND lower(contact_value) = ? AND is_active = 1
+           AND lower(normalized_contact) = ?
          LIMIT 1`
       )
       .get(organizationId, norm);

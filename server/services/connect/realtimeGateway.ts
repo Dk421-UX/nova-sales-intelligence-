@@ -221,6 +221,25 @@ export function attachConnectWebSocketServer(httpServer: http.Server): WebSocket
       return; // Allow other upgrade handlers if present
     }
 
+    // Production WebSocket Origin verification (prevents Cross-Site WebSocket Hijacking)
+    const originHeader = String(req.headers.origin || '').trim();
+    const hostHeader = String(req.headers.host || '').trim();
+    if (process.env.NODE_ENV === 'production' && originHeader) {
+      const allowedOrigins = (process.env.CORS_ALLOWED_ORIGINS || '')
+        .split(',')
+        .map(o => o.trim().toLowerCase())
+        .filter(Boolean);
+      const originLower = originHeader.toLowerCase();
+      const sameHostAllowed =
+        hostHeader &&
+        (originLower === `https://${hostHeader.toLowerCase()}` || originLower === `http://${hostHeader.toLowerCase()}`);
+      if (!sameHostAllowed && allowedOrigins.length > 0 && !allowedOrigins.includes(originLower)) {
+        socket.write('HTTP/1.1 403 Forbidden\r\n\r\n');
+        socket.destroy();
+        return;
+      }
+    }
+
     // Security check: Reject raw JWT tokens passed via query params (ticket-only handshake!)
     if (parsedUrl.searchParams.has('token') || parsedUrl.searchParams.has('jwt')) {
       socket.write('HTTP/1.1 401 Unauthorized\r\n\r\n');

@@ -5,6 +5,10 @@ import crypto from 'crypto';
 import { getPostgresPool, withPostgresTransaction } from '../../server/db/postgres/index.ts';
 import { connectRepository } from '../../server/repositories/connectRepository.ts';
 import { customerRepository } from '../../server/repositories/customerRepository.ts';
+import { teamAndNotificationRepository } from '../../server/repositories/teamAndNotificationRepository.ts';
+import { connectIntelligenceService } from '../../server/services/connect/connectIntelligenceService.ts';
+import { connectWorkflowAndAnalyticsService } from '../../server/services/connect/connectWorkflowAndAnalyticsService.ts';
+import { portalAuthService } from '../../server/services/connect/portalAuthService.ts';
 import {
   clearSessionMemoryCacheForTests,
   isAccessTokenRevokedPersistent,
@@ -59,20 +63,37 @@ export async function runViyaanConnectPhase2PgTests(): Promise<void> {
       );
     });
 
-    // 1. Verify FORCE ROW LEVEL SECURITY on all 5 connect_* domain tables
+    // 1. Verify FORCE ROW LEVEL SECURITY on ALL 18 VIYAAN CONNECT Phase 2–5 domain tables
     await withPostgresTransaction({ readOnly: true }, async db => {
+      const expectedConnectTables = [
+        'connect_ai_suggestions',
+        'connect_attachments',
+        'connect_conversations',
+        'connect_email_logs',
+        'connect_messages',
+        'connect_notification_preferences',
+        'connect_notifications',
+        'connect_privacy_requests',
+        'connect_team_channel_members',
+        'connect_team_channels',
+        'connect_team_messages',
+        'connect_team_members',
+        'connect_teams',
+        'connect_workflow_runs',
+        'connect_workflows',
+        'portal_auth_tokens',
+        'portal_customer_accounts',
+        'portal_customer_sessions',
+      ];
       const rlsRes = await db.query<{ relname: string; relrowsecurity: boolean; relforcerowsecurity: boolean }>(
         `SELECT c.relname, c.relrowsecurity, c.relforcerowsecurity
          FROM pg_class c
          JOIN pg_namespace n ON n.oid = c.relnamespace
-         WHERE n.nspname = 'public'
-           AND c.relname IN (
-             'connect_teams', 'connect_team_members', 'connect_conversations',
-             'connect_messages', 'connect_attachments'
-           )
-         ORDER BY c.relname`
+         WHERE n.nspname = 'public' AND c.relname = ANY($1::text[])
+         ORDER BY c.relname`,
+        [expectedConnectTables]
       );
-      assert(rlsRes.rows.length === 5, `Expected 5 connect_* tables, found ${rlsRes.rows.length}`);
+      assert(rlsRes.rows.length === expectedConnectTables.length, `Expected ${expectedConnectTables.length} connect/portal tables, found ${rlsRes.rows.length}`);
       for (const row of rlsRes.rows) {
         assert(row.relrowsecurity && row.relforcerowsecurity, `Table ${row.relname} must have ENABLE + FORCE ROW LEVEL SECURITY`);
       }
@@ -208,7 +229,53 @@ export async function runViyaanConnectPhase2PgTests(): Promise<void> {
       listenClient.release();
     }
 
-    console.log('PASS: VIYAAN CONNECT Phase 2 PostgreSQL migrations 0021-0022, FORCE RLS (nova_app & nova_worker), refresh rotation/reuse, token revocation, and live LISTEN/NOTIFY.');
+    // 6. Verify Phases 3–5 end-to-end on LIVE PostgreSQL 16 (Portal, Team Chat, Notifications, AI, Workflows, Analytics, Privacy)
+    const orgASlug = `connect-pg-a-${orgA.slice(0, 8)}`;
+    const pgPortalReg = await portalAuthService.registerCustomer(orgASlug, {
+      email: `pg.connect.${orgA.slice(0, 6)}@example.com`,
+      password: 'PgPortalPassword#2026',
+      displayName: 'PG Connect Buyer A',
+    });
+    assert(pgPortalReg.linkedExistingCustomer && pgPortalReg.account.customerId === custAId, 'PG portal registration links cleanly to existing Customer Master record');
+
+    const pgChan = await teamAndNotificationRepository.createTeamChannel(ctxA, { name: 'pg-ops' });
+    await teamAndNotificationRepository.postTeamMessage(ctxA, pgChan.id, 'PG staff-only message', 'PG Lead');
+    const pgN1 = await teamAndNotificationRepository.createNotificationIdempotent(ctxA, {
+      recipientType: 'STAFF',
+      recipientId: userA,
+      title: 'PG Alert',
+      bodyText: 'Dedupe check',
+      dedupeKey: `pg_dedupe_${orgA}`,
+    });
+    const pgN2 = await teamAndNotificationRepository.createNotificationIdempotent(ctxA, {
+      recipientType: 'STAFF',
+      recipientId: userA,
+      title: 'PG Alert',
+      bodyText: 'Dedupe check',
+      dedupeKey: `pg_dedupe_${orgA}`,
+    });
+    assert(!pgN1.deduplicated && pgN2.deduplicated, 'PG notification dedupe unique index blocks duplicate retries');
+
+    const pgAi = await connectIntelligenceService.analyzeConversationAndDraft(ctxA, convAId);
+    assert(pgAi.status === 'PENDING_REVIEW' && pgAi.requiresHumanApproval, 'PG AI suggestion created with mandatory human approval');
+    const pgWf = await connectWorkflowAndAnalyticsService.createWorkflow(ctxA, {
+      name: 'PG Auto Notify',
+      triggerEvent: 'CUSTOMER_REPLY',
+      actions: [{ type: 'CREATE_NOTIFICATION', params: { title: 'PG WF Alert' } }],
+      maxExecutionsPerConversation: 1,
+    });
+    const pgRun1 = await connectWorkflowAndAnalyticsService.executeWorkflowForEvent(ctxA, { workflowId: pgWf.id, conversationId: convAId, triggerEvent: 'CUSTOMER_REPLY', idempotencyKey: 'pg_e1' });
+    const pgRun2 = await connectWorkflowAndAnalyticsService.executeWorkflowForEvent(ctxA, { workflowId: pgWf.id, conversationId: convAId, triggerEvent: 'CUSTOMER_REPLY', idempotencyKey: 'pg_e2' });
+    assert(pgRun1.status === 'SUCCEEDED' && pgRun2.status === 'SKIPPED_LOOP_GUARD', 'PG workflow executes cleanly and enforces loop guard');
+
+    const pgAnA = await connectWorkflowAndAnalyticsService.getCommunicationAnalytics(ctxA);
+    const pgAnB = await connectWorkflowAndAnalyticsService.getCommunicationAnalytics(ctxB);
+    assert(pgAnA.totalConversations === 1 && pgAnB.totalConversations === 0, 'PG communication analytics strictly tenant-isolated under RLS');
+
+    const pgExport = await connectWorkflowAndAnalyticsService.exportCustomerConnectData(ctxA, custAId);
+    assert(!JSON.stringify(pgExport).includes('VIP buyer discount'), 'PG customer privacy export excludes INTERNAL_NOTE');
+
+    console.log('PASS: VIYAAN CONNECT Phases 2–5 PostgreSQL migrations 0021-0025, 18-table FORCE RLS (nova_app & nova_worker), Portal, Team Chat, Notifications, AI, Workflows, Analytics, Privacy & live LISTEN/NOTIFY.');
   } finally {
     await withPostgresTransaction({}, async db => {
       await db.query(`DELETE FROM staff_refresh_sessions WHERE user_id IN ($1, $2)`, [userA, userB]);

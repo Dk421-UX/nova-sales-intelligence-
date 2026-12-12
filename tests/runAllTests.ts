@@ -900,6 +900,10 @@ async function runSuite() {
   const { runViyaanConnectPhase2Tests } = await import('./viyaanConnectPhase2Tests.ts');
   await runViyaanConnectPhase2Tests(assert);
 
+  // VIYAAN CONNECT Phases 3–6: Customer Portal, Attachments, SMTP, Team Chat, Notifications, AI, Workflows, Analytics, Privacy & Deploy
+  const { runViyaanConnectPhase3to6Tests } = await import('./viyaanConnectPhase3to6Tests.ts');
+  await runViyaanConnectPhase3to6Tests(assert);
+
   // -------------------------------------------------------------
   // SUMMARY & CLEANUP
   // -------------------------------------------------------------
