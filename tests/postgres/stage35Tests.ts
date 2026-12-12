@@ -89,6 +89,7 @@ export async function runStage35Tests() {
       );
       const tableNames = tablesRes.rows.map(r => r.tablename);
       const expectedTables = [
+        'admin_bulk_checkpoints',
         'ai_bi_conversations',
         'ai_bi_messages',
         'ai_knowledge_documents',
@@ -98,6 +99,9 @@ export async function runStage35Tests() {
         'business_opportunities',
         'campaign_approval_history',
         'campaign_audience_snapshots',
+        'campaign_customer_strategies',
+        'campaign_journey_enrollments',
+        'campaign_journeys',
         'campaign_studio_campaigns',
         'campaign_template_versions',
         'comm_campaigns',
@@ -109,6 +113,11 @@ export async function runStage35Tests() {
         'comm_provider_configs',
         'comm_suppressions',
         'comm_templates',
+        'connect_attachments',
+        'connect_conversations',
+        'connect_messages',
+        'connect_team_members',
+        'connect_teams',
         'customer_activities',
         'customer_aliases',
         'customer_comm_consents',
@@ -139,6 +148,7 @@ export async function runStage35Tests() {
         'layouts',
         'membership_roles',
         'official_content_cache',
+        'org_customer_intelligence_config',
         'organization_ai_settings',
         'organization_campaign_policies',
         'organization_cleaning_rules',
@@ -162,9 +172,11 @@ export async function runStage35Tests() {
         'property_geometry',
         'property_matching_runs',
         'retention_recommendations',
+        'revoked_access_tokens',
         'role_permissions',
         'schema_drift_events',
         'source_provenance',
+        'staff_refresh_sessions',
       ];
       assert.deepEqual(tableNames, expectedTables, 'Only expected Stage 3.4/3.5/3.6/4.1 infrastructure, identity, domain, and ingestion tables may exist');
 
@@ -358,7 +370,7 @@ export async function runStage35Tests() {
       organizationId: orgBCreated.organization.id,
     });
     assert.deepEqual(multiCtxA.roleKeys, ['ANALYST']);
-    assert.deepEqual(multiCtxA.permissions, ['audit:read', 'org:read', 'projects:read', 'properties:read']);
+    assert.deepEqual(multiCtxA.permissions, ['audit:read', 'connect:read', 'org:read', 'projects:read', 'properties:read']);
     assert.deepEqual(multiCtxB.roleKeys, ['OWNER']);
     assert.equal(multiCtxB.permissions.length, PERMISSION_CATALOG.length);
     assert.equal((await listUserOrganizations(subjectMulti)).length, 2);
