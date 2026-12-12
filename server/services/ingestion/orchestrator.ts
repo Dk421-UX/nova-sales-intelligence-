@@ -1,5 +1,6 @@
 import crypto from 'crypto';
 import { invalidateTenantPropertyCache } from '../tenantDomainService.ts';
+import { TenantDomainError } from '../tenant/types.ts';
 import { ingestionRepository } from '../../repositories/ingestionRepository.ts';
 import type { ScopeContext } from '../../repositories/types.ts';
 import {
@@ -33,6 +34,7 @@ export async function analyzeAndStageIngestion(
     manualMappings?: Record<string, string>;
     templateId?: string | null;
     headerRowIndex?: number;
+    rejectDuplicateFile?: boolean;
   }
 ): Promise<IngestionAnalysisResult & { duplicateUploadWarning?: { existingImportId: string; lifecycleStatus: string; createdAt: string } }> {
   const startMs = Date.now();
@@ -47,6 +49,25 @@ export async function analyzeAndStageIngestion(
 
   // 2. Check repeated upload of identical file content in same organization
   const prevUpload = await ingestionRepository.findPreviousByChecksum(ctx, parsed.sha256);
+  if (prevUpload && prevUpload.lifecycleStatus === 'PROCESSING') {
+    throw new TenantDomainError(
+      409,
+      'DUPLICATE_IMPORT_IN_PROGRESS',
+      `An identical file ('${prevUpload.filename}', ID ${prevUpload.id}) is already being processed.`
+    );
+  }
+  if (
+    input.rejectDuplicateFile &&
+    prevUpload &&
+    prevUpload.lifecycleStatus !== 'CANCELLED' &&
+    prevUpload.lifecycleStatus !== 'FAILED'
+  ) {
+    throw new TenantDomainError(
+      409,
+      'DUPLICATE_FILE_ALREADY_IMPORTED',
+      `Identical file already exists as '${prevUpload.filename}' (${prevUpload.id}, status ${prevUpload.lifecycleStatus}). Delete the earlier import or disable strict duplicate rejection to re-import.`
+    );
+  }
 
   // 3. Persist immutable original source privately in tenant-scoped object storage
   const stored = await putTenantImportObject({
@@ -242,11 +263,29 @@ export async function reanalyzeStoredIngestion(
 export async function approveAndExecuteIngestion(
   ctx: ScopeContext,
   importId: string,
-  options: { skipInvalid?: boolean; allowWarnings?: boolean; retryOnly?: boolean } = {}
+  options: { skipInvalid?: boolean; allowWarnings?: boolean; retryOnly?: boolean; batchSize?: number; timeoutMs?: number } = {}
 ) {
   const result = await ingestionRepository.executeApprovedImport(ctx, importId, options);
   invalidateTenantPropertyCache(ctx.organizationId);
   return result;
+}
+
+export async function downloadAuthorizedSourceFile(ctx: ScopeContext, importId: string): Promise<{ filename: string; mimeType: string; buffer: Buffer }> {
+  const detail = await ingestionRepository.getImportDetail(ctx, importId, { limit: 1 });
+  if (!detail) {
+    throw new TenantDomainError(404, 'IMPORT_NOT_FOUND', `Import '${importId}' not found in organization.`);
+  }
+  const imp = detail.importRecord;
+  if (!imp.source_storage_key) {
+    throw new TenantDomainError(404, 'SOURCE_FILE_UNAVAILABLE', 'No original uploaded file is stored for this import.');
+  }
+  assertStorageKeyBelongsToOrganization(ctx.organizationId, imp.source_storage_key);
+  const buffer = await getTenantImportObject(ctx.organizationId, imp.source_storage_key);
+  return {
+    filename: sanitizeImportFilename(imp.filename || 'dataset.xlsx'),
+    mimeType: imp.source_mime_type || 'application/octet-stream',
+    buffer,
+  };
 }
 
 export async function buildSanitizedValidationReportCsv(ctx: ScopeContext, importId: string): Promise<string> {

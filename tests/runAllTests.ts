@@ -904,6 +904,10 @@ async function runSuite() {
   const { runViyaanConnectPhase3to6Tests } = await import('./viyaanConnectPhase3to6Tests.ts');
   await runViyaanConnectPhase3to6Tests(assert);
 
+  // Test Group 37: Intelligent Data Import Manager, Provenance-Aware Safe Cleanup, Stuck-Import Recovery & Security
+  const { runImportManagerTests } = await import('./importManagerTests.ts');
+  await runImportManagerTests(assert);
+
   // -------------------------------------------------------------
   // SUMMARY & CLEANUP
   // -------------------------------------------------------------

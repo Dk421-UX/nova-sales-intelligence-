@@ -44,7 +44,7 @@ export const DataHubShellWorkspace: React.FC<DataHubShellWorkspaceProps> = ({
         {[
           { key: 'IMPORT' as DataHubTab, label: 'Guided Import', icon: UploadCloud },
           { key: 'QUALITY' as DataHubTab, label: 'Duplicates & Conflicts', icon: ShieldCheck },
-          { key: 'HISTORY' as DataHubTab, label: 'Import History & Sources', icon: History },
+          { key: 'HISTORY' as DataHubTab, label: 'Import Manager & History', icon: History },
           ...(isAdmin ? [{ key: 'ADVANCED' as DataHubTab, label: 'Advanced Catalog', icon: Database }] : []),
         ].map(t => {
           const Icon = t.icon;
@@ -85,6 +85,7 @@ export const DataHubShellWorkspace: React.FC<DataHubShellWorkspaceProps> = ({
         <DataHubHistoryPanel
           key={`dh-hist-${organizationId}`}
           organizationId={organizationId}
+          isAdmin={isAdmin}
           onDataChanged={onDataChanged}
         />
       )}

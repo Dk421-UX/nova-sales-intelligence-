@@ -2004,4 +2004,55 @@ export function runMigrations(db: DatabaseType = getDb()) {
     insertMigration.run(30, '030_viyaan_connect_phase5_ai_workflows_privacy', new Date().toISOString());
     console.log('[Migration] Applied: 030_viyaan_connect_phase5_ai_workflows_privacy');
   }
+
+  // Migration 31: Intelligent Data Import Manager — Import Ownership, Progress, Cancellation & Test/Protection Flags (Additive)
+  if (!appliedVersions.has(31)) {
+    const hasTable = (table: string) =>
+      Boolean(db.prepare(`SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?`).get(table));
+
+    const safeAddCol = (table: string, colDef: string) => {
+      if (!hasTable(table)) return;
+      try {
+        db.exec(`ALTER TABLE ${table} ADD COLUMN ${colDef}`);
+      } catch (err: any) {
+        if (!String(err?.message || '').toLowerCase().includes('duplicate column')) throw err;
+      }
+    };
+
+    const safeCreateIdx = (table: string, sql: string) => {
+      if (!hasTable(table)) return;
+      try {
+        db.exec(sql);
+      } catch (err: any) {
+        if (!String(err?.message || '').toLowerCase().includes('no such column')) throw err;
+      }
+    };
+
+    safeAddCol('imports', 'is_test_import INTEGER NOT NULL DEFAULT 0');
+    safeAddCol('imports', 'is_protected INTEGER NOT NULL DEFAULT 0');
+    safeAddCol('imports', 'cancel_requested INTEGER NOT NULL DEFAULT 0');
+    safeAddCol('imports', 'processed_rows INTEGER NOT NULL DEFAULT 0');
+    safeAddCol('imports', 'progress_percent INTEGER NOT NULL DEFAULT 0');
+    safeAddCol('imports', 'last_heartbeat_at TEXT');
+    safeAddCol('imports', 'batch_size INTEGER NOT NULL DEFAULT 100');
+    safeAddCol('imports', 'timeout_ms INTEGER NOT NULL DEFAULT 120000');
+
+    safeAddCol('projects', 'source_import_id TEXT');
+    safeAddCol('properties', 'source_import_id TEXT');
+    safeAddCol('buildings', 'source_import_id TEXT');
+    safeAddCol('floors', 'source_import_id TEXT');
+    safeAddCol('enquiries', 'source_import_id TEXT');
+
+    safeCreateIdx('imports', `CREATE INDEX IF NOT EXISTS idx_sq_imports_org_test_status ON imports(organization_id, is_test_import, lifecycle_status, created_at);`);
+    safeCreateIdx('imports', `CREATE INDEX IF NOT EXISTS idx_sq_imports_org_checksum ON imports(organization_id, source_sha256);`);
+    safeCreateIdx('projects', `CREATE INDEX IF NOT EXISTS idx_sq_projects_src_imp ON projects(organization_id, source_import_id);`);
+    safeCreateIdx('properties', `CREATE INDEX IF NOT EXISTS idx_sq_properties_src_imp ON properties(organization_id, source_import_id);`);
+    safeCreateIdx('buildings', `CREATE INDEX IF NOT EXISTS idx_sq_buildings_src_imp ON buildings(source_import_id);`);
+    safeCreateIdx('floors', `CREATE INDEX IF NOT EXISTS idx_sq_floors_src_imp ON floors(source_import_id);`);
+    safeCreateIdx('enquiries', `CREATE INDEX IF NOT EXISTS idx_sq_enquiries_src_imp ON enquiries(source_import_id);`);
+
+    const insertMigration = db.prepare('INSERT INTO schema_migrations (version, name, applied_at) VALUES (?, ?, ?)');
+    insertMigration.run(31, '031_intelligent_import_manager', new Date().toISOString());
+    console.log('[Migration] Applied: 031_intelligent_import_manager');
+  }
 }

@@ -11,9 +11,11 @@ import {
   analyzeAndStageIngestion,
   approveAndExecuteIngestion,
   buildSanitizedValidationReportCsv,
+  downloadAuthorizedSourceFile,
   getAuthorizedSourceDownload,
   reanalyzeStoredIngestion,
 } from '../services/ingestion/orchestrator.ts';
+import { importCleanupService } from '../services/ingestion/importCleanupService.ts';
 import {
   discoverWorkspaceDatasetRelationships,
   listWorkspaceRelationships,
@@ -78,6 +80,25 @@ const reanalyzeSchema = z.object({
 const approveSchema = z.object({
   skipInvalid: z.boolean().optional(),
   allowWarnings: z.boolean().optional(),
+  batchSize: z.number().int().min(10).max(1000).optional(),
+  timeoutMs: z.number().int().min(5000).max(300000).optional(),
+}).strict();
+
+const cleanupPreviewSchema = z.object({
+  importIds: z.array(z.string().trim().min(1).max(160)).max(100).optional(),
+  mode: z.enum(['SELECTED', 'ALL_TEST_IMPORTS']).optional(),
+}).strict();
+
+const cleanupExecuteSchema = z.object({
+  importIds: z.array(z.string().trim().min(1).max(160)).max(100).optional(),
+  mode: z.enum(['SELECTED', 'ALL_TEST_IMPORTS']).optional(),
+  confirmed: z.boolean(),
+  reason: z.string().trim().max(300).optional(),
+}).strict();
+
+const updateFlagsSchema = z.object({
+  isTestImport: z.boolean().optional(),
+  isProtected: z.boolean().optional(),
 }).strict();
 
 export const ingestionRouter = Router();
@@ -154,6 +175,7 @@ ingestionRouter.post(
         explicitCategory,
         manualMappings,
         templateId: req.body.templateId ? String(req.body.templateId) : null,
+        rejectDuplicateFile: req.body.rejectDuplicateFile === 'true' || req.body.rejectDuplicateFile === true,
       });
 
       res.json({ success: true, analysis });
@@ -188,6 +210,8 @@ ingestionRouter.post(
       const result = await approveAndExecuteIngestion(getScopeContext(req), String(req.params.importId), {
         skipInvalid: req.body.skipInvalid ?? true,
         allowWarnings: req.body.allowWarnings ?? true,
+        batchSize: req.body.batchSize,
+        timeoutMs: req.body.timeoutMs,
       });
       res.json(result);
     } catch (err: any) {
@@ -230,14 +254,49 @@ ingestionRouter.post(
 
 ingestionRouter.get('/history', authenticateToken, withIngestionTenant('imports:apply'), async (req: AuthRequest, res: Response) => {
   try {
-    const limit = req.query.limit ? Number(req.query.limit) : 30;
-    const offset = req.query.offset ? Number(req.query.offset) : 0;
-    const imports = await ingestionRepository.listImportHistory(getScopeContext(req), limit, offset);
-    res.json({ success: true, imports });
+    const result = await importCleanupService.listManagedImports(getScopeContext(req), {
+      q: req.query.q ? String(req.query.q) : undefined,
+      status: req.query.status ? String(req.query.status) : undefined,
+      category: req.query.category ? String(req.query.category) : undefined,
+      onlyTest: req.query.onlyTest === 'true',
+      limit: req.query.limit ? Number(req.query.limit) : 50,
+      offset: req.query.offset ? Number(req.query.offset) : 0,
+    });
+    res.json({ success: true, ...result });
   } catch (err: any) {
     handleIngestionError(res, err, 'Failed to load import history.', 500);
   }
 });
+
+ingestionRouter.post(
+  '/cleanup/preview',
+  authenticateToken,
+  withIngestionTenant('imports:apply'),
+  validateBody(cleanupPreviewSchema),
+  async (req: AuthRequest, res: Response) => {
+    try {
+      const preview = await importCleanupService.previewImportDeletion(getScopeContext(req), req.body);
+      res.json({ success: true, preview });
+    } catch (err: any) {
+      handleIngestionError(res, err, 'Failed to preview import cleanup.');
+    }
+  }
+);
+
+ingestionRouter.post(
+  '/cleanup/execute',
+  authenticateToken,
+  withIngestionTenant('org:manage'),
+  validateBody(cleanupExecuteSchema),
+  async (req: AuthRequest, res: Response) => {
+    try {
+      const result = await importCleanupService.executeImportDeletion(getScopeContext(req), req.body);
+      res.json(result);
+    } catch (err: any) {
+      handleIngestionError(res, err, 'Failed to execute bulk import cleanup.');
+    }
+  }
+);
 
 ingestionRouter.get('/relationships', authenticateToken, withIngestionTenant('imports:apply'), async (req: AuthRequest, res: Response) => {
   try {
@@ -315,5 +374,67 @@ ingestionRouter.get('/:importId/source-access', authenticateToken, withIngestion
     res.json({ success: true, ...access });
   } catch (err: any) {
     handleIngestionError(res, err, 'Failed to generate source file access.', 404);
+  }
+});
+
+ingestionRouter.get('/:importId/source-download', authenticateToken, withIngestionTenant('imports:apply'), async (req: AuthRequest, res: Response) => {
+  try {
+    const file = await downloadAuthorizedSourceFile(getScopeContext(req), String(req.params.importId));
+    res.setHeader('Content-Type', file.mimeType);
+    res.setHeader('Content-Disposition', `attachment; filename="${file.filename.replace(/"/g, '')}"`);
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Cache-Control', 'private, no-store');
+    res.send(file.buffer);
+  } catch (err: any) {
+    handleIngestionError(res, err, 'Failed to download original uploaded file.', 404);
+  }
+});
+
+ingestionRouter.get('/:importId/progress', authenticateToken, withIngestionTenant('imports:apply'), async (req: AuthRequest, res: Response) => {
+  try {
+    const progress = await importCleanupService.getImportProgress(getScopeContext(req), String(req.params.importId));
+    res.json({ success: true, progress });
+  } catch (err: any) {
+    handleIngestionError(res, err, 'Failed to load import progress.', 404);
+  }
+});
+
+ingestionRouter.post('/:importId/recover', authenticateToken, withIngestionTenant('imports:apply'), async (req: AuthRequest, res: Response) => {
+  try {
+    const importRecord = await importCleanupService.recoverSingleImport(getScopeContext(req), String(req.params.importId));
+    res.json({ success: true, importRecord });
+  } catch (err: any) {
+    handleIngestionError(res, err, 'Failed to recover stuck import.');
+  }
+});
+
+ingestionRouter.patch(
+  '/:importId/flags',
+  authenticateToken,
+  withIngestionTenant('org:manage'),
+  validateBody(updateFlagsSchema),
+  async (req: AuthRequest, res: Response) => {
+    try {
+      const importRecord = await importCleanupService.updateImportFlags(getScopeContext(req), String(req.params.importId), req.body);
+      res.json({ success: true, importRecord });
+    } catch (err: any) {
+      handleIngestionError(res, err, 'Failed to update import protection/test flags.');
+    }
+  }
+);
+
+ingestionRouter.delete('/:importId', authenticateToken, withIngestionTenant('imports:apply'), async (req: AuthRequest, res: Response) => {
+  try {
+    const confirmed = req.query.confirmed === 'true' || req.body?.confirmed === true;
+    const reason = req.body?.reason ? String(req.body.reason) : 'Individual import deletion via Data Import Manager';
+    const result = await importCleanupService.executeImportDeletion(getScopeContext(req), {
+      importIds: [String(req.params.importId)],
+      mode: 'SELECTED',
+      confirmed,
+      reason,
+    });
+    res.json(result);
+  } catch (err: any) {
+    handleIngestionError(res, err, 'Failed to delete import.');
   }
 });

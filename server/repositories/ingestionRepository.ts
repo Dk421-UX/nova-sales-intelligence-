@@ -16,6 +16,13 @@ import {
 import { auditRepository } from './auditRepository.ts';
 import { assertStaffContext, runScopedRead, runScopedWrite, ScopeContext } from './types.ts';
 import { recordAuditLog } from '../services/auditService.ts';
+import {
+  acquireImportExecutionLock,
+  classifyIsTestImport,
+  isImportActivelyRunning,
+  releaseImportExecutionLock,
+  requestInFlightImportCancel,
+} from '../services/ingestion/importCleanupService.ts';
 
 function slugify(input: string): string {
   return String(input || '')
@@ -148,7 +155,7 @@ export const ingestionRepository = {
           `SELECT id, lifecycle_status, filename, created_at
            FROM imports
            WHERE organization_id = $1 AND source_sha256 = $2
-           ORDER BY created_at DESC
+           ORDER BY CASE WHEN lifecycle_status = 'PROCESSING' THEN 0 ELSE 1 END, created_at DESC
            LIMIT 1`,
           [ctx.organizationId, sha256]
         );
@@ -163,8 +170,14 @@ export const ingestionRepository = {
     }
     const db = getDb();
     const row = db
-      .prepare(`SELECT id, lifecycle_status, filename, created_at FROM imports WHERE source_sha256 = ? ORDER BY created_at DESC LIMIT 1`)
-      .get(sha256) as any;
+      .prepare(
+        `SELECT id, lifecycle_status, filename, created_at
+         FROM imports
+         WHERE organization_id = ? AND source_sha256 = ?
+         ORDER BY CASE WHEN lifecycle_status = 'PROCESSING' THEN 0 ELSE 1 END, created_at DESC
+         LIMIT 1`
+      )
+      .get(getSqlOrgId(ctx), sha256) as any;
     return row
       ? { id: row.id, lifecycleStatus: row.lifecycle_status, filename: row.filename, createdAt: row.created_at }
       : null;
@@ -354,6 +367,7 @@ export const ingestionRepository = {
             ]
           );
         } else {
+          const testAuto = classifyIsTestImport(input.filename, input.detectedSheetName).isTest;
           await db.query(
             `INSERT INTO imports (
                id, organization_id, filename, uploaded_by, detected_project_id, detected_sheet_name,
@@ -361,14 +375,14 @@ export const ingestionRepository = {
                dataset_category, classification_confidence, lifecycle_status,
                source_storage_key, source_mime_type, source_size_bytes, source_sha256, source_encoding,
                mapping_config, mapping_template_id, profile_summary, duplicate_summary,
-               error_count, warning_count, duration_ms
+               error_count, warning_count, duration_ms, is_test_import
              ) VALUES (
                $1, $2, $3, $4, $5, $6,
                $7, $8, $9, $10, 'PREVIEW', $11::jsonb,
                $12, $13, $14,
                $15, $16, $17, $18, $19,
                $20::jsonb, $21, $22::jsonb, $23::jsonb,
-               $24, $25, $26
+               $24, $25, $26, $27
              )`,
             [
               input.importId,
@@ -397,6 +411,7 @@ export const ingestionRepository = {
               errorCount,
               warningCount,
               input.durationMs,
+              testAuto,
             ]
           );
         }
@@ -517,6 +532,7 @@ export const ingestionRepository = {
           input.importId
         );
       } else {
+        const testAuto = classifyIsTestImport(input.filename, input.detectedSheetName).isTest ? 1 : 0;
         db.prepare(
           `INSERT INTO imports (
              id, organization_id, filename, uploaded_by, detected_project_id, detected_sheet_name,
@@ -524,8 +540,8 @@ export const ingestionRepository = {
              dataset_category, classification_confidence, lifecycle_status,
              source_storage_key, source_mime_type, source_size_bytes, source_sha256, source_encoding,
              mapping_config, mapping_template_id, profile_summary, duplicate_summary,
-             error_count, warning_count, duration_ms
-           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'PREVIEW', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+             error_count, warning_count, duration_ms, is_test_import
+           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'PREVIEW', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
         ).run(
           input.importId,
           sqlOrgId,
@@ -553,7 +569,8 @@ export const ingestionRepository = {
           JSON.stringify(duplicateSummary),
           errorCount,
           warningCount,
-          input.durationMs
+          input.durationMs,
+          testAuto
         );
       }
 
@@ -745,50 +762,90 @@ export const ingestionRepository = {
 
   async cancelImport(ctx: ScopeContext, importId: string) {
     assertStaffContext(ctx);
+    const activeCancelled = requestInFlightImportCancel(ctx.organizationId, importId);
+
     if (isPostgresEnabled()) {
       return runScopedWrite(ctx, async db => {
+        const cur = await db.query<any>(
+          `SELECT id, lifecycle_status FROM imports WHERE organization_id = $1 AND id = $2`,
+          [ctx.organizationId, importId]
+        );
+        if (!cur.rows[0]) {
+          throw new TenantDomainError(404, 'IMPORT_NOT_FOUND', `Import '${importId}' not found in organization.`);
+        }
+        if (cur.rows[0].lifecycle_status === 'COMPLETED') {
+          throw new TenantDomainError(409, 'IMPORT_CANNOT_CANCEL', 'Completed import cannot be cancelled; use Safe Delete instead.');
+        }
+
+        if (cur.rows[0].lifecycle_status === 'PROCESSING' && activeCancelled) {
+          const res = await db.query<any>(
+            `UPDATE imports SET cancel_requested = true WHERE organization_id = $1 AND id = $2 RETURNING *`,
+            [ctx.organizationId, importId]
+          );
+          return { ...res.rows[0], cancelPending: true };
+        }
+
         const res = await db.query<any>(
           `UPDATE imports
-           SET status = 'REJECTED', lifecycle_status = 'CANCELLED', completed_at = now()
-           WHERE organization_id = $1 AND id = $2 AND lifecycle_status NOT IN ('COMPLETED', 'PROCESSING')
+           SET status = 'REJECTED', lifecycle_status = 'CANCELLED', cancel_requested = true,
+               completed_at = now(), failure_summary = 'Cancelled safely by user.'
+           WHERE organization_id = $1 AND id = $2 AND lifecycle_status <> 'COMPLETED'
            RETURNING *`,
           [ctx.organizationId, importId]
         );
-        if (!res.rows[0]) {
-          throw new TenantDomainError(409, 'IMPORT_CANNOT_CANCEL', 'Import not found or already completed/processing.');
-        }
         await auditRepository.recordAuditLog(ctx, {
           entityType: 'IMPORT',
           entityId: importId,
           action: 'CANCEL_INGESTION',
-          newValues: { lifecycleStatus: 'CANCELLED' },
+          newValues: { lifecycleStatus: 'CANCELLED', wasStaleProcessing: cur.rows[0].lifecycle_status === 'PROCESSING' },
         }, db);
         return res.rows[0];
       });
     }
+
     const db = getDb();
-    const imp = db.prepare(`SELECT lifecycle_status FROM imports WHERE id = ?`).get(importId) as any;
+    const sqlOrgId = getSqlOrgId(ctx);
+    const imp = db.prepare(`SELECT lifecycle_status FROM imports WHERE organization_id = ? AND id = ?`).get(sqlOrgId, importId) as any;
     if (!imp) throw new TenantDomainError(404, 'IMPORT_NOT_FOUND', `Import '${importId}' not found.`);
-    if (imp.lifecycle_status === 'COMPLETED' || imp.lifecycle_status === 'PROCESSING') {
-      throw new TenantDomainError(409, 'IMPORT_CANNOT_CANCEL', 'Completed or running import cannot be cancelled.');
+    if (imp.lifecycle_status === 'COMPLETED') {
+      throw new TenantDomainError(409, 'IMPORT_CANNOT_CANCEL', 'Completed import cannot be cancelled; use Safe Delete instead.');
+    }
+    if (imp.lifecycle_status === 'PROCESSING' && activeCancelled) {
+      db.prepare(`UPDATE imports SET cancel_requested = 1 WHERE organization_id = ? AND id = ?`).run(sqlOrgId, importId);
+      return { id: importId, lifecycle_status: 'PROCESSING', cancel_requested: true, cancelPending: true };
     }
     const now = new Date().toISOString();
-    db.prepare(`UPDATE imports SET status = 'REJECTED', lifecycle_status = 'CANCELLED', completed_at = ? WHERE id = ?`).run(now, importId);
+    db.prepare(
+      `UPDATE imports SET status = 'REJECTED', lifecycle_status = 'CANCELLED', cancel_requested = 1, completed_at = ?, failure_summary = 'Cancelled safely by user.'
+       WHERE organization_id = ? AND id = ?`
+    ).run(now, sqlOrgId, importId);
+    recordAuditLog({
+      entity_type: 'IMPORT',
+      entity_id: importId,
+      action: 'CANCEL_INGESTION',
+      new_values: { lifecycleStatus: 'CANCELLED', wasStaleProcessing: imp.lifecycle_status === 'PROCESSING' },
+      performed_by: ctx.userId,
+      user_role: ctx.roleKeys[0] || 'ADMIN',
+    });
     return { id: importId, lifecycle_status: 'CANCELLED', completed_at: now };
   },
 
   async executeApprovedImport(
     ctx: ScopeContext,
     importId: string,
-    options: { skipInvalid?: boolean; allowWarnings?: boolean; retryOnly?: boolean } = {}
+    options: { skipInvalid?: boolean; allowWarnings?: boolean; retryOnly?: boolean; batchSize?: number; timeoutMs?: number } = {}
   ) {
     assertStaffContext(ctx);
     const startMs = Date.now();
     const skipInvalid = options.skipInvalid !== false;
     const allowWarnings = options.allowWarnings !== false;
+    const batchSize = Math.max(10, Math.min(1000, Number(options.batchSize || 100)));
+    const timeoutMs = Math.max(5_000, Math.min(300_000, Number(options.timeoutMs || 120_000)));
+    const activeHandle = acquireImportExecutionLock(ctx.organizationId, importId);
 
+    try {
     if (isPostgresEnabled()) {
-      return runScopedWrite(ctx, async db => {
+      return await runScopedWrite(ctx, async db => {
         const impRes = await db.query<any>(
           `SELECT * FROM imports WHERE organization_id = $1 AND id = $2 FOR UPDATE`,
           [ctx.organizationId, importId]
@@ -800,8 +857,30 @@ export const ingestionRepository = {
         if (imp.lifecycle_status === 'CANCELLED') {
           throw new TenantDomainError(409, 'IMPORT_CANCELLED', 'Cancelled import cannot be executed.');
         }
+        if (Boolean(imp.cancel_requested)) {
+          await db.query(
+            `UPDATE imports SET status = 'REJECTED', lifecycle_status = 'CANCELLED', completed_at = now(), failure_summary = 'Cancelled cleanly prior to batch execution.'
+             WHERE organization_id = $1 AND id = $2`,
+            [ctx.organizationId, importId]
+          );
+          return {
+            success: false,
+            idempotentReplay: false,
+            importId,
+            lifecycleStatus: 'CANCELLED' as IngestionLifecycleStatus,
+            appliedCount: 0,
+            skippedCount: 0,
+            failedCount: 0,
+            durationMs: Date.now() - startMs,
+            message: 'Import was cancelled before execution.',
+          };
+        }
         if (imp.lifecycle_status === 'PROCESSING') {
-          throw new TenantDomainError(409, 'IMPORT_IN_PROGRESS', 'Import execution is already in progress.');
+          const lastBeat = Date.parse(imp.last_heartbeat_at || imp.started_at || imp.created_at || '');
+          const isStale = Number.isFinite(lastBeat) && Date.now() - lastBeat > 120_000;
+          if (!isStale) {
+            throw new TenantDomainError(409, 'IMPORT_IN_PROGRESS', 'Import execution is already in progress.');
+          }
         }
         if (imp.lifecycle_status === 'COMPLETED' || imp.status === 'APPLIED') {
           return {
@@ -817,8 +896,11 @@ export const ingestionRepository = {
         }
 
         await db.query(
-          `UPDATE imports SET lifecycle_status = 'PROCESSING', started_at = COALESCE(started_at, now()) WHERE organization_id = $1 AND id = $2`,
-          [ctx.organizationId, importId]
+          `UPDATE imports
+           SET lifecycle_status = 'PROCESSING', cancel_requested = false, batch_size = $3, timeout_ms = $4,
+               started_at = COALESCE(started_at, now()), last_heartbeat_at = now()
+           WHERE organization_id = $1 AND id = $2`,
+          [ctx.organizationId, importId, batchSize, timeoutMs]
         );
 
         const rowFilter = options.retryOnly
@@ -843,53 +925,74 @@ export const ingestionRepository = {
         let appliedCount = 0;
         let skippedCount = 0;
         let failedCount = 0;
+        let processedCount = 0;
+        const totalToProcess = Math.max(1, rowsRes.rows.length);
         const category = (imp.dataset_category || 'PROPERTIES') as DatasetCategory;
 
-        for (const row of rowsRes.rows) {
-          const tier = row.validation_tier || 'VALID';
-          if (tier === 'INVALID' || (!allowWarnings && tier === 'WARNING')) {
-            if (!skipInvalid && tier === 'INVALID') {
-              throw new TenantDomainError(400, 'IMPORT_HAS_INVALID_ROWS', `Row ${row.row_index} failed validation.`);
+        for (let b = 0; b < rowsRes.rows.length; b += batchSize) {
+          if (activeHandle.cancelRequested) {
+            throw new TenantDomainError(409, 'IMPORT_CANCELLED_MID_RUN', 'Import cancelled cleanly mid-execution; uncommitted changes rolled back.');
+          }
+          if (Date.now() - startMs > timeoutMs) {
+            throw new TenantDomainError(408, 'IMPORT_TIMEOUT', `Import exceeded configured timeout (${timeoutMs}ms); transaction rolled back cleanly.`);
+          }
+
+          const batch = rowsRes.rows.slice(b, b + batchSize);
+          for (const row of batch) {
+            const tier = row.validation_tier || 'VALID';
+            if (tier === 'INVALID' || (!allowWarnings && tier === 'WARNING')) {
+              if (!skipInvalid && tier === 'INVALID') {
+                throw new TenantDomainError(400, 'IMPORT_HAS_INVALID_ROWS', `Row ${row.row_index} failed validation.`);
+              }
+              await db.query(
+                `UPDATE import_rows SET outcome_status = 'SKIPPED', outcome_message = $3 WHERE organization_id = $1 AND id = $2`,
+                [ctx.organizationId, row.id, row.validation_message || 'Skipped invalid row']
+              );
+              skippedCount++;
+              processedCount++;
+              continue;
             }
-            await db.query(
-              `UPDATE import_rows SET outcome_status = 'SKIPPED', outcome_message = $3 WHERE organization_id = $1 AND id = $2`,
-              [ctx.organizationId, row.id, row.validation_message || 'Skipped invalid row']
-            );
-            skippedCount++;
-            continue;
+
+            if (row.duplicate_status === 'EXACT_DUPLICATE' && category !== 'PROPERTIES' && category !== 'INVENTORY' && category !== 'PROJECTS') {
+              await db.query(
+                `UPDATE import_rows SET outcome_status = 'SKIPPED', outcome_message = 'Skipped exact duplicate candidate to preserve identity integrity.' WHERE organization_id = $1 AND id = $2`,
+                [ctx.organizationId, row.id]
+              );
+              skippedCount++;
+              processedCount++;
+              continue;
+            }
+
+            const norm = parseJsonCol<Record<string, unknown>>(row.normalized_data, {});
+            const raw = parseJsonCol<Record<string, unknown>>(row.raw_data, {});
+
+            await db.query('SAVEPOINT ingest_row_sp');
+            try {
+              const target = await persistRowPostgres(db, ctx.organizationId, imp, row, category, norm, raw, projectLookup);
+              await db.query('RELEASE SAVEPOINT ingest_row_sp');
+              await db.query(
+                `UPDATE import_rows
+                 SET outcome_status = 'APPLIED', target_entity_type = $3, target_entity_id = $4, outcome_message = NULL
+                 WHERE organization_id = $1 AND id = $2`,
+                [ctx.organizationId, row.id, target.entityType, target.entityId]
+              );
+              appliedCount++;
+            } catch (rowErr: any) {
+              await db.query('ROLLBACK TO SAVEPOINT ingest_row_sp');
+              await db.query(
+                `UPDATE import_rows SET outcome_status = 'FAILED', outcome_message = $3 WHERE organization_id = $1 AND id = $2`,
+                [ctx.organizationId, row.id, rowErr?.message || 'Row persistence failure']
+              );
+              failedCount++;
+            }
+            processedCount++;
           }
 
-          if (row.duplicate_status === 'EXACT_DUPLICATE' && category !== 'PROPERTIES' && category !== 'INVENTORY' && category !== 'PROJECTS') {
-            await db.query(
-              `UPDATE import_rows SET outcome_status = 'SKIPPED', outcome_message = 'Skipped exact duplicate candidate to preserve identity integrity.' WHERE organization_id = $1 AND id = $2`,
-              [ctx.organizationId, row.id]
-            );
-            skippedCount++;
-            continue;
-          }
-
-          const norm = parseJsonCol<Record<string, unknown>>(row.normalized_data, {});
-          const raw = parseJsonCol<Record<string, unknown>>(row.raw_data, {});
-
-          await db.query('SAVEPOINT ingest_row_sp');
-          try {
-            const target = await persistRowPostgres(db, ctx.organizationId, imp, row, category, norm, raw, projectLookup);
-            await db.query('RELEASE SAVEPOINT ingest_row_sp');
-            await db.query(
-              `UPDATE import_rows
-               SET outcome_status = 'APPLIED', target_entity_type = $3, target_entity_id = $4, outcome_message = NULL
-               WHERE organization_id = $1 AND id = $2`,
-              [ctx.organizationId, row.id, target.entityType, target.entityId]
-            );
-            appliedCount++;
-          } catch (rowErr: any) {
-            await db.query('ROLLBACK TO SAVEPOINT ingest_row_sp');
-            await db.query(
-              `UPDATE import_rows SET outcome_status = 'FAILED', outcome_message = $3 WHERE organization_id = $1 AND id = $2`,
-              [ctx.organizationId, row.id, rowErr?.message || 'Row persistence failure']
-            );
-            failedCount++;
-          }
+          const pct = Math.min(100, Math.round((processedCount / totalToProcess) * 100));
+          await db.query(
+            `UPDATE imports SET processed_rows = $3, progress_percent = $4, last_heartbeat_at = now() WHERE organization_id = $1 AND id = $2`,
+            [ctx.organizationId, importId, processedCount, pct]
+          );
         }
 
         const durationMs = Date.now() - startMs;
@@ -905,15 +1008,19 @@ export const ingestionRepository = {
           `UPDATE imports
            SET status = $3,
                lifecycle_status = $4,
+               processed_rows = $5,
+               progress_percent = 100,
+               last_heartbeat_at = now(),
                completed_at = now(),
-               duration_ms = $5,
-               failure_summary = $6
+               duration_ms = $6,
+               failure_summary = $7
            WHERE organization_id = $1 AND id = $2`,
           [
             ctx.organizationId,
             importId,
             legacyStatus,
             lifecycleStatus,
+            processedCount,
             durationMs,
             failedCount > 0 ? `${failedCount} rows failed during execution; inspect row outcomes or retry.` : null,
           ]
@@ -926,7 +1033,7 @@ export const ingestionRepository = {
             entityId: importId,
             projectId: imp.detected_project_id || null,
             action: 'EXECUTE_UNIVERSAL_IMPORT',
-            newValues: { category, lifecycleStatus, appliedCount, skippedCount, failedCount, durationMs },
+            newValues: { category, lifecycleStatus, appliedCount, skippedCount, failedCount, durationMs, batchSize },
           },
           db
         );
@@ -944,11 +1051,37 @@ export const ingestionRepository = {
       });
     }
 
-    // SQLite fallback
+    // SQLite fallback with batching, progress heartbeat, cooperative cancellation & timeout rollback
     const db = getDb();
-    const imp = db.prepare(`SELECT * FROM imports WHERE organization_id = ? AND id = ?`).get(getSqlOrgId(ctx), importId) as any;
+    const sqlOrgId = getSqlOrgId(ctx);
+    const imp = db.prepare(`SELECT * FROM imports WHERE organization_id = ? AND id = ?`).get(sqlOrgId, importId) as any;
     if (!imp) throw new TenantDomainError(404, 'IMPORT_NOT_FOUND', `Import '${importId}' not found.`);
     if (imp.lifecycle_status === 'CANCELLED') throw new TenantDomainError(409, 'IMPORT_CANCELLED', 'Cancelled import cannot be executed.');
+    if (Boolean(imp.cancel_requested)) {
+      const doneIso = new Date().toISOString();
+      db.prepare(
+        `UPDATE imports SET status = 'REJECTED', lifecycle_status = 'CANCELLED', completed_at = ?, failure_summary = 'Cancelled cleanly prior to batch execution.'
+         WHERE organization_id = ? AND id = ?`
+      ).run(doneIso, sqlOrgId, importId);
+      return {
+        success: false,
+        idempotentReplay: false,
+        importId,
+        lifecycleStatus: 'CANCELLED' as IngestionLifecycleStatus,
+        appliedCount: 0,
+        skippedCount: 0,
+        failedCount: 0,
+        durationMs: Date.now() - startMs,
+        message: 'Import was cancelled before execution.',
+      };
+    }
+    if (imp.lifecycle_status === 'PROCESSING') {
+      const lastBeat = Date.parse(imp.last_heartbeat_at || imp.started_at || imp.created_at || '');
+      const isStale = Number.isFinite(lastBeat) && Date.now() - lastBeat > 120_000;
+      if (!isStale) {
+        throw new TenantDomainError(409, 'IMPORT_IN_PROGRESS', 'Import execution is already in progress.');
+      }
+    }
     if (imp.lifecycle_status === 'COMPLETED' || imp.status === 'APPLIED') {
       return {
         success: true,
@@ -968,48 +1101,102 @@ export const ingestionRepository = {
     let appliedCount = 0;
     let skippedCount = 0;
     let failedCount = 0;
+    let processedCount = 0;
+    const totalToProcess = Math.max(1, rows.length);
 
     const tx = db.transaction(() => {
-      db.prepare(`UPDATE imports SET lifecycle_status = 'PROCESSING', started_at = COALESCE(started_at, ?) WHERE id = ?`)
-        .run(new Date().toISOString(), importId);
+      const startIso = new Date().toISOString();
+      db.prepare(
+        `UPDATE imports SET lifecycle_status = 'PROCESSING', cancel_requested = 0, batch_size = ?, timeout_ms = ?, started_at = COALESCE(started_at, ?), last_heartbeat_at = ?
+         WHERE organization_id = ? AND id = ?`
+      ).run(batchSize, timeoutMs, startIso, startIso, sqlOrgId, importId);
 
-      for (const row of rows) {
-        const tier = row.validation_tier || 'VALID';
-        if (tier === 'INVALID' || (!allowWarnings && tier === 'WARNING')) {
-          if (!skipInvalid && tier === 'INVALID') {
-            throw new TenantDomainError(400, 'IMPORT_HAS_INVALID_ROWS', `Row ${row.row_index} failed validation.`);
+      for (let b = 0; b < rows.length; b += batchSize) {
+        const dbCancelRow = db.prepare(`SELECT cancel_requested FROM imports WHERE organization_id = ? AND id = ?`).get(sqlOrgId, importId) as any;
+        if (activeHandle.cancelRequested || Boolean(dbCancelRow?.cancel_requested)) {
+          throw new TenantDomainError(409, 'IMPORT_CANCELLED_MID_RUN', 'Import cancelled cleanly mid-execution; uncommitted changes rolled back.');
+        }
+        if (Date.now() - startMs > timeoutMs) {
+          throw new TenantDomainError(408, 'IMPORT_TIMEOUT', `Import exceeded configured timeout (${timeoutMs}ms); transaction rolled back cleanly.`);
+        }
+
+        const batch = rows.slice(b, b + batchSize);
+        for (const row of batch) {
+          const tier = row.validation_tier || 'VALID';
+          if (tier === 'INVALID' || (!allowWarnings && tier === 'WARNING')) {
+            if (!skipInvalid && tier === 'INVALID') {
+              throw new TenantDomainError(400, 'IMPORT_HAS_INVALID_ROWS', `Row ${row.row_index} failed validation.`);
+            }
+            db.prepare(`UPDATE import_rows SET outcome_status = 'SKIPPED', outcome_message = ? WHERE id = ?`).run(row.validation_message || 'Skipped invalid row', row.id);
+            skippedCount++;
+            processedCount++;
+            continue;
           }
-          db.prepare(`UPDATE import_rows SET outcome_status = 'SKIPPED', outcome_message = ? WHERE id = ?`).run(row.validation_message || 'Skipped invalid row', row.id);
-          skippedCount++;
-          continue;
-        }
-        if (row.duplicate_status === 'EXACT_DUPLICATE' && category !== 'PROPERTIES' && category !== 'INVENTORY' && category !== 'PROJECTS') {
-          db.prepare(`UPDATE import_rows SET outcome_status = 'SKIPPED', outcome_message = 'Skipped exact duplicate candidate' WHERE id = ?`).run(row.id);
-          skippedCount++;
-          continue;
+          if (row.duplicate_status === 'EXACT_DUPLICATE' && category !== 'PROPERTIES' && category !== 'INVENTORY' && category !== 'PROJECTS') {
+            db.prepare(`UPDATE import_rows SET outcome_status = 'SKIPPED', outcome_message = 'Skipped exact duplicate candidate' WHERE id = ?`).run(row.id);
+            skippedCount++;
+            processedCount++;
+            continue;
+          }
+
+          const norm = parseJsonCol<Record<string, unknown>>(row.normalized_data, {});
+          const raw = parseJsonCol<Record<string, unknown>>(row.raw_data, {});
+          try {
+            const target = persistRowSqlite(db, sqlOrgId, imp, row, category, norm, raw);
+            db.prepare(`UPDATE import_rows SET outcome_status = 'APPLIED', target_entity_type = ?, target_entity_id = ?, outcome_message = NULL WHERE id = ?`)
+              .run(target.entityType, target.entityId, row.id);
+            appliedCount++;
+          } catch (err: any) {
+            db.prepare(`UPDATE import_rows SET outcome_status = 'FAILED', outcome_message = ? WHERE id = ?`).run(err?.message || 'Row persistence failure', row.id);
+            failedCount++;
+          }
+          processedCount++;
         }
 
-        const norm = parseJsonCol<Record<string, unknown>>(row.normalized_data, {});
-        const raw = parseJsonCol<Record<string, unknown>>(row.raw_data, {});
-        try {
-          const target = persistRowSqlite(db, getSqlOrgId(ctx), imp, row, category, norm, raw);
-          db.prepare(`UPDATE import_rows SET outcome_status = 'APPLIED', target_entity_type = ?, target_entity_id = ?, outcome_message = NULL WHERE id = ?`)
-            .run(target.entityType, target.entityId, row.id);
-          appliedCount++;
-        } catch (err: any) {
-          db.prepare(`UPDATE import_rows SET outcome_status = 'FAILED', outcome_message = ? WHERE id = ?`).run(err?.message || 'Row persistence failure', row.id);
-          failedCount++;
-        }
+        const pct = Math.min(100, Math.round((processedCount / totalToProcess) * 100));
+        db.prepare(`UPDATE imports SET processed_rows = ?, progress_percent = ?, last_heartbeat_at = ? WHERE organization_id = ? AND id = ?`)
+          .run(processedCount, pct, new Date().toISOString(), sqlOrgId, importId);
       }
 
       const durationMs = Date.now() - startMs;
       const lifecycleStatus: IngestionLifecycleStatus =
         failedCount > 0 && appliedCount === 0 ? 'FAILED' : failedCount > 0 ? 'PARTIALLY_COMPLETED' : 'COMPLETED';
       const legacyStatus = lifecycleStatus === 'FAILED' ? 'PREVIEW' : 'APPLIED';
-      db.prepare(`UPDATE imports SET status = ?, lifecycle_status = ?, completed_at = ?, duration_ms = ?, failure_summary = ? WHERE id = ?`)
-        .run(legacyStatus, lifecycleStatus, new Date().toISOString(), durationMs, failedCount > 0 ? `${failedCount} rows failed.` : null, importId);
+      const doneIso = new Date().toISOString();
+      db.prepare(
+        `UPDATE imports SET status = ?, lifecycle_status = ?, processed_rows = ?, progress_percent = 100, last_heartbeat_at = ?, completed_at = ?, duration_ms = ?, failure_summary = ?
+         WHERE organization_id = ? AND id = ?`
+      ).run(legacyStatus, lifecycleStatus, processedCount, doneIso, doneIso, durationMs, failedCount > 0 ? `${failedCount} rows failed.` : null, sqlOrgId, importId);
     });
-    tx();
+
+    try {
+      tx();
+    } catch (err: any) {
+      // Atomic rollback already undid partial row writes! Record terminal FAILED/CANCELLED state cleanly so import never sticks in PROCESSING.
+      const errIso = new Date().toISOString();
+      if (err?.code === 'IMPORT_CANCELLED_MID_RUN') {
+        db.prepare(
+          `UPDATE imports SET status = 'REJECTED', lifecycle_status = 'CANCELLED', completed_at = ?, duration_ms = ?, failure_summary = ? WHERE organization_id = ? AND id = ?`
+        ).run(errIso, Date.now() - startMs, err.message, sqlOrgId, importId);
+        return {
+          success: false,
+          idempotentReplay: false,
+          importId,
+          lifecycleStatus: 'CANCELLED' as IngestionLifecycleStatus,
+          appliedCount: 0,
+          skippedCount: 0,
+          failedCount: 0,
+          durationMs: Date.now() - startMs,
+          message: err.message,
+        };
+      }
+      if (err?.code === 'IMPORT_TIMEOUT') {
+        db.prepare(
+          `UPDATE imports SET status = 'PREVIEW', lifecycle_status = 'FAILED', completed_at = ?, duration_ms = ?, failure_summary = ? WHERE organization_id = ? AND id = ?`
+        ).run(errIso, Date.now() - startMs, err.message, sqlOrgId, importId);
+      }
+      throw err;
+    }
 
     const durationMs = Date.now() - startMs;
     const lifecycleStatus: IngestionLifecycleStatus =
@@ -1019,7 +1206,7 @@ export const ingestionRepository = {
       entity_id: importId,
       project_id: imp.detected_project_id || null,
       action: 'EXECUTE_UNIVERSAL_IMPORT',
-      new_values: { category, lifecycleStatus, appliedCount, skippedCount, failedCount, durationMs },
+      new_values: { category, lifecycleStatus, appliedCount, skippedCount, failedCount, durationMs, batchSize },
       performed_by: ctx.userId,
       user_role: ctx.roleKeys[0] || 'ADMIN',
     });
@@ -1034,6 +1221,9 @@ export const ingestionRepository = {
       failedCount,
       durationMs,
     };
+    } finally {
+      releaseImportExecutionLock(ctx.organizationId, importId);
+    }
   },
 };
 
@@ -1068,15 +1258,15 @@ async function persistRowPostgres(
     const pType = String(norm.project_type || 'PLOT');
     await db.query(
       `INSERT INTO projects (
-         id, organization_id, slug, name, project_type, location, city, description, status
-       ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+         id, organization_id, slug, name, project_type, location, city, description, status, source_import_id
+       ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
        ON CONFLICT (organization_id, slug) DO UPDATE SET
          name = EXCLUDED.name,
          location = EXCLUDED.location,
          city = COALESCE(NULLIF(EXCLUDED.city, ''), projects.city),
          status = EXCLUDED.status,
          updated_at = now()`,
-      [id, organizationId, slug, name, pType, String(norm.location || 'TBD'), String(norm.city || ''), norm.notes ?? null, String(norm.status || 'ACTIVE')]
+      [id, organizationId, slug, name, pType, String(norm.location || 'TBD'), String(norm.city || ''), norm.notes ?? null, String(norm.status || 'ACTIVE'), imp.id]
     );
     projectLookup.set(slug, { id, project_type: pType });
     projectLookup.set(name.trim().toLowerCase(), { id, project_type: pType });
@@ -1138,8 +1328,8 @@ async function persistRowPostgres(
       `INSERT INTO properties (
          id, organization_id, project_id, property_type, property_number, status,
          section_or_phase, facing, area_sqft, price, unit_type,
-         source_document, source_sheet, source_row
-       ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)`,
+         source_document, source_sheet, source_row, source_import_id
+       ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15)`,
       [
         id,
         organizationId,
@@ -1155,6 +1345,7 @@ async function persistRowPostgres(
         imp.filename,
         imp.detected_sheet_name,
         row.row_index,
+        imp.id,
       ]
     );
     return { entityType: 'PROPERTY', entityId: id };
@@ -1165,9 +1356,9 @@ async function persistRowPostgres(
     if (!project) throw new Error('Missing or unresolved project reference for building row.');
     const id = `bld_${Date.now()}_${row.row_index}_${crypto.randomBytes(2).toString('hex')}`;
     await db.query(
-      `INSERT INTO buildings (id, organization_id, project_id, name, total_floors, description)
-       VALUES ($1, $2, $3, $4, $5, $6)`,
-      [id, organizationId, project.id, String(norm.building_name), Number(norm.total_floors || 1), norm.notes ?? null]
+      `INSERT INTO buildings (id, organization_id, project_id, name, total_floors, description, source_import_id)
+       VALUES ($1, $2, $3, $4, $5, $6, $7)`,
+      [id, organizationId, project.id, String(norm.building_name), Number(norm.total_floors || 1), norm.notes ?? null, imp.id]
     );
     return { entityType: 'BUILDING', entityId: id };
   }
@@ -1184,9 +1375,9 @@ async function persistRowPostgres(
     if (!buildingId) throw new Error(`Building '${norm.building_name || ''}' not found in organization.`);
     const id = `flr_${Date.now()}_${row.row_index}_${crypto.randomBytes(2).toString('hex')}`;
     await db.query(
-      `INSERT INTO floors (id, organization_id, building_id, floor_number, floor_name)
-       VALUES ($1, $2, $3, $4, $5)`,
-      [id, organizationId, buildingId, Number(norm.floor_number ?? 0), String(norm.floor_name || '')]
+      `INSERT INTO floors (id, organization_id, building_id, floor_number, floor_name, source_import_id)
+       VALUES ($1, $2, $3, $4, $5, $6)`,
+      [id, organizationId, buildingId, Number(norm.floor_number ?? 0), String(norm.floor_name || ''), imp.id]
     );
     return { entityType: 'FLOOR', entityId: id };
   }
@@ -1196,8 +1387,8 @@ async function persistRowPostgres(
     if (project) {
       const id = `enq_${Date.now()}_${row.row_index}_${crypto.randomBytes(2).toString('hex')}`;
       await db.query(
-        `INSERT INTO enquiries (id, organization_id, project_id, customer_name, customer_phone, customer_email, message, status)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8)`,
+        `INSERT INTO enquiries (id, organization_id, project_id, customer_name, customer_phone, customer_email, message, status, source_import_id)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)`,
         [
           id,
           organizationId,
@@ -1207,6 +1398,7 @@ async function persistRowPostgres(
           norm.email ?? null,
           norm.notes ?? null,
           String(norm.status || 'NEW'),
+          imp.id,
         ]
       );
       return { entityType: 'ENQUIRY', entityId: id };
@@ -1405,9 +1597,9 @@ function persistRowSqlite(
     const id = `proj_${Date.now()}_${row.row_index}_${crypto.randomBytes(2).toString('hex')}`;
     const uniqueSlug = db.prepare(`SELECT 1 FROM projects WHERE slug = ?`).get(slug) ? `${slug}-${crypto.randomBytes(2).toString('hex')}` : slug;
     db.prepare(
-      `INSERT INTO projects (id, organization_id, slug, name, project_type, location, city, description, status, last_verified_at, created_at, updated_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
-    ).run(id, organizationId, uniqueSlug, name, String(norm.project_type || 'PLOT'), String(norm.location || 'TBD'), String(norm.city || ''), norm.notes ?? null, String(norm.status || 'ACTIVE'), now, now, now);
+      `INSERT INTO projects (id, organization_id, slug, name, project_type, location, city, description, status, source_import_id, last_verified_at, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+    ).run(id, organizationId, uniqueSlug, name, String(norm.project_type || 'PLOT'), String(norm.location || 'TBD'), String(norm.city || ''), norm.notes ?? null, String(norm.status || 'ACTIVE'), imp.id, now, now, now);
     return { entityType: 'PROJECT', entityId: id };
   }
 
@@ -1435,9 +1627,9 @@ function persistRowSqlite(
 
     const id = `prop_${Date.now()}_${row.row_index}_${crypto.randomBytes(2).toString('hex')}`;
     db.prepare(
-      `INSERT INTO properties (id, organization_id, project_id, property_type, property_number, status, section_or_phase, facing, area_sqft, price, unit_type, source_document, source_sheet, source_row, last_verified_at, created_at, updated_at, published_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
-    ).run(id, organizationId, project.id, pType, propNum, String(norm.status || 'AVAILABLE'), phase, norm.facing ?? null, norm.area_sqft ?? null, norm.price ?? null, norm.unit_type ?? null, imp.filename, imp.detected_sheet_name, row.row_index, now, now, now, now);
+      `INSERT INTO properties (id, organization_id, project_id, property_type, property_number, status, section_or_phase, facing, area_sqft, price, unit_type, source_document, source_sheet, source_row, source_import_id, last_verified_at, created_at, updated_at, published_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+    ).run(id, organizationId, project.id, pType, propNum, String(norm.status || 'AVAILABLE'), phase, norm.facing ?? null, norm.area_sqft ?? null, norm.price ?? null, norm.unit_type ?? null, imp.filename, imp.detected_sheet_name, row.row_index, imp.id, now, now, now, now);
     return { entityType: 'PROPERTY', entityId: id };
   }
 
@@ -1445,8 +1637,8 @@ function persistRowSqlite(
     const project = resolveProject();
     if (!project) throw new Error('Missing or unresolved project reference for building row.');
     const id = `bld_${Date.now()}_${row.row_index}_${crypto.randomBytes(2).toString('hex')}`;
-    db.prepare(`INSERT INTO buildings (id, project_id, name, total_floors, description, created_at) VALUES (?, ?, ?, ?, ?, ?)`)
-      .run(id, project.id, String(norm.building_name), Number(norm.total_floors || 1), norm.notes ?? null, now);
+    db.prepare(`INSERT INTO buildings (id, project_id, name, total_floors, description, source_import_id, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)`)
+      .run(id, project.id, String(norm.building_name), Number(norm.total_floors || 1), norm.notes ?? null, imp.id, now);
     return { entityType: 'BUILDING', entityId: id };
   }
 
@@ -1454,8 +1646,8 @@ function persistRowSqlite(
     const bRow = db.prepare(`SELECT id FROM buildings WHERE LOWER(name) = LOWER(?) LIMIT 1`).get(String(norm.building_name || '')) as any;
     if (!bRow) throw new Error(`Building '${norm.building_name || ''}' not found.`);
     const id = `flr_${Date.now()}_${row.row_index}_${crypto.randomBytes(2).toString('hex')}`;
-    db.prepare(`INSERT INTO floors (id, building_id, floor_number, floor_name, created_at) VALUES (?, ?, ?, ?, ?)`)
-      .run(id, bRow.id, Number(norm.floor_number ?? 0), String(norm.floor_name || ''), now);
+    db.prepare(`INSERT INTO floors (id, building_id, floor_number, floor_name, source_import_id, created_at) VALUES (?, ?, ?, ?, ?, ?)`)
+      .run(id, bRow.id, Number(norm.floor_number ?? 0), String(norm.floor_name || ''), imp.id, now);
     return { entityType: 'FLOOR', entityId: id };
   }
 
@@ -1463,8 +1655,8 @@ function persistRowSqlite(
     const project = resolveProject();
     if (project) {
       const id = `enq_${Date.now()}_${row.row_index}_${crypto.randomBytes(2).toString('hex')}`;
-      db.prepare(`INSERT INTO enquiries (id, project_id, customer_name, customer_phone, customer_email, message, status, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`)
-        .run(id, project.id, String(norm.customer_name), String(norm.phone || ''), norm.email ?? null, norm.notes ?? null, String(norm.status || 'NEW'), now);
+      db.prepare(`INSERT INTO enquiries (id, project_id, customer_name, customer_phone, customer_email, message, status, source_import_id, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+        .run(id, project.id, String(norm.customer_name), String(norm.phone || ''), norm.email ?? null, norm.notes ?? null, String(norm.status || 'NEW'), imp.id, now);
       return { entityType: 'ENQUIRY', entityId: id };
     }
   }
