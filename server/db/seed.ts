@@ -1,7 +1,7 @@
 import bcrypt from 'bcryptjs';
 import fs from 'fs';
 import path from 'path';
-import * as xlsx from 'xlsx';
+import { readXlsxWorkbookSync } from '../services/ingestion/spreadsheetAdapter.ts';
 import { getDb } from './database.ts';
 import { runMigrations } from './migrations.ts';
 import { fileURLToPath } from 'url';
@@ -486,11 +486,10 @@ function seedPropertiesFromSources(db: any) {
   if (fs.existsSync(xlsxPath)) {
     console.log('[Seed] Reading Excel workbook:', xlsxPath);
     const buffer = fs.readFileSync(xlsxPath);
-    const workbook = xlsx.read(buffer, { type: 'buffer' });
-    for (const sheetName of workbook.SheetNames) {
-      const sheet = workbook.Sheets[sheetName];
-      const rows = xlsx.utils.sheet_to_json(sheet, { header: 1, defval: null }) as any[][];
-      allData[sheetName] = { all_rows: rows };
+    const workbook = readXlsxWorkbookSync(buffer);
+    for (const sheetName of workbook.sheetNames) {
+      const sheet = workbook.sheets[sheetName];
+      allData[sheetName] = { all_rows: (sheet?.rows || []) as any[][] };
     }
   } else {
     console.log('[Seed] Source Excel workbook not found:', xlsxPath);

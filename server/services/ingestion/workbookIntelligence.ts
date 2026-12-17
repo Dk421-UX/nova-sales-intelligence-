@@ -1,6 +1,6 @@
 import crypto from 'crypto';
-import * as xlsx from 'xlsx';
 import { detectFileFormatFromContent, detectCsvDelimiter, MAX_INGESTION_COLUMNS, MAX_INGESTION_ROWS } from './fileParser.ts';
+import { parseCsvSync, readXlsxWorkbookSync } from './spreadsheetAdapter.ts';
 import { CANONICAL_FIELDS } from './canonicalSchema.ts';
 import { isEmptyCellValue, maskSensitiveValue, normalizeHeader } from './normalizer.ts';
 
@@ -325,21 +325,44 @@ export function analyzeWorkbookIntelligence(buffer: Buffer, fileName: string): W
   const fileFormat = detectFileFormatFromContent(buffer, fileName);
   const fileChecksumSha256 = crypto.createHash('sha256').update(buffer).digest('hex');
 
-  let wb: xlsx.WorkBook;
+  const parsedSheets: Array<{
+    sheetName: string;
+    visibility: 'visible' | 'hidden' | 'veryHidden';
+    mergedCellCount: number;
+    formulaCellCount: number;
+    matrix: unknown[][];
+  }> = [];
+
   if (fileFormat === 'csv') {
     const text = buffer.toString('utf-8');
     const delim = detectCsvDelimiter(text);
-    wb = xlsx.read(text, { type: 'string', FS: delim, raw: false });
+    const csvRes = parseCsvSync(text, delim);
+    parsedSheets.push({
+      sheetName: 'CSV',
+      visibility: 'visible',
+      mergedCellCount: 0,
+      formulaCellCount: 0,
+      matrix: csvRes.rows.slice(0, MAX_INGESTION_ROWS),
+    });
+  } else if (fileFormat === 'xls') {
+    throw new Error('Legacy binary .xls (BIFF8) format is disabled for security hardening. Please save as .xlsx or .csv.');
   } else {
-    wb = xlsx.read(buffer, { type: 'buffer', cellFormula: true, cellDates: false });
+    const wb = readXlsxWorkbookSync(buffer);
+    for (const sName of wb.sheetNames) {
+      const s = wb.sheets[sName];
+      if (!s) continue;
+      parsedSheets.push({
+        sheetName: sName,
+        visibility: s.visibility,
+        mergedCellCount: s.mergedCellCount,
+        formulaCellCount: s.formulaCellCount,
+        matrix: s.rows.slice(0, MAX_INGESTION_ROWS),
+      });
+    }
   }
 
   const sheetVisibilityMap = new Map<string, 'visible' | 'hidden' | 'veryHidden'>();
-  const wbSheetsMeta = wb.Workbook?.Sheets || [];
-  wb.SheetNames.forEach((name, idx) => {
-    const hiddenFlag = wbSheetsMeta[idx]?.Hidden || 0;
-    sheetVisibilityMap.set(name, hiddenFlag === 2 ? 'veryHidden' : hiddenFlag === 1 ? 'hidden' : 'visible');
-  });
+  for (const ps of parsedSheets) sheetVisibilityMap.set(ps.sheetName, ps.visibility);
 
   const worksheets: WorksheetAnalysis[] = [];
   let totalPopulatedRows = 0;
@@ -350,30 +373,28 @@ export function analyzeWorkbookIntelligence(buffer: Buffer, fileName: string): W
   // Store distinct identifier value sets per sheet/column for cross-sheet relationship discovery
   const sheetColValueSets: Array<{ sheetName: string; columnName: string; values: Set<string> }> = [];
 
-  for (const sheetName of wb.SheetNames) {
-    const ws = wb.Sheets[sheetName];
-    if (!ws) continue;
-
-    const merges = Array.isArray(ws['!merges']) ? ws['!merges'].length : 0;
+  for (const ps of parsedSheets) {
+    const sheetName = ps.sheetName;
+    const merges = ps.mergedCellCount;
     totalMergedCells += merges;
 
-    let formulaCount = 0;
+    const formulaCount = ps.formulaCellCount;
     let formulaInjectionWarnings = 0;
-    for (const key of Object.keys(ws)) {
-      if (key.startsWith('!')) continue;
-      totalCellsProcessed++;
-      if (totalCellsProcessed > MAX_WORKBOOK_CELLS) {
-        throw new Error(`Workbook exceeds safety decompression limit of ${MAX_WORKBOOK_CELLS.toLocaleString()} cells.`);
-      }
-      const cell = ws[key];
-      if (cell && cell.f) formulaCount++;
-      if (cell && typeof cell.v === 'string' && FORMULA_INJECTION_RE.test(cell.v.trim())) {
-        formulaInjectionWarnings++;
+    const matrix = ps.matrix;
+    for (const row of matrix) {
+      if (!Array.isArray(row)) continue;
+      for (const cellVal of row) {
+        if (cellVal === null || cellVal === undefined) continue;
+        totalCellsProcessed++;
+        if (totalCellsProcessed > MAX_WORKBOOK_CELLS) {
+          throw new Error(`Workbook exceeds safety decompression limit of ${MAX_WORKBOOK_CELLS.toLocaleString()} cells.`);
+        }
+        if (typeof cellVal === 'string' && FORMULA_INJECTION_RE.test(cellVal.trim())) {
+          formulaInjectionWarnings++;
+        }
       }
     }
     totalFormulaCells += formulaCount;
-
-    const matrix = (xlsx.utils.sheet_to_json(ws, { header: 1, raw: true, defval: null }) as unknown[][]).slice(0, MAX_INGESTION_ROWS);
     const nonEmptyRows = matrix.filter(r => Array.isArray(r) && r.some(v => !isEmptyCellValue(v)));
     const blankRowCount = Math.max(0, matrix.length - nonEmptyRows.length);
     const maxCols = Math.min(

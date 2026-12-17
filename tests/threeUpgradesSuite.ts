@@ -6,7 +6,7 @@ import {
 } from '../server/services/projectService.ts';
 import { generateImportPreview, applyImport } from '../server/services/excelService.ts';
 import { config } from '../server/config.ts';
-import * as xlsx from 'xlsx';
+import { buildXlsxBufferSync } from '../server/services/ingestion/spreadsheetAdapter.ts';
 import path from 'path';
 import fs from 'fs';
 
@@ -117,10 +117,9 @@ async function runThreeUpgradesSuite() {
     { 'Plot No': 'Plot 103', 'Section / Phase': 'Phase 1', 'Facing': 'West',  'Area (Sq.ft)': 2000, 'Status': 'Clubhouse Zone' } // Unsupported status
   ];
 
-  const wb = xlsx.utils.book_new();
-  const ws = xlsx.utils.json_to_sheet(testRows);
-  xlsx.utils.book_append_sheet(wb, ws, 'Master Inventory');
-  const excelBuffer = xlsx.write(wb, { type: 'buffer', bookType: 'xlsx' });
+  const headers = Object.keys(testRows[0]);
+  const aoa = [headers, ...testRows.map(r => headers.map(h => (r as any)[h]))];
+  const excelBuffer = buildXlsxBufferSync([{ name: 'Master Inventory', rows: aoa }]);
 
   // Generate preview
   const preview = generateImportPreview(

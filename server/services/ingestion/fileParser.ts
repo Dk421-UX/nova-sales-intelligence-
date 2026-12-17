@@ -1,13 +1,20 @@
 import crypto from 'crypto';
 import path from 'path';
-import * as xlsx from 'xlsx';
 import { CANONICAL_FIELDS } from './canonicalSchema.ts';
 import { normalizeHeader } from './normalizer.ts';
 import { ParsedTabularFile } from './types.ts';
 import { MAX_INGESTION_FILE_BYTES } from '../storage/objectStorage.ts';
+import {
+  DEFAULT_SPREADSHEET_POLICY,
+  parseCsvStreamAsync,
+  parseCsvSync,
+  readXlsxStreamAsync,
+  readXlsxWorkbookSync,
+  SpreadsheetSecurityPolicy,
+} from './spreadsheetAdapter.ts';
 
-export const MAX_INGESTION_ROWS = 25000;
-export const MAX_INGESTION_COLUMNS = 150;
+export const MAX_INGESTION_ROWS = DEFAULT_SPREADSHEET_POLICY.maxRows;
+export const MAX_INGESTION_COLUMNS = DEFAULT_SPREADSHEET_POLICY.maxColumns;
 
 const ZIP_MAGIC = [0x50, 0x4b]; // PK
 const OLE2_MAGIC = [0xd0, 0xcf, 0x11, 0xe0]; // .xls compound document
@@ -258,53 +265,28 @@ export function listWorkbookSheets(buffer: Buffer, originalFilename: string): { 
   if (format === 'csv') {
     return { format, sheets: ['CSV'] };
   }
-  const wb = xlsx.read(buffer, { type: 'buffer', bookSheets: true });
-  if (!wb.SheetNames || wb.SheetNames.length === 0) {
-    throw new Error('Spreadsheet workbook contains no sheets.');
+  if (format === 'xls') {
+    throw new Error('Legacy binary .xls (BIFF8) format is disabled for security hardening. Please save as .xlsx or .csv and re-upload.');
   }
-  return { format, sheets: wb.SheetNames };
+  const wb = readXlsxWorkbookSync(buffer, { sheetNamesOnly: true });
+  return { format, sheets: wb.sheetNames };
 }
 
-export function parseTabularBuffer(
-  buffer: Buffer,
-  originalFilename: string,
-  options: { sheetName?: string; headerRowIndex?: number } = {}
-): ParsedTabularFile {
-  const format = detectFileFormatFromContent(buffer, originalFilename);
-  const sha256 = crypto.createHash('sha256').update(buffer).digest('hex');
-
-  let sheets: string[];
-  let selectedSheet: string;
-  let matrix: unknown[][];
-  let encoding = 'binary-ooxml';
-  let delimiter: string | undefined;
-
-  let unclosedQuoteRowIndices: number[] = [];
-
-  if (format === 'csv') {
-    const decoded = decodeTextBuffer(buffer);
-    encoding = decoded.encoding;
-    const ext = path.extname(String(originalFilename || '')).toLowerCase();
-    delimiter = ext === '.tsv' ? '\t' : detectCsvDelimiter(decoded.text.slice(0, 8192));
-    const parsedCsv = parseCsvRows(decoded.text, delimiter);
-    matrix = parsedCsv.rows;
-    unclosedQuoteRowIndices = parsedCsv.unclosedQuoteRowIndices;
-    sheets = [ext === '.tsv' ? 'TSV' : 'CSV'];
-    selectedSheet = sheets[0];
-  } else {
-    encoding = format === 'xlsx' ? 'ooxml-xlsx' : 'ole2-xls';
-    const wb = xlsx.read(buffer, { type: 'buffer', cellDates: false });
-    if (!wb.SheetNames || wb.SheetNames.length === 0) {
-      throw new Error('Spreadsheet workbook contains no sheets.');
-    }
-    sheets = wb.SheetNames;
-    selectedSheet = options.sheetName && wb.Sheets[options.sheetName] ? options.sheetName : wb.SheetNames[0];
-    const sheet = wb.Sheets[selectedSheet];
-    if (!sheet) {
-      throw new Error(`Sheet '${selectedSheet}' could not be read.`);
-    }
-    matrix = xlsx.utils.sheet_to_json<unknown[]>(sheet, { header: 1, defval: null, blankrows: true });
-  }
+function finalizeParsedMatrix(input: {
+  buffer: Buffer;
+  format: 'xlsx' | 'xls' | 'csv';
+  encoding: string;
+  delimiter?: string;
+  sheets: string[];
+  selectedSheet: string;
+  matrix: unknown[][];
+  unclosedQuoteRowIndices: number[];
+  headerRowIndexOverride?: number;
+  maxRows: number;
+  maxColumns: number;
+}): ParsedTabularFile {
+  const sha256 = crypto.createHash('sha256').update(input.buffer).digest('hex');
+  const { format, encoding, delimiter, sheets, selectedSheet, matrix, unclosedQuoteRowIndices, maxRows, maxColumns } = input;
 
   // Trim trailing empty rows
   while (
@@ -319,18 +301,19 @@ export function parseTabularBuffer(
   }
 
   const headerRowIndex =
-    typeof options.headerRowIndex === 'number' && options.headerRowIndex >= 0 && options.headerRowIndex < matrix.length
-      ? options.headerRowIndex
+    typeof input.headerRowIndexOverride === 'number' &&
+    input.headerRowIndexOverride >= 0 &&
+    input.headerRowIndexOverride < matrix.length
+      ? input.headerRowIndexOverride
       : detectUniversalHeaderRowIndex(matrix);
 
   const rawHeaderRow = matrix[headerRowIndex] || [];
-  if (rawHeaderRow.length > MAX_INGESTION_COLUMNS) {
-    throw new Error(`Dataset has ${rawHeaderRow.length} columns, exceeding maximum allowed (${MAX_INGESTION_COLUMNS}).`);
+  if (rawHeaderRow.length > maxColumns) {
+    throw new Error(`Dataset has ${rawHeaderRow.length} columns, exceeding maximum allowed (${maxColumns}).`);
   }
 
-  // Determine active (non-completely-empty) column indices
   const maxColCount = Math.min(
-    MAX_INGESTION_COLUMNS,
+    maxColumns,
     matrix.reduce((max, r) => Math.max(max, Array.isArray(r) ? r.length : 0), rawHeaderRow.length)
   );
 
@@ -375,8 +358,8 @@ export function parseTabularBuffer(
   }
 
   const dataRowCount = matrix.length - (headerRowIndex + 1);
-  if (dataRowCount > MAX_INGESTION_ROWS) {
-    throw new Error(`Dataset contains ${dataRowCount} rows, exceeding maximum limit of ${MAX_INGESTION_ROWS} rows.`);
+  if (dataRowCount > maxRows) {
+    throw new Error(`Dataset contains ${dataRowCount} rows, exceeding maximum limit of ${maxRows} rows.`);
   }
 
   const unclosedSet = new Set(unclosedQuoteRowIndices);
@@ -410,7 +393,7 @@ export function parseTabularBuffer(
       rawObject[rawHeaders[i]] = values[i];
     }
     rows.push({
-      rowIndex: oneBasedRow, // 1-based spreadsheet row number
+      rowIndex: oneBasedRow,
       values,
       rawObject,
     });
@@ -421,7 +404,7 @@ export function parseTabularBuffer(
     encoding,
     delimiter,
     sha256,
-    sizeBytes: buffer.length,
+    sizeBytes: input.buffer.length,
     sheets,
     selectedSheet,
     headerRowIndex,
@@ -431,4 +414,125 @@ export function parseTabularBuffer(
     rows,
     malformedRows: malformedRows.length > 0 ? malformedRows : undefined,
   };
+}
+
+export function parseTabularBuffer(
+  buffer: Buffer,
+  originalFilename: string,
+  options: { sheetName?: string; headerRowIndex?: number; policy?: Partial<SpreadsheetSecurityPolicy> } = {}
+): ParsedTabularFile {
+  const policy = { ...DEFAULT_SPREADSHEET_POLICY, ...(options.policy || {}) };
+  const format = detectFileFormatFromContent(buffer, originalFilename);
+
+  if (format === 'csv') {
+    const decoded = decodeTextBuffer(buffer);
+    const ext = path.extname(String(originalFilename || '')).toLowerCase();
+    const delimiter = ext === '.tsv' ? '\t' : detectCsvDelimiter(decoded.text.slice(0, 8192));
+    const parsedCsv = parseCsvSync(decoded.text, delimiter, policy);
+    const sheetLabel = ext === '.tsv' ? 'TSV' : 'CSV';
+    return finalizeParsedMatrix({
+      buffer,
+      format,
+      encoding: decoded.encoding,
+      delimiter,
+      sheets: [sheetLabel],
+      selectedSheet: sheetLabel,
+      matrix: parsedCsv.rows,
+      unclosedQuoteRowIndices: parsedCsv.unclosedQuoteRowIndices,
+      headerRowIndexOverride: options.headerRowIndex,
+      maxRows: policy.maxRows,
+      maxColumns: policy.maxColumns,
+    });
+  }
+
+  if (format === 'xls') {
+    throw new Error('Legacy binary .xls (BIFF8) format is disabled for security hardening. Please save as .xlsx or .csv and re-upload.');
+  }
+
+  const wb = readXlsxWorkbookSync(buffer, { sheetName: options.sheetName, policy });
+  const selectedSheet = options.sheetName && wb.sheets[options.sheetName] ? options.sheetName : wb.sheetNames[0];
+  const sheet = wb.sheets[selectedSheet];
+  if (!sheet) {
+    throw new Error(`Sheet '${selectedSheet}' could not be read.`);
+  }
+
+  return finalizeParsedMatrix({
+    buffer,
+    format,
+    encoding: 'ooxml-xlsx',
+    sheets: wb.sheetNames,
+    selectedSheet,
+    matrix: sheet.rows,
+    unclosedQuoteRowIndices: [],
+    headerRowIndexOverride: options.headerRowIndex,
+    maxRows: policy.maxRows,
+    maxColumns: policy.maxColumns,
+  });
+}
+
+/**
+ * Streaming async tabular parser powered by ExcelJS WorkbookReader + csv-parse.
+ * Supports configurable tenant/system row limits, timeoutMs, and AbortSignal cancellation.
+ */
+export async function parseTabularBufferAsync(
+  buffer: Buffer,
+  originalFilename: string,
+  options: {
+    sheetName?: string;
+    headerRowIndex?: number;
+    policy?: Partial<SpreadsheetSecurityPolicy>;
+    signal?: AbortSignal;
+  } = {}
+): Promise<ParsedTabularFile> {
+  const policy = { ...DEFAULT_SPREADSHEET_POLICY, ...(options.policy || {}) };
+  const format = detectFileFormatFromContent(buffer, originalFilename);
+
+  if (format === 'csv') {
+    const decoded = decodeTextBuffer(buffer);
+    const ext = path.extname(String(originalFilename || '')).toLowerCase();
+    const delimiter = ext === '.tsv' ? '\t' : detectCsvDelimiter(decoded.text.slice(0, 8192));
+    const parsedCsv = await parseCsvStreamAsync(decoded.text, delimiter, { policy, signal: options.signal });
+    const sheetLabel = ext === '.tsv' ? 'TSV' : 'CSV';
+    return finalizeParsedMatrix({
+      buffer,
+      format,
+      encoding: decoded.encoding,
+      delimiter,
+      sheets: [sheetLabel],
+      selectedSheet: sheetLabel,
+      matrix: parsedCsv.rows,
+      unclosedQuoteRowIndices: parsedCsv.unclosedQuoteRowIndices,
+      headerRowIndexOverride: options.headerRowIndex,
+      maxRows: policy.maxRows,
+      maxColumns: policy.maxColumns,
+    });
+  }
+
+  if (format === 'xls') {
+    throw new Error('Legacy binary .xls (BIFF8) format is disabled for security hardening. Please save as .xlsx or .csv and re-upload.');
+  }
+
+  const wb = await readXlsxStreamAsync(buffer, {
+    sheetName: options.sheetName,
+    policy,
+    signal: options.signal,
+  });
+  const selectedSheet = options.sheetName && wb.sheets[options.sheetName] ? options.sheetName : wb.sheetNames[0];
+  const sheet = wb.sheets[selectedSheet];
+  if (!sheet) {
+    throw new Error(`Sheet '${selectedSheet}' could not be read.`);
+  }
+
+  return finalizeParsedMatrix({
+    buffer,
+    format,
+    encoding: 'ooxml-xlsx-stream',
+    sheets: wb.sheetNames,
+    selectedSheet,
+    matrix: sheet.rows,
+    unclosedQuoteRowIndices: [],
+    headerRowIndexOverride: options.headerRowIndex,
+    maxRows: policy.maxRows,
+    maxColumns: policy.maxColumns,
+  });
 }

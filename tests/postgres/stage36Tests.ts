@@ -3,7 +3,7 @@ import crypto from 'node:crypto';
 import http from 'node:http';
 import express from 'express';
 import jwt from 'jsonwebtoken';
-import * as xlsx from 'xlsx';
+import { buildXlsxBufferSync } from '../../server/services/ingestion/spreadsheetAdapter.ts';
 import { config } from '../../server/config.ts';
 import { migrationStatus, verifyMigrations, withPostgresTransaction } from '../../server/db/postgres/index.ts';
 import {
@@ -386,15 +386,17 @@ export async function runStage36Tests() {
       assert.equal(syncOwnRes.status, 200);
 
       // Excel preview & apply via HTTP in Org A
-      const wb = xlsx.utils.book_new();
-      const ws = xlsx.utils.aoa_to_sheet([
-        ['Plot No', 'Sq.Ft', 'Facing', 'Status'],
-        ['Plot 201', 1200, 'East', 'AVAILABLE'],
+      const buf = buildXlsxBufferSync([
+        {
+          name: 'Sheet1',
+          rows: [
+            ['Plot No', 'Sq.Ft', 'Facing', 'Status'],
+            ['Plot 201', 1200, 'East', 'AVAILABLE'],
+          ],
+        },
       ]);
-      xlsx.utils.book_append_sheet(wb, ws, 'Sheet1');
-      const buf = xlsx.write(wb, { type: 'buffer', bookType: 'xlsx' });
       const form = new FormData();
-      form.append('file', new Blob([buf], { type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' }), 'import.xlsx');
+      form.append('file', new Blob([new Uint8Array(buf)], { type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' }), 'import.xlsx');
       form.append('projectId', httpProjAId);
       form.append('sheetName', 'Sheet1');
 

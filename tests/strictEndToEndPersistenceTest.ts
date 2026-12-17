@@ -5,7 +5,7 @@ import { uploadLayoutToStorage } from '../server/services/storageService.ts';
 import { generateImportPreview, applyImport } from '../server/services/excelService.ts';
 import { closeDb, getDb } from '../server/db/database.ts';
 import { initAndSyncFromSupabase } from '../server/db/supabaseSync.ts';
-import * as xlsx from 'xlsx';
+import { buildXlsxBufferSync } from '../server/services/ingestion/spreadsheetAdapter.ts';
 import dotenv from 'dotenv';
 dotenv.config();
 
@@ -152,10 +152,7 @@ async function runStrictEndToEndPersistenceTest() {
     ['Plot No', 'Status', 'Facing', 'Area Sq.Ft', 'Section'],
     ['PERSIST-002', 'Available', 'North', 1800, 'Phase 1']
   ];
-  const ws = xlsx.utils.aoa_to_sheet(excelData);
-  const wb = xlsx.utils.book_new();
-  xlsx.utils.book_append_sheet(wb, ws, 'Inventory');
-  const excelBuffer = xlsx.write(wb, { type: 'buffer', bookType: 'xlsx' });
+  const excelBuffer = buildXlsxBufferSync([{ name: 'Inventory', rows: excelData }]);
 
   const preview = generateImportPreview(excelBuffer, 'test_persist_inventory.xlsx', projectId, 'Inventory', 'usr_admin');
   assert(Boolean(preview && preview.importId), 'Excel preview generated for PERSIST-002');

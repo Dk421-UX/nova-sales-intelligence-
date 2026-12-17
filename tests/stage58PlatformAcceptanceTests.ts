@@ -1,5 +1,5 @@
 import crypto from 'crypto';
-import * as XLSX from 'xlsx';
+import { buildXlsxBufferSync } from '../server/services/ingestion/spreadsheetAdapter.ts';
 import { getDb } from '../server/db/database.ts';
 import { aiBiRepository } from '../server/repositories/aiBiRepository.ts';
 import { campaignStudioRepository } from '../server/repositories/campaignStudioRepository.ts';
@@ -48,28 +48,30 @@ function makeCtx(orgId: string, permissions: readonly PermissionKey[] = ALL_PERM
 }
 
 function buildMultiSheetQaWorkbook(): Buffer {
-  const wb = XLSX.utils.book_new();
-  const customersSheet = XLSX.utils.aoa_to_sheet([
-    ['Customer Code', 'Full Name', 'Phone', 'Email', 'City', 'Budget Max', 'Preferred Facing'],
-    ['00421', 'Karthik Sundaram', '+919840551122', 'karthik.qa@example.com', 'Chennai', 3500000, 'NORTH'],
-    ['00422', 'Meena Lakshmi', '+919840551133', 'meena.qa@example.com', 'Chennai', 2600000, 'EAST'],
-    ['00423', 'Incomplete Lead', '', '', 'Coimbatore', '', ''],
+  return buildXlsxBufferSync([
+    {
+      name: 'Customers',
+      rows: [
+        ['Customer Code', 'Full Name', 'Phone', 'Email', 'City', 'Budget Max', 'Preferred Facing'],
+        ['00421', 'Karthik Sundaram', '+919840551122', 'karthik.qa@example.com', 'Chennai', 3500000, 'NORTH'],
+        ['00422', 'Meena Lakshmi', '+919840551133', 'meena.qa@example.com', 'Chennai', 2600000, 'EAST'],
+        ['00423', 'Incomplete Lead', '', '', 'Coimbatore', '', ''],
+      ],
+      formulas: { F2: '3000000+500000' },
+    },
+    {
+      name: 'Purchases',
+      rows: [
+        ['Customer Code', 'Project Name', 'Plot No', 'Purchase Date', 'Amount'],
+        ['00421', 'QA Horizon Layout', 'QA-01', '2026-06-15', 3200000],
+      ],
+    },
+    {
+      name: 'HiddenScratch',
+      rows: [['Internal Notes'], ['Ignore this hidden worksheet']],
+      hidden: true,
+    },
   ]);
-  // Add a formula cell to verify formula-cell preservation
-  customersSheet['F2'] = { t: 'n', v: 3500000, f: '3000000+500000' };
-  XLSX.utils.book_append_sheet(wb, customersSheet, 'Customers');
-
-  const purchasesSheet = XLSX.utils.aoa_to_sheet([
-    ['Customer Code', 'Project Name', 'Plot No', 'Purchase Date', 'Amount'],
-    ['00421', 'QA Horizon Layout', 'QA-01', '2026-06-15', 3200000],
-  ]);
-  XLSX.utils.book_append_sheet(wb, purchasesSheet, 'Purchases');
-
-  const hiddenSheet = XLSX.utils.aoa_to_sheet([['Internal Notes'], ['Ignore this hidden worksheet']]);
-  XLSX.utils.book_append_sheet(wb, hiddenSheet, 'HiddenScratch');
-  wb.Workbook = { Sheets: [{ name: 'Customers', Hidden: 0 }, { name: 'Purchases', Hidden: 0 }, { name: 'HiddenScratch', Hidden: 1 }] };
-
-  return Buffer.from(XLSX.write(wb, { type: 'buffer', bookType: 'xlsx' }));
 }
 
 export async function runStage58PlatformAcceptanceTests(assert: AssertFn) {

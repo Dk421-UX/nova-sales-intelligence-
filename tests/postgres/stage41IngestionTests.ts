@@ -3,7 +3,7 @@ import crypto from 'node:crypto';
 import http from 'node:http';
 import express from 'express';
 import jwt from 'jsonwebtoken';
-import * as xlsx from 'xlsx';
+import { buildXlsxBufferSync } from '../../server/services/ingestion/spreadsheetAdapter.ts';
 import { config } from '../../server/config.ts';
 import { resetPostgresPoolForTests, withPostgresTransaction } from '../../server/db/postgres/index.ts';
 import { ingestionRouter } from '../../server/routes/ingestionApi.ts';
@@ -11,12 +11,7 @@ import { deleteTenantImportObject } from '../../server/services/storage/objectSt
 import { createOrganization, createOrInviteMembership } from '../../server/services/tenant/index.ts';
 
 function buildXlsxBuffer(sheets: Record<string, any[][]>): Buffer {
-  const wb = xlsx.utils.book_new();
-  for (const [name, rows] of Object.entries(sheets)) {
-    const ws = xlsx.utils.aoa_to_sheet(rows);
-    xlsx.utils.book_append_sheet(wb, ws, name);
-  }
-  return xlsx.write(wb, { type: 'buffer', bookType: 'xlsx' }) as Buffer;
+  return buildXlsxBufferSync(Object.entries(sheets).map(([name, rows]) => ({ name, rows })));
 }
 
 export async function runStage41IngestionTests() {

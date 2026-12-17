@@ -1,4 +1,4 @@
-import * as xlsx from 'xlsx';
+import { readXlsxStreamAsync } from './ingestion/spreadsheetAdapter.ts';
 import {
   auditRepository,
   contentCacheRepository,
@@ -282,11 +282,11 @@ export const tenantDomainService = {
     const project = await projectRepository.getProjectById(ctx, projectId, true);
     if (!project) throw new TenantDomainError(404, 'PROJECT_NOT_FOUND', `Project '${projectId}' not found.`);
 
-    const wb = xlsx.read(buffer, { type: 'buffer' });
-    const sheet = wb.Sheets[sheetName] || wb.Sheets[wb.SheetNames[0]];
+    const wb = await readXlsxStreamAsync(buffer, { sheetName });
+    const sheet = wb.sheets[sheetName] || wb.sheets[wb.sheetNames[0]];
     if (!sheet) throw new TenantDomainError(400, 'SHEET_NOT_FOUND', `Sheet '${sheetName}' not found in Excel workbook.`);
 
-    const rawRows = xlsx.utils.sheet_to_json<any[]>(sheet, { header: 1 });
+    const rawRows = sheet.rows as any[][];
     if (rawRows.length < 2) throw new TenantDomainError(400, 'INSUFFICIENT_ROWS', 'Sheet does not contain sufficient header and data rows.');
 
     const headerRowIdx = detectHeaderRowIndex(rawRows, project.project_type);

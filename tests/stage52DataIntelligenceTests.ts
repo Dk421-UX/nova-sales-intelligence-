@@ -1,7 +1,7 @@
 import crypto from 'crypto';
 import fs from 'fs';
 import path from 'path';
-import * as xlsx from 'xlsx';
+import { buildXlsxBufferSync } from '../server/services/ingestion/spreadsheetAdapter.ts';
 import { dataIntelligenceRepository } from '../server/repositories/dataIntelligenceRepository.ts';
 import {
   computeMultiDimensionQuality,
@@ -27,8 +27,6 @@ function makeCtx(organizationId: string, userId: string): TenantContext {
 }
 
 function buildSyntheticWorkbook(variant: 'v1' | 'v2_drift'): Buffer {
-  const wb = xlsx.utils.book_new();
-
   // Sheet 1: Customers with title row, leading-zero codes, sensitive email/phone, Total footer, and a 2nd table region
   const custRows =
     variant === 'v1'
@@ -49,31 +47,19 @@ function buildSyntheticWorkbook(variant: 'v1' | 'v2_drift'): Buffer {
           ['00101', 'Ananya Rao', 'ananya@example.com', 92],
           ['00102', 'Vikram Menon', 'vikram@example.com', 84],
         ];
-  const wsCust = xlsx.utils.aoa_to_sheet(custRows);
-  xlsx.utils.book_append_sheet(wb, wsCust, 'Customers');
 
-  // Sheet 2: Purchases referencing Customers via Customer Code
   const purchRows = [
     ['Purchase ID', 'Customer Code', 'Project Name', 'Amount', 'Purchase Date'],
     ['PUR-1001', '00101', 'Nova Diya Gardens', '₹1250000', '2026-01-15'],
     ['PUR-1002', '00102', 'Nova Pinnacle', '₹1850000', '2026-02-20'],
     ['PUR-1003', '00103', 'Nova Edens', '₹950000', '2026-03-10'],
   ];
-  const wsPurch = xlsx.utils.aoa_to_sheet(purchRows);
-  xlsx.utils.book_append_sheet(wb, wsPurch, 'Purchases');
 
-  // Sheet 3: Hidden internal worksheet
-  const wsHidden = xlsx.utils.aoa_to_sheet([['Internal scratch note']]);
-  xlsx.utils.book_append_sheet(wb, wsHidden, 'HiddenNotes');
-  wb.Workbook = {
-    Sheets: [
-      { name: 'Customers', Hidden: 0 },
-      { name: 'Purchases', Hidden: 0 },
-      { name: 'HiddenNotes', Hidden: 1 },
-    ],
-  };
-
-  return Buffer.from(xlsx.write(wb, { type: 'buffer', bookType: 'xlsx' }));
+  return buildXlsxBufferSync([
+    { name: 'Customers', rows: custRows },
+    { name: 'Purchases', rows: purchRows },
+    { name: 'HiddenNotes', rows: [['Internal scratch note']], hidden: true },
+  ]);
 }
 
 export async function runStage52DataIntelligenceTests(assert: AssertFn) {

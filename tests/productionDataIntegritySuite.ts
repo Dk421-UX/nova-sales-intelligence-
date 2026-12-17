@@ -1,7 +1,7 @@
 import os from 'os';
 import path from 'path';
 import fs from 'fs';
-import * as xlsx from 'xlsx';
+import { buildXlsxBufferSync } from '../server/services/ingestion/spreadsheetAdapter.ts';
 import { getDb, closeDb } from '../server/db/database.ts';
 import { seedDatabase } from '../server/db/seed.ts';
 import { 
@@ -157,10 +157,7 @@ async function runProductionDataIntegritySuite() {
     ['Plot 888', '1950', 'East', 'AVAILABLE'],
     ['Plot 889', '2100', 'North', 'BOOKED']
   ];
-  const ws = xlsx.utils.aoa_to_sheet(wsData);
-  const wb = xlsx.utils.book_new();
-  xlsx.utils.book_append_sheet(wb, ws, 'TestSheet');
-  const buffer = xlsx.write(wb, { type: 'buffer', bookType: 'xlsx' });
+  const buffer = buildXlsxBufferSync([{ name: 'TestSheet', rows: wsData }]);
 
   const preview = generateImportPreview(buffer, 'test_inventory.xlsx', targetProj.id, 'TestSheet', 'admin_1');
   assert(preview.rows && preview.rows.length >= 2, 'Excel import preview correctly detects 2 rows');

@@ -11,7 +11,7 @@ import {
   sanitizeImportFilename,
 } from '../storage/objectStorage.ts';
 import { classifyDataset } from './classifier.ts';
-import { parseTabularBuffer } from './fileParser.ts';
+import { parseTabularBufferAsync } from './fileParser.ts';
 import { detectColumnMappings } from './mapper.ts';
 import { escapeCsvCell } from './normalizer.ts';
 import { profileAndValidateDataset } from './profilerAndValidator.ts';
@@ -42,7 +42,7 @@ export async function analyzeAndStageIngestion(
   const safeFilename = sanitizeImportFilename(input.filename);
 
   // 1. Safe parsing & binary/content validation before touching object storage
-  const parsed = parseTabularBuffer(input.buffer, input.filename, {
+  const parsed = await parseTabularBufferAsync(input.buffer, input.filename, {
     sheetName: input.sheetName,
     headerRowIndex: input.headerRowIndex,
   });
@@ -190,7 +190,7 @@ export async function reanalyzeStoredIngestion(
   assertStorageKeyBelongsToOrganization(ctx.organizationId, imp.source_storage_key);
   const buffer = await getTenantImportObject(ctx.organizationId, imp.source_storage_key);
 
-  const parsed = parseTabularBuffer(buffer, imp.filename, {
+  const parsed = await parseTabularBufferAsync(buffer, imp.filename, {
     sheetName: options.sheetName || imp.detected_sheet_name,
     headerRowIndex: options.headerRowIndex,
   });
