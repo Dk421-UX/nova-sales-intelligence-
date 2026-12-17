@@ -25,6 +25,22 @@ adapterRegistry.set(realEstateRelationshipAdapter.industry, realEstateRelationsh
  * Generates a cryptographically secure >=256-bit opaque URL token (32 random bytes, base64url).
  * Contains zero customer IDs, phone numbers, emails, or tenant PII.
  */
+const BASE62_ALPHABET = '0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz';
+
+/**
+ * Generates a short, readable, cryptographically secure 16-char base62 code (~95.3 bits entropy).
+ * Suitable for sharing over WhatsApp/SMS (e.g. `/r/K7mP4xQ9vN2bL8wR`).
+ * Contains zero customer IDs, phone numbers, emails, or sequential counters.
+ */
+export function generateShortRelationshipCode(length = 16): string {
+  const bytes = crypto.randomBytes(length);
+  let out = '';
+  for (let i = 0; i < length; i++) {
+    out += BASE62_ALPHABET[bytes[i] % BASE62_ALPHABET.length];
+  }
+  return out;
+}
+
 export function generateOpaqueRelationshipToken(): string {
   return crypto.randomBytes(32).toString('base64url');
 }
@@ -924,7 +940,7 @@ export const relationshipSpaceService = {
     rawToken: string,
     deviceContext?: { userAgent?: string | null; ip?: string | null }
   ): Promise<PublicRelationshipSpaceOverviewDto> {
-    if (!rawToken || rawToken.length < 32 || rawToken.length > 128) {
+    if (!rawToken || rawToken.length < 16 || rawToken.length > 128) {
       throw new TenantDomainError(404, 'RELATIONSHIP_URL_INVALID', 'This relationship link is invalid or no longer active.');
     }
     const tokenHash = hashRelationshipToken(rawToken);
@@ -1053,7 +1069,7 @@ export const relationshipSpaceService = {
     portalAccessToken: string,
     deviceContext?: { userAgent?: string | null; ip?: string | null }
   ): Promise<VerifiedRelationshipSpaceDto> {
-    if (!rawToken || rawToken.length < 32 || rawToken.length > 128) {
+    if (!rawToken || rawToken.length < 16 || rawToken.length > 128) {
       throw new TenantDomainError(404, 'RELATIONSHIP_URL_INVALID', 'This relationship link is invalid or no longer active.');
     }
     if (!portalAccessToken) {
@@ -1163,6 +1179,83 @@ export const relationshipSpaceService = {
         supportPhone: settings?.contact_phone || null,
         canStartConversation: true,
       },
+    };
+  },
+
+  /**
+   * Issues a short, shareable, high-entropy Relationship URL (`/r/<16-char-base62>`)
+   * bound to the customer's single permanent Relationship Space.
+   * Stores ONLY the SHA-256 hash in `relationship_space_tokens` (never plaintext).
+   */
+  async issueShortShareLink(
+    ctx: ScopeContext,
+    input: { customerId: string; rotateIfExists?: boolean }
+  ): Promise<{
+    space: RelationshipSpaceRecord;
+    shortCode: string;
+    shortRelationshipPath: string;
+    tokenVersion: number;
+    entropyBits: number;
+  }> {
+    assertStaffContext(ctx);
+    const ensured = await this.ensureRelationshipSpace(ctx, { customerId: input.customerId, source: 'SHORT_LINK_SHARE' });
+    const db = getDb();
+    const now = new Date().toISOString();
+    const actor = 'userId' in ctx && ctx.userId ? ctx.userId : 'system';
+
+    const spaceRow = db
+      .prepare(`SELECT * FROM customer_relationship_spaces WHERE organization_id = ? AND id = ?`)
+      .get(ctx.organizationId, ensured.space.id) as any;
+    if (!spaceRow) {
+      throw new TenantDomainError(404, 'RELATIONSHIP_NOT_FOUND', 'Relationship space not found.');
+    }
+
+    const shortCode = generateShortRelationshipCode(16);
+    const tokenHash = hashRelationshipToken(shortCode);
+    const tokenPrefix = shortCode.slice(0, 6);
+    const nextVersion = Number(spaceRow.active_token_version || 1) + (input.rotateIfExists ? 1 : 0);
+
+    if (input.rotateIfExists) {
+      db.prepare(
+        `UPDATE relationship_space_tokens
+         SET status = 'ROTATED', revoked_at = ?, revoked_reason = 'Rotated for new short share link'
+         WHERE organization_id = ? AND relationship_space_id = ? AND status = 'ACTIVE'`
+      ).run(now, ctx.organizationId, spaceRow.id);
+      db.prepare(
+        `UPDATE customer_relationship_spaces SET active_token_version = ?, status = 'ACTIVE', updated_at = ? WHERE organization_id = ? AND id = ?`
+      ).run(nextVersion, now, ctx.organizationId, spaceRow.id);
+    }
+
+    db.prepare(
+      `INSERT INTO relationship_space_tokens (
+         id, organization_id, relationship_space_id, token_hash, token_prefix, token_version, status, created_by, created_at
+       ) VALUES (?, ?, ?, ?, ?, ?, 'ACTIVE', ?, ?)`
+    ).run(`rst_${crypto.randomUUID().slice(0, 12)}`, ctx.organizationId, spaceRow.id, tokenHash, tokenPrefix, nextVersion, actor, now);
+
+    db.prepare(
+      `INSERT INTO relationship_space_events (
+         id, organization_id, relationship_space_id, customer_id, event_type, actor_type, actor_id, metadata_json, created_at
+       ) VALUES (?, ?, ?, ?, 'SHORT_LINK_ISSUED', 'STAFF', ?, ?, ?)`
+    ).run(
+      `rse_${crypto.randomUUID().slice(0, 12)}`,
+      ctx.organizationId,
+      spaceRow.id,
+      input.customerId,
+      actor,
+      JSON.stringify({ tokenPrefix, tokenVersion: nextVersion, rotated: Boolean(input.rotateIfExists) }),
+      now
+    );
+
+    const updatedSpace = db
+      .prepare(`SELECT * FROM customer_relationship_spaces WHERE organization_id = ? AND id = ?`)
+      .get(ctx.organizationId, spaceRow.id);
+
+    return {
+      space: mapSpaceRow(updatedSpace),
+      shortCode,
+      shortRelationshipPath: buildRelationshipUrlPath(shortCode),
+      tokenVersion: nextVersion,
+      entropyBits: 95,
     };
   },
 };

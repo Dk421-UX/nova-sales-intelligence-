@@ -23,7 +23,16 @@ import {
   updateRelationshipStatus,
 } from '../services/ingestion/crossDatasetAnalyzer.ts';
 import { DATASET_CATEGORIES, DatasetCategory } from '../services/ingestion/types.ts';
-import { MAX_INGESTION_FILE_BYTES } from '../services/storage/objectStorage.ts';
+import {
+  applyTransformationPipeline,
+  computeCustomerRefreshDiff,
+  discoverAndValidateRelationships,
+  profileDatasetTable,
+  TabularTable,
+  TransformationStep,
+} from '../services/ingestion/powerQueryEngine.ts';
+import { readXlsxStreamAsync } from '../services/ingestion/spreadsheetAdapter.ts';
+import { assertStorageKeyBelongsToOrganization, getTenantImportObject, MAX_INGESTION_FILE_BYTES } from '../services/storage/objectStorage.ts';
 import { PermissionKey, TenantDomainError } from '../services/tenant/types.ts';
 import { withSaasTenant } from './saasApi.ts';
 
@@ -125,6 +134,119 @@ ingestionRouter.post(
       res.status(201).json({ success: true, ...result });
     } catch (err) {
       handleIngestionError(res, err, 'Multi-sheet workbook import failed.');
+    }
+  }
+);
+
+ingestionRouter.post(
+  '/transform/preview',
+  authenticateToken,
+  withIngestionTenant('imports:apply'),
+  async (req: AuthRequest, res: Response) => {
+    try {
+      const ctx = getScopeContext(req);
+      const { importId, sheetName, steps = [], table } = req.body || {};
+      let sourceTable: TabularTable | null = null;
+      const auxTables: Record<string, TabularTable> = {};
+
+      if (table && Array.isArray(table.columns) && Array.isArray(table.rows)) {
+        sourceTable = {
+          name: String(table.name || 'Dataset'),
+          columns: table.columns.map(String),
+          rows: table.rows.slice(0, 5000),
+        };
+      } else if (importId) {
+        const detail = await ingestionRepository.getImportDetail(ctx, String(importId), { limit: 1 });
+        if (!detail?.importRecord?.source_storage_key) {
+          return res.status(404).json({ error: 'Staged dataset file not found.' });
+        }
+        assertStorageKeyBelongsToOrganization(ctx.organizationId, detail.importRecord.source_storage_key);
+        const buf = await getTenantImportObject(ctx.organizationId, detail.importRecord.source_storage_key);
+        const wb = await readXlsxStreamAsync(buf);
+        const targetSheet = sheetName && wb.sheets[String(sheetName)] ? String(sheetName) : wb.sheetNames[0];
+        for (const sName of wb.sheetNames) {
+          const s = wb.sheets[sName];
+          if (!s || s.rows.length === 0) continue;
+          const headerRow = (s.rows[0] || []).map((h, i) => String(h ?? `Column_${i + 1}`).trim() || `Column_${i + 1}`);
+          const dataRows = s.rows.slice(1, 5001).map(r => {
+            const obj: Record<string, unknown> = {};
+            headerRow.forEach((h, i) => { obj[h] = r[i] ?? null; });
+            return obj;
+          });
+          const tbl: TabularTable = { name: sName, columns: headerRow, rows: dataRows };
+          if (sName === targetSheet) sourceTable = tbl;
+          else auxTables[sName] = tbl;
+        }
+      }
+
+      if (!sourceTable) {
+        return res.status(400).json({ error: 'Provide either an importId or a table payload to preview transformations.' });
+      }
+
+      const result = applyTransformationPipeline(sourceTable, Array.isArray(steps) ? (steps as TransformationStep[]) : [], auxTables);
+      res.json({
+        success: true,
+        tableName: result.table.name,
+        columns: result.table.columns,
+        totalRows: result.table.rows.length,
+        previewRows: result.table.rows.slice(0, 100),
+        profile: result.profile,
+        stepResults: result.stepResults,
+        availableAuxiliaryTables: Object.keys(auxTables),
+      });
+    } catch (err) {
+      handleIngestionError(res, err, 'Unable to preview data transformations.');
+    }
+  }
+);
+
+ingestionRouter.post(
+  '/transform/relationships',
+  authenticateToken,
+  withIngestionTenant('imports:apply'),
+  async (req: AuthRequest, res: Response) => {
+    try {
+      const ctx = getScopeContext(req);
+      const { importId } = req.body || {};
+      const detail = await ingestionRepository.getImportDetail(ctx, String(importId || ''), { limit: 1 });
+      if (!detail?.importRecord?.source_storage_key) {
+        return res.status(404).json({ error: 'Staged workbook not found for relationship analysis.' });
+      }
+      assertStorageKeyBelongsToOrganization(ctx.organizationId, detail.importRecord.source_storage_key);
+      const buf = await getTenantImportObject(ctx.organizationId, detail.importRecord.source_storage_key);
+      const wb = await readXlsxStreamAsync(buf);
+      const tables: TabularTable[] = [];
+      for (const sName of wb.sheetNames) {
+        const s = wb.sheets[sName];
+        if (!s || s.rows.length < 2) continue;
+        const headers = (s.rows[0] || []).map((h, i) => String(h ?? `Column_${i + 1}`).trim() || `Column_${i + 1}`);
+        const rows = s.rows.slice(1, 2001).map(r => {
+          const obj: Record<string, unknown> = {};
+          headers.forEach((h, i) => { obj[h] = r[i] ?? null; });
+          return obj;
+        });
+        tables.push({ name: sName, columns: headers, rows });
+      }
+      const profiles = tables.map(t => profileDatasetTable(t));
+      const relationships = discoverAndValidateRelationships(tables);
+      res.json({ success: true, sheetCount: tables.length, profiles, relationships });
+    } catch (err) {
+      handleIngestionError(res, err, 'Unable to analyze workbook relationships.');
+    }
+  }
+);
+
+ingestionRouter.post(
+  '/transform/refresh-diff',
+  authenticateToken,
+  withIngestionTenant('imports:apply'),
+  async (req: AuthRequest, res: Response) => {
+    try {
+      const rows = Array.isArray(req.body?.rows) ? req.body.rows : [];
+      const diff = computeCustomerRefreshDiff(getScopeContext(req), rows);
+      res.json({ success: true, diff });
+    } catch (err) {
+      handleIngestionError(res, err, 'Unable to compute refresh diff.');
     }
   }
 );

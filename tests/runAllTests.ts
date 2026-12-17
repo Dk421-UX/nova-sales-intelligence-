@@ -937,6 +937,10 @@ async function runSuite() {
   const { runPhase9CompleteTransformationTests } = await import('./phase9CompleteTransformationTests.ts');
   await runPhase9CompleteTransformationTests(assert);
 
+  // Test Group 47: Power Query ETL, 10k/50k/100k Benchmarks, Short Customer URLs, WhatsApp & High-Volume Campaigns
+  const { runPhase10AdvancedDataCustomerCampaignTests } = await import('./phase10AdvancedDataCustomerCampaignTests.ts');
+  await runPhase10AdvancedDataCustomerCampaignTests(assert);
+
   // -------------------------------------------------------------
   // SUMMARY & CLEANUP
   // -------------------------------------------------------------

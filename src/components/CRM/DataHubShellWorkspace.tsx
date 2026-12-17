@@ -1,12 +1,13 @@
 import React, { useEffect, useState } from 'react';
-import { Database, History, ShieldCheck, UploadCloud } from 'lucide-react';
+import { Database, History, ShieldCheck, UploadCloud, Wand2 } from 'lucide-react';
 import { Project } from '../../types/models.ts';
 import { GuidedDataHubWizard } from './GuidedDataHubWizard.tsx';
+import { DataTransformStudioPanel } from './DataTransformStudioPanel.tsx';
 import { DataHubHistoryPanel } from './DataHubHistoryPanel.tsx';
 import { RecordQualityWorkspace } from './RecordQualityWorkspace.tsx';
 import { UniversalIngestionWorkspace } from './UniversalIngestionWorkspace.tsx';
 
-export type DataHubTab = 'IMPORT' | 'QUALITY' | 'HISTORY' | 'ADVANCED';
+export type DataHubTab = 'IMPORT' | 'TRANSFORM' | 'QUALITY' | 'HISTORY' | 'ADVANCED';
 
 interface DataHubShellWorkspaceProps {
   organizationId: string;
@@ -43,6 +44,7 @@ export const DataHubShellWorkspace: React.FC<DataHubShellWorkspaceProps> = ({
       <div className="viyaan-subtabs" role="tablist" aria-label="Data Hub Sections">
         {[
           { key: 'IMPORT' as DataHubTab, label: 'Guided Import', icon: UploadCloud },
+          { key: 'TRANSFORM' as DataHubTab, label: 'Transform Studio', icon: Wand2 },
           { key: 'QUALITY' as DataHubTab, label: 'Duplicates & Conflicts', icon: ShieldCheck },
           { key: 'HISTORY' as DataHubTab, label: 'Import Manager & History', icon: History },
           ...(isAdmin ? [{ key: 'ADVANCED' as DataHubTab, label: 'Advanced Catalog', icon: Database }] : []),
@@ -78,6 +80,8 @@ export const DataHubShellWorkspace: React.FC<DataHubShellWorkspaceProps> = ({
           onAskAi={onAskAi}
         />
       )}
+
+      {tab === 'TRANSFORM' && <DataTransformStudioPanel key={`dh-tr-${organizationId}`} organizationId={organizationId} />}
 
       {tab === 'QUALITY' && <RecordQualityWorkspace key={`dh-qual-${organizationId}`} />}
 

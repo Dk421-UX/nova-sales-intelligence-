@@ -597,4 +597,295 @@ export const campaignLifecycleService = {
       excludedCustomers,
     };
   },
+
+  /**
+   * High-Volume Chunked Campaign Execution & Customer 360 Synchronization.
+   * Processes verified operational audiences in bounded SQL chunks, enforces
+   * consent & suppression rules, writes durable idempotent `comm_outbox_messages`,
+   * executes via optional mock/authorized dispatcher with retry/backoff, and
+   * syncs deduplicated campaign events back to `customer_activities` for Customer 360.
+   */
+  async executeHighVolumeCampaign(
+    ctx: ScopeContext,
+    input: {
+      campaignId: string;
+      channel: 'WHATSAPP' | 'EMAIL' | 'SMS' | 'TELEGRAM' | 'WEB_PUSH';
+      providerName?: string;
+      subject?: string | null;
+      bodyTemplate: string;
+      chunkSize?: number;
+      requireVerified?: boolean;
+      cityFilter?: string | null;
+      lifecycleFilter?: string | null;
+      dispatchMock?: (msg: { outboxId: string; customerId: string; recipient: string; attempt: number }) => Promise<{
+        status: 'SENT' | 'DELIVERED' | 'FAILED' | 'RETRY';
+        providerMessageId?: string;
+        error?: string;
+      }>;
+    }
+  ) {
+    assertStaffContext(ctx);
+    const db = getDb();
+    const orgId = ctx.organizationId;
+    const now = new Date().toISOString();
+    const actor = 'userId' in ctx && ctx.userId ? ctx.userId : 'system';
+
+    const campaign = db
+      .prepare(`SELECT * FROM campaign_studio_campaigns WHERE organization_id = ? AND id = ?`)
+      .get(orgId, input.campaignId) as any;
+    if (!campaign || campaign.deleted_at || ['DELETED', 'ARCHIVED', 'PAUSED', 'COMPLETED'].includes(String(campaign.status).toUpperCase())) {
+      throw new TenantDomainError(
+        409,
+        'CAMPAIGN_NOT_EXECUTABLE',
+        'This campaign is paused, archived, completed, or deleted and cannot execute.'
+      );
+    }
+
+    const chunkSize = Math.max(25, Math.min(1000, Number(input.chunkSize || 250)));
+    const requireVerified = input.requireVerified !== false;
+    const channelAliases =
+      input.channel === 'EMAIL'
+        ? ['EMAIL', 'EMAIL_SMTP']
+        : input.channel === 'WHATSAPP'
+          ? ['WHATSAPP', 'WHATSAPP_OFFICIAL']
+          : input.channel === 'SMS'
+            ? ['SMS', 'SMS_DLT']
+            : input.channel === 'TELEGRAM'
+              ? ['TELEGRAM', 'TELEGRAM_BOT']
+              : [input.channel];
+
+    // Load active suppression addresses and customer IDs once from canonical comm_suppressions schema
+    const suppressedSet = new Set<string>();
+    const suppressedCustomerIds = new Set<string>();
+    const supRows = db
+      .prepare(
+        `SELECT normalized_contact, customer_id
+         FROM comm_suppressions
+         WHERE organization_id = ? AND channel_type IN (${channelAliases.map(() => '?').join(',')})`
+      )
+      .all(orgId, ...channelAliases) as Array<{ normalized_contact: string | null; customer_id: string | null }>;
+    for (const s of supRows) {
+      if (s.normalized_contact) suppressedSet.add(s.normalized_contact.trim().toLowerCase());
+      if (s.customer_id) suppressedCustomerIds.add(String(s.customer_id));
+    }
+
+    const filterClauses = [`organization_id = ?`, `COALESCE(customer_status, 'ACTIVE') <> 'MERGED'`];
+    const filterParams: unknown[] = [orgId];
+    if (input.cityFilter?.trim()) {
+      filterClauses.push(`LOWER(COALESCE(city, '')) = ?`);
+      filterParams.push(input.cityFilter.trim().toLowerCase());
+    }
+    if (input.lifecycleFilter?.trim()) {
+      filterClauses.push(`UPPER(COALESCE(lifecycle_stage, '')) = ?`);
+      filterParams.push(input.lifecycleFilter.trim().toUpperCase());
+    }
+
+    const totalRow = db
+      .prepare(`SELECT COUNT(*) AS c FROM customers WHERE ${filterClauses.join(' AND ')}`)
+      .get(...filterParams) as { c?: number };
+    const totalAudience = Number(totalRow?.c || 0);
+
+    let chunksProcessed = 0;
+    let eligibleEnqueued = 0;
+    let deduplicatedCount = 0;
+    let suppressedCount = 0;
+    let skippedUnverifiedCount = 0;
+    let missingContactCount = 0;
+    let sentCount = 0;
+    let deliveredCount = 0;
+    let failedCount = 0;
+    let retryScheduledCount = 0;
+    let syncedTimelineEvents = 0;
+
+    const contactTypeWanted = input.channel === 'EMAIL' ? ['EMAIL', 'ALTERNATE_EMAIL'] : ['PHONE', 'ALTERNATE_PHONE'];
+    const insertOutbox = db.prepare(
+      `INSERT OR IGNORE INTO comm_outbox_messages (
+         id, organization_id, customer_id, channel, provider_name, message_category,
+         recipient_address, subject, body_text, payload_json, idempotency_key,
+         status, attempt_count, max_attempts, created_by, created_at, updated_at
+       ) VALUES (?, ?, ?, ?, ?, 'CAMPAIGN', ?, ?, ?, ?, ?, 'PENDING', 0, 3, ?, ?, ?)`
+    );
+    const syncActivity = db.prepare(
+      `INSERT OR IGNORE INTO customer_activities (
+         id, organization_id, customer_id, activity_type, title, details, source, dedupe_key, performed_by, occurred_at, created_at
+       ) VALUES (?, ?, ?, 'CAMPAIGN_EVENT', ?, ?, 'CAMPAIGN_ENGINE', ?, ?, ?, ?)`
+    );
+
+    const startedAt = Date.now();
+    const pendingToDispatch: Array<{ outboxId: string; customerId: string; recipient: string }> = [];
+
+    for (let offset = 0; offset < totalAudience; offset += chunkSize) {
+      const batch = db
+        .prepare(
+          `SELECT id, customer_name, verification_status
+           FROM customers WHERE ${filterClauses.join(' AND ')}
+           ORDER BY id ASC LIMIT ? OFFSET ?`
+        )
+        .all(...filterParams, chunkSize, offset) as Array<{ id: string; customer_name: string; verification_status: string | null }>;
+
+      if (batch.length === 0) break;
+      chunksProcessed++;
+
+      const enqueueChunkTx = db.transaction(() => {
+        for (const c of batch) {
+          if (requireVerified && String(c.verification_status || 'UNVERIFIED').toUpperCase() !== 'VERIFIED') {
+            skippedUnverifiedCount++;
+            continue;
+          }
+
+          // Strict consent check
+          const consent = db
+            .prepare(
+              `SELECT consent_status FROM customer_comm_consents
+               WHERE organization_id = ? AND customer_id = ? AND channel_type IN (${channelAliases.map(() => '?').join(',')})
+               ORDER BY updated_at DESC LIMIT 1`
+            )
+            .get(orgId, c.id, ...channelAliases) as { consent_status?: string } | undefined;
+
+          if (consent?.consent_status === 'OPTED_OUT' || (input.channel !== 'WEB_PUSH' && consent?.consent_status !== 'OPTED_IN')) {
+            suppressedCount++;
+            continue;
+          }
+
+          const ct = db
+            .prepare(
+              `SELECT COALESCE(normalized_value, raw_value) AS addr
+               FROM customer_contacts
+               WHERE organization_id = ? AND customer_id = ? AND contact_type IN (${contactTypeWanted.map(() => '?').join(',')})
+               ORDER BY is_primary DESC, created_at ASC LIMIT 1`
+            )
+            .get(orgId, c.id, ...contactTypeWanted) as { addr?: string } | undefined;
+
+          const addr = ct?.addr?.trim() || (input.channel === 'WEB_PUSH' ? `push:${c.id}` : '');
+          if (!addr) {
+            missingContactCount++;
+            continue;
+          }
+          if (suppressedCustomerIds.has(c.id) || suppressedSet.has(addr.toLowerCase())) {
+            suppressedCount++;
+            continue;
+          }
+
+          const idemKey = `hv:${input.campaignId}:${c.id}:${input.channel}`;
+          const outboxId = `out_${crypto.randomUUID().slice(0, 12)}`;
+          const renderedBody = input.bodyTemplate.replace(/\{\{\s*customer_name\s*\}\}/gi, c.customer_name);
+          const payload = JSON.stringify({ campaignId: input.campaignId, customerId: c.id, chunk: chunksProcessed });
+
+          const res = insertOutbox.run(
+            outboxId,
+            orgId,
+            c.id,
+            input.channel,
+            input.providerName || `mock_${input.channel.toLowerCase()}`,
+            addr,
+            input.subject ?? campaign.name,
+            renderedBody,
+            payload,
+            idemKey,
+            actor,
+            now,
+            now
+          );
+
+          if (res.changes === 0) {
+            deduplicatedCount++;
+          } else {
+            eligibleEnqueued++;
+            pendingToDispatch.push({ outboxId, customerId: c.id, recipient: addr });
+          }
+        }
+      });
+
+      enqueueChunkTx();
+    }
+
+    // Optional worker execution pass (mock/authorized provider) with retry + Customer 360 timeline sync
+    if (input.dispatchMock) {
+      const updateOutbox = db.prepare(
+        `UPDATE comm_outbox_messages
+         SET status = ?, attempt_count = ?, provider_message_id = ?, error_message = ?,
+             sent_at = CASE WHEN ? IN ('SENT', 'DELIVERED') THEN ? ELSE sent_at END,
+             delivered_at = CASE WHEN ? = 'DELIVERED' THEN ? ELSE delivered_at END,
+             next_retry_at = ?, updated_at = ?
+         WHERE organization_id = ? AND id = ?`
+      );
+
+      for (const item of pendingToDispatch) {
+        const res = await input.dispatchMock({ ...item, attempt: 1 });
+        const ts = new Date().toISOString();
+        const finalStatus = res.status === 'RETRY' ? 'RETRY_WAIT' : res.status;
+        const retryAt = finalStatus === 'RETRY_WAIT' ? new Date(Date.now() + 60_000).toISOString() : null;
+        updateOutbox.run(
+          finalStatus,
+          1,
+          res.providerMessageId || null,
+          res.error || null,
+          finalStatus,
+          ts,
+          finalStatus,
+          ts,
+          retryAt,
+          ts,
+          orgId,
+          item.outboxId
+        );
+
+        if (finalStatus === 'DELIVERED') {
+          sentCount++;
+          deliveredCount++;
+        } else if (finalStatus === 'SENT') {
+          sentCount++;
+        } else if (finalStatus === 'RETRY_WAIT') {
+          retryScheduledCount++;
+        } else {
+          failedCount++;
+        }
+
+        const actRes = syncActivity.run(
+          `act_${crypto.randomUUID().slice(0, 12)}`,
+          orgId,
+          item.customerId,
+          `Campaign "${campaign.name}" — ${finalStatus}`,
+          JSON.stringify({ campaignId: input.campaignId, outboxId: item.outboxId, channel: input.channel, status: finalStatus }),
+          `cmp_ev:${input.campaignId}:${item.customerId}:${finalStatus}`,
+          actor,
+          ts,
+          ts
+        );
+        if (actRes.changes > 0) syncedTimelineEvents++;
+      }
+    }
+
+    await recordCampaignAudit(ctx, input.campaignId, 'CAMPAIGN_HIGH_VOLUME_EXECUTED', {
+      channel: input.channel,
+      totalAudience,
+      eligibleEnqueued,
+      suppressedCount,
+      skippedUnverifiedCount,
+      deduplicatedCount,
+      sentCount,
+      deliveredCount,
+      failedCount,
+      retryScheduledCount,
+      chunksProcessed,
+    });
+
+    return {
+      campaignId: input.campaignId,
+      channel: input.channel,
+      totalAudience,
+      chunksProcessed,
+      eligibleEnqueued,
+      deduplicatedCount,
+      suppressedCount,
+      skippedUnverifiedCount,
+      missingContactCount,
+      sentCount,
+      deliveredCount,
+      failedCount,
+      retryScheduledCount,
+      syncedTimelineEvents,
+      durationMs: Math.max(1, Date.now() - startedAt),
+    };
+  },
 };

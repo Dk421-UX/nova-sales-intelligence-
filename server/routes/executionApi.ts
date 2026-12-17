@@ -3,6 +3,7 @@ import { z } from 'zod';
 import { authenticateToken, AuthRequest } from '../middleware/auth.ts';
 import { rateLimit, validateBody } from '../middleware/security.ts';
 import { executionRepository } from '../repositories/executionRepository.ts';
+import { campaignLifecycleService } from '../services/campaigns/campaignLifecycleService.ts';
 import { TenantDomainError } from '../services/tenant/types.ts';
 import { withSaasTenant } from './saasApi.ts';
 
@@ -249,3 +250,34 @@ executionRouter.get('/analytics', authenticateToken, withSaasTenant('org:read'),
     handleExecError(res, err, 'Failed to load communication execution analytics.');
   }
 });
+
+// High-Volume Chunked Campaign Execution (strictly inside Execution Router, preserving Stage 5.5 planning boundary)
+executionRouter.post(
+  '/campaigns/:campaignId/execute-chunked',
+  authenticateToken,
+  withSaasTenant('org:manage'),
+  rateLimit('campaign-chunked-exec', 20, 60_000),
+  validateBody(
+    z.object({
+      channel: z.enum(['WHATSAPP', 'EMAIL', 'SMS', 'TELEGRAM', 'WEB_PUSH']),
+      providerName: z.string().trim().max(80).optional(),
+      subject: z.string().trim().max(240).nullable().optional(),
+      bodyTemplate: z.string().trim().min(2).max(4000),
+      chunkSize: z.number().int().min(25).max(1000).optional(),
+      requireVerified: z.boolean().optional(),
+      cityFilter: z.string().trim().max(120).nullable().optional(),
+      lifecycleFilter: z.string().trim().max(80).nullable().optional(),
+    }).strict()
+  ),
+  async (req: AuthRequest, res: Response) => {
+    try {
+      const result = await campaignLifecycleService.executeHighVolumeCampaign(req.tenantContext!, {
+        campaignId: String(req.params.campaignId),
+        ...req.body,
+      });
+      res.status(202).json({ success: true, execution: result });
+    } catch (err) {
+      handleExecError(res, err, 'Unable to enqueue chunked campaign execution.');
+    }
+  }
+);

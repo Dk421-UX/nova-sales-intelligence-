@@ -20,6 +20,11 @@ import {
   X,
 } from 'lucide-react';
 import { api } from '../../services/api.ts';
+import {
+  buildRelationshipSpaceWhatsAppMessage,
+  buildWhatsAppClickToChatUrl,
+  normalizePhoneForWhatsApp,
+} from '../../utils/whatsappHelper.ts';
 import { Project } from '../../types/models.ts';
 
 const TRUST_BADGE_MAP: Record<string, { label: string; color: string; bg: string }> = {
@@ -111,6 +116,17 @@ export const CustomerMasterWorkspace: React.FC<CustomerMasterWorkspaceProps> = (
   // Quick add contact / purchase inside Customer 360
   const [contactType, setContactType] = useState<'PHONE' | 'ALTERNATE_PHONE' | 'EMAIL' | 'ALTERNATE_EMAIL'>('PHONE');
   const [contactValue, setContactValue] = useState('');
+  // WhatsApp click-to-chat composer state (user-initiated only; respects opt-outs)
+  const [waComposer, setWaComposer] = useState<{
+    customerId: string;
+    customerName: string;
+    rawPhone: string;
+    displayE164: string;
+    message: string;
+    shortUrl: string | null;
+    optedOut: boolean;
+    loadingLink: boolean;
+  } | null>(null);
   const [purchAmount, setPurchAmount] = useState('');
   const [purchProjectId, setPurchProjectId] = useState('');
   const [purchDate, setPurchDate] = useState('');
@@ -550,9 +566,38 @@ export const CustomerMasterWorkspace: React.FC<CustomerMasterWorkspaceProps> = (
                             </div>
                           </td>
                           <td style={{ fontSize: '0.8rem' }}>
-                            {(c.contacts || []).slice(0, 2).map((ct: any) => (
-                              <div key={ct.id}>{ct.contactType}: {ct.normalizedValue || ct.rawValue}</div>
-                            ))}
+                            {(c.contacts || []).slice(0, 2).map((ct: any) => {
+                              const isPhone = String(ct.contactType || '').toUpperCase().includes('PHONE');
+                              const phoneNorm = isPhone ? normalizePhoneForWhatsApp(ct.normalizedValue || ct.rawValue) : null;
+                              return (
+                                <div key={ct.id} style={{ display: 'flex', alignItems: 'center', gap: '0.35rem', flexWrap: 'wrap' }}>
+                                  <span>{ct.contactType}:</span>
+                                  {isPhone && phoneNorm?.valid ? (
+                                    <button
+                                      type="button"
+                                      onClick={() => {
+                                        setWaComposer({
+                                          customerId: c.id,
+                                          customerName: c.customer_name,
+                                          rawPhone: ct.normalizedValue || ct.rawValue,
+                                          displayE164: phoneNorm.displayE164!,
+                                          message: buildRelationshipSpaceWhatsAppMessage({ customerName: c.customer_name }),
+                                          shortUrl: null,
+                                          optedOut: false,
+                                          loadingLink: false,
+                                        });
+                                      }}
+                                      title={`Open WhatsApp chat with ${phoneNorm.displayE164}`}
+                                      style={{ background: 'none', border: 'none', padding: 0, color: '#34d399', fontWeight: 600, cursor: 'pointer', textDecoration: 'underline' }}
+                                    >
+                                      {phoneNorm.displayE164} (WhatsApp)
+                                    </button>
+                                  ) : (
+                                    <span>{ct.normalizedValue || ct.rawValue}</span>
+                                  )}
+                                </div>
+                              );
+                            })}
                             {(!c.contacts || c.contacts.length === 0) && '—'}
                           </td>
                           <td style={{ fontSize: '0.78rem' }}>
@@ -731,16 +776,123 @@ export const CustomerMasterWorkspace: React.FC<CustomerMasterWorkspaceProps> = (
                 <div style={{ fontSize: '0.78rem', fontWeight: 700, color: '#cbd5e1', marginBottom: '0.45rem' }}>
                   Contact Channels ({selectedProfile.contacts.length})
                 </div>
-                {selectedProfile.contacts.map((ct: any) => (
-                  <div key={ct.id} style={{ padding: '0.5rem 0.65rem', background: 'var(--bg-surface-raised)', borderRadius: 6, marginBottom: '0.4rem', fontSize: '0.8rem', display: 'flex', justifyContent: 'space-between', gap: '0.5rem' }}>
-                    <span style={{ display: 'inline-flex', alignItems: 'center', gap: '0.35rem' }}>
-                      {ct.contact_type.includes('EMAIL') ? <Mail size={13} /> : <Phone size={13} />}
-                      <strong>{ct.normalized_value || ct.raw_value}</strong>
-                      <span style={{ color: 'var(--text-muted)' }}>(raw: {ct.raw_value})</span>
-                    </span>
-                    <span className="badge badge-draft">{ct.verification_status}</span>
+                {selectedProfile.contacts.map((ct: any) => {
+                  const isPhone = !ct.contact_type.includes('EMAIL');
+                  const phoneNorm = isPhone ? normalizePhoneForWhatsApp(ct.normalized_value || ct.raw_value) : null;
+                  const waOptedOut = (selectedProfile.consents || []).some(
+                    (cs: any) =>
+                      String(cs.channel_type || '').toUpperCase().includes('WHATSAPP') &&
+                      String(cs.consent_status || '').toUpperCase() === 'OPTED_OUT'
+                  );
+                  return (
+                    <div key={ct.id} style={{ padding: '0.5rem 0.65rem', background: 'var(--bg-surface-raised)', borderRadius: 6, marginBottom: '0.4rem', fontSize: '0.8rem', display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '0.5rem' }}>
+                      <span style={{ display: 'inline-flex', alignItems: 'center', gap: '0.35rem', flexWrap: 'wrap' }}>
+                        {ct.contact_type.includes('EMAIL') ? <Mail size={13} /> : <Phone size={13} />}
+                        {isPhone && phoneNorm?.valid ? (
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setWaComposer({
+                                customerId: selectedProfile.customer.id,
+                                customerName: selectedProfile.customer.customer_name,
+                                rawPhone: ct.normalized_value || ct.raw_value,
+                                displayE164: phoneNorm.displayE164!,
+                                message: buildRelationshipSpaceWhatsAppMessage({ customerName: selectedProfile.customer.customer_name }),
+                                shortUrl: null,
+                                optedOut: waOptedOut,
+                                loadingLink: false,
+                              })
+                            }
+                            style={{ background: 'none', border: 'none', padding: 0, color: '#34d399', fontWeight: 700, cursor: 'pointer', textDecoration: 'underline' }}
+                            title={`Open WhatsApp chat with ${phoneNorm.displayE164}`}
+                          >
+                            {phoneNorm.displayE164} · WhatsApp
+                          </button>
+                        ) : (
+                          <strong>{ct.normalized_value || ct.raw_value}</strong>
+                        )}
+                        <span style={{ color: 'var(--text-muted)' }}>(raw: {ct.raw_value})</span>
+                        {isPhone && !phoneNorm?.valid && (
+                          <span style={{ color: '#fbbf24', fontSize: '0.72rem' }}>(Invalid for WhatsApp)</span>
+                        )}
+                      </span>
+                      <div style={{ display: 'flex', gap: '0.35rem', alignItems: 'center' }}>
+                        <button
+                          type="button"
+                          className="btn btn-secondary btn-sm"
+                          onClick={() => {
+                            try { navigator.clipboard.writeText(String(ct.normalized_value || ct.raw_value)); setNoticeMsg('Contact copied to clipboard.'); } catch {}
+                          }}
+                        >
+                          Copy
+                        </button>
+                        <span className="badge badge-draft">{ct.verification_status}</span>
+                      </div>
+                    </div>
+                  );
+                })}
+
+                {waComposer && (
+                  <div style={{ marginTop: '0.65rem', padding: '0.85rem', borderRadius: 8, background: 'rgba(16,185,129,0.08)', border: '1px solid rgba(52,211,153,0.35)', display: 'flex', flexDirection: 'column', gap: '0.55rem' }}>
+                    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '0.4rem' }}>
+                      <strong style={{ color: '#6ee7b7', fontSize: '0.85rem' }}>
+                        WhatsApp Message to {waComposer.customerName} ({waComposer.displayE164})
+                      </strong>
+                      <button type="button" className="btn btn-secondary btn-sm" onClick={() => setWaComposer(null)}>Close</button>
+                    </div>
+                    {waComposer.optedOut && (
+                      <div role="alert" style={{ padding: '0.55rem 0.7rem', borderRadius: 6, background: 'rgba(239,68,68,0.14)', color: '#fca5a5', fontSize: '0.78rem' }}>
+                        This customer has opted out of WhatsApp messages. Respect their consent preference before contacting them.
+                      </div>
+                    )}
+                    <textarea
+                      rows={3}
+                      value={waComposer.message}
+                      onChange={e => setWaComposer(prev => (prev ? { ...prev, message: e.target.value } : null))}
+                      style={{ width: '100%', padding: '0.55rem', borderRadius: 6, background: '#0f172a', color: '#fff', border: '1px solid rgba(148,163,184,0.28)', fontSize: '0.8rem' }}
+                    />
+                    <div style={{ display: 'flex', gap: '0.45rem', flexWrap: 'wrap', alignItems: 'center' }}>
+                      <button
+                        type="button"
+                        className="btn btn-secondary btn-sm"
+                        disabled={waComposer.loadingLink}
+                        onClick={async () => {
+                          setWaComposer(prev => (prev ? { ...prev, loadingLink: true } : null));
+                          try {
+                            const res = await api.issueShortRelationshipLink(waComposer.customerId);
+                            const fullUrl = `${window.location.origin}${res.shortRelationshipPath}`;
+                            setWaComposer(prev =>
+                              prev
+                                ? {
+                                    ...prev,
+                                    shortUrl: fullUrl,
+                                    message: buildRelationshipSpaceWhatsAppMessage({ customerName: prev.customerName, relationshipUrl: fullUrl }),
+                                    loadingLink: false,
+                                  }
+                                : null
+                            );
+                          } catch (err: any) {
+                            setErrorMsg(err?.message || 'Unable to generate short link.');
+                            setWaComposer(prev => (prev ? { ...prev, loadingLink: false } : null));
+                          }
+                        }}
+                      >
+                        {waComposer.loadingLink ? 'Generating Link…' : 'Insert Short Customer Link'}
+                      </button>
+                      {!waComposer.optedOut && buildWhatsAppClickToChatUrl(waComposer.rawPhone, waComposer.message) && (
+                        <a
+                          href={buildWhatsAppClickToChatUrl(waComposer.rawPhone, waComposer.message)!}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="btn btn-primary btn-sm"
+                          style={{ textDecoration: 'none' }}
+                        >
+                          Open in WhatsApp (Review &amp; Send)
+                        </a>
+                      )}
+                    </div>
                   </div>
-                ))}
+                )}
                 <form onSubmit={handleAddContact} style={{ display: 'flex', gap: '0.4rem', marginTop: '0.5rem' }}>
                   <select value={contactType} onChange={e => setContactType(e.target.value as any)} style={{ padding: '0.35rem', background: 'var(--bg-surface-raised)', color: '#fff', border: '1px solid var(--border-medium)', borderRadius: 6 }}>
                     <option value="PHONE">Phone</option>

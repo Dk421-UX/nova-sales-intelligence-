@@ -358,6 +358,23 @@ crmRelationshipRouter.post(
 );
 
 crmRelationshipRouter.post(
+  '/customer/:customerId/short-link',
+  authenticateToken,
+  withSaasTenant('projects:read'),
+  async (req: AuthRequest, res: Response) => {
+    try {
+      const result = await relationshipSpaceService.issueShortShareLink(req.tenantContext!, {
+        customerId: String(req.params.customerId),
+        rotateIfExists: Boolean(req.body?.rotateIfExists),
+      });
+      res.status(201).json({ success: true, ...result });
+    } catch (err) {
+      handleRelationshipError(res, err, 'Unable to generate short customer relationship link.');
+    }
+  }
+);
+
+crmRelationshipRouter.post(
   '/customer/:customerId/onboard',
   authenticateToken,
   withSaasTenant('projects:write'),

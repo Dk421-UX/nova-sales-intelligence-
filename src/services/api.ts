@@ -3154,4 +3154,25 @@ export const api = {
       'Unable to import all sheets from this workbook.'
     );
   },
+  async previewDataTransform(payload: { importId?: string; sheetName?: string; steps: any[]; table?: any }) {
+    return request<{ success: boolean; tableName: string; columns: string[]; totalRows: number; previewRows: any[]; profile: any; stepResults: any[]; availableAuxiliaryTables: string[] }>(
+      '/crm/ingestion/transform/preview',
+      { method: 'POST', headers: getCrmHeaders({ 'Content-Type': 'application/json' }), body: JSON.stringify(payload) },
+      'Unable to preview transformations.'
+    );
+  },
+  async discoverWorkbookRelationships(importId: string) {
+    return request<{ success: boolean; sheetCount: number; profiles: any[]; relationships: any[] }>(
+      '/crm/ingestion/transform/relationships',
+      { method: 'POST', headers: getCrmHeaders({ 'Content-Type': 'application/json' }), body: JSON.stringify({ importId }) },
+      'Unable to analyze workbook relationships.'
+    );
+  },
+  async issueShortRelationshipLink(customerId: string, rotateIfExists = false) {
+    return request<{ success: boolean; space: any; shortCode: string; shortRelationshipPath: string; tokenVersion: number; entropyBits: number }>(
+      `/crm/relationships/customer/${encodeURIComponent(customerId)}/short-link`,
+      { method: 'POST', headers: getCrmHeaders({ 'Content-Type': 'application/json' }), body: JSON.stringify({ rotateIfExists }) },
+      'Unable to create short customer link.'
+    );
+  },
 };
