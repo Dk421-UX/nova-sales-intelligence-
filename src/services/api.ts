@@ -2263,6 +2263,76 @@ export const api = {
   },
 
   // ==========================================
+  // PHASE 4 PERMANENT CUSTOMER RELATIONSHIP URLs
+  // ==========================================
+
+  async getPublicRelationshipSpace(token: string) {
+    return request<{ success: boolean; overview: any }>(
+      `/r/${encodeURIComponent(token)}`,
+      {},
+      'Unable to load relationship space'
+    );
+  },
+
+  async getVerifiedRelationshipSpace(token: string, portalAccessToken: string) {
+    return request<{ success: boolean; workspace: any }>(
+      `/r/${encodeURIComponent(token)}/workspace`,
+      {
+        headers: { Authorization: `Bearer ${portalAccessToken}` },
+      },
+      'Unable to load verified relationship space'
+    );
+  },
+
+  async getCustomerRelationshipSpace(customerId: string) {
+    return request<{ success: boolean; relationshipSpace: any }>(
+      `/crm/relationships/customer/${encodeURIComponent(customerId)}`,
+      { headers: getCrmHeaders() },
+      'Failed to load customer relationship space'
+    );
+  },
+
+  async provisionCustomerRelationshipSpace(customerId: string) {
+    return request<{ success: boolean; space: any; created: boolean; opaqueToken: string | null; relationshipPath: string | null }>(
+      `/crm/relationships/customer/${encodeURIComponent(customerId)}/provision`,
+      { method: 'POST', headers: getCrmHeaders() },
+      'Failed to provision customer relationship space'
+    );
+  },
+
+  async rotateCustomerRelationshipToken(customerId: string, reason?: string) {
+    return request<{ success: boolean; space: any; opaqueToken: string; relationshipPath: string }>(
+      `/crm/relationships/customer/${encodeURIComponent(customerId)}/rotate`,
+      {
+        method: 'POST',
+        headers: getCrmHeaders({ 'Content-Type': 'application/json' }),
+        body: JSON.stringify(reason ? { reason } : {}),
+      },
+      'Failed to rotate relationship URL token'
+    );
+  },
+
+  async revokeCustomerRelationshipToken(customerId: string, reason?: string) {
+    return request<{ success: boolean; space: any }>(
+      `/crm/relationships/customer/${encodeURIComponent(customerId)}/revoke`,
+      {
+        method: 'POST',
+        headers: getCrmHeaders({ 'Content-Type': 'application/json' }),
+        body: JSON.stringify(reason ? { reason } : {}),
+      },
+      'Failed to revoke relationship URL token'
+    );
+  },
+
+  async onboardHistoricalCustomerRelationship(customerId: string) {
+    return request<{ success: boolean; space: any; spaceCreated: boolean; opaqueToken: string | null; relationshipPath: string | null; notification: any }>(
+      `/crm/relationships/customer/${encodeURIComponent(customerId)}/onboard`,
+      { method: 'POST', headers: getCrmHeaders() },
+      'Failed to onboard historical customer into relationship space'
+    );
+  },
+
+  // ==========================================
   // STAGE 5.5 INTELLIGENT CAMPAIGN STUDIO
   // ==========================================
 

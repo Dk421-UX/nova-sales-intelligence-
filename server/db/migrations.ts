@@ -2179,4 +2179,68 @@ export function runMigrations(db: DatabaseType = getDb()) {
     applyM35();
     console.log('[Migration] Applied: 035_universal_matching_feedback');
   }
+
+  // Migration 36: Phase 4 Permanent Customer Relationship Spaces & Opaque Token Security
+  if (!appliedVersions.has(36)) {
+    const applyM36 = db.transaction(() => {
+      db.exec(`
+        CREATE TABLE IF NOT EXISTS customer_relationship_spaces (
+          id TEXT PRIMARY KEY,
+          organization_id TEXT NOT NULL,
+          customer_id TEXT NOT NULL,
+          status TEXT NOT NULL DEFAULT 'ACTIVE',
+          active_token_version INTEGER NOT NULL DEFAULT 1,
+          requires_verification INTEGER NOT NULL DEFAULT 1,
+          last_accessed_at TEXT,
+          created_by TEXT NOT NULL,
+          created_at TEXT NOT NULL,
+          updated_at TEXT NOT NULL,
+          UNIQUE (organization_id, customer_id)
+        );
+        CREATE TABLE IF NOT EXISTS relationship_space_tokens (
+          id TEXT PRIMARY KEY,
+          organization_id TEXT NOT NULL,
+          relationship_space_id TEXT NOT NULL REFERENCES customer_relationship_spaces(id) ON DELETE CASCADE,
+          token_hash TEXT NOT NULL UNIQUE,
+          token_prefix TEXT NOT NULL,
+          token_version INTEGER NOT NULL DEFAULT 1,
+          status TEXT NOT NULL DEFAULT 'ACTIVE',
+          revoked_at TEXT,
+          revoked_reason TEXT,
+          last_used_at TEXT,
+          created_by TEXT NOT NULL,
+          created_at TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS relationship_space_events (
+          id TEXT PRIMARY KEY,
+          organization_id TEXT NOT NULL,
+          relationship_space_id TEXT NOT NULL REFERENCES customer_relationship_spaces(id) ON DELETE CASCADE,
+          customer_id TEXT NOT NULL,
+          idempotency_key TEXT,
+          event_type TEXT NOT NULL,
+          actor_type TEXT NOT NULL,
+          actor_id TEXT,
+          device_fingerprint TEXT,
+          metadata_json TEXT NOT NULL DEFAULT '{}',
+          created_at TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_sq_crs_org_customer
+          ON customer_relationship_spaces (organization_id, customer_id);
+        CREATE INDEX IF NOT EXISTS idx_sq_rst_org_space_status
+          ON relationship_space_tokens (organization_id, relationship_space_id, status);
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_sq_rse_org_idempotency
+          ON relationship_space_events (organization_id, idempotency_key)
+          WHERE idempotency_key IS NOT NULL;
+        CREATE INDEX IF NOT EXISTS idx_sq_rse_org_space_created
+          ON relationship_space_events (organization_id, relationship_space_id, created_at DESC);
+      `);
+      db.prepare('INSERT INTO schema_migrations (version, name, applied_at) VALUES (?, ?, ?)').run(
+        36,
+        '036_customer_relationship_spaces',
+        new Date().toISOString()
+      );
+    });
+    applyM36();
+    console.log('[Migration] Applied: 036_customer_relationship_spaces');
+  }
 }

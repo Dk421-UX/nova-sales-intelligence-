@@ -26,6 +26,7 @@ import { executionRouter } from './routes/executionApi.ts';
 import { webhookRouter } from './routes/webhookApi.ts';
 import { connectRouter } from './routes/connectApi.ts';
 import { portalRouter } from './routes/portalApi.ts';
+import { crmRelationshipRouter, publicRelationshipRouter } from './routes/relationshipApi.ts';
 import { attachConnectWebSocketServer, closeConnectWebSocketServer, getConnectRealtimeStats } from './services/connect/realtimeGateway.ts';
 import { dataIntelligenceRouter } from './routes/dataIntelligenceApi.ts';
 import { aiRouter } from './routes/aiApi.ts';
@@ -303,6 +304,11 @@ app.use('/connect', connectRouter);
 
 app.use('/api/portal', portalRouter);
 app.use('/portal', portalRouter);
+
+// Phase 4: Permanent Customer Relationship Spaces (opaque URL + staff lifecycle)
+app.use('/api/r', publicRelationshipRouter);
+app.use('/api/crm/relationships', crmRelationshipRouter);
+app.use('/crm/relationships', crmRelationshipRouter);
 
 app.use('/api/crm/data-intelligence', dataIntelligenceRouter);
 app.use('/crm/data-intelligence', dataIntelligenceRouter);

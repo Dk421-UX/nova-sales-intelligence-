@@ -32,6 +32,9 @@ const AskNovaAI = lazy(() =>
 const CustomerPortalView = lazy(() =>
   import('./components/Portal/CustomerPortalView.tsx').then(m => ({ default: m.CustomerPortalView }))
 );
+const CustomerRelationshipSpaceView = lazy(() =>
+  import('./components/Portal/CustomerRelationshipSpaceView.tsx').then(m => ({ default: m.CustomerRelationshipSpaceView }))
+);
 
 function resolveInitialRoute(): ParsedAppRoute {
   const parsed = parseAppLocation(window.location);
@@ -229,6 +232,21 @@ export const App: React.FC = () => {
         <LazyBoundary label="Customer Portal">
           <CustomerPortalView
             orgSlug={route.orgSlug}
+            onReturnHome={() => go({ view: 'landing' })}
+          />
+        </LazyBoundary>
+      </div>
+    );
+  }
+
+  // Layer C — Phase 4 Permanent Customer Relationship Space (/r/:token)
+  if (route.view === 'relationship') {
+    return (
+      <div className="app-container">
+        <LazyBoundary label="Customer Relationship Space">
+          <CustomerRelationshipSpaceView
+            token={route.token}
+            onOpenPortal={orgSlug => go({ view: 'portal', orgSlug })}
             onReturnHome={() => go({ view: 'landing' })}
           />
         </LazyBoundary>

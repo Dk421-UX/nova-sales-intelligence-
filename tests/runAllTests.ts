@@ -913,6 +913,10 @@ async function runSuite() {
   const { runPhase3UniversalMatchingTests } = await import('./phase3UniversalMatchingTests.ts');
   await runPhase3UniversalMatchingTests(assert);
 
+  // Test Group 41: Phase 4 Permanent Customer Relationship URLs
+  const { runPhase4RelationshipSpaceTests } = await import('./phase4RelationshipSpaceTests.ts');
+  await runPhase4RelationshipSpaceTests(assert);
+
   // -------------------------------------------------------------
   // SUMMARY & CLEANUP
   // -------------------------------------------------------------

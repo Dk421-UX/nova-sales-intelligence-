@@ -25,6 +25,7 @@ import { TenantDomainError } from '../services/tenant/types.ts';
 import { auditRepository } from './auditRepository.ts';
 import { customerRepository } from './customerRepository.ts';
 import { retentionRepository } from './retentionRepository.ts';
+import { relationshipSpaceService } from '../services/relationship/relationshipSpaceService.ts';
 import { assertStaffContext, runScopedRead, runScopedWrite, ScopeContext } from './types.ts';
 
 function assertIndependentPermissions(
@@ -317,6 +318,20 @@ export const intelligenceRepository = {
         );
         await recordIntelAudit(ctx, { entityId: propertyId, projectId: cur.project_id, action: 'INVENTORY_STATUS_CHANGED', newValues: { previousStatus: cur.status, newStatus: input.newStatus, newPrice: nextPrice } }, db);
         return histRes.rows[0];
+      }).then(async hist => {
+        if (input.newStatus === 'BOOKED' && input.ownerCustomerId) {
+          try {
+            await relationshipSpaceService.handleBookingConfirmedEvent(ctx, {
+              customerId: input.ownerCustomerId,
+              projectId: hist.project_id,
+              propertyId,
+              bookingRef: hist.id,
+            });
+          } catch (relErr: any) {
+            console.warn('[Relationship Booking Hook] Non-blocking error:', relErr?.message || relErr);
+          }
+        }
+        return hist;
       });
     }
 
@@ -339,6 +354,18 @@ export const intelligenceRepository = {
       );
     })();
     await recordIntelAudit(ctx, { entityId: propertyId, projectId: cur.project_id, action: 'INVENTORY_STATUS_CHANGED', newValues: { previousStatus: cur.status, newStatus: input.newStatus, newPrice: nextPrice } });
+    if (input.newStatus === 'BOOKED' && input.ownerCustomerId) {
+      try {
+        await relationshipSpaceService.handleBookingConfirmedEvent(ctx, {
+          customerId: input.ownerCustomerId,
+          projectId: cur.project_id,
+          propertyId,
+          bookingRef: histId,
+        });
+      } catch (relErr: any) {
+        console.warn('[Relationship Booking Hook] Non-blocking error:', relErr?.message || relErr);
+      }
+    }
     return db.prepare(`SELECT * FROM inventory_status_history WHERE id = ?`).get(histId);
   },
 

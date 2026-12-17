@@ -119,7 +119,8 @@ export type ParsedAppRoute =
   | { view: 'crm'; organizationId: string; section: WorkspaceSectionKey; projectId?: string }
   | { view: 'home'; showcaseSlug: string }
   | { view: 'project'; showcaseSlug: string; projectSlug: string }
-  | { view: 'portal'; orgSlug: string };
+  | { view: 'portal'; orgSlug: string }
+  | { view: 'relationship'; token: string };
 
 export function parseAppLocation(loc: { pathname: string; search: string } = window.location): ParsedAppRoute {
   const pathname = (loc.pathname || '/').replace(/\/+$/, '') || '/';
@@ -184,6 +185,12 @@ export function parseAppLocation(loc: { pathname: string; search: string } = win
     return { view: 'portal', orgSlug: decodeURIComponent(portalMatch[1]) };
   }
 
+  // /r/:token (Phase 4 Permanent Customer Relationship Space)
+  const relMatch = pathname.match(/^\/r\/([^/]+)$/);
+  if (relMatch) {
+    return { view: 'relationship', token: decodeURIComponent(relMatch[1]) };
+  }
+
   // /showcase/:slug
   const showMatch = pathname.match(/^\/showcase\/([^/]+)$/);
   if (showMatch) {
@@ -223,6 +230,8 @@ export function buildAppPath(route: ParsedAppRoute): string {
       return `/showcase/${encodeURIComponent(route.showcaseSlug)}/projects/${encodeURIComponent(route.projectSlug)}`;
     case 'portal':
       return `/portal/${encodeURIComponent(route.orgSlug)}`;
+    case 'relationship':
+      return `/r/${encodeURIComponent(route.token)}`;
   }
 }
 
