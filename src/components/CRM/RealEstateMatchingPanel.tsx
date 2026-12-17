@@ -58,6 +58,20 @@ export const RealEstateMatchingPanel: React.FC<RealEstateMatchingPanelProps> = (
   const [selectedCompareIds, setSelectedCompareIds] = useState<string[]>([]);
   const [comparison, setComparison] = useState<any | null>(null);
 
+  // Phase 3: Universal Matching Engine + Inline Preferences + Feedback/Outcome tracking
+  const [universalResult, setUniversalResult] = useState<any | null>(null);
+  const [editingPrefs, setEditingPrefs] = useState(false);
+  const [savingPrefs, setSavingPrefs] = useState(false);
+  const [prefBudgetMin, setPrefBudgetMin] = useState('');
+  const [prefBudgetMax, setPrefBudgetMax] = useState('');
+  const [prefAreaMin, setPrefAreaMin] = useState('');
+  const [prefAreaMax, setPrefAreaMax] = useState('');
+  const [prefCities, setPrefCities] = useState('');
+  const [prefFacing, setPrefFacing] = useState('');
+  const [feedbackDraft, setFeedbackDraft] = useState<Record<string, { status: string; notes: string }>>({});
+  const [savingFeedbackId, setSavingFeedbackId] = useState<string | null>(null);
+  const [feedbackBanner, setFeedbackBanner] = useState<string | null>(null);
+
   const loadInitial = async () => {
     setLoadingInit(true);
     setError(null);
@@ -101,7 +115,15 @@ export const RealEstateMatchingPanel: React.FC<RealEstateMatchingPanelProps> = (
     api
       .getCustomer360(selectedCustomerId)
       .then(profile => {
-        if (active) setCustomerPrefs(profile?.preferences || null);
+        if (!active) return;
+        const p = profile?.preferences || null;
+        setCustomerPrefs(p);
+        setPrefBudgetMin(p?.budget_min != null ? String(p.budget_min) : '');
+        setPrefBudgetMax(p?.budget_max != null ? String(p.budget_max) : '');
+        setPrefAreaMin(p?.preferred_area_min_sqft != null ? String(p.preferred_area_min_sqft) : '');
+        setPrefAreaMax(p?.preferred_area_max_sqft != null ? String(p.preferred_area_max_sqft) : '');
+        setPrefCities(Array.isArray(p?.preferred_cities) ? p.preferred_cities.join(', ') : '');
+        setPrefFacing(p?.preferred_facing || '');
       })
       .catch(() => {
         if (active) setCustomerPrefs(null);
@@ -122,18 +144,34 @@ export const RealEstateMatchingPanel: React.FC<RealEstateMatchingPanelProps> = (
     setComparison(null);
     setSelectedCompareIds([]);
     try {
-      const res = await api.runPropertyMatching({
-        customerId: selectedCustomerId,
-        projectScopeId: projectScopeId || null,
-        saveHistory: true,
-        overrides: {
-          maxBudgetHard: maxBudgetHard.trim() ? Number(maxBudgetHard) : null,
-          minAreaSqftHard: minAreaSqftHard.trim() ? Number(minAreaSqftHard) : null,
-          preferredFacing: preferredFacing.trim() || null,
-          excludeStaleInventory: excludeStale,
-        },
-      });
+      const [res, univRes] = await Promise.all([
+        api.runPropertyMatching({
+          customerId: selectedCustomerId,
+          projectScopeId: projectScopeId || null,
+          saveHistory: true,
+          overrides: {
+            maxBudgetHard: maxBudgetHard.trim() ? Number(maxBudgetHard) : null,
+            minAreaSqftHard: minAreaSqftHard.trim() ? Number(minAreaSqftHard) : null,
+            preferredFacing: preferredFacing.trim() || null,
+            excludeStaleInventory: excludeStale,
+          },
+        }),
+        api
+          .runUniversalMatching({
+            customerId: selectedCustomerId,
+            industry: 'real_estate',
+            parentGroupId: projectScopeId || null,
+            overrides: {
+              maxBudgetHard: maxBudgetHard.trim() ? Number(maxBudgetHard) : null,
+              minUnitSizeHard: minAreaSqftHard.trim() ? Number(minAreaSqftHard) : null,
+              preferredAttributes: preferredFacing.trim() ? { facing: preferredFacing.trim() } : undefined,
+              excludeStaleInventory: excludeStale,
+            },
+          })
+          .catch(() => ({ result: null })),
+      ]);
       setMatchOutput(res);
+      setUniversalResult(univRes?.result || null);
       const histRes = await api.listMatchingHistory({ limit: 15 });
       setHistoryRuns(histRes.runs || []);
     } catch (err: any) {
@@ -171,8 +209,76 @@ export const RealEstateMatchingPanel: React.FC<RealEstateMatchingPanelProps> = (
     }
   };
 
+  const handleSaveQuickPreferences = async () => {
+    if (!selectedCustomerId) return;
+    setSavingPrefs(true);
+    setError(null);
+    try {
+      const cities = prefCities
+        .split(',')
+        .map(s => s.trim())
+        .filter(Boolean);
+      const saved = await api.upsertCustomerPreferences(selectedCustomerId, {
+        budgetMin: prefBudgetMin.trim() ? Number(prefBudgetMin) : null,
+        budgetMax: prefBudgetMax.trim() ? Number(prefBudgetMax) : null,
+        preferredAreaMinSqft: prefAreaMin.trim() ? Number(prefAreaMin) : null,
+        preferredAreaMaxSqft: prefAreaMax.trim() ? Number(prefAreaMax) : null,
+        preferredCities: cities,
+        preferredFacing: prefFacing.trim() || null,
+        preferenceSource: 'CRM_MATCHING_PANEL',
+      });
+      setCustomerPrefs(saved.preferences || null);
+      setEditingPrefs(false);
+      setFeedbackBanner('Customer preferences updated. Run matching to refresh scores.');
+    } catch (err: any) {
+      setError(err?.message || 'Failed to save customer preferences.');
+    } finally {
+      setSavingPrefs(false);
+    }
+  };
+
+  const handleRecordFeedback = async (rec: any) => {
+    if (!selectedCustomerId) return;
+    const itemId = rec.catalogItemId || rec.property?.propertyId;
+    if (!itemId) return;
+    const draft = feedbackDraft[itemId] || { status: 'INTERESTED', notes: '' };
+    setSavingFeedbackId(itemId);
+    setError(null);
+    setFeedbackBanner(null);
+    try {
+      const res = await api.recordMatchingFeedback({
+        customerId: selectedCustomerId,
+        catalogItemId: itemId,
+        industry: 'real_estate',
+        runId: matchOutput?.runId || null,
+        feedbackStatus: draft.status as any,
+        notes: draft.notes.trim() || null,
+        matchScoreSnapshot: rec.matchScore ?? rec.compatibilityScore ?? null,
+        confidenceSnapshot: rec.confidence?.score ?? null,
+      });
+      setUniversalResult((prev: any) =>
+        prev
+          ? {
+              ...prev,
+              recommendations: (prev.recommendations || []).map((r: any) =>
+                r.catalogItemId === itemId ? { ...r, latestFeedback: res.feedback } : r
+              ),
+            }
+          : prev
+      );
+      setFeedbackBanner(`Saved customer feedback (${draft.status.replace(/_/g, ' ')}) for ${rec.catalogItem?.title || itemId}.`);
+    } catch (err: any) {
+      setError(err?.message || 'Failed to record recommendation feedback.');
+    } finally {
+      setSavingFeedbackId(null);
+    }
+  };
+
   const matches: any[] = matchOutput?.result?.matches || [];
   const excluded: any[] = matchOutput?.result?.excluded || [];
+  const universalRecById = new Map<string, any>(
+    (universalResult?.recommendations || []).map((r: any) => [r.catalogItemId, r])
+  );
 
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: '1.15rem' }}>
@@ -296,7 +402,7 @@ export const RealEstateMatchingPanel: React.FC<RealEstateMatchingPanelProps> = (
               </div>
             </div>
 
-            {/* Recorded Preferences Preview */}
+            {/* Recorded Preferences Preview + Inline Editor */}
             {selectedCustomerId && (
               <div
                 style={{
@@ -307,22 +413,59 @@ export const RealEstateMatchingPanel: React.FC<RealEstateMatchingPanelProps> = (
                   fontSize: '0.78rem',
                   color: '#cbd5e1',
                   display: 'flex',
-                  flexWrap: 'wrap',
-                  gap: '0.65rem',
-                  alignItems: 'center',
+                  flexDirection: 'column',
+                  gap: '0.6rem',
                 }}
               >
-                <strong style={{ color: '#7dd3fc' }}>Recorded Customer Preferences:</strong>
-                {customerPrefs ? (
-                  <>
-                    <span>Budget Max: {customerPrefs.budget_max != null ? `₹${Number(customerPrefs.budget_max).toLocaleString()}` : 'Unspecified'}</span>
-                    <span>Min Area: {customerPrefs.preferred_area_min_sqft != null ? `${Number(customerPrefs.preferred_area_min_sqft).toLocaleString()} sq.ft.` : 'Unspecified'}</span>
-                    <span>Facing: {customerPrefs.preferred_facing || 'Unspecified'}</span>
-                    <span>Cities: {Array.isArray(customerPrefs.preferred_cities) && customerPrefs.preferred_cities.length > 0 ? customerPrefs.preferred_cities.join(', ') : 'Unspecified'}</span>
-                  </>
-                ) : (
-                  <span style={{ color: 'var(--text-muted)' }}>No explicit preferences recorded yet — missing fields will not be treated as negative preferences.</span>
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '0.5rem' }}>
+                  <div style={{ display: 'flex', flexWrap: 'wrap', gap: '0.65rem', alignItems: 'center' }}>
+                    <strong style={{ color: '#7dd3fc' }}>Recorded Customer Preferences:</strong>
+                    {customerPrefs ? (
+                      <>
+                        <span>Budget Max: {customerPrefs.budget_max != null ? `₹${Number(customerPrefs.budget_max).toLocaleString()}` : 'Unspecified'}</span>
+                        <span>Min Area: {customerPrefs.preferred_area_min_sqft != null ? `${Number(customerPrefs.preferred_area_min_sqft).toLocaleString()} sq.ft.` : 'Unspecified'}</span>
+                        <span>Facing: {customerPrefs.preferred_facing || 'Unspecified'}</span>
+                        <span>Cities: {Array.isArray(customerPrefs.preferred_cities) && customerPrefs.preferred_cities.length > 0 ? customerPrefs.preferred_cities.join(', ') : 'Unspecified'}</span>
+                      </>
+                    ) : (
+                      <span style={{ color: 'var(--text-muted)' }}>No explicit preferences recorded yet — missing fields will not be treated as negative preferences.</span>
+                    )}
+                  </div>
+                  <button
+                    type="button"
+                    className="btn btn-secondary btn-sm"
+                    onClick={() => setEditingPrefs(v => !v)}
+                  >
+                    {editingPrefs ? 'Close Editor' : 'Update Preferences'}
+                  </button>
+                </div>
+
+                {editingPrefs && (
+                  <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(min(140px, 100%), 1fr))', gap: '0.55rem', paddingTop: '0.45rem', borderTop: '1px solid rgba(148,163,184,0.15)' }}>
+                    <input type="number" placeholder="Min Budget (₹)" value={prefBudgetMin} onChange={e => setPrefBudgetMin(e.target.value)} />
+                    <input type="number" placeholder="Max Budget (₹)" value={prefBudgetMax} onChange={e => setPrefBudgetMax(e.target.value)} />
+                    <input type="number" placeholder="Min Area (sq.ft)" value={prefAreaMin} onChange={e => setPrefAreaMin(e.target.value)} />
+                    <input type="number" placeholder="Max Area (sq.ft)" value={prefAreaMax} onChange={e => setPrefAreaMax(e.target.value)} />
+                    <input type="text" placeholder="Cities (comma-separated)" value={prefCities} onChange={e => setPrefCities(e.target.value)} />
+                    <select value={prefFacing} onChange={e => setPrefFacing(e.target.value)}>
+                      <option value="">Any Facing</option>
+                      <option value="EAST">East</option>
+                      <option value="NORTH">North</option>
+                      <option value="WEST">West</option>
+                      <option value="SOUTH">South</option>
+                      <option value="NORTH-EAST">North-East</option>
+                    </select>
+                    <button type="button" className="btn btn-primary btn-sm" disabled={savingPrefs} onClick={handleSaveQuickPreferences}>
+                      {savingPrefs ? 'Saving...' : 'Save Preferences'}
+                    </button>
+                  </div>
                 )}
+              </div>
+            )}
+
+            {feedbackBanner && (
+              <div style={{ padding: '0.55rem 0.85rem', borderRadius: 8, background: 'rgba(16,185,129,0.12)', border: '1px solid rgba(16,185,129,0.32)', color: '#6ee7b7', fontSize: '0.8rem' }}>
+                {feedbackBanner}
               </div>
             )}
 
@@ -403,6 +546,29 @@ export const RealEstateMatchingPanel: React.FC<RealEstateMatchingPanelProps> = (
             </div>
           </div>
 
+          {universalResult?.lifecycleContext && (
+            <div
+              style={{
+                padding: '0.65rem 0.9rem',
+                borderRadius: 8,
+                background: 'rgba(56,189,248,0.08)',
+                border: '1px solid rgba(56,189,248,0.22)',
+                fontSize: '0.8rem',
+                color: '#cbd5e1',
+                display: 'flex',
+                flexWrap: 'wrap',
+                gap: '0.75rem',
+                alignItems: 'center',
+              }}
+            >
+              <strong style={{ color: '#7dd3fc' }}>Lifecycle Context:</strong>
+              <span>Stage: <strong>{universalResult.lifecycleContext.lifecycleClass}</strong></span>
+              <span>Cohort: <strong>{universalResult.lifecycleContext.historicalCohort}</strong></span>
+              <span>Follow-up Worthwhile: <strong style={{ color: universalResult.lifecycleContext.followUpWorthwhile ? '#34d399' : '#fca5a5' }}>{universalResult.lifecycleContext.followUpWorthwhile ? 'Yes' : 'Hold'}</strong></span>
+              <span style={{ color: '#94a3b8' }}>{universalResult.lifecycleContext.followUpRationale}</span>
+            </div>
+          )}
+
           {matches.length === 0 ? (
             <div style={{ padding: '1rem', borderRadius: 8, background: 'rgba(251,191,36,0.1)', color: '#fde68a', fontSize: '0.85rem' }}>
               No confirmed available properties passed all hard constraints for this customer. Inspect the Excluded list for exact reasons.
@@ -413,6 +579,10 @@ export const RealEstateMatchingPanel: React.FC<RealEstateMatchingPanelProps> = (
                 const prop = m.property;
                 const fresh = FRESHNESS_BADGE[prop.freshness?.tier] || FRESHNESS_BADGE.UNKNOWN;
                 const checked = selectedCompareIds.includes(prop.propertyId);
+                const uRec = universalRecById.get(prop.propertyId);
+                const confTier = uRec?.confidence?.tier as string | undefined;
+                const confColor = confTier === 'HIGH' ? '#34d399' : confTier === 'MEDIUM' ? '#fbbf24' : '#94a3b8';
+                const draft = feedbackDraft[prop.propertyId] || { status: uRec?.latestFeedback?.feedbackStatus || 'INTERESTED', notes: '' };
                 return (
                   <div
                     key={prop.propertyId}
@@ -444,9 +614,19 @@ export const RealEstateMatchingPanel: React.FC<RealEstateMatchingPanelProps> = (
                         <span style={{ fontSize: '0.72rem', padding: '0.15rem 0.5rem', borderRadius: 999, color: fresh.color, background: fresh.bg, fontWeight: 600 }}>
                           {fresh.label}
                         </span>
+                        {uRec?.confidence && (
+                          <span style={{ fontSize: '0.72rem', padding: '0.15rem 0.5rem', borderRadius: 999, color: confColor, background: 'rgba(148,163,184,0.14)', fontWeight: 600 }}>
+                            Confidence: {uRec.confidence.tier} ({uRec.confidence.score}%)
+                          </span>
+                        )}
+                        {uRec?.latestFeedback && (
+                          <span style={{ fontSize: '0.72rem', padding: '0.15rem 0.5rem', borderRadius: 999, color: '#a5b4fc', background: 'rgba(99,102,241,0.18)', fontWeight: 600 }}>
+                            Outcome: {uRec.latestFeedback.feedbackStatus.replace(/_/g, ' ')} ({uRec.latestFeedback.outcomeStatus})
+                          </span>
+                        )}
                       </div>
                       <div style={{ fontSize: '0.9rem', fontWeight: 700, color: '#f8fafc' }}>
-                        Compatibility: {m.compatibilityScore}/100
+                        Match Score: {uRec ? uRec.matchScore : m.compatibilityScore}/100
                       </div>
                     </div>
 
@@ -478,6 +658,55 @@ export const RealEstateMatchingPanel: React.FC<RealEstateMatchingPanelProps> = (
                           {mi}
                         </span>
                       ))}
+                    </div>
+
+                    {uRec?.suggestedNextAction && (
+                      <div style={{ fontSize: '0.78rem', color: '#7dd3fc' }}>
+                        <strong>Suggested Next Action:</strong> {uRec.suggestedNextAction}
+                      </div>
+                    )}
+
+                    <div style={{ display: 'flex', flexWrap: 'wrap', gap: '0.45rem', alignItems: 'center', paddingTop: '0.45rem', borderTop: '1px solid rgba(148,163,184,0.14)' }}>
+                      <select
+                        aria-label={`Feedback for ${prop.propertyNumber}`}
+                        value={draft.status}
+                        onChange={e =>
+                          setFeedbackDraft(prev => ({
+                            ...prev,
+                            [prop.propertyId]: { ...draft, status: e.target.value },
+                          }))
+                        }
+                        style={{ fontSize: '0.76rem', padding: '0.25rem 0.45rem' }}
+                      >
+                        <option value="INTERESTED">Interested</option>
+                        <option value="SHORTLISTED">Shortlisted</option>
+                        <option value="SITE_VISIT_SCHEDULED">Site Visit Scheduled</option>
+                        <option value="NOT_INTERESTED">Not Interested</option>
+                        <option value="REJECTED_PRICE">Mismatch: Price</option>
+                        <option value="REJECTED_LOCATION">Mismatch: Location</option>
+                        <option value="REJECTED_SIZE">Mismatch: Size</option>
+                        <option value="CONVERTED">Converted / Won</option>
+                      </select>
+                      <input
+                        type="text"
+                        placeholder="Customer feedback or mismatch note (optional)"
+                        value={draft.notes}
+                        onChange={e =>
+                          setFeedbackDraft(prev => ({
+                            ...prev,
+                            [prop.propertyId]: { ...draft, notes: e.target.value },
+                          }))
+                        }
+                        style={{ flex: '1 1 180px', fontSize: '0.76rem', padding: '0.25rem 0.5rem' }}
+                      />
+                      <button
+                        type="button"
+                        className="btn btn-secondary btn-sm"
+                        disabled={savingFeedbackId === prop.propertyId}
+                        onClick={() => handleRecordFeedback(uRec || m)}
+                      >
+                        {savingFeedbackId === prop.propertyId ? 'Saving...' : 'Record Feedback'}
+                      </button>
                     </div>
                   </div>
                 );

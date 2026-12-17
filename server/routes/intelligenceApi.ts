@@ -3,6 +3,7 @@ import { z } from 'zod';
 import { authenticateToken, AuthRequest } from '../middleware/auth.ts';
 import { validateBody } from '../middleware/security.ts';
 import { intelligenceRepository } from '../repositories/intelligenceRepository.ts';
+import { universalMatchingService } from '../services/matching/universalMatchingService.ts';
 import { TenantDomainError } from '../services/tenant/types.ts';
 import { withSaasTenant } from './saasApi.ts';
 
@@ -65,6 +66,45 @@ const runMatchingSchema = z.object({
 const comparePropertiesSchema = z.object({
   propertyIds: z.array(z.string().trim().min(1).max(160)).min(2).max(5),
   customerId: z.string().trim().max(160).nullable().optional(),
+}).strict();
+
+const runUniversalMatchingSchema = z.object({
+  customerId: z.string().trim().min(1).max(160),
+  industry: z.string().trim().min(2).max(60).optional(),
+  parentGroupId: z.string().trim().max(160).nullable().optional(),
+  overrides: z.object({
+    maxBudgetHard: z.number().finite().positive().nullable().optional(),
+    minUnitSizeHard: z.number().finite().positive().nullable().optional(),
+    requiredParentGroupId: z.string().trim().max(160).nullable().optional(),
+    requiredCategory: z.string().trim().max(60).nullable().optional(),
+    preferredLocations: z.array(z.string().trim().min(1).max(80)).max(10).optional(),
+    preferredAttributes: z.record(z.string(), z.unknown()).optional(),
+    excludeStaleInventory: z.boolean().optional(),
+    limit: z.number().int().min(1).max(200).optional(),
+  }).strict().optional(),
+}).strict();
+
+const recordFeedbackSchema = z.object({
+  customerId: z.string().trim().min(1).max(160),
+  catalogItemId: z.string().trim().min(1).max(160),
+  industry: z.string().trim().min(2).max(60).optional(),
+  runId: z.string().trim().max(160).nullable().optional(),
+  feedbackStatus: z.enum([
+    'PENDING',
+    'INTERESTED',
+    'SHORTLISTED',
+    'SITE_VISIT_SCHEDULED',
+    'NOT_INTERESTED',
+    'REJECTED_PRICE',
+    'REJECTED_LOCATION',
+    'REJECTED_SIZE',
+    'CONVERTED',
+  ]),
+  outcomeStatus: z.enum(['OPEN', 'FOLLOW_UP_NEEDED', 'WON', 'LOST', 'DEFERRED']).optional(),
+  notes: z.string().trim().max(1000).nullable().optional(),
+  mismatchReason: z.string().trim().max(400).nullable().optional(),
+  matchScoreSnapshot: z.number().finite().min(0).max(100).nullable().optional(),
+  confidenceSnapshot: z.number().finite().min(0).max(100).nullable().optional(),
 }).strict();
 
 export const intelligenceRouter = Router();
@@ -241,5 +281,67 @@ intelligenceRouter.get('/properties/assessed', authenticateToken, withSaasTenant
     res.json({ success: true, ...data });
   } catch (err) {
     handleIntelError(res, err, 'Failed to query assessed properties.');
+  }
+});
+
+// =========================================================================
+// Phase 3: Universal Product / Project Matching Intelligence & Feedback
+// =========================================================================
+
+intelligenceRouter.get('/matching/adapters', authenticateToken, withSaasTenant('org:read'), async (_req: AuthRequest, res: Response) => {
+  res.json({ success: true, adapters: universalMatchingService.listAdapters() });
+});
+
+intelligenceRouter.post('/matching/universal/run', authenticateToken, withSaasTenant('properties:read'), validateBody(runUniversalMatchingSchema), async (req: AuthRequest, res: Response) => {
+  try {
+    const result = await universalMatchingService.runUniversalMatching(req.tenantContext!, {
+      customerId: req.body.customerId,
+      industry: req.body.industry,
+      parentGroupId: req.body.parentGroupId ?? null,
+      overrides: req.body.overrides,
+    });
+    res.json({ success: true, result });
+  } catch (err) {
+    handleIntelError(res, err, 'Failed to run universal catalog matching.');
+  }
+});
+
+intelligenceRouter.get('/matching/recommendations/:customerId', authenticateToken, withSaasTenant('properties:read'), async (req: AuthRequest, res: Response) => {
+  try {
+    const limit = req.query.limit ? Math.max(1, Math.min(50, Number(req.query.limit))) : 10;
+    const industry = typeof req.query.industry === 'string' ? req.query.industry : 'real_estate';
+    const parentGroupId = typeof req.query.projectId === 'string' && req.query.projectId.trim() ? req.query.projectId.trim() : null;
+    const result = await universalMatchingService.runUniversalMatching(req.tenantContext!, {
+      customerId: String(req.params.customerId),
+      industry,
+      parentGroupId,
+      overrides: { limit },
+    });
+    res.json({ success: true, result });
+  } catch (err) {
+    handleIntelError(res, err, 'Failed to load customer recommendations.');
+  }
+});
+
+intelligenceRouter.post('/matching/feedback', authenticateToken, withSaasTenant('properties:read'), validateBody(recordFeedbackSchema), async (req: AuthRequest, res: Response) => {
+  try {
+    const feedback = await universalMatchingService.recordRecommendationFeedback(req.tenantContext!, req.body);
+    res.status(201).json({ success: true, feedback });
+  } catch (err) {
+    handleIntelError(res, err, 'Failed to record recommendation feedback.');
+  }
+});
+
+intelligenceRouter.get('/matching/feedback', authenticateToken, withSaasTenant('properties:read'), async (req: AuthRequest, res: Response) => {
+  try {
+    const feedback = await universalMatchingService.listRecommendationFeedback(req.tenantContext!, {
+      customerId: typeof req.query.customerId === 'string' ? req.query.customerId : undefined,
+      catalogItemId: typeof req.query.catalogItemId === 'string' ? req.query.catalogItemId : undefined,
+      outcomeStatus: typeof req.query.outcomeStatus === 'string' ? req.query.outcomeStatus : undefined,
+      limit: req.query.limit ? Number(req.query.limit) : undefined,
+    });
+    res.json({ success: true, feedback });
+  } catch (err) {
+    handleIntelError(res, err, 'Failed to load recommendation feedback.');
   }
 });

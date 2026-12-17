@@ -2141,4 +2141,42 @@ export function runMigrations(db: DatabaseType = getDb()) {
     insertMigration.run(34, '034_normalize_legacy_saas_uuids', new Date().toISOString());
     console.log('[Migration] Applied: 034_normalize_legacy_saas_uuids');
   }
+
+  // Migration 35: Phase 3 Universal Matching Recommendation Feedback & Outcome Tracking
+  if (!appliedVersions.has(35)) {
+    const applyM35 = db.transaction(() => {
+      db.exec(`
+        CREATE TABLE IF NOT EXISTS matching_recommendation_feedback (
+          id TEXT PRIMARY KEY,
+          organization_id TEXT NOT NULL,
+          customer_id TEXT NOT NULL,
+          catalog_item_id TEXT NOT NULL,
+          industry TEXT NOT NULL DEFAULT 'real_estate',
+          run_id TEXT,
+          feedback_status TEXT NOT NULL DEFAULT 'PENDING',
+          outcome_status TEXT NOT NULL DEFAULT 'OPEN',
+          notes TEXT,
+          mismatch_reason TEXT,
+          match_score_snapshot REAL,
+          confidence_snapshot REAL,
+          recorded_by TEXT NOT NULL,
+          created_at TEXT NOT NULL,
+          updated_at TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_sq_mrf_org_customer_created
+          ON matching_recommendation_feedback (organization_id, customer_id, created_at DESC);
+        CREATE INDEX IF NOT EXISTS idx_sq_mrf_org_item_created
+          ON matching_recommendation_feedback (organization_id, catalog_item_id, created_at DESC);
+        CREATE INDEX IF NOT EXISTS idx_sq_mrf_org_outcome
+          ON matching_recommendation_feedback (organization_id, outcome_status, created_at DESC);
+      `);
+      db.prepare('INSERT INTO schema_migrations (version, name, applied_at) VALUES (?, ?, ?)').run(
+        35,
+        '035_universal_matching_feedback',
+        new Date().toISOString()
+      );
+    });
+    applyM35();
+    console.log('[Migration] Applied: 035_universal_matching_feedback');
+  }
 }

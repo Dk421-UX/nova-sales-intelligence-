@@ -909,6 +909,10 @@ async function runSuite() {
   const { runTenantContextAndPhase2Tests } = await import('./tenantContextAndPhase2Tests.ts');
   await runTenantContextAndPhase2Tests(assert);
 
+  // Test Group 40: Phase 3 Universal Product / Project Matching Intelligence
+  const { runPhase3UniversalMatchingTests } = await import('./phase3UniversalMatchingTests.ts');
+  await runPhase3UniversalMatchingTests(assert);
+
   // -------------------------------------------------------------
   // SUMMARY & CLEANUP
   // -------------------------------------------------------------

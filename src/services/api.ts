@@ -2166,6 +2166,103 @@ export const api = {
   },
 
   // ==========================================
+  // PHASE 3 UNIVERSAL MATCHING & FEEDBACK
+  // ==========================================
+
+  async listMatchingAdapters() {
+    return request<{ success: boolean; adapters: Array<{ industry: string; adapterId: string; adapterVersion: string; displayName: string }> }>(
+      '/crm/intelligence/matching/adapters',
+      { headers: getCrmHeaders() },
+      'Failed to load matching adapters'
+    );
+  },
+
+  async runUniversalMatching(payload: {
+    customerId: string;
+    industry?: string;
+    parentGroupId?: string | null;
+    overrides?: {
+      maxBudgetHard?: number | null;
+      minUnitSizeHard?: number | null;
+      requiredParentGroupId?: string | null;
+      requiredCategory?: string | null;
+      preferredLocations?: string[];
+      preferredAttributes?: Record<string, unknown>;
+      excludeStaleInventory?: boolean;
+      limit?: number;
+    };
+  }) {
+    return request<{ success: boolean; result: any }>(
+      '/crm/intelligence/matching/universal/run',
+      {
+        method: 'POST',
+        headers: getCrmHeaders({ 'Content-Type': 'application/json' }),
+        body: JSON.stringify(payload),
+      },
+      'Failed to run universal catalog matching'
+    );
+  },
+
+  async getCustomerRecommendations(customerId: string, params?: { industry?: string; projectId?: string; limit?: number }) {
+    const qs = new URLSearchParams();
+    if (params?.industry) qs.set('industry', params.industry);
+    if (params?.projectId) qs.set('projectId', params.projectId);
+    if (params?.limit) qs.set('limit', String(params.limit));
+    const suffix = qs.toString() ? `?${qs.toString()}` : '';
+    return request<{ success: boolean; result: any }>(
+      `/crm/intelligence/matching/recommendations/${encodeURIComponent(customerId)}${suffix}`,
+      { headers: getCrmHeaders() },
+      'Failed to load customer recommendations'
+    );
+  },
+
+  async recordMatchingFeedback(payload: {
+    customerId: string;
+    catalogItemId: string;
+    industry?: string;
+    runId?: string | null;
+    feedbackStatus:
+      | 'PENDING'
+      | 'INTERESTED'
+      | 'SHORTLISTED'
+      | 'SITE_VISIT_SCHEDULED'
+      | 'NOT_INTERESTED'
+      | 'REJECTED_PRICE'
+      | 'REJECTED_LOCATION'
+      | 'REJECTED_SIZE'
+      | 'CONVERTED';
+    outcomeStatus?: 'OPEN' | 'FOLLOW_UP_NEEDED' | 'WON' | 'LOST' | 'DEFERRED';
+    notes?: string | null;
+    mismatchReason?: string | null;
+    matchScoreSnapshot?: number | null;
+    confidenceSnapshot?: number | null;
+  }) {
+    return request<{ success: boolean; feedback: any }>(
+      '/crm/intelligence/matching/feedback',
+      {
+        method: 'POST',
+        headers: getCrmHeaders({ 'Content-Type': 'application/json' }),
+        body: JSON.stringify(payload),
+      },
+      'Failed to record recommendation feedback'
+    );
+  },
+
+  async listMatchingFeedback(params?: { customerId?: string; catalogItemId?: string; outcomeStatus?: string; limit?: number }) {
+    const qs = new URLSearchParams();
+    if (params?.customerId) qs.set('customerId', params.customerId);
+    if (params?.catalogItemId) qs.set('catalogItemId', params.catalogItemId);
+    if (params?.outcomeStatus) qs.set('outcomeStatus', params.outcomeStatus);
+    if (params?.limit) qs.set('limit', String(params.limit));
+    const suffix = qs.toString() ? `?${qs.toString()}` : '';
+    return request<{ success: boolean; feedback: any[] }>(
+      `/crm/intelligence/matching/feedback${suffix}`,
+      { headers: getCrmHeaders() },
+      'Failed to load recommendation feedback'
+    );
+  },
+
+  // ==========================================
   // STAGE 5.5 INTELLIGENT CAMPAIGN STUDIO
   // ==========================================
 
