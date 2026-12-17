@@ -28,6 +28,7 @@ import { connectRouter } from './routes/connectApi.ts';
 import { portalRouter } from './routes/portalApi.ts';
 import { crmRelationshipRouter, publicRelationshipRouter } from './routes/relationshipApi.ts';
 import { v1CommunicationRouter } from './routes/v1CommunicationApi.ts';
+import { notificationRouter } from './routes/notificationApi.ts';
 import { attachConnectWebSocketServer, closeConnectWebSocketServer, getConnectRealtimeStats } from './services/connect/realtimeGateway.ts';
 import { dataIntelligenceRouter } from './routes/dataIntelligenceApi.ts';
 import { aiRouter } from './routes/aiApi.ts';
@@ -313,6 +314,9 @@ app.use('/crm/relationships', crmRelationshipRouter);
 
 // Phase 5: Versioned Universal Communication & Notification API
 app.use('/api/v1/communications', v1CommunicationRouter);
+
+// Phase 6: Unified Notification Intelligence Center API
+app.use('/api/v1/notifications', notificationRouter);
 
 app.use('/api/crm/data-intelligence', dataIntelligenceRouter);
 app.use('/crm/data-intelligence', dataIntelligenceRouter);

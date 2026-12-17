@@ -6,6 +6,14 @@ import { aiBiRepository } from '../repositories/aiBiRepository.ts';
 import { getUnifiedBusinessAnalytics } from '../services/analytics/unifiedAnalyticsService.ts';
 import { generateNextBestActions } from '../services/intelligence/nextBestActionEngine.ts';
 import { hasRequiredPermissions } from '../services/aiBi/unifiedTools.ts';
+import { businessContextEngine } from '../services/ai/businessContextEngine.ts';
+import { conversationalMemoryService } from '../services/ai/conversationalMemoryService.ts';
+import {
+  getProviderCircuitHealth,
+  getTenantAiUsageSummary,
+  PROVIDER_CAPABILITY_MATRIX,
+  streamUniversalCompletion,
+} from '../services/ai/universalAiGateway.ts';
 import { PermissionKey, TenantDomainError } from '../services/tenant/types.ts';
 import { withSaasTenant } from './saasApi.ts';
 
@@ -234,5 +242,136 @@ aiBiRouter.delete('/documents/:docId', authenticateToken, withSaasTenant('proper
     res.json({ success: true });
   } catch (err) {
     handleAiBiError(res, err, 'Failed to remove knowledge document.');
+  }
+});
+
+// =========================================================================
+// Phase 6: Streaming Staff AI, Provider Health, Usage Ledger & Memory CRUD
+// =========================================================================
+
+aiBiRouter.post('/ask/stream', authenticateToken, withSaasTenant('org:read'), validateBody(askBiSchema), async (req: AuthRequest, res: Response) => {
+  try {
+    const ctx = req.tenantContext!;
+    const [aiCfg, bizCtx] = await Promise.all([
+      aiBiRepository.getAiSettings(ctx),
+      businessContextEngine.buildStaffBusinessContext(ctx, {
+        question: req.body.question,
+        customerId: req.body.context?.customerId ?? null,
+      }),
+    ]);
+
+    const deterministicSummary = [
+      `Verified Business Snapshot (${bizCtx.verifiedFacts.map(f => `${f.label}: ${f.value}`).join(' · ') || 'No facts recorded'}).`,
+      bizCtx.systemPredictions.length > 0 ? `Intelligence Signals: ${bizCtx.systemPredictions.map(p => `${p.label}: ${p.value}`).join('; ')}.` : '',
+      bizCtx.knowledgeEvidence.length > 0 ? `Knowledge References: ${bizCtx.knowledgeEvidence.map(k => k.title).join(', ')}.` : '',
+      bizCtx.unknownInformation.length > 0 ? `Unknown / Unavailable: ${bizCtx.unknownInformation.join(' ')}` : '',
+    ]
+      .filter(Boolean)
+      .join(' ');
+
+    res.setHeader('Content-Type', 'text/event-stream');
+    res.setHeader('Cache-Control', 'no-cache');
+    res.setHeader('Connection', 'keep-alive');
+
+    const stream = streamUniversalCompletion({
+      organizationId: ctx.organizationId,
+      actorType: 'STAFF',
+      actorId: 'userId' in ctx ? ctx.userId : null,
+      settings: aiCfg,
+      systemPrompt: `You are VIYAAN AI's staff business intelligence assistant. Answer strictly from verified evidence; never invent metrics or bypass permissions.\nContext: ${JSON.stringify(bizCtx)}`,
+      userPrompt: req.body.question,
+      deterministicFallback: deterministicSummary,
+    });
+
+    for await (const event of stream) {
+      res.write(`data: ${JSON.stringify(event)}\n\n`);
+    }
+    res.end();
+  } catch (err) {
+    if (!res.headersSent) {
+      handleAiBiError(res, err, 'Failed to stream business intelligence answer.');
+    } else {
+      res.write(`data: ${JSON.stringify({ type: 'error', message: 'Stream interrupted.' })}\n\n`);
+      res.end();
+    }
+  }
+});
+
+aiBiRouter.get('/provider-health', authenticateToken, withSaasTenant('org:read'), async (req: AuthRequest, res: Response) => {
+  try {
+    const orgId = req.tenantContext!.organizationId;
+    const providers = (Object.keys(PROVIDER_CAPABILITY_MATRIX) as Array<keyof typeof PROVIDER_CAPABILITY_MATRIX>).map(key => ({
+      ...PROVIDER_CAPABILITY_MATRIX[key],
+      circuit: getProviderCircuitHealth(orgId, key),
+    }));
+    res.json({ success: true, providers });
+  } catch (err) {
+    handleAiBiError(res, err, 'Failed to load AI provider health.');
+  }
+});
+
+aiBiRouter.get('/usage', authenticateToken, withSaasTenant('org:read'), async (req: AuthRequest, res: Response) => {
+  try {
+    const usage = getTenantAiUsageSummary(req.tenantContext!.organizationId);
+    res.json({ success: true, usage });
+  } catch (err) {
+    handleAiBiError(res, err, 'Failed to load AI usage summary.');
+  }
+});
+
+const createMemorySchema = z.object({
+  scopeType: z.enum(['CUSTOMER', 'STAFF', 'ORGANIZATION']),
+  customerId: z.string().trim().max(160).nullable().optional(),
+  memoryKind: z.enum(['VERIFIED_FACT', 'RECORDED_EVENT', 'CUSTOMER_PROVIDED', 'PREFERENCE', 'INTERACTION_SUMMARY', 'AI_INTERPRETATION']),
+  content: z.string().trim().min(2).max(1000),
+  provenanceSource: z.string().trim().min(2).max(120),
+  provenanceRef: z.string().trim().max(160).nullable().optional(),
+  confidence: z.number().min(0).max(1).optional(),
+  retentionDays: z.number().int().min(1).max(3650).nullable().optional(),
+}).strict();
+
+const correctMemorySchema = z.object({
+  content: z.string().trim().min(2).max(1000),
+  memoryKind: z.enum(['VERIFIED_FACT', 'RECORDED_EVENT', 'CUSTOMER_PROVIDED', 'PREFERENCE', 'INTERACTION_SUMMARY', 'AI_INTERPRETATION']).optional(),
+  markVerified: z.boolean().optional(),
+}).strict();
+
+aiBiRouter.get('/memory', authenticateToken, withSaasTenant('org:read'), async (req: AuthRequest, res: Response) => {
+  try {
+    const memories = await conversationalMemoryService.listActiveMemories(req.tenantContext!.organizationId, {
+      scopeType: typeof req.query.scopeType === 'string' ? (req.query.scopeType as any) : undefined,
+      customerId: typeof req.query.customerId === 'string' ? req.query.customerId : undefined,
+      limit: req.query.limit ? Number(req.query.limit) : undefined,
+    });
+    res.json({ success: true, memories });
+  } catch (err) {
+    handleAiBiError(res, err, 'Failed to load conversational memory.');
+  }
+});
+
+aiBiRouter.post('/memory', authenticateToken, withSaasTenant('projects:write'), validateBody(createMemorySchema), async (req: AuthRequest, res: Response) => {
+  try {
+    const memory = await conversationalMemoryService.createMemory(req.tenantContext!, req.body);
+    res.status(201).json({ success: true, memory });
+  } catch (err) {
+    handleAiBiError(res, err, 'Failed to save conversational memory.');
+  }
+});
+
+aiBiRouter.patch('/memory/:memoryId', authenticateToken, withSaasTenant('projects:write'), validateBody(correctMemorySchema), async (req: AuthRequest, res: Response) => {
+  try {
+    const memory = await conversationalMemoryService.correctMemory(req.tenantContext!, String(req.params.memoryId), req.body);
+    res.json({ success: true, memory });
+  } catch (err) {
+    handleAiBiError(res, err, 'Failed to correct conversational memory.');
+  }
+});
+
+aiBiRouter.delete('/memory/:memoryId', authenticateToken, withSaasTenant('projects:write'), async (req: AuthRequest, res: Response) => {
+  try {
+    await conversationalMemoryService.deleteMemory(req.tenantContext!, String(req.params.memoryId));
+    res.json({ success: true });
+  } catch (err) {
+    handleAiBiError(res, err, 'Failed to delete conversational memory.');
   }
 });

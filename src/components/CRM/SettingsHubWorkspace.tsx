@@ -1,11 +1,12 @@
 import React, { useEffect, useState } from 'react';
-import { Building2, History, MessageSquare, ShieldCheck, Sparkles, Users } from 'lucide-react';
+import { BookOpen, Building2, History, MessageSquare, ShieldCheck, Sparkles, Users } from 'lucide-react';
 import { api } from '../../services/api.ts';
 import { AuditLogViewer } from './AuditLogViewer.tsx';
 import { CommunicationSettingsPanel } from './CommunicationSettingsPanel.tsx';
+import { OnboardingGuidanceCenter } from './OnboardingGuidanceCenter.tsx';
 import { TeamSettingsWorkspace } from './TeamSettingsWorkspace.tsx';
 
-export type SettingsHubTab = 'PROFILE' | 'TEAM' | 'AI_PRIVACY' | 'CHANNELS' | 'ACTIVITY';
+export type SettingsHubTab = 'PROFILE' | 'TEAM' | 'AI_PRIVACY' | 'CHANNELS' | 'GUIDANCE' | 'ACTIVITY';
 
 interface SettingsHubWorkspaceProps {
   organizationId: string;
@@ -87,6 +88,7 @@ export const SettingsHubWorkspace: React.FC<SettingsHubWorkspaceProps> = ({
     { key: 'TEAM', label: 'Team & Roles', icon: Users, visible: isAdmin },
     { key: 'AI_PRIVACY', label: 'AI & Privacy', icon: Sparkles, visible: isAdmin },
     { key: 'CHANNELS', label: 'Integrations & Channels', icon: MessageSquare, visible: isAdmin },
+    { key: 'GUIDANCE', label: 'Onboarding & Guidance', icon: BookOpen, visible: true },
     { key: 'ACTIVITY', label: 'Activity & Security', icon: History, visible: canViewAudit },
   ];
 
@@ -259,6 +261,8 @@ export const SettingsHubWorkspace: React.FC<SettingsHubWorkspaceProps> = ({
       {effectiveTab === 'CHANNELS' && isAdmin && (
         <CommunicationSettingsPanel onOpenFullCommunicationsWorkspace={onOpenCommunicationsChannels} />
       )}
+
+      {effectiveTab === 'GUIDANCE' && <OnboardingGuidanceCenter />}
 
       {effectiveTab === 'ACTIVITY' && canViewAudit && (
         <AuditLogViewer key={`set-audit-${organizationId}`} />

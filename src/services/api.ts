@@ -2440,6 +2440,115 @@ export const api = {
   },
 
   // ==========================================
+  // PHASE 6 UNIVERSAL INTELLIGENCE & NOTIFICATIONS
+  // ==========================================
+
+  async getAiUsageSummary() {
+    return request<{ success: boolean; usage: any }>(
+      '/crm/ai-bi/usage',
+      { headers: getCrmHeaders() },
+      'Failed to load AI usage summary'
+    );
+  },
+
+  async v1ListStaffNotifications(params?: { unreadOnly?: boolean; priority?: string; limit?: number }) {
+    const qs = new URLSearchParams();
+    if (params?.unreadOnly) qs.set('unreadOnly', 'true');
+    if (params?.priority) qs.set('priority', params.priority);
+    if (params?.limit) qs.set('limit', String(params.limit));
+    const suffix = qs.toString() ? `?${qs.toString()}` : '';
+    return request<{ success: boolean; notifications: any[]; unreadCount: number }>(
+      `/v1/notifications${suffix}`,
+      { headers: getCrmHeaders() },
+      'Failed to load staff notifications'
+    );
+  },
+
+  async v1MarkStaffNotificationRead(id: string) {
+    return request<{ success: boolean; notification: any }>(
+      `/v1/notifications/${encodeURIComponent(id)}/read`,
+      { method: 'POST', headers: getCrmHeaders() },
+      'Failed to mark notification read'
+    );
+  },
+
+  async v1MarkAllStaffNotificationsRead() {
+    return request<{ success: boolean; updatedCount: number }>(
+      '/v1/notifications/read-all',
+      { method: 'POST', headers: getCrmHeaders() },
+      'Failed to mark all notifications read'
+    );
+  },
+
+  async getCustomerCompanionHistory(token: string, portalJwt: string) {
+    return request<{ success: boolean; conversationId: string | null; messages: any[] }>(
+      `/r/${encodeURIComponent(token)}/assistant/history`,
+      { headers: { Authorization: `Bearer ${portalJwt}` } },
+      'Failed to load assistant history'
+    );
+  },
+
+  async askCustomerCompanion(token: string, portalJwt: string, payload: { question: string; conversationId?: string | null }) {
+    return request<{ success: boolean; conversationId: string; messageId: string; reply: string; evidence: any[] }>(
+      `/r/${encodeURIComponent(token)}/assistant/ask`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${portalJwt}` },
+        body: JSON.stringify(payload),
+      },
+      'Failed to ask assistant'
+    );
+  },
+
+  async requestCustomerHumanHandoff(token: string, portalJwt: string, note?: string) {
+    return request<{ success: boolean; message: string }>(
+      `/r/${encodeURIComponent(token)}/assistant/handoff`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${portalJwt}` },
+        body: JSON.stringify({ note }),
+      },
+      'Failed to request human representative'
+    );
+  },
+
+  async getCustomerRelationshipNotifications(token: string, portalJwt: string) {
+    return request<{ success: boolean; notifications: any[]; unreadCount: number; preferences: any; vapidPublicKey: string }>(
+      `/r/${encodeURIComponent(token)}/notifications`,
+      { headers: { Authorization: `Bearer ${portalJwt}` } },
+      'Failed to load customer notifications'
+    );
+  },
+
+  async markCustomerNotificationRead(token: string, portalJwt: string, id: string) {
+    return request<{ success: boolean }>(
+      `/r/${encodeURIComponent(token)}/notifications/${encodeURIComponent(id)}/read`,
+      { method: 'POST', headers: { Authorization: `Bearer ${portalJwt}` } },
+      'Failed to mark notification read'
+    );
+  },
+
+  async markAllCustomerNotificationsRead(token: string, portalJwt: string) {
+    return request<{ success: boolean }>(
+      `/r/${encodeURIComponent(token)}/notifications/read-all`,
+      { method: 'POST', headers: { Authorization: `Bearer ${portalJwt}` } },
+      'Failed to mark all notifications read'
+    );
+  },
+
+  async updateCustomerRelationshipPrefs(token: string, portalJwt: string, prefs: Record<string, unknown>) {
+    return request<{ success: boolean; preferences: any }>(
+      `/r/${encodeURIComponent(token)}/notifications/preferences`,
+      {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${portalJwt}` },
+        body: JSON.stringify(prefs),
+      },
+      'Failed to save notification preferences'
+    );
+  },
+
+  // ==========================================
   // STAGE 5.5 INTELLIGENT CAMPAIGN STUDIO
   // ==========================================
 

@@ -5,6 +5,7 @@ import { withPostgresTransaction } from '../../db/postgres/transaction.ts';
 import { auditRepository } from '../../repositories/auditRepository.ts';
 import { assertStaffContext, runScopedRead, runScopedWrite, ScopeContext } from '../../repositories/types.ts';
 import { verifyPortalJwt } from '../connect/portalAuthService.ts';
+import { notificationIntelligenceService } from '../notifications/notificationIntelligenceService.ts';
 import { TenantDomainError } from '../tenant/types.ts';
 import { realEstateRelationshipAdapter } from './realEstateRelationshipAdapter.ts';
 import {
@@ -743,6 +744,30 @@ export const relationshipSpaceService = {
         }
       })();
 
+      // Phase 6: Emit unified Customer & Staff notifications (Priority 1 Browser Push + In-App fallback)
+      try {
+        await notificationIntelligenceService.emitNotification(ctx, {
+          audienceType: 'CUSTOMER',
+          customerId: input.customerId,
+          eventType: 'BOOKING_CONFIRMED',
+          title: 'Your Booking Is Confirmed',
+          body: `Your booking has been linked to your permanent ${orgRow?.display_name || 'company'} Relationship Space.`,
+          deepLink: ensured.relationshipPath || null,
+          groupKey: `booking:${input.customerId}`,
+          dedupeKey: `cust-notif:${idempotencyKey}`,
+        });
+        await notificationIntelligenceService.emitNotification(ctx, {
+          audienceType: 'STAFF',
+          customerId: input.customerId,
+          eventType: 'BOOKING_CONFIRMED',
+          title: `Booking Confirmed — ${custRow?.customer_name || 'Customer'}`,
+          body: `Property ${input.propertyId} transitioned to BOOKED and linked to Relationship Space ${ensured.space.id}.`,
+          deepLink: `/workspaces/${ctx.organizationId}/customers`,
+          groupKey: `staff-booking:${input.propertyId}`,
+          dedupeKey: `staff-notif:${idempotencyKey}`,
+        });
+      } catch {}
+
       return {
         duplicateEvent: false,
         spaceCreated: ensured.created,
@@ -790,6 +815,30 @@ export const relationshipSpaceService = {
           now,
         ]
       );
+      // Phase 6: Emit unified Customer & Staff notifications (Priority 1 Browser Push + In-App fallback)
+      try {
+        await notificationIntelligenceService.emitNotification(ctx, {
+          audienceType: 'CUSTOMER',
+          customerId: input.customerId,
+          eventType: 'BOOKING_CONFIRMED',
+          title: 'Your Booking Is Confirmed',
+          body: 'Your booking has been linked to your permanent Relationship Space.',
+          deepLink: ensured.relationshipPath || null,
+          groupKey: `booking:${input.customerId}`,
+          dedupeKey: `cust-notif:${idempotencyKey}`,
+        });
+        await notificationIntelligenceService.emitNotification(ctx, {
+          audienceType: 'STAFF',
+          customerId: input.customerId,
+          eventType: 'BOOKING_CONFIRMED',
+          title: 'Booking Confirmed',
+          body: `Property ${input.propertyId} transitioned to BOOKED and linked to Relationship Space ${ensured.space.id}.`,
+          deepLink: `/workspaces/${ctx.organizationId}/customers`,
+          groupKey: `staff-booking:${input.propertyId}`,
+          dedupeKey: `staff-notif:${idempotencyKey}`,
+        });
+      } catch {}
+
       return {
         duplicateEvent: false,
         spaceCreated: ensured.created,

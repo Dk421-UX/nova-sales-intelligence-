@@ -2366,4 +2366,103 @@ export function runMigrations(db: DatabaseType = getDb()) {
     applyM37();
     console.log('[Migration] Applied: 037_universal_communication_platform');
   }
+
+  // Migration 38: Phase 6 Universal Intelligence, Conversational Memory, AI Usage & Notification Intelligence Center
+  if (!appliedVersions.has(38)) {
+    const applyM38 = db.transaction(() => {
+      db.exec(`
+        CREATE TABLE IF NOT EXISTS ai_memory_items (
+          id TEXT PRIMARY KEY,
+          organization_id TEXT NOT NULL,
+          scope_type TEXT NOT NULL,
+          customer_id TEXT,
+          user_id TEXT,
+          memory_kind TEXT NOT NULL,
+          content TEXT NOT NULL,
+          provenance_source TEXT NOT NULL,
+          provenance_ref TEXT,
+          confidence REAL NOT NULL DEFAULT 0.7,
+          verified_at TEXT,
+          retention_expires_at TEXT,
+          status TEXT NOT NULL DEFAULT 'ACTIVE',
+          corrected_by TEXT,
+          created_by TEXT NOT NULL,
+          created_at TEXT NOT NULL,
+          updated_at TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS ai_usage_ledger (
+          id TEXT PRIMARY KEY,
+          organization_id TEXT NOT NULL,
+          actor_type TEXT NOT NULL,
+          actor_id TEXT,
+          provider_type TEXT NOT NULL,
+          model_name TEXT,
+          fallback_used INTEGER NOT NULL DEFAULT 0,
+          prompt_tokens INTEGER NOT NULL DEFAULT 0,
+          completion_tokens INTEGER NOT NULL DEFAULT 0,
+          total_tokens INTEGER NOT NULL DEFAULT 0,
+          estimated_cost_usd REAL NOT NULL DEFAULT 0,
+          latency_ms INTEGER NOT NULL DEFAULT 0,
+          status TEXT NOT NULL DEFAULT 'OK',
+          error_code TEXT,
+          created_at TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS customer_ai_conversations (
+          id TEXT PRIMARY KEY,
+          organization_id TEXT NOT NULL,
+          customer_id TEXT NOT NULL,
+          relationship_space_id TEXT,
+          title TEXT NOT NULL DEFAULT 'Relationship Assistant',
+          status TEXT NOT NULL DEFAULT 'ACTIVE',
+          created_at TEXT NOT NULL,
+          updated_at TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS customer_ai_messages (
+          id TEXT PRIMARY KEY,
+          organization_id TEXT NOT NULL,
+          conversation_id TEXT NOT NULL REFERENCES customer_ai_conversations(id) ON DELETE CASCADE,
+          customer_id TEXT NOT NULL,
+          role TEXT NOT NULL,
+          content TEXT NOT NULL,
+          evidence_json TEXT NOT NULL DEFAULT '[]',
+          provider_type TEXT,
+          model_name TEXT,
+          created_at TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS viyaan_notifications (
+          id TEXT PRIMARY KEY,
+          organization_id TEXT NOT NULL,
+          audience_type TEXT NOT NULL,
+          customer_id TEXT,
+          user_id TEXT,
+          event_type TEXT NOT NULL,
+          priority TEXT NOT NULL DEFAULT 'RELEVANT',
+          title TEXT NOT NULL,
+          body TEXT NOT NULL,
+          deep_link TEXT,
+          group_key TEXT,
+          dedupe_key TEXT,
+          is_read INTEGER NOT NULL DEFAULT 0,
+          read_at TEXT,
+          delivery_channel TEXT NOT NULL DEFAULT 'IN_APP',
+          outbox_message_id TEXT,
+          metadata_json TEXT NOT NULL DEFAULT '{}',
+          created_at TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_sq_aimem_org_scope ON ai_memory_items (organization_id, scope_type, customer_id, status);
+        CREATE INDEX IF NOT EXISTS idx_sq_aiusage_org_created ON ai_usage_ledger (organization_id, created_at DESC);
+        CREATE INDEX IF NOT EXISTS idx_sq_caic_org_customer ON customer_ai_conversations (organization_id, customer_id, updated_at DESC);
+        CREATE INDEX IF NOT EXISTS idx_sq_caim_org_conv ON customer_ai_messages (organization_id, conversation_id, created_at ASC);
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_sq_vnotif_org_dedupe ON viyaan_notifications (organization_id, dedupe_key) WHERE dedupe_key IS NOT NULL;
+        CREATE INDEX IF NOT EXISTS idx_sq_vnotif_org_audience ON viyaan_notifications (organization_id, audience_type, customer_id, user_id, is_read, created_at DESC);
+      `);
+      db.prepare('INSERT INTO schema_migrations (version, name, applied_at) VALUES (?, ?, ?)').run(
+        38,
+        '038_phase6_universal_intelligence_notifications',
+        new Date().toISOString()
+      );
+    });
+    applyM38();
+    console.log('[Migration] Applied: 038_phase6_universal_intelligence_notifications');
+  }
 }

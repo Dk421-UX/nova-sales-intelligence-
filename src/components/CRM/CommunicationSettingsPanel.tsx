@@ -312,11 +312,16 @@ export const CommunicationSettingsPanel: React.FC<CommunicationSettingsPanelProp
                   <div style={{ fontSize: '1.35rem', fontWeight: 700, color: '#34d399' }}>{providers.length}</div>
                 </div>
               </div>
-              <div className="card" style={{ padding: '1rem', display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '0.6rem' }}>
-                <div style={{ fontSize: '0.83rem', color: '#cbd5e1' }}>
-                  VIYAAN AI provides the durable outbox, background worker, webhook security, consent enforcement, and encrypted credential vault. Each company connects its own provider accounts.
+              <div className="card" style={{ padding: '1rem', display: 'flex', flexDirection: 'column', gap: '0.6rem' }}>
+                <div style={{ fontSize: '0.83rem', color: '#cbd5e1', lineHeight: 1.55 }}>
+                  <strong style={{ color: '#34d399' }}>Priority 1 — Native Browser Notifications (Built-In):</strong>{' '}
+                  Low-cost standards-based Web Push (VAPID) + in-app Notification Center works out of the box without purchasing external SMS or WhatsApp providers.
                 </div>
-                <div style={{ display: 'flex', gap: '0.5rem' }}>
+                <div style={{ fontSize: '0.82rem', color: '#94a3b8', lineHeight: 1.55 }}>
+                  <strong style={{ color: '#7dd3fc' }}>Priority 2 — Optional External Integrations:</strong>{' '}
+                  WhatsApp, SMS, Email, and Telegram are completely optional. Connect via <strong>Model A (Company-Owned Account)</strong> using your own encrypted credentials, or <strong>Model B (VIYAAN-Managed)</strong> where contracted. Third-party provider delivery fees apply.
+                </div>
+                <div style={{ display: 'flex', gap: '0.5rem', flexWrap: 'wrap' }}>
                   <button type="button" className="btn btn-secondary btn-sm" onClick={loadAll}>
                     <RefreshCw size={13} /> Refresh
                   </button>

@@ -921,6 +921,10 @@ async function runSuite() {
   const { runPhase5CommunicationPlatformTests } = await import('./phase5CommunicationPlatformTests.ts');
   await runPhase5CommunicationPlatformTests(assert);
 
+  // Test Group 43: Phase 6 Universal Intelligence, Memory & Notification Ecosystem
+  const { runPhase6UniversalIntelligenceTests } = await import('./phase6UniversalIntelligenceTests.ts');
+  await runPhase6UniversalIntelligenceTests(assert);
+
   // -------------------------------------------------------------
   // SUMMARY & CLEANUP
   // -------------------------------------------------------------
