@@ -14,7 +14,7 @@ import {
 } from 'lucide-react';
 import { api } from '../../services/api.ts';
 
-type RetentionSubTab = 'overview' | 'insights' | 'segments' | 'followups' | 'activities';
+type RetentionSubTab = 'overview' | 'attention' | 'insights' | 'segments' | 'followups' | 'activities';
 
 const FOLLOWUP_BADGE: Record<string, { color: string; bg: string }> = {
   OVERDUE: { color: '#f87171', bg: 'rgba(248,113,113,0.14)' },
@@ -32,6 +32,15 @@ export const CustomerRetentionWorkspace: React.FC<{ organizationId: string; data
   const [notice, setNotice] = useState<string | null>(null);
 
   const [dashboard, setDashboard] = useState<any | null>(null);
+  const [phase2Summary, setPhase2Summary] = useState<any | null>(null);
+  const [attentionQueue, setAttentionQueue] = useState<{ items: any[]; total: number; limit: number; offset: number }>({
+    items: [],
+    total: 0,
+    limit: 25,
+    offset: 0,
+  });
+  const [attentionCohortFilter, setAttentionCohortFilter] = useState('ALL');
+  const [attentionOnlyNeeds, setAttentionOnlyNeeds] = useState(true);
   const [recommendations, setRecommendations] = useState<any[]>([]);
   const [segments, setSegments] = useState<any[]>([]);
   const [followups, setFollowups] = useState<any[]>([]);
@@ -72,8 +81,10 @@ export const CustomerRetentionWorkspace: React.FC<{ organizationId: string; data
     setLoading(true);
     setError(null);
     try {
-      const [dashRes, recRes, segRes, fupRes, actRes, custRes, memRes] = await Promise.all([
+      const [dashRes, p2SumRes, p2QueueRes, recRes, segRes, fupRes, actRes, custRes, memRes] = await Promise.all([
         api.getRetentionDashboard(),
+        api.getPhase2RetentionSummary().catch(() => ({ summary: null })),
+        api.getPhase2AttentionQueue({ limit: 25, offset: 0, onlyNeedsAttention: attentionOnlyNeeds, cohort: attentionCohortFilter }).catch(() => ({ items: [], total: 0, limit: 25, offset: 0 })),
         api.listRetentionRecommendations(),
         api.listCustomerSegments(),
         api.listCustomerFollowups(),
@@ -83,6 +94,13 @@ export const CustomerRetentionWorkspace: React.FC<{ organizationId: string; data
       ]);
       if (requestVersion !== loadRequestRef.current) return;
       setDashboard(dashRes.dashboard);
+      setPhase2Summary(p2SumRes.summary || null);
+      setAttentionQueue({
+        items: p2QueueRes.items || [],
+        total: p2QueueRes.total || 0,
+        limit: p2QueueRes.limit || 25,
+        offset: p2QueueRes.offset || 0,
+      });
       if (dashRes.dashboard?.config) {
         setIndustryAdapter(dashRes.dashboard.config.industryAdapter || 'universal');
         setInactivityDays(dashRes.dashboard.config.inactivityDays || 60);
@@ -278,6 +296,7 @@ export const CustomerRetentionWorkspace: React.FC<{ organizationId: string; data
       <div style={{ display: 'flex', gap: '0.5rem', flexWrap: 'wrap' }}>
         {[
           { id: 'overview', label: 'Retention Overview', icon: CheckCircle2 },
+          { id: 'attention', label: `Needs Attention (${attentionQueue.items.filter(i => i.needsAttention).length})`, icon: Users },
           { id: 'insights', label: `Follow-up Opportunities (${openRecs.length})`, icon: Sparkles },
           { id: 'segments', label: `Customer Segments (${segments.length})`, icon: Filter },
           { id: 'followups', label: `Follow-ups (${followups.filter(f => f.status === 'PENDING').length})`, icon: CalendarClock },
@@ -296,6 +315,127 @@ export const CustomerRetentionWorkspace: React.FC<{ organizationId: string; data
         <div className="card" style={{ padding: '2rem', textAlign: 'center', color: '#94a3b8' }}>Loading customer retention intelligence...</div>
       ) : (
         <>
+          {/* 1B. PHASE 2 NEEDS ATTENTION & HISTORICAL COHORT QUEUE */}
+          {subTab === 'attention' && (
+            <div className="card" style={{ padding: '1.25rem', display: 'flex', flexDirection: 'column', gap: '0.9rem' }}>
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '0.6rem' }}>
+                <div>
+                  <h3 style={{ margin: 0, fontSize: '1.02rem', color: '#f8fafc' }}>
+                    Customer Lifecycle &amp; Attention Queue
+                  </h3>
+                  <p style={{ margin: '0.2rem 0 0', fontSize: '0.82rem', color: '#94a3b8' }}>
+                    Evidence-backed retention priorities with historical relationship cohorts, data confidence, and contact permission.
+                  </p>
+                </div>
+                <div style={{ display: 'flex', gap: '0.5rem', flexWrap: 'wrap', alignItems: 'center' }}>
+                  <select
+                    aria-label="Filter by historical cohort"
+                    value={attentionCohortFilter}
+                    onChange={async e => {
+                      const next = e.target.value;
+                      setAttentionCohortFilter(next);
+                      const qRes = await api.getPhase2AttentionQueue({ limit: 25, offset: 0, cohort: next, onlyNeedsAttention: attentionOnlyNeeds }).catch(() => ({ items: [], total: 0, limit: 25, offset: 0 }));
+                      setAttentionQueue({ items: qRes.items || [], total: qRes.total || 0, limit: qRes.limit || 25, offset: qRes.offset || 0 });
+                    }}
+                    className="form-input"
+                    style={{ fontSize: '0.8rem', minHeight: 34 }}
+                  >
+                    <option value="ALL">All Historical Cohorts</option>
+                    <option value="VERY_OLD">Very Old (5+ yrs)</option>
+                    <option value="OLD">Old (2-5 yrs)</option>
+                    <option value="RECENT">Recent (&lt;2 yrs)</option>
+                    <option value="UNKNOWN_DATE">Unknown Date</option>
+                  </select>
+                  <label style={{ display: 'inline-flex', alignItems: 'center', gap: '0.35rem', fontSize: '0.8rem', color: '#cbd5e1' }}>
+                    <input
+                      type="checkbox"
+                      checked={attentionOnlyNeeds}
+                      onChange={async e => {
+                        const checked = e.target.checked;
+                        setAttentionOnlyNeeds(checked);
+                        const qRes = await api.getPhase2AttentionQueue({ limit: 25, offset: 0, cohort: attentionCohortFilter, onlyNeedsAttention: checked }).catch(() => ({ items: [], total: 0, limit: 25, offset: 0 }));
+                        setAttentionQueue({ items: qRes.items || [], total: qRes.total || 0, limit: qRes.limit || 25, offset: qRes.offset || 0 });
+                      }}
+                    />
+                    Needs Attention Only
+                  </label>
+                </div>
+              </div>
+
+              {phase2Summary && (
+                <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(145px, 1fr))', gap: '0.65rem' }}>
+                  {[
+                    { label: 'Very Old (5+ yrs)', value: phase2Summary.historicalCohortCounts?.VERY_OLD ?? 0, color: '#f59e0b' },
+                    { label: 'Old (2-5 yrs)', value: phase2Summary.historicalCohortCounts?.OLD ?? 0, color: '#38bdf8' },
+                    { label: 'Recent (<2 yrs)', value: phase2Summary.historicalCohortCounts?.RECENT ?? 0, color: '#34d399' },
+                    { label: 'Overdue Follow-ups', value: phase2Summary.overdueFollowups ?? 0, color: '#f87171' },
+                    { label: 'Opted-In Permitted', value: phase2Summary.optedInPermitted ?? 0, color: '#6ee7b7' },
+                    { label: 'Suppressed / Opt-Out', value: phase2Summary.suppressedOrOptedOut ?? 0, color: '#fca5a5' },
+                  ].map(card => (
+                    <div key={card.label} style={{ padding: '0.65rem 0.8rem', borderRadius: 8, background: 'rgba(15,23,42,0.7)', border: '1px solid var(--border-subtle)' }}>
+                      <div style={{ fontSize: '0.7rem', color: '#94a3b8' }}>{card.label}</div>
+                      <strong style={{ fontSize: '1.15rem', color: card.color }}>{card.value}</strong>
+                    </div>
+                  ))}
+                </div>
+              )}
+
+              {attentionQueue.items.length === 0 ? (
+                <div style={{ padding: '1.5rem', textAlign: 'center', color: '#94a3b8', fontSize: '0.86rem' }}>
+                  No customers currently match this attention filter. Once customer datasets are imported, evidence-backed priorities will appear here automatically.
+                </div>
+              ) : (
+                <div className="saas-table-wrap">
+                  <table className="inventory-table" style={{ width: '100%' }}>
+                    <thead>
+                      <tr>
+                        <th>Customer</th>
+                        <th>Lifecycle &amp; Cohort</th>
+                        <th>Why Attention Needed</th>
+                        <th>Confidence</th>
+                        <th>Suggested Action</th>
+                        <th>Contact Permission</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {attentionQueue.items.map(item => (
+                        <tr key={item.customerId}>
+                          <td>
+                            <div style={{ fontWeight: 600, color: '#fff' }}>{item.customerName}</div>
+                            <div style={{ fontSize: '0.74rem', color: '#94a3b8' }}>{item.city || '—'}</div>
+                          </td>
+                          <td>
+                            <span style={{ fontSize: '0.72rem', fontWeight: 700, padding: '0.14rem 0.45rem', borderRadius: 999, background: 'rgba(56,189,248,0.16)', color: '#7dd3fc', marginRight: 4 }}>
+                              {item.lifecycleClass}
+                            </span>
+                            <span style={{ fontSize: '0.72rem', fontWeight: 700, padding: '0.14rem 0.45rem', borderRadius: 999, background: 'rgba(245,158,11,0.16)', color: '#fbbf24' }}>
+                              {String(item.historicalCohort || '').replace(/_/g, ' ')}
+                            </span>
+                          </td>
+                          <td style={{ fontSize: '0.8rem', color: '#e2e8f0' }}>
+                            <div>{item.whySelected}</div>
+                            {Array.isArray(item.evidence) && item.evidence.length > 0 && (
+                              <div style={{ fontSize: '0.72rem', color: '#94a3b8', marginTop: 2 }}>{item.evidence.slice(0, 2).join(' · ')}</div>
+                            )}
+                          </td>
+                          <td style={{ fontSize: '0.78rem', fontWeight: 600, color: item.dataConfidence === 'HIGH' ? '#6ee7b7' : item.dataConfidence === 'MEDIUM' ? '#fbbf24' : '#fca5a5' }}>
+                            {item.dataConfidence}
+                          </td>
+                          <td style={{ fontSize: '0.79rem', color: '#cbd5e1' }}>{item.suggestedNextAction}</td>
+                          <td>
+                            <span style={{ fontSize: '0.72rem', fontWeight: 700, padding: '0.14rem 0.45rem', borderRadius: 999, background: item.canContact ? 'rgba(16,185,129,0.16)' : 'rgba(239,68,68,0.16)', color: item.canContact ? '#6ee7b7' : '#fca5a5' }}>
+                              {String(item.communicationPermission || '').replace(/_/g, ' ')}
+                            </span>
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              )}
+            </div>
+          )}
+
           {/* 1. OVERVIEW */}
           {subTab === 'overview' && metrics && (
             <div style={{ display: 'flex', flexDirection: 'column', gap: '1.25rem' }}>

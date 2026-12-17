@@ -3,6 +3,8 @@ import { z } from 'zod';
 import { authenticateToken, AuthRequest } from '../middleware/auth.ts';
 import { validateBody } from '../middleware/security.ts';
 import { retentionRepository } from '../repositories/retentionRepository.ts';
+import { phase2RetentionService } from '../services/retention/phase2RetentionService.ts';
+import type { HistoricalRelationshipCohort, Phase2LifecycleClass } from '../services/retention/phase2LifecycleEngine.ts';
 import { TenantDomainError } from '../services/tenant/types.ts';
 import { withSaasTenant } from './saasApi.ts';
 
@@ -108,6 +110,37 @@ retentionRouter.get('/dashboard', authenticateToken, withSaasTenant('org:read'),
     res.json({ success: true, dashboard });
   } catch (err) {
     handleRetentionError(res, err, 'Failed to load customer retention dashboard.');
+  }
+});
+
+// Phase 2: Scalable SQL-backed Lifecycle & Historical Cohort Summary (zero full-table JS scan)
+retentionRouter.get('/phase2/summary', authenticateToken, withSaasTenant('org:read'), async (req: AuthRequest, res: Response) => {
+  try {
+    const summary = await phase2RetentionService.getSqlRetentionSummary(req.tenantContext!);
+    res.json({ success: true, summary });
+  } catch (err) {
+    handleRetentionError(res, err, 'Failed to load Phase 2 retention summary.');
+  }
+});
+
+// Phase 2: SQL-Paginated Needs-Attention & Explainable Retention Queue
+retentionRouter.get('/phase2/attention-queue', authenticateToken, withSaasTenant('org:read'), async (req: AuthRequest, res: Response) => {
+  try {
+    const limit = req.query.limit ? Number(req.query.limit) : 25;
+    const offset = req.query.offset ? Number(req.query.offset) : 0;
+    const lifecycle = req.query.lifecycle ? (String(req.query.lifecycle) as Phase2LifecycleClass) : undefined;
+    const cohort = req.query.cohort ? (String(req.query.cohort) as HistoricalRelationshipCohort) : undefined;
+    const onlyNeedsAttention = req.query.onlyNeedsAttention === 'true';
+    const queue = await phase2RetentionService.getPaginatedAttentionQueue(req.tenantContext!, {
+      limit,
+      offset,
+      lifecycle,
+      cohort,
+      onlyNeedsAttention,
+    });
+    res.json({ success: true, ...queue });
+  } catch (err) {
+    handleRetentionError(res, err, 'Failed to load Phase 2 attention queue.');
   }
 });
 

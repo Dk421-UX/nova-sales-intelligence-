@@ -905,6 +905,10 @@ async function runSuite() {
   const { runPhase1FoundationTests } = await import('./phase1FoundationTests.ts');
   await runPhase1FoundationTests(assert);
 
+  // Test Group 39: Staff TenantContext Fix, NOVA Owner/Staff Invitations, Role Reassignment & Phase 2 Lifecycle/Retention
+  const { runTenantContextAndPhase2Tests } = await import('./tenantContextAndPhase2Tests.ts');
+  await runTenantContextAndPhase2Tests(assert);
+
   // -------------------------------------------------------------
   // SUMMARY & CLEANUP
   // -------------------------------------------------------------

@@ -38,10 +38,13 @@ export interface UnifiedTimelineEvent {
     | 'COMM_DELIVERED'
     | 'COMM_FAILED'
     | 'COMM_REPLY_RECEIVED'
-    | 'CONSENT_UPDATED';
+    | 'CONSENT_UPDATED'
+    | 'CONNECT_INTERACTION'
+    | 'CAMPAIGN_INTERACTION'
+    | 'RELATIONSHIP_URL_EVENT';
   occurredAt: string | null;
   timestampUnknown: boolean;
-  sourceModule: 'CUSTOMERS' | 'PURCHASES' | 'ENQUIRIES' | 'RETENTION' | 'COMMUNICATIONS';
+  sourceModule: 'CUSTOMERS' | 'PURCHASES' | 'ENQUIRIES' | 'RETENTION' | 'COMMUNICATIONS' | 'CONNECT' | 'CAMPAIGNS' | 'RELATIONSHIP_URL';
   sourceRecordId: string;
   title: string;
   description: string;
@@ -197,6 +200,9 @@ export function buildUnifiedRelationshipTimeline(
     lifecycleEvents: any[];
     communications: any[];
     consents: any[];
+    connectInteractions?: any[];
+    campaignInteractions?: any[];
+    relationshipUrlEvents?: any[];
   },
   pagination: { offset?: number; limit?: number } = {}
 ): { events: UnifiedTimelineEvent[]; total: number; offset: number; limit: number } {
@@ -326,6 +332,52 @@ export function buildUnifiedRelationshipTimeline(
       title: `${c.channel_type} consent: ${c.consent_status}`,
       description: `Source: ${c.consent_source || 'CRM_MANUAL'}`,
       actor: c.recorded_by || null,
+    });
+  }
+
+  for (const cm of input.connectInteractions || []) {
+    if (cm.visibility === 'INTERNAL_NOTE') continue;
+    const ts = cm.created_at || cm.occurred_at || null;
+    all.push({
+      eventId: `ev_conn_${cm.id}`,
+      eventType: 'CONNECT_INTERACTION',
+      occurredAt: ts,
+      timestampUnknown: !ts,
+      sourceModule: 'CONNECT',
+      sourceRecordId: cm.id,
+      title: `VIYAAN CONNECT (${cm.channel_type || 'INBOX'})${cm.sender_type === 'CUSTOMER' ? ' — Customer message' : ' — Staff reply'}`,
+      description: String(cm.body_text || cm.subject || 'Conversation activity').slice(0, 180),
+      actor: cm.sender_id || null,
+    });
+  }
+
+  for (const camp of input.campaignInteractions || []) {
+    const ts = camp.updated_at || camp.created_at || null;
+    all.push({
+      eventId: `ev_camp_${camp.id}`,
+      eventType: 'CAMPAIGN_INTERACTION',
+      occurredAt: ts,
+      timestampUnknown: !ts,
+      sourceModule: 'CAMPAIGNS',
+      sourceRecordId: camp.id,
+      title: `Campaign (${camp.channel_type || 'MULTI'}) — ${camp.state || camp.status || 'RECORDED'}`,
+      description: String(camp.campaign_name || camp.subject || `Delivery state: ${camp.state || 'PENDING'}`).slice(0, 180),
+      actor: null,
+    });
+  }
+
+  for (const rel of input.relationshipUrlEvents || []) {
+    const ts = rel.occurred_at || rel.created_at || null;
+    all.push({
+      eventId: `ev_rurl_${rel.id}`,
+      eventType: 'RELATIONSHIP_URL_EVENT',
+      occurredAt: ts,
+      timestampUnknown: !ts,
+      sourceModule: 'RELATIONSHIP_URL',
+      sourceRecordId: rel.id,
+      title: rel.title || 'Relationship URL activity',
+      description: String(rel.description || 'Customer accessed permanent relationship workspace.').slice(0, 180),
+      actor: null,
     });
   }
 

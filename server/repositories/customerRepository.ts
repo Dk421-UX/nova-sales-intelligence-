@@ -402,6 +402,22 @@ export const customerRepository = {
           qualityIssues: issuesRes.rows,
           preferences,
         });
+        let connectInteractions: any[] = [];
+        try {
+          const connRes = await db.query<any>(
+            `SELECT m.id, m.body_text, m.sender_type, m.sender_id, m.visibility, m.created_at,
+                    c.channel_type, c.subject
+             FROM connect_messages m
+             JOIN connect_conversations c ON c.id = m.conversation_id
+             WHERE c.organization_id = $1 AND c.customer_id = $2 AND m.visibility <> 'INTERNAL_NOTE'
+             ORDER BY m.created_at DESC LIMIT 50`,
+            [ctx.organizationId, customerId]
+          );
+          connectInteractions = connRes.rows || [];
+        } catch {
+          connectInteractions = [];
+        }
+
         const relationshipTimeline = buildUnifiedRelationshipTimeline(
           {
             customer: cRes.rows[0],
@@ -412,6 +428,8 @@ export const customerRepository = {
             lifecycleEvents: lifecycleRes.rows,
             communications: mergedComms,
             consents: consentsRes.rows,
+            connectInteractions,
+            campaignInteractions: execItemsRes.rows,
           },
           timelinePagination
         );
@@ -642,6 +660,22 @@ export const customerRepository = {
       qualityIssues,
       preferences,
     });
+    let connectInteractions: any[] = [];
+    try {
+      connectInteractions = db
+        .prepare(
+          `SELECT m.id, m.body_text, m.sender_type, m.sender_id, m.visibility, m.created_at,
+                  c.channel_type, c.subject
+           FROM connect_messages m
+           JOIN connect_conversations c ON c.id = m.conversation_id
+           WHERE c.organization_id = ? AND c.customer_id = ? AND m.visibility <> 'INTERNAL_NOTE'
+           ORDER BY m.created_at DESC LIMIT 50`
+        )
+        .all(ctx.organizationId, customerId) as any[];
+    } catch {
+      connectInteractions = [];
+    }
+
     const relationshipTimeline = buildUnifiedRelationshipTimeline(
       {
         customer,
@@ -652,6 +686,7 @@ export const customerRepository = {
         lifecycleEvents,
         communications,
         consents,
+        connectInteractions,
       },
       timelinePagination
     );
