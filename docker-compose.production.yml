@@ -56,6 +56,34 @@ services:
         limits:
           memory: 1536M
 
+  viyaan-comm-worker:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    command: ["npm", "run", "worker:comm"]
+    restart: unless-stopped
+    stop_grace_period: 30s
+    depends_on:
+      postgres:
+        condition: service_healthy
+      viyaan-app:
+        condition: service_healthy
+    env_file:
+      - .env.production
+    environment:
+      NODE_ENV: production
+      POSTGRES_ENABLED: "true"
+      POSTGRES_ENFORCE_RESTRICTED_ROLE: "true"
+      COMM_WORKER_POLL_MS: ${COMM_WORKER_POLL_MS:-2000}
+      COMM_WORKER_CONCURRENCY: ${COMM_WORKER_CONCURRENCY:-4}
+      COMM_WORKER_LEASE_MS: ${COMM_WORKER_LEASE_MS:-30000}
+    networks:
+      - viyaan_internal
+    deploy:
+      resources:
+        limits:
+          memory: 512M
+
   caddy:
     image: caddy:2-alpine
     restart: unless-stopped

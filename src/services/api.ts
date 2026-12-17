@@ -2333,6 +2333,113 @@ export const api = {
   },
 
   // ==========================================
+  // PHASE 5 UNIVERSAL COMMUNICATION API (/api/v1/communications)
+  // ==========================================
+
+  async v1SendCommunication(payload: {
+    customerId?: string | null;
+    channel: 'WHATSAPP' | 'SMS' | 'TELEGRAM' | 'EMAIL' | 'WEB_PUSH';
+    recipientAddress: string;
+    subject?: string | null;
+    bodyText: string;
+    messageCategory?: string;
+    templateId?: string | null;
+    idempotencyKey?: string;
+  }) {
+    return request<{ success: boolean; message: any; deduplicated: boolean; suppressed: boolean }>(
+      '/v1/communications/send',
+      {
+        method: 'POST',
+        headers: getCrmHeaders({ 'Content-Type': 'application/json' }),
+        body: JSON.stringify(payload),
+      },
+      'Failed to enqueue communication message'
+    );
+  },
+
+  async v1ListCommMessages(params?: { customerId?: string; channel?: string; status?: string; limit?: number }) {
+    const qs = new URLSearchParams();
+    if (params?.customerId) qs.set('customerId', params.customerId);
+    if (params?.channel) qs.set('channel', params.channel);
+    if (params?.status) qs.set('status', params.status);
+    if (params?.limit) qs.set('limit', String(params.limit));
+    const suffix = qs.toString() ? `?${qs.toString()}` : '';
+    return request<{ success: boolean; messages: any[] }>(
+      `/v1/communications/messages${suffix}`,
+      { headers: getCrmHeaders() },
+      'Failed to load communication messages'
+    );
+  },
+
+  async v1CancelCommMessage(messageId: string) {
+    return request<{ success: boolean; message: any }>(
+      `/v1/communications/messages/${encodeURIComponent(messageId)}/cancel`,
+      { method: 'POST', headers: getCrmHeaders() },
+      'Failed to cancel message'
+    );
+  },
+
+  async v1ListCommProviders() {
+    return request<{ success: boolean; providers: any[]; webPush: any; emailDnsGuidance: any }>(
+      '/v1/communications/providers',
+      { headers: getCrmHeaders() },
+      'Failed to load communication providers'
+    );
+  },
+
+  async v1TestCommProvider(providerId: string) {
+    return request<{ success: boolean; testResult: { ok: boolean; detail: string } }>(
+      `/v1/communications/providers/${encodeURIComponent(providerId)}/test`,
+      { method: 'POST', headers: getCrmHeaders() },
+      'Failed to test provider connection'
+    );
+  },
+
+  async v1GetCommAnalytics() {
+    return request<{ success: boolean; analytics: any }>(
+      '/v1/communications/analytics',
+      { headers: getCrmHeaders() },
+      'Failed to load communication analytics'
+    );
+  },
+
+  async v1GetWorkerHealth() {
+    return request<{ success: boolean; workerHealth: any }>(
+      '/v1/communications/worker/health',
+      { headers: getCrmHeaders() },
+      'Failed to load worker health'
+    );
+  },
+
+  async v1ListCommApiKeys() {
+    return request<{ success: boolean; apiKeys: any[] }>(
+      '/v1/communications/api-keys',
+      { headers: getCrmHeaders() },
+      'Failed to load communication API keys'
+    );
+  },
+
+  async v1CreateCommApiKey(payload: { name: string; scopes?: string[]; rateLimitPerMin?: number }) {
+    return request<{ success: boolean; metadata: any; plaintextKey: string }>(
+      '/v1/communications/api-keys',
+      {
+        method: 'POST',
+        headers: getCrmHeaders({ 'Content-Type': 'application/json' }),
+        body: JSON.stringify(payload),
+      },
+      'Failed to create API key'
+    );
+  },
+
+  async v1RevokeCommApiKey(keyId: string) {
+    return request<{ success: boolean }>(
+      `/v1/communications/api-keys/${encodeURIComponent(keyId)}/revoke`,
+      { method: 'POST', headers: getCrmHeaders() },
+      'Failed to revoke API key'
+    );
+  },
+
+  // ==========================================
   // STAGE 5.5 INTELLIGENT CAMPAIGN STUDIO
   // ==========================================
 

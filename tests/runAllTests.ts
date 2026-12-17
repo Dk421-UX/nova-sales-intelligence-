@@ -917,6 +917,10 @@ async function runSuite() {
   const { runPhase4RelationshipSpaceTests } = await import('./phase4RelationshipSpaceTests.ts');
   await runPhase4RelationshipSpaceTests(assert);
 
+  // Test Group 42: Phase 5 Universal Communication & Notification Platform
+  const { runPhase5CommunicationPlatformTests } = await import('./phase5CommunicationPlatformTests.ts');
+  await runPhase5CommunicationPlatformTests(assert);
+
   // -------------------------------------------------------------
   // SUMMARY & CLEANUP
   // -------------------------------------------------------------

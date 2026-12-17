@@ -2243,4 +2243,127 @@ export function runMigrations(db: DatabaseType = getDb()) {
     applyM36();
     console.log('[Migration] Applied: 036_customer_relationship_spaces');
   }
+
+  // Migration 37: Phase 5 Universal Communication & Notification Infrastructure
+  if (!appliedVersions.has(37)) {
+    const applyM37 = db.transaction(() => {
+      db.exec(`
+        CREATE TABLE IF NOT EXISTS comm_outbox_messages (
+          id TEXT PRIMARY KEY,
+          organization_id TEXT NOT NULL,
+          customer_id TEXT,
+          channel TEXT NOT NULL,
+          provider_name TEXT NOT NULL,
+          message_category TEXT NOT NULL DEFAULT 'TRANSACTIONAL',
+          recipient_address TEXT NOT NULL,
+          template_id TEXT,
+          subject TEXT,
+          body_text TEXT NOT NULL,
+          payload_json TEXT NOT NULL DEFAULT '{}',
+          idempotency_key TEXT NOT NULL,
+          status TEXT NOT NULL DEFAULT 'PENDING',
+          attempt_count INTEGER NOT NULL DEFAULT 0,
+          max_attempts INTEGER NOT NULL DEFAULT 5,
+          next_retry_at TEXT,
+          lease_owner TEXT,
+          lease_expires_at TEXT,
+          provider_message_id TEXT,
+          error_class TEXT,
+          error_code TEXT,
+          error_message TEXT,
+          dead_lettered_at TEXT,
+          sent_at TEXT,
+          delivered_at TEXT,
+          created_by TEXT NOT NULL,
+          created_at TEXT NOT NULL,
+          updated_at TEXT NOT NULL,
+          UNIQUE (organization_id, idempotency_key)
+        );
+        CREATE TABLE IF NOT EXISTS comm_outbox_events (
+          id TEXT PRIMARY KEY,
+          organization_id TEXT NOT NULL,
+          message_id TEXT NOT NULL REFERENCES comm_outbox_messages(id) ON DELETE CASCADE,
+          previous_status TEXT,
+          new_status TEXT NOT NULL,
+          event_source TEXT NOT NULL,
+          provider_event_id TEXT,
+          detail TEXT,
+          metadata_json TEXT NOT NULL DEFAULT '{}',
+          created_at TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS comm_api_keys (
+          id TEXT PRIMARY KEY,
+          organization_id TEXT NOT NULL,
+          name TEXT NOT NULL,
+          key_prefix TEXT NOT NULL,
+          key_hash TEXT NOT NULL UNIQUE,
+          scopes_json TEXT NOT NULL DEFAULT '["comm:send","comm:read"]',
+          rate_limit_per_min INTEGER NOT NULL DEFAULT 60,
+          status TEXT NOT NULL DEFAULT 'ACTIVE',
+          last_used_at TEXT,
+          revoked_at TEXT,
+          created_by TEXT NOT NULL,
+          created_at TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS customer_web_push_subscriptions (
+          id TEXT PRIMARY KEY,
+          organization_id TEXT NOT NULL,
+          customer_id TEXT NOT NULL,
+          endpoint TEXT NOT NULL,
+          p256dh TEXT NOT NULL,
+          auth_secret TEXT NOT NULL,
+          device_label TEXT,
+          user_agent TEXT,
+          status TEXT NOT NULL DEFAULT 'ACTIVE',
+          last_delivered_at TEXT,
+          last_error TEXT,
+          created_at TEXT NOT NULL,
+          updated_at TEXT NOT NULL,
+          UNIQUE (organization_id, endpoint)
+        );
+        CREATE TABLE IF NOT EXISTS customer_notification_preferences (
+          id TEXT PRIMARY KEY,
+          organization_id TEXT NOT NULL,
+          customer_id TEXT NOT NULL,
+          whatsapp_enabled INTEGER NOT NULL DEFAULT 1,
+          sms_enabled INTEGER NOT NULL DEFAULT 1,
+          telegram_enabled INTEGER NOT NULL DEFAULT 1,
+          email_enabled INTEGER NOT NULL DEFAULT 1,
+          web_push_enabled INTEGER NOT NULL DEFAULT 0,
+          quiet_hours_start TEXT,
+          quiet_hours_end TEXT,
+          timezone TEXT NOT NULL DEFAULT 'Asia/Kolkata',
+          max_messages_per_day INTEGER NOT NULL DEFAULT 5,
+          opted_out_all INTEGER NOT NULL DEFAULT 0,
+          updated_at TEXT NOT NULL,
+          UNIQUE (organization_id, customer_id)
+        );
+        CREATE TABLE IF NOT EXISTS comm_worker_heartbeats (
+          worker_id TEXT PRIMARY KEY,
+          status TEXT NOT NULL DEFAULT 'RUNNING',
+          active_jobs INTEGER NOT NULL DEFAULT 0,
+          processed_count INTEGER NOT NULL DEFAULT 0,
+          failed_count INTEGER NOT NULL DEFAULT 0,
+          retry_count INTEGER NOT NULL DEFAULT 0,
+          avg_latency_ms REAL NOT NULL DEFAULT 0,
+          last_heartbeat_at TEXT NOT NULL,
+          started_at TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_sq_com_queue_poll ON comm_outbox_messages (status, next_retry_at, created_at);
+        CREATE INDEX IF NOT EXISTS idx_sq_com_org_created ON comm_outbox_messages (organization_id, created_at DESC);
+        CREATE INDEX IF NOT EXISTS idx_sq_com_org_customer ON comm_outbox_messages (organization_id, customer_id, created_at DESC);
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_sq_coe_org_provider_event ON comm_outbox_events (organization_id, provider_event_id) WHERE provider_event_id IS NOT NULL;
+        CREATE INDEX IF NOT EXISTS idx_sq_coe_org_msg_created ON comm_outbox_events (organization_id, message_id, created_at ASC);
+        CREATE INDEX IF NOT EXISTS idx_sq_cak_org_status ON comm_api_keys (organization_id, status);
+        CREATE INDEX IF NOT EXISTS idx_sq_cwps_org_customer ON customer_web_push_subscriptions (organization_id, customer_id, status);
+      `);
+      db.prepare('INSERT INTO schema_migrations (version, name, applied_at) VALUES (?, ?, ?)').run(
+        37,
+        '037_universal_communication_platform',
+        new Date().toISOString()
+      );
+    });
+    applyM37();
+    console.log('[Migration] Applied: 037_universal_communication_platform');
+  }
 }
