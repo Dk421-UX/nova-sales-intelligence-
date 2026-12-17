@@ -57,8 +57,8 @@ export const config = {
   aiApiUrl: process.env.GROQ_API_URL || (process.env.GROK_API_URL ? process.env.GROK_API_URL : 'https://api.groq.com/openai/v1'),
   aiModel: process.env.GROQ_MODEL || process.env.GROK_MODEL || 'llama-3.3-70b-versatile',
 
-  // Official Nova Website Configuration
-  officialWebsiteUrl: process.env.NOVA_OFFICIAL_WEBSITE_URL || 'https://novalifespace.in',
+  // Tenant Adapter Website Reference (configurable per deployment via PILOT_TENANT_WEBSITE_URL / NOVA_OFFICIAL_WEBSITE_URL)
+  officialWebsiteUrl: process.env.PILOT_TENANT_WEBSITE_URL || process.env.NOVA_OFFICIAL_WEBSITE_URL || 'https://novalifespace.in',
 
   // Data Freshness Engine Thresholds (in Hours)
   freshness: {

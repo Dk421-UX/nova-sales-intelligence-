@@ -81,6 +81,12 @@ function verifyAndAttachJwt(token: string, req: AuthRequest, res: Response, next
   });
 }
 
+// Optional test hook for deterministic fail-closed revocation testing
+let revocationCheckerOverride: ((token: string) => Promise<boolean>) | null = null;
+export function setRevocationCheckerForTests(fn: ((token: string) => Promise<boolean>) | null): void {
+  revocationCheckerOverride = fn;
+}
+
 export function authenticateToken(req: AuthRequest, res: Response, next: NextFunction) {
   const authHeader = req.headers['authorization'];
   const token = authHeader && authHeader.split(' ')[1];
@@ -93,21 +99,37 @@ export function authenticateToken(req: AuthRequest, res: Response, next: NextFun
     return res.status(401).json({ error: 'Session has been signed out. Please sign in again.', code: 'SESSION_REVOKED' });
   }
 
-  if (!isPostgresEnabled()) {
-    if (isAccessTokenRevokedSqliteSync(token)) {
-      return res.status(401).json({ error: 'Session has been signed out. Please sign in again.', code: 'SESSION_REVOKED' });
+  if (!revocationCheckerOverride && !isPostgresEnabled()) {
+    try {
+      if (isAccessTokenRevokedSqliteSync(token)) {
+        return res.status(401).json({ error: 'Session has been signed out. Please sign in again.', code: 'SESSION_REVOKED' });
+      }
+      return verifyAndAttachJwt(token, req, res, next);
+    } catch (err: any) {
+      console.error('[Auth] Revocation check failed (SQLite) — failing closed:', err?.message || err);
+      return res.status(503).json({
+        error: 'Authentication verification is temporarily unavailable. Please retry shortly.',
+        code: 'AUTH_REVOCATION_UNAVAILABLE',
+      });
     }
-    return verifyAndAttachJwt(token, req, res, next);
   }
 
-  return isAccessTokenRevokedPersistent(token)
+  const checkFn = revocationCheckerOverride || isAccessTokenRevokedPersistent;
+  return checkFn(token)
     .then(revoked => {
       if (revoked) {
         return res.status(401).json({ error: 'Session has been signed out. Please sign in again.', code: 'SESSION_REVOKED' });
       }
       return verifyAndAttachJwt(token, req, res, next);
     })
-    .catch(() => verifyAndAttachJwt(token, req, res, next));
+    .catch((err: any) => {
+      // Fail closed: NEVER accept a token when revocation verification fails
+      console.error('[Auth] Persistent revocation check failed — failing closed:', err?.message || err);
+      return res.status(503).json({
+        error: 'Authentication verification is temporarily unavailable. Please retry shortly.',
+        code: 'AUTH_REVOCATION_UNAVAILABLE',
+      });
+    });
 }
 
 export function requireRole(allowedRoles: ('ADMIN' | 'CRM_STAFF')[]) {

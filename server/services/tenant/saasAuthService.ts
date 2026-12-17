@@ -2,6 +2,7 @@ import bcrypt from 'bcryptjs';
 import crypto from 'crypto';
 import jwt from 'jsonwebtoken';
 import { config } from '../../config.ts';
+import { getPilotTenantAdapterConfig } from './adapters/pilotTenantAdapter.ts';
 import { getDb } from '../../db/database.ts';
 import { isPostgresEnabled } from '../../db/postgres/pool.ts';
 import { withPostgresTransaction } from '../../db/postgres/transaction.ts';
@@ -149,40 +150,32 @@ function getSqlitePermissionsForRoles(roleKeys: string[]): PermissionKey[] {
 
 function ensureLocalNovaPilotOrg(sqlite: any, legacyUser?: { id: string; username: string; email: string; full_name: string; role: string }) {
   const now = new Date().toISOString();
-  const novaOrgId = '00000000-0000-4000-8000-000000000001';
+  const pilot = getPilotTenantAdapterConfig();
 
   sqlite
     .prepare(
       `INSERT INTO saas_organizations (id, slug, display_name, status, created_at, updated_at)
-       VALUES (?, 'nova', 'NOVA Life Space', 'ACTIVE', ?, ?)
+       VALUES (?, ?, ?, 'ACTIVE', ?, ?)
        ON CONFLICT(slug) DO NOTHING`
     )
-    .run(novaOrgId, now, now);
+    .run(pilot.organizationId, pilot.slug, pilot.displayName, now, now);
 
-  const orgRow = sqlite.prepare(`SELECT id FROM saas_organizations WHERE slug = 'nova'`).get() as { id: string };
+  const orgRow = sqlite.prepare(`SELECT id FROM saas_organizations WHERE slug = ?`).get(pilot.slug) as { id: string };
   sqlite
     .prepare(
       `INSERT INTO saas_organization_settings (
          organization_id, branding, public_catalog_enabled, business_category, country,
          enabled_modules, custom_config, created_at, updated_at
-       ) VALUES (?, ?, 1, 'real_estate', 'India', ?, ?, ?, ?)
+       ) VALUES (?, ?, 1, ?, ?, ?, ?, ?, ?)
        ON CONFLICT(organization_id) DO NOTHING`
     )
     .run(
       orgRow.id,
-      JSON.stringify({
-        brandName: 'NOVA Life Space',
-        tagline: 'Verified Plots, Villas & Apartments',
-        logoUrl: '/nova-logo.png',
-        websiteUrl: config.officialWebsiteUrl,
-        accentColor: '#d4af37',
-      }),
+      JSON.stringify(pilot.branding),
+      pilot.businessCategory,
+      pilot.country,
       JSON.stringify(DEFAULT_ENABLED_MODULES),
-      JSON.stringify({
-        cities: ['Chennai', 'Coimbatore', 'Thiruvallur'],
-        pilotTenant: true,
-        supportsCadLayouts: true,
-      }),
+      JSON.stringify(pilot.customConfig),
       now,
       now
     );

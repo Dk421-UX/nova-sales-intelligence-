@@ -10,7 +10,7 @@ import { GrokProvider } from '../server/services/ai/grokProvider.ts';
 import { officialWebsiteService } from '../server/services/officialWebsiteService.ts';
 import { layoutAnalysisService } from '../server/services/layoutAnalysisService.ts';
 import { calculateFreshness } from '../server/services/freshnessService.ts';
-import * as xlsx from 'xlsx';
+import { buildXlsxBufferSync } from '../server/services/ingestion/spreadsheetAdapter.ts';
 import path from 'path';
 import fs from 'fs';
 
@@ -198,7 +198,6 @@ async function runSuite() {
   // TEST GROUP 5: Excel Import Ultra-Safe Mode, APPLIED Bug Regression & Transaction Safety
   // -------------------------------------------------------------
   console.log('\n--- TEST GROUP 5: Excel Import & "APPLIED" Bug Regression ---');
-  const testWb = xlsx.utils.book_new();
   const wsData = [
     ['S.No', 'Plot No', 'Sq.Ft', 'Facing', 'Status'],
     [1, 'Plot 101', 1500, 'East', 'BOOKED'],        // Status update for existing Plot 101
@@ -206,9 +205,7 @@ async function runSuite() {
     [3, 'Plot 103', 1800, 'South', 'AVAILABLE'],    // New property
     [4, 'Plot 104', 1200, 'West', 'APPLIED'],       // Row with status "APPLIED" (unsupported status value test)
   ];
-  const testWs = xlsx.utils.aoa_to_sheet(wsData);
-  xlsx.utils.book_append_sheet(testWb, testWs, 'Diya Gardens');
-  const excelBuffer = xlsx.write(testWb, { type: 'buffer', bookType: 'xlsx' });
+  const excelBuffer = buildXlsxBufferSync([{ name: 'Diya Gardens', rows: wsData }]);
 
   const preview = generateImportPreview(excelBuffer, 'test.xlsx', 'proj_nova_diya_gardens', 'Diya Gardens', 'usr_admin');
   assert(preview.rows.filter(r => r.changeType === 'NEW').length === 1, 'Preview correctly identifies 1 NEW plot (Plot 103)');
@@ -222,15 +219,12 @@ async function runSuite() {
   );
 
   // Now create a clean valid Excel to test applyImport transaction execution
-  const cleanWb = xlsx.utils.book_new();
   const cleanWsData = [
     ['S.No', 'Plot No', 'Sq.Ft', 'Facing', 'Status'],
     [1, 'Plot 101', 1500, 'East', 'BOOKED'],        // Status change
     [2, 'Plot 103', 1800, 'South', 'AVAILABLE'],    // New property
   ];
-  const cleanWs = xlsx.utils.aoa_to_sheet(cleanWsData);
-  xlsx.utils.book_append_sheet(cleanWb, cleanWs, 'Diya Gardens');
-  const cleanBuffer = xlsx.write(cleanWb, { type: 'buffer', bookType: 'xlsx' });
+  const cleanBuffer = buildXlsxBufferSync([{ name: 'Diya Gardens', rows: cleanWsData }]);
 
   const cleanPreview = generateImportPreview(cleanBuffer, 'clean_test.xlsx', 'proj_nova_diya_gardens', 'Diya Gardens', 'usr_admin');
   assert(cleanPreview.summary.invalidCount === 0, 'Clean preview contains 0 invalid rows');
@@ -734,19 +728,18 @@ async function runSuite() {
     assert(!maskSensitiveValue('alice@example.com', true).includes('alice@'), 'Sensitive masking hides raw customer email in operational views');
 
     // 4. Multi-Dataset Classification + Semicolon BOM CSV + Duplicates + Execution + Idempotence + Reanalysis
-    const customerWb = xlsx.utils.book_new();
-    xlsx.utils.book_append_sheet(customerWb, xlsx.utils.aoa_to_sheet([['Overview Note']]), 'Cover');
-    xlsx.utils.book_append_sheet(
-      customerWb,
-      xlsx.utils.aoa_to_sheet([
-        ['Client Name', 'Mobile', 'Email', 'City'],
-        ['Meera Nair', '9840012345', 'meera@domain.com', 'Chennai'],
-        ['Meera N.', '+91 98400 12345', 'meera2@domain.com', 'Chennai'],
-        ['=CMD|calc', '123', 'not-email', 'Coimbatore'],
-      ]),
-      'Customers'
-    );
-    const customerXlsxBuf = xlsx.write(customerWb, { type: 'buffer', bookType: 'xlsx' }) as Buffer;
+    const customerXlsxBuf = buildXlsxBufferSync([
+      { name: 'Cover', rows: [['Overview Note']] },
+      {
+        name: 'Customers',
+        rows: [
+          ['Client Name', 'Mobile', 'Email', 'City'],
+          ['Meera Nair', '9840012345', 'meera@domain.com', 'Chennai'],
+          ['Meera N.', '+91 98400 12345', 'meera2@domain.com', 'Chennai'],
+          ['=CMD|calc', '123', 'not-email', 'Coimbatore'],
+        ],
+      },
+    ]);
 
     const analysis1 = await analyzeAndStageIngestion(testCtx, {
       buffer: customerXlsxBuf,
@@ -907,6 +900,10 @@ async function runSuite() {
   // Test Group 37: Intelligent Data Import Manager, Provenance-Aware Safe Cleanup, Stuck-Import Recovery & Security
   const { runImportManagerTests } = await import('./importManagerTests.ts');
   await runImportManagerTests(assert);
+
+  // Test Group 38: Phase 1 Data Engineering & Security Foundation (ExcelJS, csv-parse, DuckDB/Parquet, Fail-Closed Auth, HKDF Vault, Core Isolation)
+  const { runPhase1FoundationTests } = await import('./phase1FoundationTests.ts');
+  await runPhase1FoundationTests(assert);
 
   // -------------------------------------------------------------
   // SUMMARY & CLEANUP

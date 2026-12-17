@@ -83,7 +83,7 @@
 
 | Variable Name | Scope | Purpose |
 |---|---|---|
-| `COMM_CREDENTIAL_MASTER_KEY` | Recommended locally; **Required in production** | Master secret (≥ 16 chars) hashed via SHA-256 into a 32-byte AES-256-GCM encryption key. If unset locally, an ephemeral per-process key is used (saved secrets will not decrypt after restart). |
+| `COMM_CREDENTIAL_MASTER_KEY` | Recommended locally; **Required in production** | Master secret (≥ 16 chars) used with HKDF-SHA256 (per-secret 16-byte random salt) for AES-256-GCM `v2` encryption (backward-compatible with legacy `v1` SHA-256 envelopes). If unset locally, an ephemeral per-process key is used. |
 | `COMM_CREDENTIAL_KEY_ID` | Optional (default `v1`) | Active key version identifier for zero-downtime key rotation. |
 | `COMM_CREDENTIAL_MASTER_KEY_<KEY_ID>` | Optional (key rotation) | Historical key material allowing decryption of older envelopes during rotation. |
 
@@ -107,4 +107,20 @@ Provider tokens, secrets, and webhook signing secrets are **NOT** global environ
 | `SUPABASE_URL` | Optional | Supabase project URL for legacy cloud storage / hydration fallback. |
 | `SUPABASE_ANON_KEY` / `SUPABASE_PUBLISHABLE_KEY` | Optional | Supabase public client key. |
 | `SUPABASE_SERVICE_ROLE_KEY` / `SUPABASE_SECRET_KEY` | Optional | Supabase server-side administrative key. |
-| `NOVA_OFFICIAL_WEBSITE_URL` | Optional (default `https://novalifespace.in`) | Tenant-configurable external website URL for the NOVA public storefront. |
+| `NOVA_OFFICIAL_WEBSITE_URL` | Optional (default `https://novalifespace.in`) | Legacy alias for `PILOT_TENANT_WEBSITE_URL` (used by the explicit pilot tenant adapter). |
+
+---
+
+## 9. Phase 1 Ingestion, Embedded Analytics, Rate-Limit & Tenant Adapter Variables
+
+| Variable Name | Default | Purpose |
+|---|---|---|
+| `INGESTION_MAX_FILE_BYTES` | `15728640` (15 MB) | Maximum allowed spreadsheet/CSV upload size in bytes. |
+| `INGESTION_MAX_ROWS` | `25000` | Default maximum rows per uploaded dataset (overridable per tenant/policy). |
+| `INGESTION_MAX_COLUMNS` | `150` | Maximum populated columns per worksheet. |
+| `INGESTION_MAX_UNCOMPRESSED_BYTES` | `67108864` (64 MB) | ZIP-bomb decompression safety ceiling for OOXML `.xlsx` archives. |
+| `INGESTION_PARSE_TIMEOUT_MS` | `60000` | Maximum parsing timeout (ms) before aborting streaming workbook/CSV parsing. |
+| `DUCKDB_MEMORY_LIMIT` | `256MB` | In-process DuckDB memory cap so analytical workloads never starve Node.js. |
+| `DUCKDB_THREADS` | `2` | Worker thread count for embedded DuckDB columnar profiling & Parquet queries (`1..4`). |
+| `RATE_LIMIT_MAX_BUCKETS` | `20000` | Hard cap on in-memory rate-limit buckets before LRU/expired eviction runs. |
+| `PILOT_TENANT_ORG_ID` / `PILOT_TENANT_SLUG` / `PILOT_TENANT_NAME` / `PILOT_TENANT_WEBSITE_URL` | NOVA pilot defaults | Explicit configuration for the optional first-tenant pilot adapter (`server/services/tenant/adapters/pilotTenantAdapter.ts`). |

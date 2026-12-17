@@ -3,10 +3,32 @@ import { ZodType } from 'zod';
 
 type Bucket = { count: number; resetAt: number };
 const buckets = new Map<string, Bucket>();
+const MAX_RATE_LIMIT_BUCKETS = Math.max(1000, Number(process.env.RATE_LIMIT_MAX_BUCKETS || 20_000));
+const PRUNE_INTERVAL_MS = 60_000;
+let lastPruneAt = 0;
+
+function pruneExpiredBuckets(now: number): void {
+  if (now - lastPruneAt < PRUNE_INTERVAL_MS && buckets.size < MAX_RATE_LIMIT_BUCKETS) return;
+  lastPruneAt = now;
+  for (const [k, b] of buckets.entries()) {
+    if (b.resetAt <= now) buckets.delete(k);
+  }
+  // Hard cap: evict oldest inserted keys if still above ceiling under flood attack
+  if (buckets.size >= MAX_RATE_LIMIT_BUCKETS) {
+    const excess = buckets.size - Math.floor(MAX_RATE_LIMIT_BUCKETS * 0.8);
+    let removed = 0;
+    for (const k of buckets.keys()) {
+      buckets.delete(k);
+      removed++;
+      if (removed >= excess) break;
+    }
+  }
+}
 
 export function rateLimit(name: string, max: number, windowMs: number) {
   return (req: Request, res: Response, next: NextFunction) => {
     const now = Date.now();
+    pruneExpiredBuckets(now);
     const key = `${name}:${req.ip || 'unknown'}`;
     const existing = buckets.get(key);
     const bucket = !existing || existing.resetAt <= now ? { count: 0, resetAt: now + windowMs } : existing;
@@ -20,6 +42,10 @@ export function rateLimit(name: string, max: number, windowMs: number) {
     }
     next();
   };
+}
+
+export function getRateLimitStats(): { activeBuckets: number; maxBuckets: number } {
+  return { activeBuckets: buckets.size, maxBuckets: MAX_RATE_LIMIT_BUCKETS };
 }
 
 export function validateBody<T>(schema: ZodType<T>) {

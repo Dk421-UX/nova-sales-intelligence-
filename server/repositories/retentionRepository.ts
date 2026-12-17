@@ -323,11 +323,15 @@ export const retentionRepository = {
          WHERE cp.organization_id = ?`
       )
       .all(ctx.organizationId) as any[];
-    // SQLite enquiries table is legacy NOVA-scoped; only link enquiries for the NOVA pilot org in SQLite mode
-    const enquiries =
-      ctx.organizationId === '00000000-0000-4000-8000-000000000001'
-        ? (db.prepare(`SELECT e.*, p.name AS project_name FROM enquiries e LEFT JOIN projects p ON p.id = e.project_id`).all() as any[])
-        : [];
+    // Scope enquiries universally via their owning project's organization_id (zero hardcoded pilot UUIDs)
+    const enquiries = db
+      .prepare(
+        `SELECT e.*, p.name AS project_name
+         FROM enquiries e
+         INNER JOIN projects p ON p.id = e.project_id
+         WHERE p.organization_id = ?`
+      )
+      .all(ctx.organizationId) as any[];
     const activities = db.prepare(`SELECT * FROM customer_activities WHERE organization_id = ? ORDER BY occurred_at DESC`).all(ctx.organizationId) as any[];
     const followups = db.prepare(`SELECT * FROM customer_followups WHERE organization_id = ?`).all(ctx.organizationId) as any[];
 
