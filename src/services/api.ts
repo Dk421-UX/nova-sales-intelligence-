@@ -2549,6 +2549,112 @@ export const api = {
   },
 
   // ==========================================
+  // PHASE 7 BUSINESS PULSE & CAMPAIGN LIFECYCLE
+  // ==========================================
+
+  async getBusinessPulse(params?: { from?: string; to?: string; industry?: string }) {
+    const qs = new URLSearchParams();
+    if (params?.from) qs.set('from', params.from);
+    if (params?.to) qs.set('to', params.to);
+    if (params?.industry) qs.set('industry', params.industry);
+    const suffix = qs.toString() ? `?${qs.toString()}` : '';
+    return request<{ success: boolean; pulse: any }>(
+      `/crm/intelligence/business-pulse${suffix}`,
+      { headers: getCrmHeaders() },
+      'Unable to load your business overview right now'
+    );
+  },
+
+  async listManagedCampaigns(params?: {
+    search?: string;
+    status?: string;
+    fromDate?: string;
+    toDate?: string;
+    includeArchived?: boolean;
+    includeDeleted?: boolean;
+    limit?: number;
+  }) {
+    const qs = new URLSearchParams();
+    if (params?.search) qs.set('search', params.search);
+    if (params?.status) qs.set('status', params.status);
+    if (params?.fromDate) qs.set('fromDate', params.fromDate);
+    if (params?.toDate) qs.set('toDate', params.toDate);
+    if (params?.includeArchived) qs.set('includeArchived', 'true');
+    if (params?.includeDeleted) qs.set('includeDeleted', 'true');
+    if (params?.limit) qs.set('limit', String(params.limit));
+    const suffix = qs.toString() ? `?${qs.toString()}` : '';
+    return request<{ success: boolean; campaigns: any[] }>(
+      `/crm/campaign-studio/managed${suffix}`,
+      { headers: getCrmHeaders() },
+      'Unable to load your campaigns right now'
+    );
+  },
+
+  async getManagedCampaignPerformance(campaignId: string) {
+    return request<{ success: boolean; performance: any }>(
+      `/crm/campaign-studio/campaigns/${encodeURIComponent(campaignId)}/performance`,
+      { headers: getCrmHeaders() },
+      'Unable to load campaign performance'
+    );
+  },
+
+  async duplicateManagedCampaign(campaignId: string, name?: string) {
+    return request<{ success: boolean; campaign: any }>(
+      `/crm/campaign-studio/campaigns/${encodeURIComponent(campaignId)}/duplicate`,
+      {
+        method: 'POST',
+        headers: getCrmHeaders({ 'Content-Type': 'application/json' }),
+        body: JSON.stringify(name ? { name } : {}),
+      },
+      'Unable to duplicate this campaign'
+    );
+  },
+
+  async pauseManagedCampaign(campaignId: string) {
+    return request<{ success: boolean; campaign: any; cancelledScheduledMessages: number }>(
+      `/crm/campaign-studio/campaigns/${encodeURIComponent(campaignId)}/pause`,
+      { method: 'POST', headers: getCrmHeaders() },
+      'Unable to pause this campaign'
+    );
+  },
+
+  async resumeManagedCampaign(campaignId: string) {
+    return request<{ success: boolean; campaign: any }>(
+      `/crm/campaign-studio/campaigns/${encodeURIComponent(campaignId)}/resume`,
+      { method: 'POST', headers: getCrmHeaders() },
+      'Unable to resume this campaign'
+    );
+  },
+
+  async archiveManagedCampaign(campaignId: string) {
+    return request<{ success: boolean; campaign: any }>(
+      `/crm/campaign-studio/campaigns/${encodeURIComponent(campaignId)}/archive`,
+      { method: 'POST', headers: getCrmHeaders() },
+      'Unable to archive this campaign'
+    );
+  },
+
+  async restoreManagedCampaign(campaignId: string) {
+    return request<{ success: boolean; campaign: any }>(
+      `/crm/campaign-studio/campaigns/${encodeURIComponent(campaignId)}/restore`,
+      { method: 'POST', headers: getCrmHeaders() },
+      'Unable to restore this campaign'
+    );
+  },
+
+  async deleteManagedCampaign(campaignId: string, reason?: string) {
+    return request<{ success: boolean; deleted: boolean; cancelledScheduledMessages: number; preservedHistory: boolean }>(
+      `/crm/campaign-studio/campaigns/${encodeURIComponent(campaignId)}`,
+      {
+        method: 'DELETE',
+        headers: getCrmHeaders({ 'Content-Type': 'application/json' }),
+        body: JSON.stringify(reason ? { reason } : {}),
+      },
+      'Unable to delete this campaign'
+    );
+  },
+
+  // ==========================================
   // STAGE 5.5 INTELLIGENT CAMPAIGN STUDIO
   // ==========================================
 

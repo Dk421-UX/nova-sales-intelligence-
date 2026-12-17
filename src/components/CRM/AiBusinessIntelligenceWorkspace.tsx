@@ -60,21 +60,21 @@ const REAL_ESTATE_QUICK_PROMPTS = [
 ];
 
 const ANSWER_TYPE_LABELS: Record<string, { label: string; color: string; bg: string }> = {
-  VERIFIED_FACT: { label: 'Verified Fact', color: '#34d399', bg: 'rgba(16, 185, 129, 0.14)' },
-  DERIVED_CALCULATION: { label: 'Calculated Summary', color: '#60a5fa', bg: 'rgba(59, 130, 246, 0.14)' },
-  INFERENCE: { label: 'Guided Interpretation', color: '#c084fc', bg: 'rgba(168, 85, 247, 0.14)' },
-  RECOMMENDATION: { label: 'Reviewable Recommendation', color: '#fbbf24', bg: 'rgba(245, 158, 11, 0.14)' },
-  INSUFFICIENT_DATA: { label: 'Insufficient Records', color: '#f87171', bg: 'rgba(239, 68, 68, 0.14)' },
+  VERIFIED_FACT: { label: 'From Your Records', color: '#34d399', bg: 'rgba(16, 185, 129, 0.14)' },
+  DERIVED_CALCULATION: { label: 'Business Summary', color: '#60a5fa', bg: 'rgba(59, 130, 246, 0.14)' },
+  INFERENCE: { label: 'Guided Insight', color: '#c084fc', bg: 'rgba(168, 85, 247, 0.14)' },
+  RECOMMENDATION: { label: 'Suggested Action', color: '#fbbf24', bg: 'rgba(245, 158, 11, 0.14)' },
+  INSUFFICIENT_DATA: { label: 'Not enough information yet', color: '#f87171', bg: 'rgba(239, 68, 68, 0.14)' },
 };
 
 const STRENGTH_LABELS: Record<string, { label: string; color: string }> = {
-  HIGH_VERIFIED: { label: 'Strong Verified Evidence', color: '#34d399' },
-  STRONG: { label: 'Strong Verified Evidence', color: '#34d399' },
-  MODERATE_PARTIAL: { label: 'Moderate Evidence', color: '#60a5fa' },
-  MODERATE: { label: 'Moderate Evidence', color: '#60a5fa' },
-  LOW_LIMITED: { label: 'Limited Evidence', color: '#fbbf24' },
-  LIMITED: { label: 'Limited Evidence', color: '#fbbf24' },
-  INSUFFICIENT: { label: 'No Supporting Records', color: '#f87171' },
+  HIGH_VERIFIED: { label: 'How certain we are: High', color: '#34d399' },
+  STRONG: { label: 'How certain we are: High', color: '#34d399' },
+  MODERATE_PARTIAL: { label: 'How certain we are: Moderate', color: '#60a5fa' },
+  MODERATE: { label: 'How certain we are: Moderate', color: '#60a5fa' },
+  LOW_LIMITED: { label: 'How certain we are: Low', color: '#fbbf24' },
+  LIMITED: { label: 'How certain we are: Low', color: '#fbbf24' },
+  INSUFFICIENT: { label: 'No matching records found', color: '#f87171' },
 };
 
 interface AiBusinessIntelligenceWorkspaceProps {
@@ -899,16 +899,16 @@ export const AiBusinessIntelligenceWorkspace: React.FC<AiBusinessIntelligenceWor
                         {turn.answer.providerUsed && (
                           <span style={{ fontSize: '0.7rem', padding: '0.15rem 0.5rem', borderRadius: 999, background: 'rgba(148,163,184,0.14)', color: '#cbd5e1' }}>
                             {turn.answer.providerUsed.toLowerCase().includes('groq')
-                              ? 'Explained via Groq AI + Verified Records'
-                              : 'Verified Deterministic Engine'}
+                              ? 'Based on your company records + AI summary'
+                              : 'Based on your company records'}
                           </span>
                         )}
                       </div>
 
-                      {/* How this was calculated */}
+                      {/* How we know */}
                       {turn.answer.calculationExplanation && (
                         <div style={{ fontSize: '0.82rem', color: 'var(--text-secondary)' }}>
-                          <strong style={{ color: '#fff' }}>How this was determined:</strong> {turn.answer.calculationExplanation}
+                          <strong style={{ color: '#fff' }}>How we know:</strong> {turn.answer.calculationExplanation}
                         </div>
                       )}
 

@@ -4,6 +4,7 @@ import { authenticateToken, AuthRequest } from '../middleware/auth.ts';
 import { rateLimit, validateBody } from '../middleware/security.ts';
 import { campaignStudioRepository } from '../repositories/campaignStudioRepository.ts';
 import { campaignIntelligenceRepository } from '../repositories/campaignIntelligenceRepository.ts';
+import { campaignLifecycleService } from '../services/campaigns/campaignLifecycleService.ts';
 import { TenantDomainError } from '../services/tenant/types.ts';
 import { withSaasTenant } from './saasApi.ts';
 
@@ -405,5 +406,94 @@ campaignStudioRouter.post('/journeys/:journeyId/tick', authenticateToken, withSa
     res.json({ success: true, ...result });
   } catch (err) {
     handleStudioError(res, err, 'Failed to process journey tick.');
+  }
+});
+
+// =========================================================================
+// Phase 7: Complete Campaign Management Lifecycle, Safe Delete & Performance
+// =========================================================================
+
+campaignStudioRouter.get('/managed', authenticateToken, withSaasTenant('org:read'), async (req: AuthRequest, res: Response) => {
+  try {
+    const campaigns = await campaignLifecycleService.listManagedCampaigns(req.tenantContext!, {
+      search: typeof req.query.search === 'string' ? req.query.search : undefined,
+      status: typeof req.query.status === 'string' ? req.query.status : undefined,
+      fromDate: typeof req.query.fromDate === 'string' ? req.query.fromDate : undefined,
+      toDate: typeof req.query.toDate === 'string' ? req.query.toDate : undefined,
+      includeArchived: req.query.includeArchived === 'true',
+      includeDeleted: req.query.includeDeleted === 'true',
+      limit: req.query.limit ? Number(req.query.limit) : undefined,
+    });
+    res.json({ success: true, campaigns });
+  } catch (err) {
+    handleStudioError(res, err, 'Unable to load your campaigns right now.');
+  }
+});
+
+campaignStudioRouter.get('/campaigns/:campaignId/performance', authenticateToken, withSaasTenant('org:read'), async (req: AuthRequest, res: Response) => {
+  try {
+    const performance = await campaignLifecycleService.getCampaignPerformance(req.tenantContext!, String(req.params.campaignId));
+    res.json({ success: true, performance });
+  } catch (err) {
+    handleStudioError(res, err, 'Unable to load campaign performance.');
+  }
+});
+
+campaignStudioRouter.post('/campaigns/:campaignId/duplicate', authenticateToken, withSaasTenant('properties:write'), async (req: AuthRequest, res: Response) => {
+  try {
+    const campaign = await campaignLifecycleService.duplicateCampaign(
+      req.tenantContext!,
+      String(req.params.campaignId),
+      typeof req.body?.name === 'string' ? req.body.name : undefined
+    );
+    res.status(201).json({ success: true, campaign });
+  } catch (err) {
+    handleStudioError(res, err, 'Unable to duplicate this campaign.');
+  }
+});
+
+campaignStudioRouter.post('/campaigns/:campaignId/pause', authenticateToken, withSaasTenant('properties:write'), async (req: AuthRequest, res: Response) => {
+  try {
+    const result = await campaignLifecycleService.pauseCampaign(req.tenantContext!, String(req.params.campaignId));
+    res.json({ success: true, ...result });
+  } catch (err) {
+    handleStudioError(res, err, 'Unable to pause this campaign.');
+  }
+});
+
+campaignStudioRouter.post('/campaigns/:campaignId/resume', authenticateToken, withSaasTenant('properties:write'), async (req: AuthRequest, res: Response) => {
+  try {
+    const campaign = await campaignLifecycleService.resumeCampaign(req.tenantContext!, String(req.params.campaignId));
+    res.json({ success: true, campaign });
+  } catch (err) {
+    handleStudioError(res, err, 'Unable to resume this campaign.');
+  }
+});
+
+campaignStudioRouter.post('/campaigns/:campaignId/archive', authenticateToken, withSaasTenant('properties:write'), async (req: AuthRequest, res: Response) => {
+  try {
+    const result = await campaignLifecycleService.archiveCampaign(req.tenantContext!, String(req.params.campaignId));
+    res.json({ success: true, ...result });
+  } catch (err) {
+    handleStudioError(res, err, 'Unable to archive this campaign.');
+  }
+});
+
+campaignStudioRouter.post('/campaigns/:campaignId/restore', authenticateToken, withSaasTenant('properties:write'), async (req: AuthRequest, res: Response) => {
+  try {
+    const campaign = await campaignLifecycleService.restoreCampaign(req.tenantContext!, String(req.params.campaignId));
+    res.json({ success: true, campaign });
+  } catch (err) {
+    handleStudioError(res, err, 'Unable to restore this campaign.');
+  }
+});
+
+campaignStudioRouter.delete('/campaigns/:campaignId', authenticateToken, withSaasTenant('properties:write'), async (req: AuthRequest, res: Response) => {
+  try {
+    const reason = typeof req.body?.reason === 'string' && req.body.reason.trim() ? req.body.reason.trim() : 'Deleted from Campaign Manager';
+    const result = await campaignLifecycleService.safeDeleteCampaign(req.tenantContext!, String(req.params.campaignId), reason);
+    res.json({ success: true, ...result });
+  } catch (err) {
+    handleStudioError(res, err, 'Unable to delete this campaign.');
   }
 });

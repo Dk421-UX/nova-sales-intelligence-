@@ -5,6 +5,7 @@ import { retentionRepository } from '../../repositories/retentionRepository.ts';
 import { ScopeContext } from '../../repositories/types.ts';
 import { TenantDomainError } from '../tenant/types.ts';
 import { OrganizationAiSettings, synthesizeWithConfiguredProvider } from './providerLayer.ts';
+import { humanizeBusinessText } from '../intelligence/humanLanguageFormatter.ts';
 import {
   UNIFIED_AI_TOOL_REGISTRY,
   detectCrossModuleTools,
@@ -514,14 +515,14 @@ export async function answerBusinessQuestion(input: {
 
     if (qRes.totalEvaluated === 0) {
       return {
-        answer: 'No active properties are recorded in your company workspace (or selected project) yet.',
+        answer: 'No active listings are recorded in your workspace yet.',
         answerType: 'INSUFFICIENT_DATA',
         evidenceReferences: [],
-        calculationExplanation: 'Queried organization-scoped properties via queryAssessedProperties (0 active records).',
+        calculationExplanation: 'We checked your company inventory and found no active listings yet.',
         evidenceStrength: 'INSUFFICIENT',
-        evidenceStrengthReason: 'No active inventory records found in scope.',
-        limitations: ['Import or add properties before querying inventory filters.'],
-        suggestedNextAction: 'Import property inventory via Data Ingestion & Records.',
+        evidenceStrengthReason: 'No active listings have been added yet.',
+        limitations: ['Add or import your listings to start checking availability.'],
+        suggestedNextAction: 'Import your inventory or add listings in Properties.',
         executedOperations,
         providerUsed: 'deterministic_engine',
       };
@@ -760,10 +761,10 @@ export async function answerBusinessQuestion(input: {
 
   const evidenceStrengthReason =
     evidenceStrength === 'HIGH_VERIFIED'
-      ? 'Computed directly from verified, organization-scoped business records with no detected data gaps.'
+      ? 'Based directly on your company records with no missing details.'
       : evidenceStrength === 'MODERATE_PARTIAL'
-        ? 'Computed from verified company records, with minor completeness or freshness caveats noted under limitations.'
-        : 'Limited supporting records available in the workspace.';
+        ? 'Based on your company records, with a few missing details noted below.'
+        : 'Not enough information has been added to your workspace yet.';
 
   const synthesis = await synthesizeWithConfiguredProvider({
     question: trimmedQ,
@@ -775,18 +776,18 @@ export async function answerBusinessQuestion(input: {
   });
 
   if (synthesis.fallbackReason) {
-    limitations.push(`External AI provider fallback applied (${synthesis.fallbackReason}); deterministic verified summary returned.`);
+    limitations.push('Showing available information from your company records.');
   }
 
   return {
-    answer: synthesis.text,
+    answer: humanizeBusinessText(synthesis.text),
     answerType,
     evidenceReferences,
-    calculationExplanation,
+    calculationExplanation: humanizeBusinessText(calculationExplanation),
     evidenceStrength,
-    evidenceStrengthReason,
-    limitations,
-    suggestedNextAction,
+    evidenceStrengthReason: humanizeBusinessText(evidenceStrengthReason),
+    limitations: limitations.map(l => humanizeBusinessText(l)),
+    suggestedNextAction: suggestedNextAction ? humanizeBusinessText(suggestedNextAction) : null,
     executedOperations,
     providerUsed: synthesis.providerLabel,
     fallbackReason: synthesis.fallbackReason,

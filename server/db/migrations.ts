@@ -2465,4 +2465,37 @@ export function runMigrations(db: DatabaseType = getDb()) {
     applyM38();
     console.log('[Migration] Applied: 038_phase6_universal_intelligence_notifications');
   }
+
+  // Migration 39: Phase 7 Complete Campaign Lifecycle, Archive, Safe Deletion & Recovery
+  if (!appliedVersions.has(39)) {
+    const safeAlter = (sql: string) => {
+      try {
+        db.exec(sql);
+      } catch {
+        // Column may already exist on migrated databases
+      }
+    };
+    const applyM39 = db.transaction(() => {
+      for (const tbl of ['campaign_studio_campaigns', 'comm_campaigns']) {
+        const exists = Boolean(db.prepare(`SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?`).get(tbl));
+        if (!exists) continue;
+        safeAlter(`ALTER TABLE ${tbl} ADD COLUMN scheduled_at TEXT;`);
+        safeAlter(`ALTER TABLE ${tbl} ADD COLUMN paused_at TEXT;`);
+        safeAlter(`ALTER TABLE ${tbl} ADD COLUMN archived_at TEXT;`);
+        safeAlter(`ALTER TABLE ${tbl} ADD COLUMN deleted_at TEXT;`);
+        safeAlter(`ALTER TABLE ${tbl} ADD COLUMN deleted_by TEXT;`);
+        safeAlter(`ALTER TABLE ${tbl} ADD COLUMN deleted_reason TEXT;`);
+        safeAlter(`ALTER TABLE ${tbl} ADD COLUMN previous_status TEXT;`);
+      }
+      safeAlter(`CREATE INDEX IF NOT EXISTS idx_sq_csc_org_active_status ON campaign_studio_campaigns (organization_id, deleted_at, status, updated_at DESC);`);
+      safeAlter(`CREATE INDEX IF NOT EXISTS idx_sq_comm_camp_org_active ON comm_campaigns (organization_id, deleted_at, status, created_at DESC);`);
+      db.prepare('INSERT INTO schema_migrations (version, name, applied_at) VALUES (?, ?, ?)').run(
+        39,
+        '039_phase7_campaign_lifecycle_and_safe_delete',
+        new Date().toISOString()
+      );
+    });
+    applyM39();
+    console.log('[Migration] Applied: 039_phase7_campaign_lifecycle_and_safe_delete');
+  }
 }

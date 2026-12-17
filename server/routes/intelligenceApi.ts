@@ -3,6 +3,7 @@ import { z } from 'zod';
 import { authenticateToken, AuthRequest } from '../middleware/auth.ts';
 import { validateBody } from '../middleware/security.ts';
 import { intelligenceRepository } from '../repositories/intelligenceRepository.ts';
+import { universalBusinessInsightsService } from '../services/intelligence/universalBusinessInsightsService.ts';
 import { universalMatchingService } from '../services/matching/universalMatchingService.ts';
 import { TenantDomainError } from '../services/tenant/types.ts';
 import { withSaasTenant } from './saasApi.ts';
@@ -343,5 +344,22 @@ intelligenceRouter.get('/matching/feedback', authenticateToken, withSaasTenant('
     res.json({ success: true, feedback });
   } catch (err) {
     handleIntelError(res, err, 'Failed to load recommendation feedback.');
+  }
+});
+
+// =========================================================================
+// Phase 7: Universal Business Pulse, Trends & Proactive Attention Board
+// =========================================================================
+
+intelligenceRouter.get('/business-pulse', authenticateToken, withSaasTenant('org:read'), async (req: AuthRequest, res: Response) => {
+  try {
+    const pulse = await universalBusinessInsightsService.getBusinessPulse(req.tenantContext!, {
+      from: typeof req.query.from === 'string' ? req.query.from : null,
+      to: typeof req.query.to === 'string' ? req.query.to : null,
+      industryOverride: typeof req.query.industry === 'string' ? req.query.industry : null,
+    });
+    res.json({ success: true, pulse });
+  } catch (err) {
+    handleIntelError(res, err, 'Unable to load your business overview right now.');
   }
 });

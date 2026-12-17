@@ -925,6 +925,10 @@ async function runSuite() {
   const { runPhase6UniversalIntelligenceTests } = await import('./phase6UniversalIntelligenceTests.ts');
   await runPhase6UniversalIntelligenceTests(assert);
 
+  // Test Group 44: Phase 7 Universal Business Intelligence, Human-Centered Language & Complete Campaign Management
+  const { runPhase7BusinessIntelligenceAndCampaignsTests } = await import('./phase7BusinessIntelligenceAndCampaignsTests.ts');
+  await runPhase7BusinessIntelligenceAndCampaignsTests(assert);
+
   // -------------------------------------------------------------
   // SUMMARY & CLEANUP
   // -------------------------------------------------------------

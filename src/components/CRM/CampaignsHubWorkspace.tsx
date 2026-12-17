@@ -19,6 +19,7 @@ import { CampaignStudioWorkspace } from './CampaignStudioWorkspace.tsx';
 import { CommunicationExecutionWorkspace } from './CommunicationExecutionWorkspace.tsx';
 import { CampaignAudienceConsentPanel } from './CampaignAudienceConsentPanel.tsx';
 import { CampaignPerformancePanel } from './CampaignPerformancePanel.tsx';
+import { CampaignManagerPanel } from './CampaignManagerPanel.tsx';
 
 export type CampaignsHubTab = 'OVERVIEW' | 'STUDIO' | 'AUDIENCE' | 'APPROVALS' | 'DELIVERY' | 'PERFORMANCE';
 
@@ -236,6 +237,9 @@ export const CampaignsHubWorkspace: React.FC<CampaignsHubWorkspaceProps> = ({
               </div>
             </div>
           </div>
+
+          {/* Complete Campaign Manager: Search, Filter, Lifecycle, Performance & Safe Delete */}
+          <CampaignManagerPanel organizationId={organizationId} onChanged={() => void loadOverview()} />
 
           {/* Real Provider Readiness Matrix */}
           <div className="card" style={{ padding: '1rem 1.15rem', display: 'flex', flexDirection: 'column', gap: '0.75rem' }}>

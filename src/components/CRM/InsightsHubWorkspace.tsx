@@ -15,6 +15,7 @@ import { WorkspaceSectionKey } from '../../utils/appRouter.ts';
 import { AiBusinessIntelligenceWorkspace } from './AiBusinessIntelligenceWorkspace.tsx';
 import { InsightsOpportunitiesPanel } from './InsightsOpportunitiesPanel.tsx';
 import { InsightsActionsPanel } from './InsightsActionsPanel.tsx';
+import { BusinessPulsePanel } from './BusinessPulsePanel.tsx';
 
 export type InsightsHubTab = 'OVERVIEW' | 'ASK_AI' | 'OPPORTUNITIES' | 'ACTIONS';
 
@@ -252,6 +253,9 @@ export const InsightsHubWorkspace: React.FC<InsightsHubWorkspaceProps> = ({
       {/* ==================== TAB 1: UNIFIED OVERVIEW ==================== */}
       {tab === 'OVERVIEW' && (
         <div style={{ display: 'flex', flexDirection: 'column', gap: '1.05rem', minWidth: 0 }}>
+          {/* Proactive Daily Business Attention & Date-Filtered Pulse */}
+          <BusinessPulsePanel organizationId={organizationId} onNavigate={navigateSafe} />
+
           <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '0.6rem' }}>
             <div>
               <h3 style={{ margin: 0, color: '#fff', fontSize: '1.06rem' }}>Unified Business Insights</h3>
