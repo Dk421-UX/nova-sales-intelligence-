@@ -1,5 +1,5 @@
 # VIYAAN AI + VIYAAN CONNECT — Production Multi-Stage Dockerfile
-# Runs as unprivileged node user. Zero secrets baked into image.
+# Runs as unprivileged user. Zero secrets baked into image.
 
 FROM node:20-alpine AS builder
 WORKDIR /app
@@ -13,9 +13,10 @@ RUN npm ci
 COPY tsconfig.json vite.config.ts index.html ./
 COPY src ./src
 COPY server ./server
+COPY scripts ./scripts
 COPY public ./public
 
-RUN npm run build
+RUN npm run build && npm prune --omit=dev
 
 FROM node:20-alpine AS runner
 WORKDIR /app
@@ -29,6 +30,7 @@ COPY --from=builder /app/node_modules ./node_modules
 COPY --from=builder /app/dist ./dist
 COPY --from=builder /app/server ./server
 COPY --from=builder /app/scripts ./scripts
+COPY --from=builder /app/public ./public
 
 RUN mkdir -p /app/private_object_storage /app/uploads && chown -R viyaan:viyaan /app
 
@@ -38,4 +40,4 @@ EXPOSE 3001
 HEALTHCHECK --interval=30s --timeout=5s --start-period=20s --retries=3 \
   CMD wget -qO- http://127.0.0.1:3001/api/health || exit 1
 
-CMD ["npx", "tsx", "server/index.ts"]
+CMD ["./node_modules/.bin/tsx", "server/index.ts"]

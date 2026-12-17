@@ -1,0 +1,26 @@
+# Keep Docker build context lean, fast, and free of local secrets/databases/binaries
+.git
+.gitignore
+node_modules
+dist
+coverage
+.env
+.env.*
+!.env.example
+!.env.production.example
+*.db
+*.db-shm
+*.db-wal
+*.db-journal
+*.backup
+*.log
+.codex-*
+private_object_storage
+uploads
+docs
+tests
+*.pdf
+*.xlsx
+*.xls
+*.jpeg
+*.jpg
