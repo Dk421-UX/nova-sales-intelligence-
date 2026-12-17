@@ -2,6 +2,7 @@ import React, { useEffect, useState } from 'react';
 import { BookOpen, Building2, History, MessageSquare, ShieldCheck, Sparkles, Users } from 'lucide-react';
 import { api } from '../../services/api.ts';
 import { AuditLogViewer } from './AuditLogViewer.tsx';
+import { ApiWebhooksAndHealthPanel } from './ApiWebhooksAndHealthPanel.tsx';
 import { CommunicationSettingsPanel } from './CommunicationSettingsPanel.tsx';
 import { OnboardingGuidanceCenter } from './OnboardingGuidanceCenter.tsx';
 import { TeamSettingsWorkspace } from './TeamSettingsWorkspace.tsx';
@@ -211,7 +212,7 @@ export const SettingsHubWorkspace: React.FC<SettingsHubWorkspaceProps> = ({
                   style={{ padding: '0.58rem 0.78rem', borderRadius: 'var(--radius-sm)', background: 'var(--bg-surface-raised)', border: '1px solid var(--border-medium)', color: '#fff' }}
                 >
                   <option value="MASK_BEFORE_EXTERNAL_AI">Mask Emails &amp; Phone Numbers Before External AI (Recommended)</option>
-                  <option value="BLOCK_EXTERNAL_IF_PII">Block External AI When PII Detected (Deterministic Fallback)</option>
+                  <option value="BLOCK_EXTERNAL_IF_PII">Block External AI When Personal Details Are Detected (Company Records Only)</option>
                   <option value="ALLOW_STANDARD_REDACTION">Standard Summary Mode</option>
                 </select>
               </label>
@@ -265,7 +266,10 @@ export const SettingsHubWorkspace: React.FC<SettingsHubWorkspaceProps> = ({
       {effectiveTab === 'GUIDANCE' && <OnboardingGuidanceCenter />}
 
       {effectiveTab === 'ACTIVITY' && canViewAudit && (
-        <AuditLogViewer key={`set-audit-${organizationId}`} />
+        <div style={{ display: 'flex', flexDirection: 'column', gap: '1.1rem' }}>
+          {isAdmin && <ApiWebhooksAndHealthPanel organizationId={organizationId} />}
+          <AuditLogViewer key={`set-audit-${organizationId}`} />
+        </div>
       )}
     </div>
   );

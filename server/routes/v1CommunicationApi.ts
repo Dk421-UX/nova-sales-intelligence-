@@ -9,7 +9,7 @@ import { z } from 'zod';
 import { getDb } from '../db/database.ts';
 import { authenticateToken, AuthRequest } from '../middleware/auth.ts';
 import { rateLimit, validateBody } from '../middleware/security.ts';
-import { commApiKeyService, CommApiKeyScope } from '../services/communications/commApiKeyService.ts';
+import { ALL_API_KEY_SCOPES, commApiKeyService, CommApiKeyScope } from '../services/communications/commApiKeyService.ts';
 import { EMAIL_DNS_SETUP_GUIDANCE, testUnifiedEmailConnection } from '../services/communications/unifiedEmailAdapter.ts';
 import { universalCommEngine } from '../services/communications/universalCommEngine.ts';
 import { getRuntimeVapidKeys, webPushService } from '../services/communications/webPushService.ts';
@@ -79,7 +79,7 @@ const sendSchema = z.object({
 
 const createApiKeySchema = z.object({
   name: z.string().trim().min(2).max(100),
-  scopes: z.array(z.enum(['comm:send', 'comm:read', 'comm:providers', 'comm:analytics'])).min(1).max(4).optional(),
+  scopes: z.array(z.enum(ALL_API_KEY_SCOPES as [CommApiKeyScope, ...CommApiKeyScope[]])).min(1).max(10).optional(),
   rateLimitPerMin: z.number().int().min(5).max(1000).optional(),
 }).strict();
 

@@ -2498,4 +2498,70 @@ export function runMigrations(db: DatabaseType = getDb()) {
     applyM39();
     console.log('[Migration] Applied: 039_phase7_campaign_lifecycle_and_safe_delete');
   }
+
+  if (!appliedVersions.has(40)) {
+    const applyM40 = db.transaction(() => {
+      db.exec(`
+        CREATE TABLE IF NOT EXISTS webhook_endpoints (
+          id TEXT PRIMARY KEY,
+          organization_id TEXT NOT NULL,
+          name TEXT NOT NULL,
+          target_url TEXT NOT NULL,
+          event_types_json TEXT NOT NULL DEFAULT '["*"]',
+          signing_secret_encrypted TEXT NOT NULL,
+          signing_secret_prefix TEXT NOT NULL,
+          status TEXT NOT NULL DEFAULT 'ACTIVE',
+          max_retries INTEGER NOT NULL DEFAULT 5,
+          last_triggered_at TEXT,
+          last_success_at TEXT,
+          last_error TEXT,
+          created_by TEXT NOT NULL,
+          created_at TEXT NOT NULL,
+          updated_at TEXT NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS webhook_deliveries (
+          id TEXT PRIMARY KEY,
+          organization_id TEXT NOT NULL,
+          endpoint_id TEXT NOT NULL REFERENCES webhook_endpoints(id) ON DELETE CASCADE,
+          event_id TEXT NOT NULL,
+          event_type TEXT NOT NULL,
+          payload_json TEXT NOT NULL DEFAULT '{}',
+          signature_header TEXT NOT NULL,
+          status TEXT NOT NULL DEFAULT 'PENDING',
+          attempt_count INTEGER NOT NULL DEFAULT 0,
+          max_attempts INTEGER NOT NULL DEFAULT 5,
+          http_status INTEGER,
+          response_excerpt TEXT,
+          error_message TEXT,
+          next_retry_at TEXT,
+          delivered_at TEXT,
+          created_at TEXT NOT NULL,
+          updated_at TEXT NOT NULL,
+          UNIQUE (organization_id, endpoint_id, event_id)
+        );
+
+        CREATE TABLE IF NOT EXISTS organization_onboarding_progress (
+          organization_id TEXT NOT NULL,
+          step_key TEXT NOT NULL,
+          status TEXT NOT NULL DEFAULT 'PENDING',
+          updated_by TEXT,
+          updated_at TEXT NOT NULL,
+          PRIMARY KEY (organization_id, step_key)
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_sq_wh_ep_org ON webhook_endpoints (organization_id, status, updated_at DESC);
+        CREATE INDEX IF NOT EXISTS idx_sq_wh_del_org_ep ON webhook_deliveries (organization_id, endpoint_id, created_at DESC);
+        CREATE INDEX IF NOT EXISTS idx_sq_wh_del_retry ON webhook_deliveries (status, next_retry_at);
+        CREATE INDEX IF NOT EXISTS idx_sq_onb_org ON organization_onboarding_progress (organization_id, updated_at DESC);
+      `);
+      db.prepare('INSERT INTO schema_migrations (version, name, applied_at) VALUES (?, ?, ?)').run(
+        40,
+        '040_phase8_webhooks_and_onboarding_progress',
+        new Date().toISOString()
+      );
+    });
+    applyM40();
+    console.log('[Migration] Applied: 040_phase8_webhooks_and_onboarding_progress');
+  }
 }

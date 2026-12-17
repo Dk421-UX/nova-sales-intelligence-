@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from 'react';
-import { Bell, BookOpen, CheckCircle2, Circle, Search, ShieldCheck, Sparkles } from 'lucide-react';
+import { Bell, BookOpen, CheckCircle2, Circle, FastForward, Search, ShieldCheck, Sparkles } from 'lucide-react';
 import { api } from '../../services/api.ts';
 
 interface GuideTopic {
@@ -10,103 +10,114 @@ interface GuideTopic {
   steps: string[];
 }
 
-const ONBOARDING_STEPS = [
-  { key: 'org', label: '1. Create organization workspace', required: true },
-  { key: 'brand', label: '2. Configure business identity & branding', required: true },
-  { key: 'industry', label: '3. Select industry & catalog terminology', required: true },
-  { key: 'catalog', label: '4. Add products, projects, or inventory', required: true },
-  { key: 'import', label: '5. Import existing customer data (Excel/CSV)', required: false },
-  { key: 'invite', label: '6. Invite employees with role permissions', required: false },
-  { key: 'roles', label: '7. Verify team RBAC & owner protection', required: true },
-  { key: 'relspace', label: '8. Activate Customer Relationship Spaces (/r/:token)', required: true },
-  { key: 'webpush', label: '9. Enable Priority 1 native Browser Notifications (VAPID)', required: false },
-  { key: 'external', label: '10. Connect optional external channels (WhatsApp/SMS/Email/Telegram)', required: false },
-  { key: 'ai', label: '11. Configure AI provider (Groq, Ollama, LM Studio, or Deterministic)', required: false },
-  { key: 'knowledge', label: '12. Upload approved company policies & FAQs', required: false },
-];
-
 const GUIDANCE_MANUALS: GuideTopic[] = [
   {
     id: 'getting-started',
     category: 'Getting Started',
-    title: 'Launch Your VIYAAN AI Workspace Without Engineers',
-    summary: 'Follow the 12-step checklist above. Browser notifications and Relationship Spaces work out of the box; optional external messaging channels can be added anytime.',
+    title: 'Set Up Your Workspace Without a Technical Team',
+    summary: 'Follow the 10-step checklist above at your own pace. You can start managing customers and insights right away and skip optional integrations until you need them.',
     steps: [
-      'Complete Company Profile & Branding in Settings.',
-      'Import existing customer or inventory spreadsheets via Data Hub.',
-      'Invite staff from Settings → Team & Roles (never share one owner login).',
+      'Complete your Company Profile, logo, and business category in Settings.',
+      'Import your existing customer spreadsheets or add your first customers manually.',
+      'Invite your team members under Settings → Team & Roles so everyone signs in with their own account.',
+    ],
+  },
+  {
+    id: 'importing-data',
+    category: 'Customer Data',
+    title: 'Importing Spreadsheets Safely (Excel & CSV)',
+    summary: 'Upload customer lists or catalog spreadsheets, preview every row before saving, and review possible duplicate contacts before merging.',
+    steps: [
+      'Open Data Hub and upload an Excel (.xlsx) or CSV file.',
+      'Check the automatic column mapping and preview any highlighted issues before approving.',
+      'Existing customer records are never silently overwritten; uncertain matches stay queued for your review.',
+    ],
+  },
+  {
+    id: 'campaigns',
+    category: 'Campaigns',
+    title: 'Creating, Pausing, Archiving & Safely Deleting Campaigns',
+    summary: 'Manage every campaign from draft to completion. Deleting or pausing a campaign stops future scheduled sends while keeping your sent message history and customer records safe.',
+    steps: [
+      'Use Campaigns → Campaign Overview to search, filter, duplicate, pause, resume, archive, or remove campaigns.',
+      'Review Sent vs Confirmed Delivered counts in the campaign performance drawer.',
+      'If you remove a campaign by mistake, show deleted campaigns to restore it safely as a draft.',
     ],
   },
   {
     id: 'browser-notifications',
     category: 'Notifications',
-    title: 'Priority 1: Native Browser Notifications & Notification Center',
-    summary: 'Low-cost, standards-based Web Push (VAPID) plus in-app fallback so every customer and employee receives timely updates without requiring paid SMS/WhatsApp providers.',
+    title: 'Browser Notifications & In-App Alerts',
+    summary: 'Fast browser alerts keep customers and staff informed without needing paid messaging accounts. In-app notifications always work even if browser alerts are turned off.',
     steps: [
-      'Customers opt in voluntarily inside their Relationship Space after seeing the benefit prompt.',
-      'If browser permission is denied or unsupported, updates remain safely available in the in-app Notification Center.',
-      'Quiet hours, deduplication, and opt-out rules are enforced deterministically on every send.',
+      'Customers see a clear explanation before choosing whether to enable browser alerts in their Relationship Space.',
+      'If browser alerts are declined or unavailable, every update still appears in the Notification Center.',
+      'Quiet hours, duplicate alert protection, and opt-out preferences are respected automatically.',
     ],
   },
   {
     id: 'external-channels',
     category: 'Integrations',
-    title: 'Priority 2: Optional External Channels (Company-Owned vs VIYAAN-Managed)',
-    summary: 'WhatsApp, SMS, Email, and Telegram are optional add-ons. Choose Model A (connect your own encrypted provider account) or Model B (VIYAAN-managed billing where enabled). Third-party delivery fees apply to external providers.',
+    title: 'Connecting Optional Channels (WhatsApp, SMS, Email, Telegram)',
+    summary: 'External messaging channels are completely optional. Connect your own company accounts whenever ready. Standard third-party provider charges apply when using external messaging services.',
     steps: [
-      'Open Settings → Integrations & Channels and select only the channels you need.',
-      'Follow the step-by-step wizard and save credentials in the AES-256-GCM vault.',
-      'Run Test Connection before enabling live campaigns.',
+      'Open Settings → Integrations & Channels and choose only the channels your business uses.',
+      'Follow the guided setup steps and run a connection check before launching live outreach.',
+      'All credentials are stored encrypted and never displayed again after saving.',
     ],
   },
   {
     id: 'relationship-spaces',
     category: 'Customers',
-    title: 'Permanent Customer Relationship Spaces & AI Companion',
-    summary: 'Every customer gets one permanent opaque link (/r/:token) across all purchases and devices, protected by verification before showing personal details.',
+    title: 'Customer Relationship Spaces & Customer Assistant',
+    summary: 'Every customer gets one permanent private link across all purchases and devices, protected by verification before showing personal details.',
     steps: [
-      'Booking confirmations automatically link to the customer’s permanent Relationship Space.',
-      'Verified customers can view purchases, authorized documents, notifications, and chat with the Relationship AI Companion.',
-      'Internal staff notes, margins, and other customers’ data are strictly excluded.',
+      'Share the customer’s Relationship Space link so they can track bookings, documents, and updates anytime.',
+      'Verified customers can ask the Customer Assistant about their orders or request help from your team.',
+      'Internal team notes and other customers’ records are never shown to customers.',
     ],
   },
   {
-    id: 'ai-config',
-    category: 'Intelligence',
-    title: 'Provider-Independent AI Configuration & Privacy Controls',
-    summary: 'Choose Groq, OpenAI-compatible APIs, local Ollama/LM Studio endpoints, or deterministic-only mode with automatic circuit-breaker fallback.',
+    id: 'ai-insights',
+    category: 'Business Insights',
+    title: 'Using Business Insights & the Business Assistant',
+    summary: 'Review Today, Needs Attention, and Opportunities every morning, or ask plain-English questions about your customers, follow-ups, and performance.',
     steps: [
-      'Configure your provider and PII masking policy in Settings → AI & Privacy.',
-      'Upload approved Policies & FAQs in Ask AI → Knowledge Documents.',
-      'Review, correct, or delete conversational memory items anytime.',
+      'Every answer is grounded in your company records and clearly states when information has not been added yet.',
+      'Configure your preferred AI provider or run in company-records-only mode under Settings → AI & Privacy.',
+      'Upload approved company policies and FAQs so the assistant answers using your latest official terms.',
     ],
   },
   {
     id: 'privacy-security',
-    category: 'Security',
-    title: 'Tenant Isolation, RBAC, Consent & Troubleshooting',
-    summary: 'PostgreSQL Row-Level Security, encrypted credentials, SHA-256 API keys, and deterministic consent enforcement protect every organization.',
+    category: 'Privacy & Security',
+    title: 'Keeping Company & Customer Information Protected',
+    summary: 'Each company workspace is completely private. Team members only see what their role permits, and every sensitive change is recorded in your Activity log.',
     steps: [
-      'Never share provider API keys or passwords in support chat.',
-      'Inspect Delivery Logs in Settings → Integrations & Channels to troubleshoot suppressed or failed messages.',
-      'Rotate compromised Relationship URLs or API keys immediately from Settings.',
+      'Never share passwords or integration keys in email or chat.',
+      'Revoke or rotate access keys and customer links immediately if a device is lost.',
+      'Review Settings → Activity & Security to check workspace health, external integrations, and recent actions.',
     ],
   },
 ];
 
 export const OnboardingGuidanceCenter: React.FC = () => {
-  const [completed, setCompleted] = useState<Record<string, boolean>>({ org: true, roles: true, relspace: true });
+  const [onboarding, setOnboarding] = useState<any | null>(null);
+  const [savingStep, setSavingStep] = useState<string | null>(null);
   const [query, setQuery] = useState('');
   const [notifications, setNotifications] = useState<any[]>([]);
   const [unreadCount, setUnreadCount] = useState(0);
   const [priorityFilter, setPriorityFilter] = useState('');
   const [usage, setUsage] = useState<any | null>(null);
+  const [notice, setNotice] = useState<string | null>(null);
 
   const loadLiveState = async () => {
-    const [nRes, uRes] = await Promise.all([
+    const [oRes, nRes, uRes] = await Promise.all([
+      api.getCompanyOnboardingStatus().catch(() => ({ onboarding: null })),
       api.v1ListStaffNotifications({ priority: priorityFilter || undefined, limit: 20 }).catch(() => ({ notifications: [], unreadCount: 0 })),
       api.getAiUsageSummary().catch(() => ({ usage: null })),
     ]);
+    setOnboarding(oRes.onboarding || null);
     setNotifications(nRes.notifications || []);
     setUnreadCount(nRes.unreadCount || 0);
     setUsage(uRes.usage || null);
@@ -116,9 +127,18 @@ export const OnboardingGuidanceCenter: React.FC = () => {
     void loadLiveState();
   }, [priorityFilter]);
 
-  const toggleStep = (key: string) => setCompleted(prev => ({ ...prev, [key]: !prev[key] }));
-  const doneCount = ONBOARDING_STEPS.filter(s => completed[s.key]).length;
-  const pct = Math.round((doneCount / ONBOARDING_STEPS.length) * 100);
+  const handleStepStatus = async (stepKey: string, nextStatus: 'PENDING' | 'COMPLETED' | 'SKIPPED') => {
+    setSavingStep(stepKey);
+    setNotice(null);
+    try {
+      const res = await api.updateOnboardingStep(stepKey, nextStatus);
+      setOnboarding(res.onboarding || null);
+    } catch (err: any) {
+      setNotice(err?.message || 'Unable to update setup progress right now.');
+    } finally {
+      setSavingStep(null);
+    }
+  };
 
   const filteredManuals = GUIDANCE_MANUALS.filter(m => {
     if (!query.trim()) return true;
@@ -136,6 +156,9 @@ export const OnboardingGuidanceCenter: React.FC = () => {
     await loadLiveState();
   };
 
+  const steps: any[] = onboarding?.steps || [];
+  const pct: number = onboarding?.completionPercent ?? 0;
+
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: '1.1rem' }}>
       {/* Staff Notification Center */}
@@ -144,16 +167,16 @@ export const OnboardingGuidanceCenter: React.FC = () => {
           <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem' }}>
             <Bell size={16} color="#d4af37" />
             <h3 style={{ margin: 0, color: '#fff', fontSize: '1rem' }}>
-              Staff Notification Center ({unreadCount} Unread)
+              Team Notification Center ({unreadCount} Unread)
             </h3>
           </div>
           <div style={{ display: 'flex', gap: '0.45rem', flexWrap: 'wrap' }}>
             <select value={priorityFilter} onChange={e => setPriorityFilter(e.target.value)} aria-label="Filter notifications by priority">
               <option value="">All Priorities</option>
-              <option value="CRITICAL">Critical</option>
+              <option value="CRITICAL">Urgent</option>
               <option value="IMPORTANT">Important</option>
-              <option value="RELEVANT">Relevant</option>
-              <option value="INFORMATIONAL">Informational</option>
+              <option value="RELEVANT">Helpful</option>
+              <option value="INFORMATIONAL">Updates</option>
             </select>
             {unreadCount > 0 && (
               <button type="button" className="btn btn-secondary btn-sm" onClick={handleMarkAllRead}>
@@ -163,18 +186,31 @@ export const OnboardingGuidanceCenter: React.FC = () => {
           </div>
         </div>
         {notifications.length === 0 ? (
-          <div style={{ fontSize: '0.82rem', color: '#94a3b8' }}>No staff notifications yet. High-priority booking updates, overdue follow-ups, and customer handoff requests appear here automatically.</div>
+          <div style={{ fontSize: '0.84rem', color: 'var(--text-muted)' }}>
+            You are all caught up. Important customer updates, follow-up reminders, and campaign alerts appear here automatically.
+          </div>
         ) : (
           <div style={{ display: 'flex', flexDirection: 'column', gap: '0.45rem' }}>
-            {notifications.slice(0, 8).map(n => (
-              <div key={n.id} style={{ padding: '0.65rem 0.85rem', borderRadius: 8, background: n.isRead ? 'rgba(15,23,42,0.35)' : 'rgba(56,189,248,0.09)', border: '1px solid rgba(148,163,184,0.16)', display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '0.5rem', flexWrap: 'wrap' }}>
-                <div style={{ fontSize: '0.8rem' }}>
-                  <span style={{ fontSize: '0.7rem', padding: '0.1rem 0.45rem', borderRadius: 999, background: 'rgba(212,175,55,0.16)', color: '#fde68a', marginRight: 6 }}>{n.priority}</span>
-                  <strong style={{ color: '#fff' }}>{n.title}</strong>
-                  <div style={{ color: '#cbd5e1', marginTop: 2 }}>{n.body}</div>
+            {notifications.map(n => (
+              <div
+                key={n.id}
+                style={{
+                  display: 'flex',
+                  justifyContent: 'space-between',
+                  alignItems: 'flex-start',
+                  gap: '0.65rem',
+                  padding: '0.65rem 0.8rem',
+                  borderRadius: 8,
+                  background: n.isRead ? 'rgba(15,23,42,0.4)' : 'rgba(212,175,55,0.08)',
+                  border: `1px solid ${n.isRead ? 'rgba(148,163,184,0.16)' : 'rgba(212,175,55,0.35)'}`,
+                }}
+              >
+                <div style={{ minWidth: 0 }}>
+                  <div style={{ fontSize: '0.84rem', fontWeight: 600, color: '#fff' }}>{n.title}</div>
+                  <div style={{ fontSize: '0.79rem', color: '#cbd5e1', marginTop: 2 }}>{n.body}</div>
                 </div>
                 {!n.isRead && (
-                  <button type="button" className="btn btn-secondary btn-sm" onClick={() => handleMarkRead(n.id)}>
+                  <button type="button" className="btn btn-secondary btn-sm" onClick={() => void handleMarkRead(n.id)}>
                     Mark Read
                   </button>
                 )}
@@ -184,87 +220,128 @@ export const OnboardingGuidanceCenter: React.FC = () => {
         )}
       </div>
 
-      {/* Universal Company Onboarding Checklist */}
-      <div className="card" style={{ padding: '1.15rem', display: 'flex', flexDirection: 'column', gap: '0.75rem' }}>
+      {/* Persistent 10-Step Company Setup Checklist */}
+      <div className="card" style={{ padding: '1.15rem', display: 'flex', flexDirection: 'column', gap: '0.8rem' }}>
         <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '0.5rem' }}>
-          <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem' }}>
-            <Sparkles size={16} color="#34d399" />
-            <h3 style={{ margin: 0, color: '#fff', fontSize: '1rem' }}>Universal Company Onboarding Progress ({pct}%)</h3>
+          <div>
+            <h3 style={{ margin: 0, color: '#fff', fontSize: '1rem', display: 'flex', alignItems: 'center', gap: '0.45rem' }}>
+              <ShieldCheck size={16} color="#34d399" /> Company Setup Progress ({pct}%)
+            </h3>
+            <div style={{ fontSize: '0.8rem', color: 'var(--text-muted)', marginTop: 2 }}>
+              {onboarding?.summaryMessage || 'Track your company setup step by step. Optional integrations can be skipped and completed later.'}
+            </div>
           </div>
-          {usage && (
-            <span style={{ fontSize: '0.76rem', color: '#94a3b8' }}>
-              AI Usage: {usage.totalRequests} requests · {usage.totalTokens} tokens · Est. ${usage.estimatedCostUsd}
+          {onboarding && (
+            <span style={{ fontSize: '0.78rem', color: onboarding.coreReady ? '#34d399' : '#fbbf24', fontWeight: 600 }}>
+              {onboarding.completedCount} completed · {onboarding.skippedCount} skipped · {onboarding.totalSteps} total
             </span>
           )}
         </div>
-        <div style={{ height: 6, borderRadius: 999, background: 'rgba(148,163,184,0.18)', overflow: 'hidden' }}>
-          <div style={{ width: `${pct}%`, height: '100%', background: '#34d399', transition: 'width 0.2s ease' }} />
+
+        <div style={{ height: 8, borderRadius: 999, background: 'rgba(148,163,184,0.2)', overflow: 'hidden' }}>
+          <div style={{ width: `${pct}%`, height: '100%', background: 'linear-gradient(90deg, #34d399, #d4af37)', transition: 'width 0.25s ease' }} />
         </div>
-        <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(250px, 1fr))', gap: '0.45rem' }}>
-          {ONBOARDING_STEPS.map(step => (
-            <button
-              key={step.key}
-              type="button"
-              onClick={() => toggleStep(step.key)}
-              style={{
-                display: 'flex',
-                alignItems: 'center',
-                gap: '0.5rem',
-                textAlign: 'left',
-                padding: '0.5rem 0.65rem',
-                borderRadius: 8,
-                background: 'rgba(15,23,42,0.45)',
-                border: '1px solid rgba(148,163,184,0.16)',
-                color: completed[step.key] ? '#6ee7b7' : '#cbd5e1',
-                fontSize: '0.79rem',
-                cursor: 'pointer',
-              }}
-            >
-              {completed[step.key] ? <CheckCircle2 size={14} color="#34d399" /> : <Circle size={14} color="#64748b" />}
-              <span>
-                {step.label}{' '}
-                {!step.required && <em style={{ color: '#94a3b8', fontSize: '0.72rem' }}>(Optional)</em>}
-              </span>
-            </button>
-          ))}
+
+        {notice && (
+          <div role="alert" style={{ padding: '0.6rem 0.8rem', borderRadius: 8, background: 'rgba(239,68,68,0.12)', color: '#fca5a5', fontSize: '0.8rem' }}>
+            {notice}
+          </div>
+        )}
+
+        <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(min(280px, 100%), 1fr))', gap: '0.6rem' }}>
+          {steps.map(step => {
+            const isDone = step.status === 'COMPLETED';
+            const isSkipped = step.status === 'SKIPPED';
+            const isBusy = savingStep === step.key;
+            return (
+              <div
+                key={step.key}
+                style={{
+                  padding: '0.75rem 0.85rem',
+                  borderRadius: 9,
+                  background: isDone ? 'rgba(16,185,129,0.08)' : isSkipped ? 'rgba(148,163,184,0.08)' : 'rgba(15,23,42,0.55)',
+                  border: `1px solid ${isDone ? 'rgba(52,211,153,0.35)' : 'rgba(148,163,184,0.18)'}`,
+                  display: 'flex',
+                  flexDirection: 'column',
+                  gap: '0.45rem',
+                }}
+              >
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', gap: '0.5rem' }}>
+                  <div style={{ display: 'flex', alignItems: 'center', gap: '0.45rem', color: '#fff', fontSize: '0.84rem', fontWeight: 600 }}>
+                    {isDone ? <CheckCircle2 size={15} color="#34d399" /> : isSkipped ? <FastForward size={15} color="#94a3b8" /> : <Circle size={15} color="#94a3b8" />}
+                    <span>{step.stepNumber}. {step.title}</span>
+                  </div>
+                  <span style={{ fontSize: '0.7rem', color: step.required ? '#fbbf24' : '#94a3b8', whiteSpace: 'nowrap' }}>
+                    {step.required ? 'Core' : 'Optional'}
+                  </span>
+                </div>
+                <div style={{ fontSize: '0.77rem', color: '#cbd5e1', lineHeight: 1.4 }}>{step.description}</div>
+                <div style={{ display: 'flex', gap: '0.4rem', flexWrap: 'wrap', marginTop: 'auto' }}>
+                  <button
+                    type="button"
+                    className={`btn btn-sm ${isDone ? 'btn-secondary' : 'btn-primary'}`}
+                    disabled={isBusy}
+                    onClick={() => void handleStepStatus(step.key, isDone ? 'PENDING' : 'COMPLETED')}
+                  >
+                    {isDone ? 'Mark Pending' : 'Mark Done'}
+                  </button>
+                  {!step.required && !isDone && (
+                    <button
+                      type="button"
+                      className="btn btn-secondary btn-sm"
+                      disabled={isBusy}
+                      onClick={() => void handleStepStatus(step.key, isSkipped ? 'PENDING' : 'SKIPPED')}
+                    >
+                      {isSkipped ? 'Unskip' : 'Skip for Now'}
+                    </button>
+                  )}
+                </div>
+              </div>
+            );
+          })}
         </div>
+
+        {usage && (
+          <div style={{ fontSize: '0.79rem', color: '#cbd5e1', paddingTop: '0.35rem', borderTop: '1px solid rgba(148,163,184,0.16)', display: 'flex', alignItems: 'center', gap: '0.4rem', flexWrap: 'wrap' }}>
+            <Sparkles size={14} color="#d4af37" />
+            <span>
+              AI Assistant activity (30 days): <strong>{usage.totalRequests || 0}</strong> requests ·{' '}
+              <strong>{usage.todayTokens || 0}</strong> tokens used today
+            </span>
+          </div>
+        )}
       </div>
 
-      {/* Searchable Company Guidance Center */}
-      <div className="card" style={{ padding: '1.15rem', display: 'flex', flexDirection: 'column', gap: '0.85rem' }}>
+      {/* Searchable Business User Guidance Center */}
+      <div className="card" style={{ padding: '1.15rem', display: 'flex', flexDirection: 'column', gap: '0.75rem' }}>
         <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '0.5rem' }}>
-          <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem' }}>
-            <BookOpen size={16} color="#7dd3fc" />
-            <h3 style={{ margin: 0, color: '#fff', fontSize: '1rem' }}>Company Guidance Center</h3>
-          </div>
-          <div style={{ display: 'flex', alignItems: 'center', gap: '0.4rem' }}>
+          <h3 style={{ margin: 0, color: '#fff', fontSize: '1rem', display: 'flex', alignItems: 'center', gap: '0.45rem' }}>
+            <BookOpen size={16} color="#d4af37" /> Company Help &amp; Setup Guides
+          </h3>
+          <div style={{ display: 'flex', alignItems: 'center', gap: '0.4rem', background: 'rgba(15,23,42,0.65)', padding: '0.35rem 0.6rem', borderRadius: 8, border: '1px solid rgba(148,163,184,0.25)' }}>
             <Search size={14} color="#94a3b8" />
             <input
-              type="search"
-              placeholder="Search manuals (notifications, AI, imports...)"
+              type="text"
               value={query}
               onChange={e => setQuery(e.target.value)}
-              style={{ minWidth: 230 }}
+              placeholder="Search guides…"
+              aria-label="Search company guides"
+              style={{ background: 'transparent', border: 'none', color: '#fff', outline: 'none', fontSize: '0.82rem', width: 170 }}
             />
           </div>
         </div>
-        <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(280px, 1fr))', gap: '0.75rem' }}>
-          {filteredManuals.map(m => (
-            <div key={m.id} style={{ padding: '0.9rem', borderRadius: 8, background: 'rgba(15,23,42,0.5)', border: '1px solid rgba(148,163,184,0.16)', display: 'flex', flexDirection: 'column', gap: '0.45rem' }}>
-              <div style={{ fontSize: '0.72rem', color: '#7dd3fc', fontWeight: 600 }}>{m.category}</div>
-              <strong style={{ color: '#fff', fontSize: '0.9rem' }}>{m.title}</strong>
-              <p style={{ margin: 0, fontSize: '0.79rem', color: '#cbd5e1', lineHeight: 1.5 }}>{m.summary}</p>
-              <ul style={{ margin: '0.2rem 0 0', paddingLeft: '1.1rem', fontSize: '0.76rem', color: '#94a3b8', lineHeight: 1.45 }}>
-                {m.steps.map(s => (
-                  <li key={s}>{s}</li>
-                ))}
-              </ul>
+
+        <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(min(270px, 100%), 1fr))', gap: '0.75rem' }}>
+          {filteredManuals.map(guide => (
+            <div key={guide.id} style={{ padding: '0.85rem', borderRadius: 9, background: 'rgba(15,23,42,0.55)', border: '1px solid rgba(148,163,184,0.16)', display: 'flex', flexDirection: 'column', gap: '0.45rem' }}>
+              <span style={{ fontSize: '0.7rem', color: '#d4af37', fontWeight: 600, textTransform: 'uppercase' }}>{guide.category}</span>
+              <strong style={{ color: '#fff', fontSize: '0.88rem' }}>{guide.title}</strong>
+              <p style={{ margin: 0, fontSize: '0.79rem', color: '#cbd5e1', lineHeight: 1.45 }}>{guide.summary}</p>
+              <ol style={{ margin: '0.2rem 0 0 1.1rem', padding: 0, fontSize: '0.76rem', color: '#94a3b8', display: 'flex', flexDirection: 'column', gap: '0.25rem' }}>
+                {guide.steps.map((s, idx) => <li key={idx}>{s}</li>)}
+              </ol>
             </div>
           ))}
-        </div>
-        <div style={{ display: 'flex', alignItems: 'center', gap: '0.45rem', fontSize: '0.76rem', color: '#94a3b8' }}>
-          <ShieldCheck size={14} color="#34d399" />
-          All instructions reflect live VIYAAN AI features with tenant isolation, encrypted credentials, and deterministic fallback.
         </div>
       </div>
     </div>

@@ -12,7 +12,30 @@ import { withPostgresTransaction } from '../../db/postgres/transaction.ts';
 import { assertStaffContext, runScopedRead, runScopedWrite, ScopeContext } from '../../repositories/types.ts';
 import { TenantDomainError } from '../tenant/types.ts';
 
-export type CommApiKeyScope = 'comm:send' | 'comm:read' | 'comm:providers' | 'comm:analytics';
+export type CommApiKeyScope =
+  | 'comm:send'
+  | 'comm:read'
+  | 'comm:providers'
+  | 'comm:analytics'
+  | 'customers:read'
+  | 'catalog:read'
+  | 'campaigns:read'
+  | 'analytics:read'
+  | 'notifications:write'
+  | 'webhooks:manage';
+
+export const ALL_API_KEY_SCOPES: CommApiKeyScope[] = [
+  'comm:send',
+  'comm:read',
+  'comm:providers',
+  'comm:analytics',
+  'customers:read',
+  'catalog:read',
+  'campaigns:read',
+  'analytics:read',
+  'notifications:write',
+  'webhooks:manage',
+];
 
 export interface CommApiKeyMetadata {
   id: string;

@@ -929,6 +929,10 @@ async function runSuite() {
   const { runPhase7BusinessIntelligenceAndCampaignsTests } = await import('./phase7BusinessIntelligenceAndCampaignsTests.ts');
   await runPhase7BusinessIntelligenceAndCampaignsTests(assert);
 
+  // Test Group 45: Phase 8 Universal Public API v1, Outbound Webhooks, Onboarding & Operations
+  const { runPhase8UniversalPlatformReleaseTests } = await import('./phase8UniversalPlatformReleaseTests.ts');
+  await runPhase8UniversalPlatformReleaseTests(assert);
+
   // -------------------------------------------------------------
   // SUMMARY & CLEANUP
   // -------------------------------------------------------------

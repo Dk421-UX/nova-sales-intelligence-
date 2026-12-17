@@ -28,7 +28,9 @@ import { connectRouter } from './routes/connectApi.ts';
 import { portalRouter } from './routes/portalApi.ts';
 import { crmRelationshipRouter, publicRelationshipRouter } from './routes/relationshipApi.ts';
 import { v1CommunicationRouter } from './routes/v1CommunicationApi.ts';
+import { v1PlatformRouter } from './routes/v1PlatformApi.ts';
 import { notificationRouter } from './routes/notificationApi.ts';
+import { humanizeBusinessText } from './services/intelligence/humanLanguageFormatter.ts';
 import { attachConnectWebSocketServer, closeConnectWebSocketServer, getConnectRealtimeStats } from './services/connect/realtimeGateway.ts';
 import { dataIntelligenceRouter } from './routes/dataIntelligenceApi.ts';
 import { aiRouter } from './routes/aiApi.ts';
@@ -73,7 +75,7 @@ app.use(cors({
     return callback(error);
   },
   methods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
-  allowedHeaders: ['Content-Type', 'Authorization', 'X-Organization-Id', 'X-Organization-Slug', 'X-Request-Id'],
+  allowedHeaders: ['Content-Type', 'Authorization', 'X-API-Key', 'X-Organization-Id', 'X-Organization-Slug', 'X-Request-Id'],
   maxAge: 600
 }));
 // Mount provider webhooks BEFORE express.json() so HMAC signatures verify exact raw request bytes
@@ -318,6 +320,9 @@ app.use('/api/v1/communications', v1CommunicationRouter);
 // Phase 6: Unified Notification Intelligence Center API
 app.use('/api/v1/notifications', notificationRouter);
 
+// Phase 8: Complete Universal Platform Public API, Webhooks, Onboarding & Operations
+app.use('/api/v1', v1PlatformRouter);
+
 app.use('/api/crm/data-intelligence', dataIntelligenceRouter);
 app.use('/crm/data-intelligence', dataIntelligenceRouter);
 
@@ -358,11 +363,17 @@ if (!process.env.VERCEL) {
   }
 }
 
-// Global Error Handler (guarantees clean JSON output on all errors)
+// Global Error Handler (guarantees clean, non-technical JSON output on all errors — never leaks stack traces or raw DB errors)
 app.use((err: any, req: express.Request, res: express.Response, next: express.NextFunction) => {
   const status = err?.code === 'LIMIT_FILE_SIZE' || err?.code === 'LIMIT_FILE_COUNT' ? 400 : (err?.status || 500);
   console.error('[Server Error]', { method: req.method, path: req.path, status, code: err?.code, message: err?.message });
-  res.status(status).json({ error: status >= 500 ? 'An unexpected internal error occurred. Please try again later.' : (err?.message || 'Invalid request.') });
+  const rawMessage = typeof err?.message === 'string' ? err.message : '';
+  const looksInternal = /sqlite|postgres|syntax error|column|relation|constraint|stack|ECONNREFUSED|ENOTFOUND/i.test(rawMessage);
+  const safeMessage =
+    status >= 500 || looksInternal
+      ? "We couldn't complete that request right now. Please try again."
+      : humanizeBusinessText(rawMessage || 'Please check your input and try again.');
+  res.status(status).json({ error: safeMessage });
 });
 
 // Start Server (Binds to 0.0.0.0 for cloud/Render compatibility, skipped in Vercel Serverless)

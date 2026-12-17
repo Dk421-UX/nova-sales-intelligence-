@@ -3083,4 +3083,64 @@ export const api = {
   async executeAdminBulk(payload: { entityType: 'PROPERTIES' | 'CUSTOMERS'; operation: 'ARCHIVE' | 'RESTORE' | 'STATUS_UPDATE'; recordIds: string[]; targetStatus?: string | null; reason: string; confirmed: boolean }) {
     return request<{ success: boolean; checkpointId: string; appliedCount: number }>('/crm/admin/bulk/execute', { method: 'POST', headers: getCrmHeaders({ 'Content-Type': 'application/json' }), body: JSON.stringify(payload) }, 'Failed to execute');
   },
+
+  // --- Phase 8: Persistent 10-Step Onboarding, Outbound Webhooks & Operational Health ---
+  async getCompanyOnboardingStatus() {
+    return request<{ apiVersion: string; onboarding: any }>('/v1/onboarding/status', { headers: getCrmHeaders() }, 'Unable to load setup progress.');
+  },
+  async updateOnboardingStep(stepKey: string, status: 'PENDING' | 'COMPLETED' | 'SKIPPED') {
+    return request<{ apiVersion: string; onboarding: any }>(
+      `/v1/onboarding/steps/${encodeURIComponent(stepKey)}`,
+      { method: 'PATCH', headers: getCrmHeaders({ 'Content-Type': 'application/json' }), body: JSON.stringify({ status }) },
+      'Unable to update setup progress.'
+    );
+  },
+  async listWebhooks() {
+    return request<{ apiVersion: string; endpoints: any[]; supportedEvents: string[] }>('/v1/webhooks', { headers: getCrmHeaders() }, 'Unable to load webhook endpoints.');
+  },
+  async createWebhook(payload: { name: string; targetUrl: string; eventTypes?: string[]; maxRetries?: number }) {
+    return request<{ apiVersion: string; endpoint: any; signingSecret: string }>(
+      '/v1/webhooks',
+      { method: 'POST', headers: getCrmHeaders({ 'Content-Type': 'application/json' }), body: JSON.stringify(payload) },
+      'Unable to create webhook endpoint.'
+    );
+  },
+  async updateWebhookStatus(endpointId: string, status: 'ACTIVE' | 'PAUSED' | 'DISABLED') {
+    return request<{ apiVersion: string; endpoint: any }>(
+      `/v1/webhooks/${encodeURIComponent(endpointId)}`,
+      { method: 'PATCH', headers: getCrmHeaders({ 'Content-Type': 'application/json' }), body: JSON.stringify({ status }) },
+      'Unable to update webhook status.'
+    );
+  },
+  async rotateWebhookSecret(endpointId: string) {
+    return request<{ apiVersion: string; endpoint: any; signingSecret: string }>(
+      `/v1/webhooks/${encodeURIComponent(endpointId)}/rotate-secret`,
+      { method: 'POST', headers: getCrmHeaders({ 'Content-Type': 'application/json' }), body: '{}' },
+      'Unable to rotate signing secret.'
+    );
+  },
+  async deleteWebhook(endpointId: string) {
+    return request<{ apiVersion: string; deleted: boolean }>(
+      `/v1/webhooks/${encodeURIComponent(endpointId)}`,
+      { method: 'DELETE', headers: getCrmHeaders() },
+      'Unable to delete webhook endpoint.'
+    );
+  },
+  async listWebhookDeliveries(endpointId: string) {
+    return request<{ apiVersion: string; deliveries: any[] }>(
+      `/v1/webhooks/${encodeURIComponent(endpointId)}/deliveries`,
+      { headers: getCrmHeaders() },
+      'Unable to load webhook delivery history.'
+    );
+  },
+  async testWebhook(endpointId: string) {
+    return request<{ apiVersion: string; deliveries: any[] }>(
+      `/v1/webhooks/${encodeURIComponent(endpointId)}/test`,
+      { method: 'POST', headers: getCrmHeaders({ 'Content-Type': 'application/json' }), body: '{}' },
+      'Unable to send test event.'
+    );
+  },
+  async getOperationalStatus() {
+    return request<{ apiVersion: string; operations: any }>('/v1/operations/status', { headers: getCrmHeaders() }, 'Unable to load workspace health.');
+  },
 };
