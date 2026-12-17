@@ -14,6 +14,7 @@ import { listUserOrganizations } from './membershipService.ts';
 import {
   assertValidSlug,
   assertValidUuid,
+  isValidUuid,
   PermissionKey,
   TenantDomainError,
   UserOrganizationSummary,
@@ -148,7 +149,10 @@ function getSqlitePermissionsForRoles(roleKeys: string[]): PermissionKey[] {
   return Array.from(perms);
 }
 
-function ensureLocalNovaPilotOrg(sqlite: any, legacyUser?: { id: string; username: string; email: string; full_name: string; role: string }) {
+export function ensureLocalNovaPilotOrg(
+  sqlite: any,
+  legacyUser?: { id: string; username: string; email: string; full_name: string; role: string }
+): { orgId: string; saasUserId: string | null; membershipId: string | null } {
   const now = new Date().toISOString();
   const pilot = getPilotTenantAdapterConfig();
 
@@ -180,48 +184,90 @@ function ensureLocalNovaPilotOrg(sqlite: any, legacyUser?: { id: string; usernam
       now
     );
 
-  if (legacyUser) {
-    sqlite
-      .prepare(
-        `INSERT INTO saas_users (
-           id, auth_subject, username, email, display_name, password_hash,
-           email_verified, is_active, created_at, updated_at
-         ) VALUES (?, ?, ?, ?, ?, ?, 1, 1, ?, ?)
-         ON CONFLICT(auth_subject) DO NOTHING`
-      )
-      .run(
-        legacyUser.id,
-        legacyUser.id,
-        legacyUser.username,
-        legacyUser.email.toLowerCase(),
-        legacyUser.full_name,
-        '$legacy_delegated$',
-        now,
-        now
-      );
+  let saasUserId: string | null = null;
+  let membershipId: string | null = null;
 
-    const roleKeys = legacyUser.role === 'ADMIN' ? ['OWNER', 'ADMIN'] : ['INVENTORY_EDITOR'];
-    const permissions = getSqlitePermissionsForRoles(roleKeys);
-    sqlite
+  if (legacyUser) {
+    const emailLower = String(legacyUser.email || '').trim().toLowerCase();
+    const existingSaasUser = sqlite
       .prepare(
-        `INSERT INTO saas_memberships (
-           id, organization_id, user_id, status, role_keys, permissions, joined_at, version, created_at, updated_at
-         ) VALUES (?, ?, ?, 'ACTIVE', ?, ?, ?, 1, ?, ?)
-         ON CONFLICT(organization_id, user_id) DO NOTHING`
+        `SELECT id, auth_subject FROM saas_users
+         WHERE auth_subject = ? OR id = ? OR LOWER(email) = LOWER(?)
+         LIMIT 1`
       )
-      .run(
-        `mem_${legacyUser.id}_${orgRow.id}`,
-        orgRow.id,
-        legacyUser.id,
-        JSON.stringify(roleKeys),
-        JSON.stringify(permissions),
-        now,
-        now,
-        now
-      );
+      .get(legacyUser.id, legacyUser.id, emailLower) as { id: string; auth_subject: string } | undefined;
+
+    if (existingSaasUser && isValidUuid(existingSaasUser.id)) {
+      saasUserId = existingSaasUser.id;
+    } else if (existingSaasUser && !isValidUuid(existingSaasUser.id)) {
+      // Upgrade legacy non-UUID saas_users.id (e.g. 'usr_staff') to a canonical UUID atomically
+      const newUid = crypto.randomUUID();
+      sqlite.prepare(`PRAGMA foreign_keys = OFF`).run();
+      try {
+        sqlite.prepare(`UPDATE saas_memberships SET user_id = ?, updated_at = ? WHERE user_id = ?`).run(newUid, now, existingSaasUser.id);
+        sqlite.prepare(`UPDATE saas_users SET id = ?, updated_at = ? WHERE id = ?`).run(newUid, now, existingSaasUser.id);
+      } finally {
+        sqlite.prepare(`PRAGMA foreign_keys = ON`).run();
+      }
+      saasUserId = newUid;
+    } else {
+      const newUid = crypto.randomUUID();
+      sqlite
+        .prepare(
+          `INSERT INTO saas_users (
+             id, auth_subject, username, email, display_name, password_hash,
+             email_verified, is_active, created_at, updated_at
+           ) VALUES (?, ?, ?, ?, ?, ?, 1, 1, ?, ?)`
+        )
+        .run(
+          newUid,
+          legacyUser.id,
+          legacyUser.username,
+          emailLower,
+          legacyUser.full_name,
+          '$legacy_delegated$',
+          now,
+          now
+        );
+      saasUserId = newUid;
+    }
+
+    const existingMem = sqlite
+      .prepare(`SELECT id FROM saas_memberships WHERE organization_id = ? AND user_id = ? LIMIT 1`)
+      .get(orgRow.id, saasUserId) as { id: string } | undefined;
+
+    if (existingMem && isValidUuid(existingMem.id)) {
+      membershipId = existingMem.id;
+    } else if (existingMem && !isValidUuid(existingMem.id)) {
+      // Upgrade legacy non-UUID membership id (e.g. 'mem_usr_staff_...') to a canonical UUID
+      const newMemId = crypto.randomUUID();
+      sqlite.prepare(`UPDATE saas_memberships SET id = ?, updated_at = ? WHERE id = ?`).run(newMemId, now, existingMem.id);
+      membershipId = newMemId;
+    } else {
+      const newMemId = crypto.randomUUID();
+      const roleKeys = legacyUser.role === 'ADMIN' ? ['OWNER', 'ADMIN'] : ['INVENTORY_EDITOR'];
+      const permissions = getSqlitePermissionsForRoles(roleKeys);
+      sqlite
+        .prepare(
+          `INSERT INTO saas_memberships (
+             id, organization_id, user_id, status, role_keys, permissions, joined_at, version, created_at, updated_at
+           ) VALUES (?, ?, ?, 'ACTIVE', ?, ?, ?, 1, ?, ?)`
+        )
+        .run(
+          newMemId,
+          orgRow.id,
+          saasUserId,
+          JSON.stringify(roleKeys),
+          JSON.stringify(permissions),
+          now,
+          now,
+          now
+        );
+      membershipId = newMemId;
+    }
   }
 
-  return orgRow.id;
+  return { orgId: orgRow.id, saasUserId, membershipId };
 }
 
 export async function registerIndividualUser(input: {
@@ -416,17 +462,18 @@ export async function authenticateIndividualUser(input: {
     throw new TenantDomainError(401, 'INVALID_CREDENTIALS', 'Invalid email/username or password.');
   }
 
-  ensureLocalNovaPilotOrg(db, legacyUser);
+  const ensured = ensureLocalNovaPilotOrg(db, legacyUser);
+  const canonicalUserId = ensured.saasUserId || legacyUser.id;
   const user: PublicSaasUser = {
-    id: legacyUser.id,
-    authSubject: legacyUser.id,
+    id: canonicalUserId,
+    authSubject: canonicalUserId,
     username: legacyUser.username,
     email: legacyUser.email,
     displayName: legacyUser.full_name,
     emailVerified: true,
     isActive: true,
   };
-  const organizations = await listWorkspacesForSubject(user.authSubject);
+  const organizations = await listWorkspacesForSubject(user.id);
   return {
     user,
     token: signUserJwt(user, legacyUser.role === 'CRM_STAFF' ? 'CRM_STAFF' : 'ADMIN'),
@@ -794,11 +841,17 @@ export async function listWorkspacesForSubject(authSubject: string): Promise<Use
     return listUserOrganizations(authSubject);
   }
   const db = getDb();
-  const user = db.prepare(`SELECT id FROM saas_users WHERE auth_subject = ? LIMIT 1`).get(authSubject) as { id: string } | undefined;
+  let user = db
+    .prepare(`SELECT id FROM saas_users WHERE id = ? OR auth_subject = ? LIMIT 1`)
+    .get(authSubject, authSubject) as { id: string } | undefined;
   if (!user) {
     const legacy = db.prepare(`SELECT * FROM users WHERE id = ? AND is_active = 1`).get(authSubject) as any;
-    if (legacy) ensureLocalNovaPilotOrg(db, legacy);
-    else return [];
+    if (legacy) {
+      const ensured = ensureLocalNovaPilotOrg(db, legacy);
+      if (ensured.saasUserId) user = { id: ensured.saasUserId };
+    } else {
+      return [];
+    }
   }
   const targetUserId = user?.id || authSubject;
   const rows = db

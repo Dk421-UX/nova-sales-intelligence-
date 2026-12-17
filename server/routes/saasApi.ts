@@ -43,13 +43,16 @@ import {
 } from '../services/tenant/sessionStore.ts';
 import { config } from '../config.ts';
 import {
+  assertNoPrivilegeEscalation,
   listOrganizationMembers,
   revokeMembership,
   suspendMembership,
   activateMembership,
+  SYSTEM_ROLE_TEMPLATE_MAP,
   updateOrganizationSettings,
 } from '../services/tenant/index.ts';
-import { PermissionKey, TenantContext, TenantDomainError } from '../services/tenant/types.ts';
+import { recordAuditLog } from '../services/auditService.ts';
+import { isValidUuid, PermissionKey, TenantContext, TenantDomainError } from '../services/tenant/types.ts';
 
 function handleSaasError(res: Response, err: unknown, fallback = 'Request failed.') {
   if (err instanceof TenantDomainError) {
@@ -78,18 +81,26 @@ export function withSaasTenant(permission?: PermissionKey) {
       }
 
       const db = getDb();
-      const mem = db
+      let mem = db
         .prepare(
-          `SELECT m.*, o.status AS org_status
+          `SELECT m.*, o.status AS org_status, u.is_active AS user_active
            FROM saas_memberships m
            JOIN saas_organizations o ON o.id = m.organization_id
-           WHERE m.organization_id = ? AND m.user_id = ?
+           JOIN saas_users u ON u.id = m.user_id
+           WHERE m.organization_id = ? AND (u.id = ? OR u.auth_subject = ?)
            LIMIT 1`
         )
-        .get(orgId, req.user.id) as any;
+        .get(orgId, req.user.id, req.user.id) as any;
 
-      if (!mem || mem.status !== 'ACTIVE' || mem.org_status !== 'ACTIVE') {
+      if (!mem || mem.status !== 'ACTIVE' || mem.org_status !== 'ACTIVE' || mem.user_active === 0) {
         return res.status(403).json({ error: 'Access to this organization workspace is denied.', code: 'ORGANIZATION_ACCESS_DENIED' });
+      }
+
+      if (!isValidUuid(orgId) || !isValidUuid(mem.id) || !isValidUuid(mem.user_id)) {
+        return res.status(403).json({
+          error: 'Workspace membership identity is invalid. Please sign out and sign in again or contact your administrator.',
+          code: 'INVALID_TENANT_CONTEXT',
+        });
       }
 
       const roleKeys: string[] = JSON.parse(mem.role_keys || '[]');
@@ -691,52 +702,133 @@ saasRouter.patch(
   '/workspaces/:organizationId/members/:membershipId',
   authenticateToken,
   withSaasTenant('members:manage'),
-  validateBody(z.object({ status: z.enum(['ACTIVE', 'SUSPENDED', 'REVOKED']) }).strict()),
+  validateBody(
+    z
+      .object({
+        status: z.enum(['ACTIVE', 'SUSPENDED', 'REVOKED']).optional(),
+        roleKeys: z.array(z.enum(['OWNER', 'ADMIN', 'INVENTORY_EDITOR', 'SALES', 'ANALYST', 'VIEWER'])).min(1).max(3).optional(),
+      })
+      .strict()
+      .refine(d => Boolean(d.status || d.roleKeys), { message: 'Either status or roleKeys must be provided.' })
+  ),
   async (req: AuthRequest, res: Response) => {
     try {
       const orgId = req.tenantContext!.organizationId;
       const membershipId = String(req.params.membershipId);
-      if (isPostgresEnabled()) {
-        const membership = req.body.status === 'ACTIVE'
-          ? await activateMembership(orgId, membershipId)
-          : req.body.status === 'SUSPENDED'
-            ? await suspendMembership(orgId, membershipId, undefined, req.tenantContext!.roleKeys)
-            : await revokeMembership(orgId, membershipId, undefined, req.tenantContext!.roleKeys);
-        return res.json({ success: true, membership });
+      const nextStatus: 'ACTIVE' | 'SUSPENDED' | 'REVOKED' | undefined = req.body.status;
+      const nextRoleKeys: string[] | undefined = req.body.roleKeys;
+
+      if (nextRoleKeys) {
+        // Compute target permissions from RBAC catalog and block privilege escalation
+        const targetPerms = Array.from(
+          new Set(nextRoleKeys.flatMap(rk => [...(SYSTEM_ROLE_TEMPLATE_MAP.get(rk)?.permissions || [])]))
+        ) as PermissionKey[];
+        assertNoPrivilegeEscalation({
+          actorRoleKeys: req.tenantContext!.roleKeys,
+          actorPermissions: req.tenantContext!.permissions,
+          targetRoleKeys: nextRoleKeys,
+          targetPermissions: targetPerms,
+        });
       }
+
+      if (isPostgresEnabled()) {
+        if (nextRoleKeys) {
+          await withPostgresTransaction(
+            { tenantContext: { organizationId: orgId, userId: req.tenantContext!.userId, source: 'staff' } },
+            async pg => {
+              const roleRows = await pg.query<{ id: string; key: string }>(
+                `SELECT id, key FROM roles WHERE organization_id = $1 AND key = ANY($2::text[])`,
+                [orgId, nextRoleKeys]
+              );
+              if (roleRows.rows.length === 0) {
+                throw new TenantDomainError(400, 'INVALID_ROLES', 'No matching organization roles found.');
+              }
+              await pg.query(`DELETE FROM membership_roles WHERE organization_id = $1 AND membership_id = $2`, [orgId, membershipId]);
+              for (const r of roleRows.rows) {
+                await pg.query(
+                  `INSERT INTO membership_roles (organization_id, membership_id, role_id, assigned_by) VALUES ($1, $2, $3, $4)`,
+                  [orgId, membershipId, r.id, req.tenantContext!.userId]
+                );
+              }
+              await pg.query(`UPDATE organization_memberships SET version = version + 1, updated_at = now() WHERE organization_id = $1 AND id = $2`, [orgId, membershipId]);
+            }
+          );
+        }
+        let membership: any = undefined;
+        if (nextStatus) {
+          membership = nextStatus === 'ACTIVE'
+            ? await activateMembership(orgId, membershipId)
+            : nextStatus === 'SUSPENDED'
+              ? await suspendMembership(orgId, membershipId, undefined, req.tenantContext!.roleKeys)
+              : await revokeMembership(orgId, membershipId, undefined, req.tenantContext!.roleKeys);
+        }
+        return res.json({ success: true, membership, roleKeys: nextRoleKeys });
+      }
+
       const db = getDb();
       const now = new Date().toISOString();
-      // Stage 5.1D: Never allow suspending or revoking the last active OWNER in SQLite mode
-      if (req.body.status !== 'ACTIVE') {
-        const targetMem = db
-          .prepare(`SELECT id, role_keys, status FROM saas_memberships WHERE organization_id = ? AND id = ? LIMIT 1`)
-          .get(orgId, membershipId) as any;
-        if (!targetMem) {
-          return res.status(404).json({ error: 'Membership not found in this organization.', code: 'MEMBERSHIP_NOT_FOUND' });
-        }
-        const targetRoles: string[] = JSON.parse(targetMem.role_keys || '[]');
-        if (targetRoles.includes('OWNER') && targetMem.status === 'ACTIVE') {
-          const allActive = db
-            .prepare(`SELECT id, role_keys FROM saas_memberships WHERE organization_id = ? AND status = 'ACTIVE'`)
-            .all(orgId) as any[];
-          const activeOwners = allActive.filter(m => {
-            try { return (JSON.parse(m.role_keys || '[]') as string[]).includes('OWNER'); } catch { return false; }
+      const targetMem = db
+        .prepare(`SELECT id, role_keys, status FROM saas_memberships WHERE organization_id = ? AND id = ? LIMIT 1`)
+        .get(orgId, membershipId) as any;
+      if (!targetMem) {
+        return res.status(404).json({ error: 'Membership not found in this organization.', code: 'MEMBERSHIP_NOT_FOUND' });
+      }
+
+      const currentRoles: string[] = JSON.parse(targetMem.role_keys || '[]');
+      const removingOwner =
+        currentRoles.includes('OWNER') &&
+        targetMem.status === 'ACTIVE' &&
+        ((nextStatus && nextStatus !== 'ACTIVE') || (nextRoleKeys && !nextRoleKeys.includes('OWNER')));
+
+      // Stage 5.1D: Never allow suspending, revoking, or demoting the last active OWNER
+      if (removingOwner) {
+        const allActive = db
+          .prepare(`SELECT id, role_keys FROM saas_memberships WHERE organization_id = ? AND status = 'ACTIVE'`)
+          .all(orgId) as any[];
+        const activeOwners = allActive.filter(m => {
+          try { return (JSON.parse(m.role_keys || '[]') as string[]).includes('OWNER'); } catch { return false; }
+        });
+        if (activeOwners.length <= 1) {
+          return res.status(409).json({
+            error: 'Cannot suspend, revoke, or demote the last active organization owner. Assign another owner first.',
+            code: 'LAST_OWNER_PROTECTED',
           });
-          if (activeOwners.length <= 1) {
-            return res.status(409).json({
-              error: 'Cannot suspend or revoke the last active organization owner. Assign another owner first.',
-              code: 'LAST_OWNER_PROTECTED',
-            });
-          }
         }
       }
+
+      const finalStatus = nextStatus || targetMem.status;
+      const finalRoleKeys = nextRoleKeys || currentRoles;
+      const finalPerms = nextRoleKeys
+        ? Array.from(new Set(nextRoleKeys.flatMap(rk => [...(SYSTEM_ROLE_TEMPLATE_MAP.get(rk)?.permissions || [])])))
+        : JSON.parse(targetMem.permissions || '[]');
+
       db.prepare(
-        `UPDATE saas_memberships SET status = ?, revoked_at = ?, version = version + 1, updated_at = ?
+        `UPDATE saas_memberships
+         SET status = ?, role_keys = ?, permissions = ?, revoked_at = ?, version = version + 1, updated_at = ?
          WHERE organization_id = ? AND id = ?`
-      ).run(req.body.status, req.body.status === 'REVOKED' ? now : null, now, orgId, membershipId);
-      res.json({ success: true });
+      ).run(
+        finalStatus,
+        JSON.stringify(finalRoleKeys),
+        JSON.stringify(finalPerms),
+        finalStatus === 'REVOKED' ? now : null,
+        now,
+        orgId,
+        membershipId
+      );
+
+      recordAuditLog({
+        entity_type: 'CONFIG',
+        entity_id: membershipId,
+        action: nextRoleKeys ? 'UPDATE_MEMBER_ROLE' : 'UPDATE_MEMBER_STATUS',
+        old_values: { status: targetMem.status, roleKeys: currentRoles },
+        new_values: { status: finalStatus, roleKeys: finalRoleKeys },
+        performed_by: req.tenantContext!.userId,
+        user_role: req.tenantContext!.roleKeys[0] || 'OWNER',
+      });
+
+      res.json({ success: true, status: finalStatus, roleKeys: finalRoleKeys });
     } catch (err) {
-      handleSaasError(res, err, 'Failed to update membership status.');
+      handleSaasError(res, err, 'Failed to update membership.');
     }
   }
 );

@@ -1045,6 +1045,18 @@ export const api = {
     );
   },
 
+  async updateWorkspaceMemberRole(organizationId: string, membershipId: string, roleKeys: string[]) {
+    return request<{ success: boolean; roleKeys?: string[] }>(
+      `/saas/workspaces/${encodeURIComponent(organizationId)}/members/${encodeURIComponent(membershipId)}`,
+      {
+        method: 'PATCH',
+        headers: getCrmHeaders({ 'Content-Type': 'application/json' }),
+        body: JSON.stringify({ roleKeys }),
+      },
+      'Failed to update member role'
+    );
+  },
+
   async listDatasetRelationships() {
     return request<{ success: boolean; relationships: any[] }>(
       '/crm/ingestion/relationships',
@@ -1340,6 +1352,29 @@ export const api = {
       '/crm/retention/dashboard',
       { headers: getCrmHeaders() },
       'Failed to load customer retention overview'
+    );
+  },
+
+  async getPhase2RetentionSummary() {
+    return request<{ success: boolean; summary: any }>(
+      '/crm/retention/phase2/summary',
+      { headers: getCrmHeaders() },
+      'Failed to load Phase 2 retention summary'
+    );
+  },
+
+  async getPhase2AttentionQueue(params: { limit?: number; offset?: number; lifecycle?: string; cohort?: string; onlyNeedsAttention?: boolean } = {}) {
+    const qs = new URLSearchParams();
+    if (params.limit) qs.set('limit', String(params.limit));
+    if (params.offset) qs.set('offset', String(params.offset));
+    if (params.lifecycle && params.lifecycle !== 'ALL') qs.set('lifecycle', params.lifecycle);
+    if (params.cohort && params.cohort !== 'ALL') qs.set('cohort', params.cohort);
+    if (params.onlyNeedsAttention) qs.set('onlyNeedsAttention', 'true');
+    const q = qs.toString();
+    return request<{ success: boolean; items: any[]; total: number; limit: number; offset: number }>(
+      `/crm/retention/phase2/attention-queue${q ? `?${q}` : ''}`,
+      { headers: getCrmHeaders() },
+      'Failed to load customer attention queue'
     );
   },
 

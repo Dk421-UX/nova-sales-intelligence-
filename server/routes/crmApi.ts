@@ -3,6 +3,8 @@ import bcrypt from 'bcryptjs';
 import jwt from 'jsonwebtoken';
 import multer from 'multer';
 import { config } from '../config.ts';
+import { ensureLocalNovaPilotOrg } from '../services/tenant/saasAuthService.ts';
+import { getPilotTenantAdapterConfig } from '../services/tenant/adapters/pilotTenantAdapter.ts';
 import { getDb } from '../db/database.ts';
 import { isPostgresEnabled } from '../db/postgres/pool.ts';
 import {
@@ -78,9 +80,10 @@ function withCrmTenant(
             `SELECT m.*, o.status AS org_status, o.slug AS org_slug
              FROM saas_memberships m
              JOIN saas_organizations o ON o.id = m.organization_id
-             WHERE m.user_id = ?`
+             JOIN saas_users u ON u.id = m.user_id
+             WHERE (u.id = ? OR u.auth_subject = ?) AND u.is_active = 1`
           )
-          .all(req.user.id) as any[];
+          .all(req.user.id, req.user.id) as any[];
       }
     } catch {
       userMemberships = [];
@@ -128,19 +131,31 @@ function withCrmTenant(
     // Never allow unverified legacy fallback when multi-tenant SaaS tables exist and a user has no active membership.
     // Only allow explicit legacy compatibility for verified legacy `users` rows mapped to the NOVA pilot workspace in local/test SQLite mode.
     if (hasSaasTables) {
-      const legacyUser = db.prepare(`SELECT id, role, is_active FROM users WHERE id = ? AND is_active = 1 LIMIT 1`).get(req.user.id) as any;
-      const novaOrg = db.prepare(`SELECT id FROM saas_organizations WHERE slug = 'nova' AND status = 'ACTIVE' LIMIT 1`).get() as any;
+      const legacyUser = db
+        .prepare(`SELECT id, username, email, full_name, role, is_active FROM users WHERE id = ? AND is_active = 1 LIMIT 1`)
+        .get(req.user.id) as any;
+      const pilotSlug = getPilotTenantAdapterConfig().slug;
+      const novaOrg = db
+        .prepare(`SELECT id FROM saas_organizations WHERE slug = ? AND status = 'ACTIVE' LIMIT 1`)
+        .get(pilotSlug) as any;
       if (!legacyUser || !novaOrg || !legacyRoles.includes(legacyUser.role)) {
         return res.status(403).json({
           error: 'Active organization membership is required to access workspace resources.',
           code: 'ORGANIZATION_ACCESS_DENIED',
         });
       }
+      const ensured = ensureLocalNovaPilotOrg(db, legacyUser);
+      if (!ensured.saasUserId || !ensured.membershipId) {
+        return res.status(403).json({
+          error: 'Active organization membership is required to access workspace resources.',
+          code: 'ORGANIZATION_ACCESS_DENIED',
+        });
+      }
       req.tenantContext = Object.freeze({
-        organizationId: novaOrg.id,
-        membershipId: `legacy_${legacyUser.id}`,
+        organizationId: ensured.orgId,
+        membershipId: ensured.membershipId,
         membershipVersion: 1,
-        userId: legacyUser.id,
+        userId: ensured.saasUserId,
         roleKeys: Object.freeze([legacyUser.role === 'ADMIN' ? 'ADMIN' : 'INVENTORY_EDITOR']),
         permissions: Object.freeze([permission]),
         source: 'staff',

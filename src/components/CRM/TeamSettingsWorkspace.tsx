@@ -117,6 +117,18 @@ export const TeamSettingsWorkspace: React.FC<TeamSettingsWorkspaceProps> = ({
     }
   };
 
+  const handleMemberRoleChange = async (membershipId: string, nextRole: string) => {
+    setErrorMsg(null);
+    setSuccessMsg(null);
+    try {
+      await api.updateWorkspaceMemberRole(organizationId, membershipId, [nextRole]);
+      setSuccessMsg(`Member role updated to ${nextRole}.`);
+      await loadAll();
+    } catch (err: any) {
+      setErrorMsg(err?.message || 'Failed to update member role.');
+    }
+  };
+
   const handleMemberStatus = async (membershipId: string, status: 'ACTIVE' | 'SUSPENDED' | 'REVOKED') => {
     try {
       await api.updateWorkspaceMemberStatus(organizationId, membershipId, status);
@@ -261,7 +273,24 @@ export const TeamSettingsWorkspace: React.FC<TeamSettingsWorkspaceProps> = ({
                         <div style={{ fontWeight: 600, color: '#fff' }}>{m.displayName || m.email}</div>
                         <div style={{ fontSize: '0.75rem', color: 'var(--text-muted)' }}>{m.email}</div>
                       </td>
-                      <td>{(m.roleKeys || []).join(', ')}</td>
+                      <td>
+                        {(m.roleKeys || []).includes('OWNER') ? (
+                          <span style={{ fontWeight: 700, color: 'var(--brand-gold)' }}>{(m.roleKeys || []).join(', ')}</span>
+                        ) : (
+                          <select
+                            aria-label={`Role for ${m.displayName || m.email}`}
+                            value={(m.roleKeys && m.roleKeys[0]) || 'VIEWER'}
+                            onChange={e => void handleMemberRoleChange(m.membershipId, e.target.value)}
+                            style={{ padding: '0.3rem 0.5rem', background: 'var(--bg-surface-raised)', color: '#fff', border: '1px solid var(--border-medium)', borderRadius: 6, fontSize: '0.8rem' }}
+                          >
+                            <option value="ADMIN">ADMIN</option>
+                            <option value="INVENTORY_EDITOR">INVENTORY_EDITOR</option>
+                            <option value="SALES">SALES</option>
+                            <option value="ANALYST">ANALYST</option>
+                            <option value="VIEWER">VIEWER</option>
+                          </select>
+                        )}
+                      </td>
                       <td><span className={`badge ${m.status === 'ACTIVE' ? 'badge-available' : 'badge-sold'}`}>{m.status}</span></td>
                       <td style={{ display: 'flex', gap: '0.4rem' }}>
                         {m.status === 'ACTIVE' && !(m.roleKeys || []).includes('OWNER') && (

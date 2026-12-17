@@ -1,3 +1,4 @@
+import crypto from 'crypto';
 import { Database as DatabaseType } from 'better-sqlite3';
 import { getDb } from './database.ts';
 
@@ -2103,5 +2104,41 @@ export function runMigrations(db: DatabaseType = getDb()) {
     const insertMigration = db.prepare('INSERT INTO schema_migrations (version, name, applied_at) VALUES (?, ?, ?)');
     insertMigration.run(33, '033_data_foundation_performance_indexes', new Date().toISOString());
     console.log('[Migration] Applied: 033_data_foundation_performance_indexes');
+  }
+
+  // Migration 34: Normalize any legacy non-UUID saas_users / saas_memberships IDs (e.g. 'usr_staff', 'mem_usr_staff_...')
+  // so every authenticated staff member receives a valid UUID userId & membershipId in Staff TenantContext.
+  if (!appliedVersions.has(34)) {
+    const hasUsers = Boolean(db.prepare(`SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'saas_users'`).get());
+    const hasMems = Boolean(db.prepare(`SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'saas_memberships'`).get());
+    const uuidRe = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+
+    if (hasUsers && hasMems) {
+      const nowIso = new Date().toISOString();
+      db.exec('PRAGMA foreign_keys = OFF;');
+      try {
+        const users = db.prepare(`SELECT id FROM saas_users`).all() as Array<{ id: string }>;
+        for (const u of users) {
+          if (!uuidRe.test(String(u.id || ''))) {
+            const nextUid = crypto.randomUUID();
+            db.prepare(`UPDATE saas_memberships SET user_id = ?, updated_at = ? WHERE user_id = ?`).run(nextUid, nowIso, u.id);
+            db.prepare(`UPDATE saas_users SET id = ?, updated_at = ? WHERE id = ?`).run(nextUid, nowIso, u.id);
+          }
+        }
+        const mems = db.prepare(`SELECT id FROM saas_memberships`).all() as Array<{ id: string }>;
+        for (const m of mems) {
+          if (!uuidRe.test(String(m.id || ''))) {
+            const nextMid = crypto.randomUUID();
+            db.prepare(`UPDATE saas_memberships SET id = ?, updated_at = ? WHERE id = ?`).run(nextMid, nowIso, m.id);
+          }
+        }
+      } finally {
+        db.exec('PRAGMA foreign_keys = ON;');
+      }
+    }
+
+    const insertMigration = db.prepare('INSERT INTO schema_migrations (version, name, applied_at) VALUES (?, ?, ?)');
+    insertMigration.run(34, '034_normalize_legacy_saas_uuids', new Date().toISOString());
+    console.log('[Migration] Applied: 034_normalize_legacy_saas_uuids');
   }
 }
