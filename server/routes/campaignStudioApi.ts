@@ -413,6 +413,28 @@ campaignStudioRouter.post('/journeys/:journeyId/tick', authenticateToken, withSa
 // Phase 7: Complete Campaign Management Lifecycle, Safe Delete & Performance
 // =========================================================================
 
+campaignStudioRouter.post(
+  '/audience-intelligence',
+  authenticateToken,
+  withSaasTenant('org:read'),
+  validateBody(
+    z.object({
+      segmentRule: z.enum(['INTERESTED_IN_PROJECT', 'OVERDUE_FOLLOWUPS', 'EXISTING_BUYERS', 'REPEAT_BUYERS', 'NO_RECENT_INTERACTION']),
+      channel: z.enum(['WHATSAPP', 'EMAIL', 'SMS', 'TELEGRAM', 'WEB_PUSH']),
+      projectId: z.string().trim().max(160).nullable().optional(),
+      inactiveDays: z.number().int().min(7).max(365).optional(),
+    }).strict()
+  ),
+  async (req: AuthRequest, res: Response) => {
+    try {
+      const audience = await campaignLifecycleService.evaluateAudienceIntelligence(req.tenantContext!, req.body);
+      res.json({ success: true, audience });
+    } catch (err) {
+      handleStudioError(res, err, 'Unable to evaluate campaign audience.');
+    }
+  }
+);
+
 campaignStudioRouter.get('/managed', authenticateToken, withSaasTenant('org:read'), async (req: AuthRequest, res: Response) => {
   try {
     const campaigns = await campaignLifecycleService.listManagedCampaigns(req.tenantContext!, {

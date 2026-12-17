@@ -98,12 +98,13 @@ export const AppShell: React.FC<AppShellProps> = ({
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [mobileOpen]);
 
+  // Phase 9 Simplified 6-Destination Primary Navigation (Home, Customers, Data, Campaigns, Insights, Settings)
   const navItems: AppShellNavItem[] = [
-    { key: 'OVERVIEW', label: 'Overview', description: 'Business pulse, priorities, and setup', icon: LayoutDashboard },
+    { key: 'OVERVIEW', label: 'Home', description: 'Business health, today’s priorities, and quick actions', icon: LayoutDashboard },
     {
       key: 'CUSTOMERS',
       label: 'Customers',
-      description: 'Directory, 360° profiles, purchases, follow-ups, and segments',
+      description: 'Directory, Customer 360°, follow-ups, and Relationship Spaces',
       icon: Users,
     },
     ...(propertiesEnabled
@@ -111,17 +112,15 @@ export const AppShell: React.FC<AppShellProps> = ({
           {
             key: 'PROPERTIES' as PrimaryNavKey,
             label: propertiesLabel,
-            description: 'Projects, inventory, Plot Explorer, matching, and health',
+            description: 'Projects, inventory, Plot Explorer, and matching',
             icon: Building2,
           },
         ]
       : []),
-    { key: 'DATA_HUB', label: 'Data Hub', description: 'Import files, inspect quality, and review duplicates', icon: Database },
-    { key: 'INSIGHTS', label: 'Insights', description: 'Unified 6-domain analytics, recommendations, and opportunities', icon: BarChart3 },
-    { key: 'CAMPAIGNS', label: 'Campaigns', description: 'Plan, personalize, validate, and approve campaigns', icon: Megaphone },
-    { key: 'COMMUNICATIONS', label: 'Communications', description: 'Delivery monitor, inbox replies, consent, and channels', icon: MessageSquare },
-    { key: 'ASK_AI', label: 'Ask AI', description: 'Evidence-grounded AI business assistant', icon: Sparkles },
-    { key: 'SETTINGS', label: 'Settings', description: 'Company profile, team, roles, AI privacy, and activity', icon: Settings },
+    { key: 'DATA_HUB', label: 'Data', description: 'Upload spreadsheets, map fields, and review quality', icon: Database },
+    { key: 'CAMPAIGNS', label: 'Campaigns', description: 'Campaigns, audiences, messages, and delivery tracking', icon: Megaphone },
+    { key: 'INSIGHTS', label: 'Insights', description: 'Business Pulse, Ask AI assistant, and opportunities', icon: BarChart3 },
+    { key: 'SETTINGS', label: 'Settings', description: 'Company profile, team, channels, AI, and setup guides', icon: Settings },
   ];
 
   const handleNavClick = (key: PrimaryNavKey) => {

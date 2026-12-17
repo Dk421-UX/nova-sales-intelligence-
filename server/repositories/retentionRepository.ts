@@ -287,7 +287,7 @@ export const retentionRepository = {
     if (isPostgresEnabled()) {
       return runScopedRead(ctx, async db => {
         const [cRes, ctRes, pRes, eRes, aRes, fRes] = await Promise.all([
-          db.query<any>(`SELECT * FROM customers WHERE organization_id = $1 AND customer_status <> 'MERGED'`, [ctx.organizationId]),
+          db.query<any>(`SELECT * FROM customers WHERE organization_id = $1 AND COALESCE(customer_status, 'ACTIVE') <> 'MERGED'`, [ctx.organizationId]),
           db.query<any>(`SELECT * FROM customer_contacts WHERE organization_id = $1`, [ctx.organizationId]),
           db.query<any>(
             `SELECT cp.*, p.name AS project_name, pr.property_number
@@ -312,7 +312,7 @@ export const retentionRepository = {
     }
 
     const db = getDb();
-    const customers = db.prepare(`SELECT * FROM customers WHERE organization_id = ? AND customer_status <> 'MERGED'`).all(ctx.organizationId) as any[];
+    const customers = db.prepare(`SELECT * FROM customers WHERE organization_id = ? AND COALESCE(customer_status, 'ACTIVE') <> 'MERGED'`).all(ctx.organizationId) as any[];
     const contacts = db.prepare(`SELECT * FROM customer_contacts WHERE organization_id = ?`).all(ctx.organizationId) as any[];
     const purchases = db
       .prepare(

@@ -117,11 +117,28 @@ export function classifyDataset(
     reasonsByCategory.set(cat, reasons);
   }
 
-  // Domain discriminators to sharpen overlapping real-estate entities
+  // Worksheet name & domain discriminators for multi-sheet business workbooks
+  const sheetLower = String(parsed.selectedSheet || '').toLowerCase();
   const addBonus = (cat: DatasetCategory, delta: number, reason: string) => {
     scoreMap.set(cat, (scoreMap.get(cat) || 0) + delta);
     reasonsByCategory.get(cat)?.push(reason);
   };
+
+  if (/follow[\s_-]*up|callback|reminder/i.test(sheetLower) || headerHits.has('due_date') || headerHits.has('followup_title')) {
+    addBonus('FOLLOW_UPS', 45, 'Worksheet name or follow-up due date/task headers indicate FOLLOW_UPS.');
+  }
+
+  if (/interaction|activit|touchpoint|call[\s_-]*log|visit/i.test(sheetLower) || headerHits.has('interaction_type') || headerHits.has('interaction_date') || headerHits.has('interaction_summary')) {
+    addBonus('CUSTOMER_INTERACTIONS', 45, 'Worksheet name or interaction type/date/summary headers indicate CUSTOMER_INTERACTIONS.');
+  }
+
+  if (/^projects?$|catalog|product/i.test(sheetLower) && headerHits.has('project_name') && !headerHits.has('customer_name')) {
+    addBonus('PROJECTS', 35, 'Worksheet name and project columns indicate PROJECTS.');
+  }
+
+  if (/^customers?$|^clients?$|^buyers?$/i.test(sheetLower) && headerHits.has('customer_name') && !headerHits.has('purchase_amount')) {
+    addBonus('CUSTOMERS', 28, 'Worksheet name and customer identity columns indicate CUSTOMERS.');
+  }
 
   if (headerHits.has('purchase_amount') || (headerHits.has('purchase_date') && headerHits.has('customer_name') && headerHits.has('property_number'))) {
     addBonus('PURCHASE_RECORDS', 35, 'Combined buyer, property, and purchase amount/date signals favor PURCHASE_RECORDS.');

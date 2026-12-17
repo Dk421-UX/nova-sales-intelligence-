@@ -11,6 +11,8 @@ export const ENTITY_LABELS: Array<{ key: string; label: string; realEstateOnly?:
   { key: 'CUSTOMERS', label: 'Customers' },
   { key: 'CUSTOMER_CONTACTS', label: 'Customer Contacts' },
   { key: 'PURCHASE_RECORDS', label: 'Purchases & Bookings' },
+  { key: 'CUSTOMER_INTERACTIONS', label: 'Customer Interactions' },
+  { key: 'FOLLOW_UPS', label: 'Customer Follow-ups' },
   { key: 'ENQUIRIES', label: 'Customer Enquiries & Leads' },
   { key: 'PROPERTIES', label: 'Properties / Plots / Units', realEstateOnly: true },
   { key: 'INVENTORY', label: 'Property Inventory Availability', realEstateOnly: true },
@@ -107,7 +109,10 @@ export function getLifecycleBadge(status?: string | null): PlainLanguageBadge {
   return { label: s ? s.replace(/_/g, ' ') : 'In Progress', color: '#cbd5e1', bg: 'rgba(148,163,184,0.14)' };
 }
 
-export function validateSelectedFile(file: File): string | null {
+export function validateSelectedFile(file?: File | null): string | null {
+  if (!file || typeof file.name !== 'string' || !file.name.trim()) {
+    return 'Please choose a valid Excel (.xlsx, .xls) or CSV (.csv) spreadsheet.';
+  }
   const name = file.name.toLowerCase();
   const allowed = name.endsWith('.xlsx') || name.endsWith('.xls') || name.endsWith('.csv');
   if (!allowed) {

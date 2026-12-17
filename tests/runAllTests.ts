@@ -933,6 +933,10 @@ async function runSuite() {
   const { runPhase8UniversalPlatformReleaseTests } = await import('./phase8UniversalPlatformReleaseTests.ts');
   await runPhase8UniversalPlatformReleaseTests(assert);
 
+  // Test Group 46: Phase 9 Complete Product Transformation (Universal Multi-Sheet ETL, Consistency & 5 Workflows)
+  const { runPhase9CompleteTransformationTests } = await import('./phase9CompleteTransformationTests.ts');
+  await runPhase9CompleteTransformationTests(assert);
+
   // -------------------------------------------------------------
   // SUMMARY & CLEANUP
   // -------------------------------------------------------------

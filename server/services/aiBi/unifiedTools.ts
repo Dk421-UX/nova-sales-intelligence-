@@ -162,7 +162,7 @@ export function detectCrossModuleTools(question: string): UnifiedAiToolName[] {
     pushUnique('inventory_and_recent_changes');
   }
   if (
-    /\b(active\s+customer\w*|inactive|not\s+interacted|no\s+recent\s+interaction|customer\w*|buyer\w*|client\w*|lifecycle|repeat|retention|purchase\w*|revenue)\b/i.test(
+    /\b(active\s+customer\w*|inactive|not\s+interacted|no\s+recent\s+interaction|interested\s+in|customer\w*|buyer\w*|client\w*|lifecycle|repeat|retention|purchase\w*|revenue)\b/i.test(
       q
     )
   ) {
@@ -199,43 +199,68 @@ export async function executeUnifiedAiTool(
 
   switch (toolName) {
     case 'customers_and_lifecycle_summary': {
-      const [analytics, retDash, snapshots] = await Promise.all([
+      const [analytics, retDash, snapshots, authoritativeCount] = await Promise.all([
         customerRepository.getWorkspaceAnalytics(ctx),
         retentionRepository.getRetentionDashboard(ctx),
         retentionRepository.loadCustomerSnapshots(ctx),
+        customerRepository.countCustomers(ctx),
       ]);
       const m = retDash.metrics;
-      if (m.totalCustomers === 0) {
+      const totalCust = Math.max(m.totalCustomers, authoritativeCount, Number(analytics.total_customers || 0));
+      if (totalCust === 0) {
         return {
           toolName,
           executed: true,
           hasData: false,
-          summaryLines: ['No customer records exist in this company workspace yet.'],
-          calculationNote: 'Queried customers, customer_purchases, and retention snapshots (0 customers).',
+          summaryLines: ['No customer records have been added to your workspace yet.'],
+          calculationNote: 'We checked your customer directory and found 0 customers.',
           evidenceReferences: [],
-          limitations: ['Import or create customer records in Customer Directory to analyze lifecycle & activity.'],
-          suggestedNextAction: 'Import customer data via Data Ingestion & Records.',
+          limitations: ['Add or import customer records in Customers or Data to view customer insights.'],
+          suggestedNextAction: 'Import customer data in the Data workspace.',
         };
       }
 
       const nowMs = Date.now();
-      const noRecorded = snapshots.filter(s => !s.lastInteractionAt && s.purchases.length === 0 && s.enquiries.length === 0);
+      const noRecorded = snapshots.filter(s => !s.lastInteractionAt && s.purchases.length === 0 && s.enquiries.length === 0 && s.activities.length === 0);
       const noRecent = snapshots.filter(s => {
-        const ts = s.lastInteractionAt || s.purchases[0]?.purchaseDate || s.enquiries[0]?.createdAt || null;
+        const ts = s.lastInteractionAt || s.activities[0]?.occurredAt || s.purchases[0]?.purchaseDate || s.enquiries[0]?.createdAt || null;
         if (!ts) return false;
         const days = Math.floor((nowMs - new Date(ts).getTime()) / 86_400_000);
         return Number.isFinite(days) && days >= 30;
       });
 
+      const projectInterestMap = new Map<string, Set<string>>();
+      for (const s of snapshots) {
+        for (const p of s.purchases) {
+          if (p.projectName) {
+            const set = projectInterestMap.get(p.projectName) || new Set<string>();
+            set.add(s.customerName);
+            projectInterestMap.set(p.projectName, set);
+          }
+        }
+        for (const e of s.enquiries) {
+          if (e.projectName) {
+            const set = projectInterestMap.get(e.projectName) || new Set<string>();
+            set.add(s.customerName);
+            projectInterestMap.set(e.projectName, set);
+          }
+        }
+      }
+      const interestLines = Array.from(projectInterestMap.entries())
+        .sort((a, b) => b[1].size - a[1].size)
+        .slice(0, 4)
+        .map(([proj, names]) => `${proj} (${names.size} customer${names.size === 1 ? '' : 's'}: ${Array.from(names).slice(0, 3).join(', ')})`);
+
       const summaryLines = [
-        `Customer Summary: ${m.totalCustomers} total customer(s) — ${m.activeCustomers} active, ${m.repeatCustomers} repeat buyer(s), ${m.inactiveCustomers} inactive. Recorded purchases: ${analytics.total_purchases} (recorded value: ₹${Number(analytics.total_purchase_value || 0).toLocaleString()}).`,
-        `Interaction Recency: ${noRecent.length} customer(s) have no recent recorded interaction (≥30 days), and ${noRecorded.length} customer(s) have no recorded interaction history at all (missing interaction logs are not treated as confirmed inactivity).`,
+        `Customer Summary: ${totalCust} total customer(s) — ${m.activeCustomers} active, ${m.repeatCustomers} repeat buyer(s), ${m.inactiveCustomers} inactive. Recorded purchases: ${analytics.total_purchases} (recorded value: ₹${Number(analytics.total_purchase_value || 0).toLocaleString()}).`,
+        `Interaction Recency: ${noRecent.length} customer(s) have had no interaction in the past 30 days, and ${noRecorded.length} customer(s) have no recorded interaction history yet.`,
+        ...(interestLines.length > 0 ? [`Project & Product Interest: ${interestLines.join('; ')}.`] : []),
       ];
       const refs: ToolEvidenceRef[] = [
         {
           sourceType: 'ANALYTICS',
           sourceId: ctx.organizationId,
-          label: `Customer & Lifecycle Summary (${m.totalCustomers} customers, ${m.activeCustomers} active)`,
+          label: `Customer Summary (${totalCust} customers, ${m.activeCustomers} active)`,
           organizationScoped: true,
         },
       ];
@@ -306,15 +331,16 @@ export async function executeUnifiedAiTool(
       ];
       const refs: ToolEvidenceRef[] = [];
       for (const f of pending.slice(0, 5)) {
-        const isOv = f.due_date && String(f.due_date) < nowIso;
+        const dueVal = f.due_at || f.due_date || null;
+        const isOv = Boolean(dueVal && String(dueVal) < nowIso);
         lines.push(
-          `• ${f.customer_name || f.customer_id}: ${f.title || f.followup_type || 'Follow-up'} (${f.priority || 'MEDIUM'}, due ${f.due_date ? String(f.due_date).slice(0, 10) : 'unspecified'}${isOv ? ' — OVERDUE' : ''})`
+          `• ${f.customer_name || f.customer_id}: ${f.title || f.followup_type || 'Follow-up'} (${f.category || f.priority || 'General'}, due ${dueVal ? String(dueVal).slice(0, 10) : 'not scheduled'}${isOv ? ' — OVERDUE' : ''})`
         );
         refs.push({
           sourceType: 'FOLLOWUP',
           sourceId: f.id,
-          label: `Follow-up for ${f.customer_name || f.customer_id} (${isOv ? 'OVERDUE' : 'PENDING'})`,
-          timestamp: f.due_date || f.created_at || null,
+          label: `Follow-up for ${f.customer_name || f.customer_id} (${isOv ? 'OVERDUE' : 'WAITING'})`,
+          timestamp: dueVal || f.created_at || null,
           organizationScoped: true,
         });
       }
@@ -323,7 +349,7 @@ export async function executeUnifiedAiTool(
         executed: true,
         hasData: true,
         summaryLines: lines,
-        calculationNote: `Queried ${pending.length} PENDING customer_followups (${overdue.length} overdue as of ${nowIso.slice(0, 10)}).`,
+        calculationNote: `We checked ${pending.length} open customer follow-ups (${overdue.length} overdue as of ${nowIso.slice(0, 10)}).`,
         evidenceReferences: refs,
         limitations: [],
         suggestedNextAction:

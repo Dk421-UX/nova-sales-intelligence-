@@ -639,15 +639,43 @@ export async function answerBusinessQuestion(input: {
     }
 
     if (!anyHasData && matchedChunks.length === 0) {
+      const liveCustomerCount = await customerRepository.countCustomers(ctx).catch(() => 0);
+      if (liveCustomerCount > 0) {
+        return {
+          answer: humanizeBusinessText(
+            summaryParts.join('\n') ||
+              `Your workspace has ${liveCustomerCount} customer record(s), though there are no matching items yet for this specific question.`
+          ),
+          answerType: 'VERIFIED_FACT',
+          evidenceReferences: [
+            ...evidenceReferences,
+            {
+              sourceType: 'ANALYTICS',
+              sourceId: ctx.organizationId,
+              label: `Customer Directory (${liveCustomerCount} customers)`,
+              organizationScoped: true,
+            },
+          ],
+          calculationExplanation: humanizeBusinessText(calcNotes.join(' | ') || `Checked your ${liveCustomerCount} workspace customer records.`),
+          evidenceStrength: 'MODERATE_PARTIAL',
+          evidenceStrengthReason: `Based on your ${liveCustomerCount} customer records; no specific activity matched the narrower filter yet.`,
+          limitations: limitations.map(l => humanizeBusinessText(l)),
+          suggestedNextAction: humanizeBusinessText(suggestedNextAction || 'Review your Customer Directory or Insights for details.'),
+          executedOperations,
+          providerUsed: 'deterministic_engine',
+        };
+      }
       return {
-        answer: summaryParts.join('\n') || 'There is not enough recorded business data in your company workspace to answer this question yet.',
+        answer: humanizeBusinessText(
+          summaryParts.join('\n') || 'There is not enough recorded business information in your company workspace to answer this question yet.'
+        ),
         answerType: 'INSUFFICIENT_DATA',
         evidenceReferences,
-        calculationExplanation: calcNotes.join(' | '),
+        calculationExplanation: humanizeBusinessText(calcNotes.join(' | ')),
         evidenceStrength: 'INSUFFICIENT',
-        evidenceStrengthReason: 'Authorized domain tools returned zero matching records.',
-        limitations,
-        suggestedNextAction: suggestedNextAction || 'Import or record business data before running this query.',
+        evidenceStrengthReason: 'No matching records have been added to your workspace yet.',
+        limitations: limitations.map(l => humanizeBusinessText(l)),
+        suggestedNextAction: humanizeBusinessText(suggestedNextAction || 'Add or import business data in the Data workspace.'),
         executedOperations,
         providerUsed: 'deterministic_engine',
       };

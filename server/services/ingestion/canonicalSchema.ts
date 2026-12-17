@@ -146,7 +146,7 @@ export const CANONICAL_FIELDS: Record<string, CanonicalFieldDefinition> = {
     key: 'status',
     label: 'Status',
     dataType: 'enum',
-    allowedValues: ['AVAILABLE', 'BOOKED', 'REGISTERED', 'SOLD', 'RESERVED', 'BLOCKED', 'NEW', 'CONTACTED', 'CLOSED', 'ACTIVE', 'COMPLETED', 'COMING_SOON'],
+    allowedValues: ['AVAILABLE', 'BOOKED', 'REGISTERED', 'SOLD', 'RESERVED', 'BLOCKED', 'NEW', 'CONTACTED', 'CLOSED', 'ACTIVE', 'COMPLETED', 'COMING_SOON', 'PENDING', 'OPEN', 'CANCELLED', 'OVERDUE'],
     synonyms: [
       'status', 'availability', 'availability status', 'booking status', 'unit status',
       'plot status', 'sale status', 'current status', 'lead status', 'stage',
@@ -261,6 +261,55 @@ export const CANONICAL_FIELDS: Record<string, CanonicalFieldDefinition> = {
     synonyms: ['source', 'lead source', 'channel', 'referral', 'campaign', 'origin'],
     description: 'Origin channel or reference document identifier.',
   },
+  interaction_type: {
+    key: 'interaction_type',
+    label: 'Interaction Type',
+    dataType: 'string',
+    synonyms: ['interaction type', 'activity type', 'touchpoint', 'contact type', 'call type', 'meeting type', 'interaction channel'],
+    description: 'Type of customer interaction (Call, Meeting, Site Visit, Email, WhatsApp, Support).',
+  },
+  interaction_date: {
+    key: 'interaction_date',
+    label: 'Interaction Date',
+    dataType: 'date',
+    synonyms: ['interaction date', 'activity date', 'contacted on', 'occurred at', 'occurred on', 'visit date', 'call date', 'last contacted'],
+    description: 'Date when the customer interaction occurred.',
+  },
+  interaction_summary: {
+    key: 'interaction_summary',
+    label: 'Interaction Summary',
+    dataType: 'string',
+    synonyms: ['interaction summary', 'summary', 'activity summary', 'discussion', 'outcome', 'call notes', 'interaction notes', 'subject'],
+    description: 'Summary or outcome of the customer interaction.',
+  },
+  followup_title: {
+    key: 'followup_title',
+    label: 'Follow-up Task / Title',
+    dataType: 'string',
+    synonyms: ['followup', 'follow up', 'follow-up', 'followup title', 'task', 'action item', 'next step', 'reminder', 'followup reason', 'callback reason'],
+    description: 'Description of the scheduled customer follow-up.',
+  },
+  due_date: {
+    key: 'due_date',
+    label: 'Follow-up Due Date',
+    dataType: 'date',
+    synonyms: ['due date', 'due at', 'followup date', 'follow up date', 'follow-up date', 'next followup', 'next follow up', 'callback date', 'scheduled date', 'reminder date'],
+    description: 'Scheduled due date for the customer follow-up.',
+  },
+  priority: {
+    key: 'priority',
+    label: 'Priority',
+    dataType: 'string',
+    synonyms: ['priority', 'urgency', 'importance', 'followup priority'],
+    description: 'Priority level (HIGH, MEDIUM, LOW).',
+  },
+  assigned_to: {
+    key: 'assigned_to',
+    label: 'Assigned Staff',
+    dataType: 'string',
+    synonyms: ['assigned to', 'owner', 'sales rep', 'agent', 'staff', 'handled by', 'executive'],
+    description: 'Staff member responsible for the interaction or follow-up.',
+  },
 };
 
 export const CATEGORY_SCHEMAS: Record<DatasetCategory, CategorySchemaDefinition> = {
@@ -327,6 +376,22 @@ export const CATEGORY_SCHEMAS: Record<DatasetCategory, CategorySchemaDefinition>
     requiredFields: ['customer_name', 'purchase_amount'],
     recommendedFields: ['phone', 'email', 'project_name', 'property_number', 'purchase_date', 'status'],
     optionalFields: ['customer_code', 'area_sqft', 'section_or_phase', 'notes', 'source_reference'],
+  },
+  CUSTOMER_INTERACTIONS: {
+    category: 'CUSTOMER_INTERACTIONS',
+    label: 'Customer Interactions',
+    description: 'Calls, site visits, meetings, messages, and customer touchpoints.',
+    requiredFields: ['customer_name'],
+    recommendedFields: ['customer_code', 'phone', 'email', 'interaction_type', 'interaction_date', 'interaction_summary', 'project_name'],
+    optionalFields: ['assigned_to', 'notes', 'source_reference', 'status'],
+  },
+  FOLLOW_UPS: {
+    category: 'FOLLOW_UPS',
+    label: 'Customer Follow-ups',
+    description: 'Scheduled callbacks, reminders, and customer follow-up tasks.',
+    requiredFields: ['customer_name'],
+    recommendedFields: ['customer_code', 'phone', 'email', 'followup_title', 'due_date', 'status', 'priority'],
+    optionalFields: ['assigned_to', 'project_name', 'notes'],
   },
   ENQUIRIES: {
     category: 'ENQUIRIES',

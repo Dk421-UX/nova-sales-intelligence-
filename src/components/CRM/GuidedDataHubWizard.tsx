@@ -75,6 +75,7 @@ export const GuidedDataHubWizard: React.FC<GuidedDataHubWizardProps> = ({
   const [dragActive, setDragActive] = useState(false);
   const [isAnalyzing, setIsAnalyzing] = useState(false);
   const [isExecuting, setIsExecuting] = useState(false);
+  const [uploadedFileRef, setUploadedFileRef] = useState<File | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [noticeMsg, setNoticeMsg] = useState<string | null>(null);
 
@@ -151,6 +152,7 @@ export const GuidedDataHubWizard: React.FC<GuidedDataHubWizardProps> = ({
     }
 
     setIsAnalyzing(true);
+    setUploadedFileRef(file);
     setErrorMsg(null);
     setNoticeMsg(null);
     setImportResult(null);
@@ -542,6 +544,40 @@ export const GuidedDataHubWizard: React.FC<GuidedDataHubWizardProps> = ({
                 </p>
               </div>
               <div style={{ display: 'flex', gap: '0.45rem', flexWrap: 'wrap' }}>
+                {analysis.sheets?.length > 1 && uploadedFileRef && (
+                  <button
+                    type="button"
+                    className="btn btn-primary btn-sm"
+                    disabled={isExecuting}
+                    onClick={async () => {
+                      setIsExecuting(true);
+                      setErrorMsg(null);
+                      try {
+                        const res = await api.importMultiSheetWorkbook(uploadedFileRef, { skipInvalid: true, allowWarnings: true });
+                        setImportResult({
+                          lifecycleStatus: res.totalFailed > 0 ? 'PARTIALLY_COMPLETED' : 'COMPLETED',
+                          appliedCount: res.totalApplied,
+                          skippedCount: res.totalSkipped,
+                          failedCount: res.totalFailed,
+                          filename: analysis.filename,
+                          category: 'MULTI_SHEET_WORKBOOK',
+                          completedAt: new Date().toISOString(),
+                          sheetResults: res.sheetResults,
+                        });
+                        setStep(5);
+                        setNoticeMsg(`Imported ${res.totalApplied} record(s) across ${res.sheetsProcessed} worksheet(s).`);
+                        await loadMetadata();
+                        await onDataChanged();
+                      } catch (err: any) {
+                        setErrorMsg(err?.message || 'Could not import all worksheets.');
+                      } finally {
+                        setIsExecuting(false);
+                      }
+                    }}
+                  >
+                    {isExecuting ? 'Importing All Sheets…' : `Import All ${analysis.sheets.length} Sheets`}
+                  </button>
+                )}
                 {onAskAi && (
                   <button
                     type="button"

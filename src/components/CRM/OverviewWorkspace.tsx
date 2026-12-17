@@ -9,6 +9,7 @@ import {
 import { api } from '../../services/api.ts';
 import { Project } from '../../types/models.ts';
 import { WorkspaceSectionKey } from '../../utils/appRouter.ts';
+import { BusinessPulsePanel } from './BusinessPulsePanel.tsx';
 
 interface OverviewWorkspaceProps {
   organizationId: string;
@@ -166,10 +167,10 @@ export const OverviewWorkspace: React.FC<OverviewWorkspaceProps> = ({
     },
     {
       id: 'ai',
-      label: 'Review AI & privacy configuration',
+      label: 'Review AI & privacy preferences',
       detail: aiConfig
-        ? `Engine: ${aiConfig.externalAiEnabled ? aiConfig.providerType : 'Built-in Verified Engine'} · PII: ${aiConfig.piiPolicy || 'MASK_BEFORE_EXTERNAL_AI'}`
-        : 'Confirm how AI summarizes your company records.',
+        ? `Mode: ${aiConfig.externalAiEnabled ? aiConfig.providerType : 'Company Records Only'} · Privacy protection active`
+        : 'Confirm how your assistant summarizes company records.',
       completed: Boolean(aiConfig),
       actionLabel: 'AI Settings',
       targetSection: 'SETTINGS',
@@ -224,7 +225,10 @@ export const OverviewWorkspace: React.FC<OverviewWorkspaceProps> = ({
         </div>
       )}
 
-      {/* 1. Clean Business Summary KPIs (Real DB Counts Only) */}
+      {/* 1. Proactive Business Pulse (Today, Needs Attention, Opportunities) */}
+      <BusinessPulsePanel organizationId={organizationId} onNavigate={onNavigate} />
+
+      {/* 2. Clean Business Summary KPIs (Real DB Counts Only) */}
       <section aria-label="Business Summary">
         <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(190px, 1fr))', gap: '0.85rem' }}>
           <div style={{ background: 'var(--bg-surface)', border: '1px solid var(--border-medium)', borderRadius: 'var(--radius-md)', padding: '1rem 1.15rem' }}>

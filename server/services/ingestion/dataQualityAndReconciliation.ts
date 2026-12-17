@@ -132,8 +132,12 @@ export function detectSchemaDrift(
   const addedSheets = currentSnapshot.sheets.filter(s => !prevSheetSet.has(s));
   const removedSheets = previousSnapshot.sheets.filter(s => !currSheetSet.has(s));
 
-  const prevColMap = new Map(previousSnapshot.columns.map(c => [c.name.toLowerCase(), c]));
-  const currColMap = new Map(currentSnapshot.columns.map(c => [c.name.toLowerCase(), c]));
+  const prevColMap = new Map(
+    (previousSnapshot?.columns || []).filter(c => c && typeof c.name === 'string').map(c => [c.name.toLowerCase(), c])
+  );
+  const currColMap = new Map(
+    (currentSnapshot?.columns || []).filter(c => c && typeof c.name === 'string').map(c => [c.name.toLowerCase(), c])
+  );
 
   const addedColumns: string[] = [];
   const removedColumns: string[] = [];

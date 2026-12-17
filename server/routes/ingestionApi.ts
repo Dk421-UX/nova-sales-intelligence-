@@ -13,6 +13,7 @@ import {
   buildSanitizedValidationReportCsv,
   downloadAuthorizedSourceFile,
   getAuthorizedSourceDownload,
+  importMultiSheetWorkbook,
   reanalyzeStoredIngestion,
 } from '../services/ingestion/orchestrator.ts';
 import { importCleanupService } from '../services/ingestion/importCleanupService.ts';
@@ -102,6 +103,31 @@ const updateFlagsSchema = z.object({
 }).strict();
 
 export const ingestionRouter = Router();
+
+ingestionRouter.post(
+  '/import-workbook',
+  rateLimit('ingestion_upload', 15, 60_000),
+  authenticateToken,
+  withIngestionTenant('imports:apply'),
+  ingestionUpload.single('file'),
+  async (req: AuthRequest, res: Response) => {
+    try {
+      if (!req.file) {
+        return res.status(400).json({ error: 'Please upload an Excel (.xlsx) or CSV (.csv) file.' });
+      }
+      const result = await importMultiSheetWorkbook(getScopeContext(req), {
+        buffer: req.file.buffer,
+        filename: req.file.originalname,
+        mimeType: req.file.mimetype || 'application/octet-stream',
+        skipInvalid: req.body?.skipInvalid !== 'false',
+        allowWarnings: req.body?.allowWarnings !== 'false',
+      });
+      res.status(201).json({ success: true, ...result });
+    } catch (err) {
+      handleIngestionError(res, err, 'Multi-sheet workbook import failed.');
+    }
+  }
+);
 
 ingestionRouter.get('/schema', authenticateToken, withIngestionTenant('imports:apply'), (_req, res: Response) => {
   res.json({

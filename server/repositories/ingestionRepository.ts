@@ -1485,6 +1485,115 @@ async function persistRowPostgres(
     }
   }
 
+  if (category === 'CUSTOMER_INTERACTIONS' || category === 'FOLLOW_UPS') {
+    const nowPg = new Date().toISOString();
+    const custName = String(norm.customer_name || '').trim();
+    const normalizedName = custName.toLowerCase().replace(/[^a-z0-9\s.'-]/g, ' ').replace(/\s+/g, ' ').trim();
+    let matchedCustId: string | null = null;
+
+    if (norm.customer_code) {
+      const r = await db.query<{ id: string }>(
+        `SELECT id FROM customers WHERE organization_id = $1 AND COALESCE(customer_status, 'ACTIVE') <> 'MERGED' AND LOWER(external_customer_code) = LOWER($2) LIMIT 1`,
+        [organizationId, String(norm.customer_code)]
+      );
+      matchedCustId = r.rows[0]?.id || null;
+    }
+    if (!matchedCustId && (norm.phone || norm.email)) {
+      const contactVals = [norm.phone, norm.email].filter((v): v is string => typeof v === 'string' && v.length > 0);
+      if (contactVals.length > 0) {
+        const r = await db.query<{ id: string }>(
+          `SELECT c.id FROM customers c
+           JOIN customer_contacts cc ON cc.organization_id = c.organization_id AND cc.customer_id = c.id
+           WHERE c.organization_id = $1 AND COALESCE(c.customer_status, 'ACTIVE') <> 'MERGED' AND cc.normalized_value = ANY($2::text[])
+           LIMIT 1`,
+          [organizationId, contactVals]
+        );
+        matchedCustId = r.rows[0]?.id || null;
+      }
+    }
+    if (!matchedCustId && normalizedName) {
+      const r = await db.query<{ id: string }>(
+        `SELECT id FROM customers WHERE organization_id = $1 AND COALESCE(customer_status, 'ACTIVE') <> 'MERGED' AND normalized_name = $2 LIMIT 1`,
+        [organizationId, normalizedName]
+      );
+      matchedCustId = r.rows[0]?.id || null;
+    }
+    if (!matchedCustId && custName) {
+      const createdId = `cust_${Date.now()}_${row.row_index}_${crypto.randomBytes(2).toString('hex')}`;
+      await db.query(
+        `INSERT INTO customers (
+           id, organization_id, external_customer_code, customer_name, normalized_name,
+           customer_status, verification_status, source_import_id, source_row_index, created_at, updated_at
+         ) VALUES ($1, $2, $3, $4, $5, 'ACTIVE', 'UNVERIFIED', $6, $7, $8::timestamptz, $8::timestamptz)`,
+        [createdId, organizationId, norm.customer_code ? String(norm.customer_code) : null, custName, normalizedName || null, imp.id, row.row_index, nowPg]
+      );
+      matchedCustId = createdId;
+    }
+
+    if (matchedCustId) {
+      const proj = resolveProject();
+      if (category === 'CUSTOMER_INTERACTIONS') {
+        const actId = `act_${Date.now()}_${row.row_index}_${crypto.randomBytes(2).toString('hex')}`;
+        const actType = String(norm.interaction_type || 'INTERACTION').trim().toUpperCase().slice(0, 40) || 'INTERACTION';
+        const summary = String(norm.interaction_summary || norm.notes || `${actType} recorded`).trim();
+        const occurredAt = typeof norm.interaction_date === 'string' && norm.interaction_date.trim() ? norm.interaction_date.trim() : nowPg;
+        const dedupeKey = `import:${imp.id}:row:${row.row_index}`;
+        await db.query(
+          `INSERT INTO customer_activities (
+             id, organization_id, customer_id, activity_type, title, details, source, dedupe_key, performed_by, provenance_ref, occurred_at, created_at
+           ) VALUES ($1, $2, $3, $4, $5, $6::jsonb, 'IMPORT', $7, $8, $9, $10::timestamptz, $11::timestamptz)
+           ON CONFLICT (organization_id, dedupe_key) DO NOTHING`,
+          [
+            actId,
+            organizationId,
+            matchedCustId,
+            actType,
+            summary,
+            JSON.stringify({ projectId: proj?.id || null, projectName: norm.project_name || null, assignedTo: norm.assigned_to || null, notes: norm.notes || null }),
+            dedupeKey,
+            norm.assigned_to ? String(norm.assigned_to) : null,
+            imp.id,
+            occurredAt,
+            nowPg,
+          ]
+        );
+        await db.query(
+          `UPDATE customers SET last_interaction_at = GREATEST(COALESCE(last_interaction_at, $1::timestamptz), $1::timestamptz), updated_at = $2::timestamptz
+           WHERE organization_id = $3 AND id = $4`,
+          [occurredAt, nowPg, organizationId, matchedCustId]
+        );
+        return { entityType: 'CUSTOMER_ACTIVITY', entityId: actId };
+      }
+
+      const fupId = `fup_${Date.now()}_${row.row_index}_${crypto.randomBytes(2).toString('hex')}`;
+      const title = String(norm.followup_title || norm.notes || 'Customer follow-up').trim();
+      const dueAt = typeof norm.due_date === 'string' && norm.due_date.trim() ? norm.due_date.trim() : nowPg;
+      const rawStatus = String(norm.status || 'PENDING').trim().toUpperCase();
+      const fupStatus = rawStatus === 'COMPLETED' || rawStatus === 'CLOSED' ? 'COMPLETED' : rawStatus === 'CANCELLED' ? 'CANCELLED' : 'PENDING';
+      const idemKey = `import:${imp.id}:fup:${row.row_index}`;
+      await db.query(
+        `INSERT INTO customer_followups (
+           id, organization_id, customer_id, category, title, notes, due_at, status, idempotency_key, created_by, created_at, updated_at
+         ) VALUES ($1, $2, $3, $4, $5, $6, $7::timestamptz, $8, $9, $10, $11::timestamptz, $11::timestamptz)
+         ON CONFLICT (idempotency_key) DO NOTHING`,
+        [
+          fupId,
+          organizationId,
+          matchedCustId,
+          String(norm.priority || 'General Follow-up').slice(0, 60),
+          title,
+          norm.notes ? String(norm.notes) : (norm.project_name ? `Project: ${String(norm.project_name)}` : null),
+          dueAt,
+          fupStatus,
+          idemKey,
+          norm.assigned_to ? String(norm.assigned_to) : 'import',
+          nowPg,
+        ]
+      );
+      return { entityType: 'CUSTOMER_FOLLOWUP', entityId: fupId };
+    }
+  }
+
   let normalizedTargetType: string | null = null;
   let normalizedTargetId: string | null = null;
 
@@ -1774,6 +1883,106 @@ function persistRowSqlite(
       db.prepare(`INSERT INTO enquiries (id, project_id, customer_name, customer_phone, customer_email, message, status, source_import_id, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`)
         .run(id, project.id, String(norm.customer_name), String(norm.phone || ''), norm.email ?? null, norm.notes ?? null, String(norm.status || 'NEW'), imp.id, now);
       return { entityType: 'ENQUIRY', entityId: id };
+    }
+  }
+
+  if (category === 'CUSTOMER_INTERACTIONS' || category === 'FOLLOW_UPS') {
+    const custName = String(norm.customer_name || '').trim();
+    const normalizedName = custName.toLowerCase().replace(/[^a-z0-9\s.'-]/g, ' ').replace(/\s+/g, ' ').trim();
+    let matchedCust: { id: string } | undefined;
+
+    if (norm.customer_code) {
+      matchedCust = db
+        .prepare(`SELECT id FROM customers WHERE organization_id = ? AND COALESCE(customer_status, 'ACTIVE') <> 'MERGED' AND LOWER(external_customer_code) = LOWER(?) LIMIT 1`)
+        .get(organizationId, String(norm.customer_code)) as { id: string } | undefined;
+    }
+    if (!matchedCust && (norm.phone || norm.email)) {
+      const contactVals = [norm.phone, norm.email].filter((v): v is string => typeof v === 'string' && v.length > 0);
+      if (contactVals.length > 0) {
+        const ph = contactVals.map(() => '?').join(',');
+        matchedCust = db
+          .prepare(
+            `SELECT c.id FROM customers c
+             JOIN customer_contacts cc ON cc.organization_id = c.organization_id AND cc.customer_id = c.id
+             WHERE c.organization_id = ? AND COALESCE(c.customer_status, 'ACTIVE') <> 'MERGED' AND cc.normalized_value IN (${ph})
+             LIMIT 1`
+          )
+          .get(organizationId, ...contactVals) as { id: string } | undefined;
+      }
+    }
+    if (!matchedCust && normalizedName) {
+      matchedCust = db
+        .prepare(`SELECT id FROM customers WHERE organization_id = ? AND COALESCE(customer_status, 'ACTIVE') <> 'MERGED' AND normalized_name = ? LIMIT 1`)
+        .get(organizationId, normalizedName) as { id: string } | undefined;
+    }
+    if (!matchedCust && custName) {
+      const createdId = `cust_${Date.now()}_${row.row_index}_${crypto.randomBytes(2).toString('hex')}`;
+      db.prepare(
+        `INSERT INTO customers (
+           id, organization_id, external_customer_code, customer_name, normalized_name,
+           customer_status, verification_status, source_import_id, source_row_index, created_at, updated_at
+         ) VALUES (?, ?, ?, ?, ?, 'ACTIVE', 'UNVERIFIED', ?, ?, ?, ?)`
+      ).run(createdId, organizationId, norm.customer_code ? String(norm.customer_code) : null, custName, normalizedName || null, imp.id, row.row_index, now, now);
+      matchedCust = { id: createdId };
+    }
+
+    if (matchedCust) {
+      const proj = resolveProject();
+      if (category === 'CUSTOMER_INTERACTIONS') {
+        const actId = `act_${Date.now()}_${row.row_index}_${crypto.randomBytes(2).toString('hex')}`;
+        const actType = String(norm.interaction_type || 'INTERACTION').trim().toUpperCase().slice(0, 40) || 'INTERACTION';
+        const summary = String(norm.interaction_summary || norm.notes || `${actType} recorded`).trim();
+        const occurredAt = typeof norm.interaction_date === 'string' && norm.interaction_date.trim() ? norm.interaction_date.trim() : now;
+        const dedupeKey = `import:${imp.id}:row:${row.row_index}`;
+        db.prepare(
+          `INSERT OR IGNORE INTO customer_activities (
+             id, organization_id, customer_id, activity_type, title, details, source, dedupe_key, performed_by, provenance_ref, occurred_at, created_at
+           ) VALUES (?, ?, ?, ?, ?, ?, 'IMPORT', ?, ?, ?, ?, ?)`
+        ).run(
+          actId,
+          organizationId,
+          matchedCust.id,
+          actType,
+          summary,
+          JSON.stringify({ projectId: proj?.id || null, projectName: proj?.name || norm.project_name || null, assignedTo: norm.assigned_to || null, notes: norm.notes || null }),
+          dedupeKey,
+          norm.assigned_to ? String(norm.assigned_to) : null,
+          imp.id,
+          occurredAt,
+          now
+        );
+        db.prepare(
+          `UPDATE customers SET last_interaction_at = CASE WHEN last_interaction_at IS NULL OR last_interaction_at < ? THEN ? ELSE last_interaction_at END, updated_at = ?
+           WHERE organization_id = ? AND id = ?`
+        ).run(occurredAt, occurredAt, now, organizationId, matchedCust.id);
+        return { entityType: 'CUSTOMER_ACTIVITY', entityId: actId };
+      }
+
+      const fupId = `fup_${Date.now()}_${row.row_index}_${crypto.randomBytes(2).toString('hex')}`;
+      const title = String(norm.followup_title || norm.notes || 'Customer follow-up').trim();
+      const dueAt = typeof norm.due_date === 'string' && norm.due_date.trim() ? norm.due_date.trim() : now;
+      const rawStatus = String(norm.status || 'PENDING').trim().toUpperCase();
+      const fupStatus = rawStatus === 'COMPLETED' || rawStatus === 'CLOSED' ? 'COMPLETED' : rawStatus === 'CANCELLED' ? 'CANCELLED' : 'PENDING';
+      const idemKey = `import:${imp.id}:fup:${row.row_index}`;
+      db.prepare(
+        `INSERT OR IGNORE INTO customer_followups (
+           id, organization_id, customer_id, category, title, notes, due_at, status, idempotency_key, created_by, created_at, updated_at
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      ).run(
+        fupId,
+        organizationId,
+        matchedCust.id,
+        String(norm.priority || 'General Follow-up').slice(0, 60),
+        title,
+        norm.notes ? String(norm.notes) : (proj?.name ? `Project: ${proj.name}` : null),
+        dueAt,
+        fupStatus,
+        idemKey,
+        norm.assigned_to ? String(norm.assigned_to) : 'import',
+        now,
+        now
+      );
+      return { entityType: 'CUSTOMER_FOLLOWUP', entityId: fupId };
     }
   }
 

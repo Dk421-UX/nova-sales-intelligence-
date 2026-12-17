@@ -3143,4 +3143,15 @@ export const api = {
   async getOperationalStatus() {
     return request<{ apiVersion: string; operations: any }>('/v1/operations/status', { headers: getCrmHeaders() }, 'Unable to load workspace health.');
   },
+  async importMultiSheetWorkbook(file: File, opts?: { skipInvalid?: boolean; allowWarnings?: boolean }) {
+    const form = new FormData();
+    form.append('file', file);
+    if (opts?.skipInvalid !== undefined) form.append('skipInvalid', String(opts.skipInvalid));
+    if (opts?.allowWarnings !== undefined) form.append('allowWarnings', String(opts.allowWarnings));
+    return request<{ success: boolean; sheetsProcessed: number; totalApplied: number; totalSkipped: number; totalFailed: number; sheetResults: any[] }>(
+      '/crm/ingestion/import-workbook',
+      { method: 'POST', headers: getCrmHeaders(), body: form },
+      'Unable to import all sheets from this workbook.'
+    );
+  },
 };

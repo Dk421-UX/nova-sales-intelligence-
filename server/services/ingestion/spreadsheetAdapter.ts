@@ -268,7 +268,7 @@ function parseWorkbookSheetDefs(workbookXml: string, relsXml: string): Array<{
     const idM = /\bId="([^"]+)"/.exec(attrs);
     const targetM = /\bTarget="([^"]+)"/.exec(attrs);
     if (idM && targetM) {
-      const cleanTarget = targetM[1].replace(/^\/+/, '');
+      const cleanTarget = targetM[1].replace(/^\/+/, '').replace(/^\.\.\//, '');
       relMap.set(idM[1], cleanTarget.startsWith('xl/') ? cleanTarget : `xl/${cleanTarget}`);
     }
   }
@@ -563,20 +563,34 @@ export async function readXlsxStreamAsync(
 
   // Standard ExcelJS Workbook loader (reliable multi-sheet names, visibility, merges & formula metadata)
   const wb = new ExcelJS.Workbook();
-  await wb.xlsx.load(buffer as any);
-
-  if (!wb.worksheets || wb.worksheets.length === 0) {
-    throw new Error('Spreadsheet workbook contains no sheets.');
+  let excelJsLoaded = false;
+  try {
+    await wb.xlsx.load(buffer as any);
+    excelJsLoaded = true;
+  } catch {
+    excelJsLoaded = false;
   }
 
-  const sheetNames = wb.worksheets.map(w => w.name);
+  const validWorksheets = excelJsLoaded
+    ? (wb.worksheets || []).filter((w): w is ExcelJS.Worksheet => Boolean(w && typeof w === 'object'))
+    : [];
+
+  // Fallback to deterministic OOXML XML reader if ExcelJS returned empty/sparse worksheets
+  if (validWorksheets.length === 0) {
+    return readXlsxWorkbookSync(buffer, { sheetName: options.sheetName, policy });
+  }
+
+  const sheetNames = validWorksheets.map((w, idx) => String(w?.name || `Sheet${idx + 1}`));
   const sheets: Record<string, ParsedSheetData> = {};
   const targetWorksheets = options.sheetName
-    ? wb.worksheets.filter(w => w.name === options.sheetName)
-    : wb.worksheets;
-  const toRead = targetWorksheets.length > 0 ? targetWorksheets : [wb.worksheets[0]];
+    ? validWorksheets.filter((w, idx) => String(w?.name || `Sheet${idx + 1}`) === options.sheetName)
+    : validWorksheets;
+  const toRead = targetWorksheets.length > 0 ? targetWorksheets : [validWorksheets[0]];
 
-  for (const ws of toRead) {
+  for (let wsIdx = 0; wsIdx < toRead.length; wsIdx++) {
+    const ws = toRead[wsIdx];
+    if (!ws) continue;
+    const wsName = String(ws.name || `Sheet${wsIdx + 1}`);
     if (options.signal?.aborted) throw new Error('Workbook parsing cancelled by caller.');
     if (Date.now() - startedAt > policy.timeoutMs) {
       throw new Error(`Workbook parsing exceeded timeout (${policy.timeoutMs}ms).`);
@@ -612,8 +626,8 @@ export async function readXlsxStreamAsync(
     const visibility: 'visible' | 'hidden' | 'veryHidden' =
       state === 'veryHidden' ? 'veryHidden' : state === 'hidden' ? 'hidden' : 'visible';
 
-    sheets[ws.name] = {
-      name: ws.name,
+    sheets[wsName] = {
+      name: wsName,
       visibility,
       rows,
       mergedCellCount: Object.keys((ws as any)._merges || {}).length,

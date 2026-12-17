@@ -1,4 +1,5 @@
 import crypto from 'crypto';
+import path from 'path';
 import { invalidateTenantPropertyCache } from '../tenantDomainService.ts';
 import { TenantDomainError } from '../tenant/types.ts';
 import { ingestionRepository } from '../../repositories/ingestionRepository.ts';
@@ -257,6 +258,97 @@ export async function reanalyzeStoredIngestion(
     profile,
     rows: rows.slice(0, 200),
     lifecycleStatus,
+  };
+}
+
+const MULTI_SHEET_ORDER: Record<string, number> = {
+  PROJECTS: 1,
+  CUSTOMERS: 2,
+  CUSTOMER_CONTACTS: 3,
+  PROPERTIES: 4,
+  INVENTORY: 5,
+  BUILDINGS: 6,
+  FLOORS: 7,
+  PURCHASE_RECORDS: 8,
+  CUSTOMER_INTERACTIONS: 9,
+  FOLLOW_UPS: 10,
+  ENQUIRIES: 11,
+  OTHER_UNKNOWN: 99,
+};
+
+/**
+ * Phase 9 Universal Multi-Sheet Workbook ETL:
+ * Inspects every sheet of an uploaded workbook, orders sheets by dependency
+ * (Projects -> Customers -> Properties -> Purchases -> Interactions -> Follow-ups),
+ * stages, validates, and imports each recognized sheet safely.
+ */
+export async function importMultiSheetWorkbook(
+  ctx: ScopeContext,
+  input: {
+    buffer: Buffer;
+    filename: string;
+    mimeType: string;
+    skipInvalid?: boolean;
+    allowWarnings?: boolean;
+  }
+) {
+  const probe = await parseTabularBufferAsync(input.buffer, input.filename);
+  const sheetNames = probe.sheets && probe.sheets.length > 0 ? probe.sheets : [probe.selectedSheet];
+
+  const inspected: Array<{ sheetName: string; category: DatasetCategory; rowCount: number }> = [];
+  for (const sheetName of sheetNames) {
+    try {
+      const parsed = await parseTabularBufferAsync(input.buffer, input.filename, { sheetName });
+      if (!parsed.rows || parsed.rows.length === 0) continue;
+      const cls = classifyDataset(parsed);
+      inspected.push({ sheetName, category: cls.category, rowCount: parsed.rows.length });
+    } catch {
+      // Skip empty or unreadable auxiliary sheet without aborting valid sheets
+    }
+  }
+
+  inspected.sort((a, b) => (MULTI_SHEET_ORDER[a.category] || 50) - (MULTI_SHEET_ORDER[b.category] || 50));
+
+  const sheetResults: Array<{
+    sheetName: string;
+    category: DatasetCategory;
+    importId: string;
+    appliedCount: number;
+    skippedCount: number;
+    failedCount: number;
+    lifecycleStatus: string;
+  }> = [];
+
+  for (const item of inspected) {
+    const analysis = await analyzeAndStageIngestion(ctx, {
+      buffer: input.buffer,
+      filename: `${path.parse(input.filename).name}__${item.sheetName}${path.extname(input.filename) || '.xlsx'}`,
+      mimeType: input.mimeType,
+      sheetName: item.sheetName,
+      explicitCategory: item.category,
+    });
+    const exec = await approveAndExecuteIngestion(ctx, analysis.importId, {
+      skipInvalid: input.skipInvalid ?? true,
+      allowWarnings: input.allowWarnings ?? true,
+    });
+    sheetResults.push({
+      sheetName: item.sheetName,
+      category: item.category,
+      importId: analysis.importId,
+      appliedCount: exec.appliedCount,
+      skippedCount: exec.skippedCount,
+      failedCount: exec.failedCount,
+      lifecycleStatus: exec.lifecycleStatus,
+    });
+  }
+
+  return {
+    filename: sanitizeImportFilename(input.filename),
+    sheetsProcessed: sheetResults.length,
+    totalApplied: sheetResults.reduce((s, r) => s + r.appliedCount, 0),
+    totalSkipped: sheetResults.reduce((s, r) => s + r.skippedCount, 0),
+    totalFailed: sheetResults.reduce((s, r) => s + r.failedCount, 0),
+    sheetResults,
   };
 }
 

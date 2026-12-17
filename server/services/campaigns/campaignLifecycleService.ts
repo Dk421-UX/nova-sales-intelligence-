@@ -481,4 +481,120 @@ export const campaignLifecycleService = {
       canRestore: true,
     };
   },
+
+  /**
+   * Phase 9 — Campaign Audience Intelligence backed strictly by authoritative operational records.
+   * Evaluates eligibility and explicit exclusions (consent/suppression) without fabricating reach.
+   */
+  async evaluateAudienceIntelligence(
+    ctx: ScopeContext,
+    input: {
+      segmentRule: 'INTERESTED_IN_PROJECT' | 'OVERDUE_FOLLOWUPS' | 'EXISTING_BUYERS' | 'REPEAT_BUYERS' | 'NO_RECENT_INTERACTION';
+      channel: 'WHATSAPP' | 'EMAIL' | 'SMS' | 'TELEGRAM' | 'WEB_PUSH';
+      projectId?: string | null;
+      inactiveDays?: number;
+    }
+  ) {
+    assertStaffContext(ctx);
+    const db = getDb();
+    const orgId = ctx.organizationId;
+    const nowIso = new Date().toISOString();
+    const inactiveDays = Math.max(7, Math.min(365, Number(input.inactiveDays || 30)));
+    const cutoffIso = new Date(Date.now() - inactiveDays * 86_400_000).toISOString();
+
+    let matchedRows: Array<{ id: string; customer_name: string }> = [];
+
+    if (input.segmentRule === 'OVERDUE_FOLLOWUPS') {
+      matchedRows = db
+        .prepare(
+          `SELECT DISTINCT c.id, c.customer_name
+           FROM customers c
+           JOIN customer_followups f ON f.organization_id = c.organization_id AND f.customer_id = c.id
+           WHERE c.organization_id = ? AND COALESCE(c.customer_status, 'ACTIVE') <> 'MERGED'
+             AND UPPER(f.status) IN ('OPEN', 'PENDING') AND f.due_at < ?`
+        )
+        .all(orgId, nowIso) as any[];
+    } else if (input.segmentRule === 'EXISTING_BUYERS') {
+      matchedRows = db
+        .prepare(
+          `SELECT DISTINCT c.id, c.customer_name
+           FROM customers c
+           JOIN customer_purchases p ON p.organization_id = c.organization_id AND p.customer_id = c.id
+           WHERE c.organization_id = ? AND COALESCE(c.customer_status, 'ACTIVE') <> 'MERGED'`
+        )
+        .all(orgId) as any[];
+    } else if (input.segmentRule === 'REPEAT_BUYERS') {
+      matchedRows = db
+        .prepare(
+          `SELECT c.id, c.customer_name
+           FROM customers c
+           JOIN customer_purchases p ON p.organization_id = c.organization_id AND p.customer_id = c.id
+           WHERE c.organization_id = ? AND COALESCE(c.customer_status, 'ACTIVE') <> 'MERGED'
+           GROUP BY c.id, c.customer_name HAVING COUNT(p.id) >= 2`
+        )
+        .all(orgId) as any[];
+    } else if (input.segmentRule === 'NO_RECENT_INTERACTION') {
+      matchedRows = db
+        .prepare(
+          `SELECT c.id, c.customer_name
+           FROM customers c
+           WHERE c.organization_id = ? AND COALESCE(c.customer_status, 'ACTIVE') <> 'MERGED'
+             AND (c.last_interaction_at IS NULL OR c.last_interaction_at < ?)`
+        )
+        .all(orgId, cutoffIso) as any[];
+    } else {
+      // INTERESTED_IN_PROJECT (purchases, matching feedback, or activities mentioning the project)
+      const pid = String(input.projectId || '').trim();
+      matchedRows = db
+        .prepare(
+          `SELECT DISTINCT c.id, c.customer_name
+           FROM customers c
+           WHERE c.organization_id = ? AND COALESCE(c.customer_status, 'ACTIVE') <> 'MERGED'
+             AND (
+               EXISTS (SELECT 1 FROM customer_purchases cp WHERE cp.organization_id = c.organization_id AND cp.customer_id = c.id AND (? = '' OR cp.project_id = ?))
+               OR EXISTS (SELECT 1 FROM matching_recommendation_feedback mf WHERE mf.organization_id = c.organization_id AND mf.customer_id = c.id AND mf.feedback_status IN ('INTERESTED', 'SHORTLISTED', 'SITE_VISIT_SCHEDULED'))
+               OR EXISTS (SELECT 1 FROM customer_activities ca WHERE ca.organization_id = c.organization_id AND ca.customer_id = c.id AND (? = '' OR ca.details LIKE ?))
+             )`
+        )
+        .all(orgId, pid, pid, pid, `%${pid}%`) as any[];
+    }
+
+    const channelCandidates =
+      input.channel === 'EMAIL'
+        ? ['EMAIL', 'EMAIL_SMTP']
+        : input.channel === 'WHATSAPP'
+          ? ['WHATSAPP', 'WHATSAPP_OFFICIAL']
+          : [input.channel];
+
+    const eligibleCustomers: Array<{ customerId: string; customerName: string; status: 'ELIGIBLE' }> = [];
+    const excludedCustomers: Array<{ customerId: string; customerName: string; reason: string }> = [];
+
+    for (const c of matchedRows) {
+      const consent = db
+        .prepare(
+          `SELECT consent_status FROM customer_comm_consents
+           WHERE organization_id = ? AND customer_id = ? AND channel_type IN (${channelCandidates.map(() => '?').join(',')})
+           ORDER BY updated_at DESC LIMIT 1`
+        )
+        .get(orgId, c.id, ...channelCandidates) as { consent_status?: string } | undefined;
+
+      if (consent?.consent_status === 'OPTED_OUT') {
+        excludedCustomers.push({ customerId: c.id, customerName: c.customer_name, reason: 'Customer opted out of this channel' });
+      } else if (consent?.consent_status !== 'OPTED_IN' && input.channel !== 'WEB_PUSH') {
+        excludedCustomers.push({ customerId: c.id, customerName: c.customer_name, reason: 'Missing confirmed opt-in consent' });
+      } else {
+        eligibleCustomers.push({ customerId: c.id, customerName: c.customer_name, status: 'ELIGIBLE' });
+      }
+    }
+
+    return {
+      segmentRule: input.segmentRule,
+      channel: input.channel,
+      totalMatched: matchedRows.length,
+      eligibleCount: eligibleCustomers.length,
+      excludedCount: excludedCustomers.length,
+      eligibleCustomers,
+      excludedCustomers,
+    };
+  },
 };

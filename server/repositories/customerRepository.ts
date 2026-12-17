@@ -56,7 +56,7 @@ function buildCustomerWhereSql(
       params.push(filters.status);
       clauses.push(`c.customer_status = $${params.length}`);
     } else {
-      clauses.push(`c.customer_status <> 'MERGED'`);
+      clauses.push(`COALESCE(c.customer_status, 'ACTIVE') <> 'MERGED'`);
     }
     if (filters.verificationStatus) {
       params.push(filters.verificationStatus);
@@ -80,7 +80,7 @@ function buildCustomerWhereSql(
       clauses.push(`c.customer_status = ?`);
       params.push(filters.status);
     } else {
-      clauses.push(`c.customer_status <> 'MERGED'`);
+      clauses.push(`COALESCE(c.customer_status, 'ACTIVE') <> 'MERGED'`);
     }
     if (filters.verificationStatus) {
       clauses.push(`c.verification_status = ?`);
@@ -581,8 +581,19 @@ export const customerRepository = {
           )
           .all(ctx.organizationId, customerId) as any[];
       } catch {}
+      let outboxComms: any[] = [];
+      try {
+        outboxComms = db
+          .prepare(
+            `SELECT id, customer_id, channel AS channel_type, recipient_address,
+                    subject AS subject_text, body_text AS personalized_body, status AS delivery_status,
+                    provider_message_id, sent_at, delivered_at, payload_json, created_at
+             FROM comm_outbox_messages WHERE organization_id = ? AND customer_id = ? ORDER BY created_at DESC LIMIT 30`
+          )
+          .all(ctx.organizationId, customerId) as any[];
+      } catch {}
       inboundReplies = inboundComms;
-      communications = [...legacyComms, ...execComms, ...inboundComms];
+      communications = [...legacyComms, ...execComms, ...outboxComms, ...inboundComms];
     } catch {}
 
     try {
@@ -642,6 +653,70 @@ export const customerRepository = {
             snapshotCreatedAt: snap.snapshot_created_at,
           });
         }
+      }
+
+      // Enrich campaignParticipation with actual delivery outcomes (strictly separating ELIGIBLE vs QUEUED vs SENT vs DELIVERED vs FAILED)
+      const outboxByCampaign = new Map<string, { status: string; channel: string; createdAt: string }>();
+      for (const msg of communications) {
+        const payload = parseJsonSafe<Record<string, any>>(msg.payload_json, {});
+        const cid = payload?.campaignId || msg.campaign_id || null;
+        if (cid && !outboxByCampaign.has(String(cid))) {
+          outboxByCampaign.set(String(cid), {
+            status: String(msg.delivery_status || 'QUEUED').toUpperCase(),
+            channel: String(msg.channel_type || 'EMAIL'),
+            createdAt: String(msg.sent_at || msg.created_at || ''),
+          });
+        }
+      }
+      for (const cp of campaignParticipation) {
+        const hit = outboxByCampaign.get(String(cp.campaignId));
+        cp.deliveryStatus = hit ? hit.status : cp.eligibilityStatus === 'EXCLUDED' ? 'EXCLUDED' : 'NOT_SENT';
+      }
+      for (const [cid, info] of outboxByCampaign.entries()) {
+        if (!campaignParticipation.some(cp => String(cp.campaignId) === cid)) {
+          const cRow = db
+            .prepare(`SELECT name, campaign_type, status FROM campaign_studio_campaigns WHERE organization_id = ? AND id = ?`)
+            .get(ctx.organizationId, cid) as any;
+          if (cRow) {
+            campaignParticipation.push({
+              campaignId: cid,
+              campaignName: String(cRow.name),
+              campaignType: String(cRow.campaign_type || 'GENERAL'),
+              campaignStatus: String(cRow.status || 'ACTIVE'),
+              channelType: info.channel,
+              snapshotId: null,
+              eligibilityStatus: 'SELECTED',
+              deliveryStatus: info.status,
+              exclusionReason: null,
+              snapshotCreatedAt: info.createdAt,
+            });
+          }
+        }
+      }
+    } catch {}
+
+    let relationshipSpace: any = null;
+    try {
+      const rsRow = db
+        .prepare(
+          `SELECT id, status, active_token_version, requires_verification, last_accessed_at, created_at, updated_at
+           FROM customer_relationship_spaces WHERE organization_id = ? AND customer_id = ? LIMIT 1`
+        )
+        .get(ctx.organizationId, customerId) as any;
+      if (rsRow) {
+        const evCountRow = db
+          .prepare(`SELECT COUNT(*) AS c FROM relationship_space_events WHERE organization_id = ? AND relationship_space_id = ?`)
+          .get(ctx.organizationId, rsRow.id) as { c?: number } | undefined;
+        relationshipSpace = {
+          id: String(rsRow.id),
+          status: String(rsRow.status),
+          activeTokenVersion: Number(rsRow.active_token_version || 1),
+          requiresVerification: Boolean(rsRow.requires_verification),
+          lastAccessedAt: rsRow.last_accessed_at ?? null,
+          eventsCount: Number(evCountRow?.c || 0),
+          createdAt: String(rsRow.created_at),
+          updatedAt: String(rsRow.updated_at),
+        };
       }
     } catch {}
 
@@ -755,6 +830,7 @@ export const customerRepository = {
       inboundReplies,
       matchingHistory,
       campaignParticipation,
+      relationshipSpace,
       enquiries,
       dataReliability,
       relationshipTimeline,
