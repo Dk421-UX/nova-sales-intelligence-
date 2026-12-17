@@ -5,6 +5,8 @@ import { withPostgresTransaction } from '../../db/postgres/transaction.ts';
 import { auditRepository } from '../../repositories/auditRepository.ts';
 import { assertStaffContext, runScopedRead, runScopedWrite, ScopeContext } from '../../repositories/types.ts';
 import { verifyPortalJwt } from '../connect/portalAuthService.ts';
+import { DEFAULT_CATEGORY_PREFS } from '../communications/universalCommEngine.ts';
+import { getRuntimeVapidKeys } from '../communications/webPushService.ts';
 import { notificationIntelligenceService } from '../notifications/notificationIntelligenceService.ts';
 import { TenantDomainError } from '../tenant/types.ts';
 import { realEstateRelationshipAdapter } from './realEstateRelationshipAdapter.ts';
@@ -14,6 +16,7 @@ import {
   RelationshipEventRecord,
   RelationshipSpaceDomainAdapter,
   RelationshipSpaceRecord,
+  RelationshipSpaceStatus,
   RelationshipTokenMetadata,
   VerifiedRelationshipSpaceDto,
 } from './types.ts';
@@ -58,6 +61,143 @@ function safeGreetingName(fullName?: string | null): string {
   if (!cleaned) return 'Valued Customer';
   const first = cleaned.split(/\s+/)[0];
   return first && first.length <= 40 ? first : 'Valued Customer';
+}
+
+/** A stable high-entropy code. The database stores only its SHA-256 hash. */
+export function buildCanonicalShareCode(organizationId: string, relationshipSpaceId: string, tokenVersion: number): string {
+  const secret = process.env.RELATIONSHIP_LINK_SECRET || process.env.JWT_SECRET || 'local-development-link-secret';
+  return crypto.createHmac('sha256', secret)
+    .update(`relationship-share:v1:${organizationId}:${relationshipSpaceId}:${tokenVersion}`)
+    .digest('base64url')
+    .slice(0, 16);
+}
+
+function isSafePublicUrl(url: unknown): url is string {
+  if (typeof url !== 'string') return false;
+  const trimmed = url.trim();
+  if (!trimmed) return false;
+  if (trimmed.includes('private_object_storage') || trimmed.includes('..')) return false;
+  return trimmed.startsWith('/') || /^https?:\/\//i.test(trimmed);
+}
+
+async function buildBearerDashboard(input: {
+  organizationId: string;
+  customerId: string;
+  customerName: string;
+  city?: string | null;
+  status: RelationshipSpaceStatus;
+  organization: PublicRelationshipSpaceOverviewDto['organization'];
+}): Promise<NonNullable<PublicRelationshipSpaceOverviewDto['dashboard']>> {
+  // The link is a bearer credential, so return ONLY explicitly allowlisted customer-facing fields.
+  // Never include customerId, email, phone, financial amounts, internal notes, or private storage paths.
+  const domain = await realEstateRelationshipAdapter.loadVerifiedDomainData({
+    organizationId: input.organizationId,
+    customerId: input.customerId,
+  });
+
+  const publishedUpdates: NonNullable<PublicRelationshipSpaceOverviewDto['dashboard']>['updates'] = [];
+  const publishedDocs: NonNullable<PublicRelationshipSpaceOverviewDto['dashboard']>['authorizedDocuments'] = [];
+  let activePushDeviceCount = 0;
+  let notificationPreferences = {
+    webPushEnabled: false,
+    optedOutAll: false,
+    categoryPreferences: { ...DEFAULT_CATEGORY_PREFS },
+  };
+
+  if (!isPostgresEnabled()) {
+    const db = getDb();
+    try {
+      const updRows = db
+        .prepare(
+          `SELECT d.id AS delivery_id, d.update_id, d.rendered_title, d.rendered_body, d.viewed_at, d.created_at,
+                  u.category, u.image_url, u.attachment_url, u.attachment_name, u.published_at, u.expires_at
+           FROM business_update_deliveries d
+           JOIN business_updates u ON u.id = d.update_id AND u.organization_id = d.organization_id
+           WHERE d.organization_id = ? AND d.customer_id = ? AND d.channel = 'PERSONAL_SPACE'
+             AND u.status IN ('PUBLISHED', 'ARCHIVED')
+           ORDER BY COALESCE(u.published_at, d.created_at) DESC LIMIT 40`
+        )
+        .all(input.organizationId, input.customerId) as any[];
+      const nowIso = new Date().toISOString();
+      for (const r of updRows) {
+        if (r.expires_at && String(r.expires_at) < nowIso) continue;
+        const safeImg = isSafePublicUrl(r.image_url) ? r.image_url : null;
+        const safeAtt = isSafePublicUrl(r.attachment_url) ? r.attachment_url : null;
+        publishedUpdates.push({
+          id: String(r.update_id),
+          title: String(r.rendered_title),
+          summary: String(r.rendered_body),
+          occurredAt: String(r.published_at || r.created_at),
+          category: String(r.category || 'ANNOUNCEMENT'),
+          imageUrl: safeImg,
+          attachmentUrl: safeAtt,
+          attachmentName: r.attachment_name ? String(r.attachment_name) : null,
+          isPublishedUpdate: true,
+          viewedAt: r.viewed_at ? String(r.viewed_at) : null,
+        });
+        if (safeAtt) {
+          publishedDocs.push({
+            id: `doc_${r.delivery_id}`,
+            title: String(r.attachment_name || r.rendered_title || 'Shared Document'),
+            documentType: String(r.category || 'DOCUMENT_SHARED'),
+            projectOrGroupName: input.organization.displayName,
+            url: safeAtt,
+            publishedAt: String(r.published_at || r.created_at),
+          });
+        }
+      }
+    } catch {}
+
+    try {
+      const devCnt = db
+        .prepare(`SELECT COUNT(*) AS c FROM customer_web_push_subscriptions WHERE organization_id = ? AND customer_id = ? AND status = 'ACTIVE'`)
+        .get(input.organizationId, input.customerId) as { c: number } | undefined;
+      activePushDeviceCount = Number(devCnt?.c || 0);
+    } catch {}
+
+    try {
+      const prefRow = db
+        .prepare(`SELECT web_push_enabled, opted_out_all, category_prefs_json FROM customer_notification_preferences WHERE organization_id = ? AND customer_id = ?`)
+        .get(input.organizationId, input.customerId) as any;
+      if (prefRow) {
+        const parsedCats = parseJsonSafe<Record<string, boolean>>(prefRow.category_prefs_json, {});
+        notificationPreferences = {
+          webPushEnabled: Boolean(prefRow.web_push_enabled),
+          optedOutAll: Boolean(prefRow.opted_out_all),
+          categoryPreferences: {
+            ...DEFAULT_CATEGORY_PREFS,
+            ...parsedCats,
+          },
+        };
+      }
+    } catch {}
+  }
+
+  const mergedUpdates = [...publishedUpdates, ...domain.updates];
+  const mergedDocs = [
+    ...publishedDocs,
+    ...domain.authorizedDocuments.filter(doc => isSafePublicUrl(doc.url)),
+  ];
+
+  return {
+    relationshipStatus: input.status,
+    organization: input.organization,
+    profile: { displayName: input.customerName || 'Customer', city: input.city || null, preferredChannel: null, memberSince: null },
+    purchasesAndBookings: domain.purchasesAndBookings.map(({ amount: _amount, ...record }) => record),
+    relevantItems: domain.relevantItems,
+    updates: mergedUpdates,
+    authorizedDocuments: mergedDocs,
+    communicationHistory: domain.communicationHistory,
+    vapidPublicKey: getRuntimeVapidKeys().publicKey,
+    activePushDeviceCount,
+    notificationPreferences,
+    supportOptions: {
+      portalPath: `/portal/${encodeURIComponent(input.organization.slug)}`,
+      supportEmail: input.organization.supportEmail,
+      supportPhone: input.organization.supportPhone,
+      canStartConversation: true,
+    },
+  };
 }
 
 function hashDeviceFingerprint(userAgent?: string | null, ip?: string | null): string {
@@ -433,10 +573,19 @@ export const relationshipSpaceService = {
             [ctx.organizationId, space.id]
           ),
         ]);
+        const canonicalCode =
+          space.status === 'ACTIVE'
+            ? buildCanonicalShareCode(ctx.organizationId, space.id, space.activeTokenVersion)
+            : null;
+        const canonicalHash = canonicalCode ? hashRelationshipToken(canonicalCode) : null;
+        const hasActiveCanonical = Boolean(
+          canonicalHash && tRes.rows.some((r: any) => r.status === 'ACTIVE' && String(r.token_hash) === canonicalHash)
+        );
         return {
           space,
           tokens: tRes.rows.map(mapTokenRow),
           events: eRes.rows.map(mapEventRow),
+          canonicalSharePath: hasActiveCanonical && canonicalCode ? buildRelationshipUrlPath(canonicalCode) : null,
         };
       });
     }
@@ -453,10 +602,19 @@ export const relationshipSpaceService = {
     const eRows = db
       .prepare(`SELECT * FROM relationship_space_events WHERE organization_id = ? AND relationship_space_id = ? ORDER BY created_at DESC LIMIT 25`)
       .all(ctx.organizationId, space.id) as any[];
+    const canonicalCode =
+      space.status === 'ACTIVE'
+        ? buildCanonicalShareCode(ctx.organizationId, space.id, space.activeTokenVersion)
+        : null;
+    const canonicalHash = canonicalCode ? hashRelationshipToken(canonicalCode) : null;
+    const hasActiveCanonical = Boolean(
+      canonicalHash && tRows.some((r: any) => r.status === 'ACTIVE' && String(r.token_hash) === canonicalHash)
+    );
     return {
       space,
       tokens: tRows.map(mapTokenRow),
       events: eRows.map(mapEventRow),
+      canonicalSharePath: hasActiveCanonical && canonicalCode ? buildRelationshipUrlPath(canonicalCode) : null,
     };
   },
 
@@ -974,28 +1132,31 @@ export const relationshipSpaceService = {
           [`revt_${crypto.randomUUID().slice(0, 12)}`, row.organization_id, row.relationship_space_id, row.customer_id, deviceFp, now]
         );
 
-        const cRes = await db.query<any>(`SELECT customer_name FROM customers WHERE organization_id = $1 AND id = $2`, [row.organization_id, row.customer_id]);
+        const cRes = await db.query<any>(`SELECT customer_name, city FROM customers WHERE organization_id = $1 AND id = $2`, [row.organization_id, row.customer_id]);
         const pCnt = await db.query<any>(`SELECT COUNT(*)::int AS c FROM customer_purchases WHERE organization_id = $1 AND customer_id = $2`, [row.organization_id, row.customer_id]);
+        const organization = {
+          slug: String(row.org_slug), displayName: String(row.org_name), logoUrl: null, tagline: null,
+          primaryColor: '#d4af37', supportEmail: null, supportPhone: null, websiteUrl: null,
+          attribution: 'Powered by VIYAAN AI',
+        };
+        const dashboard = await buildBearerDashboard({
+          organizationId: String(row.organization_id), customerId: String(row.customer_id),
+          customerName: String(cRes.rows[0]?.customer_name || 'Customer'), city: cRes.rows[0]?.city || null,
+          status: row.space_status, organization,
+        });
         return {
           spaceStatus: row.space_status,
-          organization: {
-            slug: String(row.org_slug),
-            displayName: String(row.org_name),
-            tagline: null,
-            primaryColor: '#d4af37',
-            supportEmail: null,
-            supportPhone: null,
-            websiteUrl: null,
-          },
+          organization,
           greetingName: safeGreetingName(cRes.rows[0]?.customer_name),
           requiresVerification: Boolean(row.requires_verification),
           portalLoginPath: `/portal/${encodeURIComponent(String(row.org_slug))}`,
           summaryCounts: {
             hasPurchasesOrBookings: Number(pCnt.rows[0]?.c || 0) > 0,
-            hasAuthorizedUpdates: Number(pCnt.rows[0]?.c || 0) > 0,
-            hasAuthorizedDocuments: Number(pCnt.rows[0]?.c || 0) > 0,
+            hasAuthorizedUpdates: dashboard.updates.length > 0 || Number(pCnt.rows[0]?.c || 0) > 0,
+            hasAuthorizedDocuments: dashboard.authorizedDocuments.length > 0 || Number(pCnt.rows[0]?.c || 0) > 0,
           },
-          securityNotice: 'Verification is required before viewing personal records, purchases, documents, or conversation history.',
+          securityNotice: 'This personal link securely opens your customer space. Keep it private.',
+          dashboard,
         };
       });
     }
@@ -1025,8 +1186,26 @@ export const relationshipSpaceService = {
        ) VALUES (?, ?, ?, ?, 'PUBLIC_ACCESSED', 'PUBLIC', ?, '{}', ?)`
     ).run(`revt_${crypto.randomUUID().slice(0, 12)}`, row.organization_id, row.relationship_space_id, row.customer_id, deviceFp, now);
 
+    // Sync deduplicated personal space visit into Customer 360 timeline (at most once per device per hour)
+    try {
+      const hourBucket = now.slice(0, 13);
+      db.prepare(
+        `INSERT OR IGNORE INTO customer_activities (
+           id, organization_id, customer_id, activity_type, title, details, source, dedupe_key, performed_by, occurred_at, created_at
+         ) VALUES (?, ?, ?, 'SPACE_VISITED', 'Customer opened their personal space', ?, 'RELATIONSHIP_SPACE', ?, 'customer', ?, ?)`
+      ).run(
+        `act_${crypto.randomUUID().slice(0, 12)}`,
+        row.organization_id,
+        row.customer_id,
+        JSON.stringify({ relationshipSpaceId: row.relationship_space_id, deviceFingerprint: deviceFp }),
+        `space_visit:${row.relationship_space_id}:${deviceFp}:${hourBucket}`,
+        now,
+        now
+      );
+    } catch {}
+
     const cust = db
-      .prepare(`SELECT customer_name FROM customers WHERE organization_id = ? AND id = ?`)
+      .prepare(`SELECT customer_name, city FROM customers WHERE organization_id = ? AND id = ?`)
       .get(row.organization_id, row.customer_id) as any;
     const settings = db
       .prepare(`SELECT * FROM saas_organization_settings WHERE organization_id = ?`)
@@ -1035,26 +1214,37 @@ export const relationshipSpaceService = {
       .prepare(`SELECT COUNT(*) AS c FROM customer_purchases WHERE organization_id = ? AND customer_id = ?`)
       .get(row.organization_id, row.customer_id) as { c: number };
 
+    const brandingJson = parseJsonSafe<Record<string, any>>(settings?.branding, {});
+    const resolvedLogo = settings?.logo_url || brandingJson?.logoUrl || brandingJson?.logo_url || null;
+    const organization = {
+      slug: String(row.org_slug),
+      displayName: String(row.org_name),
+      logoUrl: isSafePublicUrl(resolvedLogo) ? String(resolvedLogo) : null,
+      tagline: settings?.tagline || settings?.brand_tagline || brandingJson?.tagline || null,
+      primaryColor: settings?.primary_color || brandingJson?.primaryColor || brandingJson?.primary_color || '#d4af37',
+      supportEmail: settings?.support_email || settings?.contact_email || brandingJson?.supportEmail || null,
+      supportPhone: settings?.support_phone || settings?.contact_phone || brandingJson?.supportPhone || null,
+      websiteUrl: settings?.website_url || brandingJson?.websiteUrl || null,
+      attribution: 'Powered by VIYAAN AI',
+    };
+    const dashboard = await buildBearerDashboard({
+      organizationId: String(row.organization_id), customerId: String(row.customer_id),
+      customerName: String(cust?.customer_name || 'Customer'), city: cust?.city || null,
+      status: row.space_status, organization,
+    });
     return {
       spaceStatus: row.space_status,
-      organization: {
-        slug: String(row.org_slug),
-        displayName: String(row.org_name),
-        tagline: settings?.tagline || settings?.brand_tagline || null,
-        primaryColor: settings?.primary_color || '#d4af37',
-        supportEmail: settings?.support_email || settings?.contact_email || null,
-        supportPhone: settings?.support_phone || settings?.contact_phone || null,
-        websiteUrl: settings?.website_url || null,
-      },
+      organization,
       greetingName: safeGreetingName(cust?.customer_name),
       requiresVerification: Boolean(row.requires_verification),
       portalLoginPath: `/portal/${encodeURIComponent(String(row.org_slug))}`,
       summaryCounts: {
         hasPurchasesOrBookings: Number(pCnt?.c || 0) > 0,
-        hasAuthorizedUpdates: Number(pCnt?.c || 0) > 0,
-        hasAuthorizedDocuments: Number(pCnt?.c || 0) > 0,
+        hasAuthorizedUpdates: dashboard.updates.length > 0 || Number(pCnt?.c || 0) > 0,
+        hasAuthorizedDocuments: dashboard.authorizedDocuments.length > 0 || Number(pCnt?.c || 0) > 0,
       },
-      securityNotice: 'Verification is required before viewing personal records, purchases, documents, or conversation history.',
+      securityNotice: 'This personal link securely opens your customer space. Keep it private.',
+      dashboard,
     };
   },
 
@@ -1209,11 +1399,18 @@ export const relationshipSpaceService = {
     if (!spaceRow) {
       throw new TenantDomainError(404, 'RELATIONSHIP_NOT_FOUND', 'Relationship space not found.');
     }
+    if (String(spaceRow.status).toUpperCase() === 'REVOKED' && !input.rotateIfExists) {
+      throw new TenantDomainError(
+        409,
+        'RELATIONSHIP_SPACE_REVOKED',
+        'Access to this personal space was revoked. Rotate/reissue a new link to restore access.'
+      );
+    }
 
-    const shortCode = generateShortRelationshipCode(16);
+    const nextVersion = Number(spaceRow.active_token_version || 1) + (input.rotateIfExists ? 1 : 0);
+    const shortCode = buildCanonicalShareCode(ctx.organizationId, String(spaceRow.id), nextVersion);
     const tokenHash = hashRelationshipToken(shortCode);
     const tokenPrefix = shortCode.slice(0, 6);
-    const nextVersion = Number(spaceRow.active_token_version || 1) + (input.rotateIfExists ? 1 : 0);
 
     if (input.rotateIfExists) {
       db.prepare(
@@ -1226,11 +1423,16 @@ export const relationshipSpaceService = {
       ).run(nextVersion, now, ctx.organizationId, spaceRow.id);
     }
 
-    db.prepare(
-      `INSERT INTO relationship_space_tokens (
-         id, organization_id, relationship_space_id, token_hash, token_prefix, token_version, status, created_by, created_at
-       ) VALUES (?, ?, ?, ?, ?, ?, 'ACTIVE', ?, ?)`
-    ).run(`rst_${crypto.randomUUID().slice(0, 12)}`, ctx.organizationId, spaceRow.id, tokenHash, tokenPrefix, nextVersion, actor, now);
+    const canonicalAlreadyIssued = db.prepare(
+      `SELECT id FROM relationship_space_tokens WHERE organization_id = ? AND relationship_space_id = ? AND token_hash = ? AND status = 'ACTIVE'`
+    ).get(ctx.organizationId, spaceRow.id, tokenHash) as any;
+    if (!canonicalAlreadyIssued) {
+      db.prepare(
+        `INSERT INTO relationship_space_tokens (
+           id, organization_id, relationship_space_id, token_hash, token_prefix, token_version, status, created_by, created_at
+         ) VALUES (?, ?, ?, ?, ?, ?, 'ACTIVE', ?, ?)`
+      ).run(`rst_${crypto.randomUUID().slice(0, 12)}`, ctx.organizationId, spaceRow.id, tokenHash, tokenPrefix, nextVersion, actor, now);
+    }
 
     db.prepare(
       `INSERT INTO relationship_space_events (
@@ -1242,7 +1444,7 @@ export const relationshipSpaceService = {
       spaceRow.id,
       input.customerId,
       actor,
-      JSON.stringify({ tokenPrefix, tokenVersion: nextVersion, rotated: Boolean(input.rotateIfExists) }),
+      JSON.stringify({ tokenPrefix, tokenVersion: nextVersion, rotated: Boolean(input.rotateIfExists), reused: Boolean(canonicalAlreadyIssued) }),
       now
     );
 

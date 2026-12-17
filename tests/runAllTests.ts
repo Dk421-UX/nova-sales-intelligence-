@@ -941,6 +941,10 @@ async function runSuite() {
   const { runPhase10AdvancedDataCustomerCampaignTests } = await import('./phase10AdvancedDataCustomerCampaignTests.ts');
   await runPhase10AdvancedDataCustomerCampaignTests(assert);
 
+  // Test Group 48: VIYAAN CONNECT Final Master Acceptance Suite (Tests A through N)
+  const { runViyaanConnectFinalAcceptanceTests } = await import('./viyaanConnectFinalAcceptanceTests.ts');
+  await runViyaanConnectFinalAcceptanceTests(assert);
+
   // -------------------------------------------------------------
   // SUMMARY & CLEANUP
   // -------------------------------------------------------------

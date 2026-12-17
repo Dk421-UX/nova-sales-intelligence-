@@ -42,6 +42,10 @@ export interface ColumnProfileSummary {
   isIdentifierCandidate: boolean;
   preservesLeadingZeros: boolean;
   sampleValues: string[];
+  ambiguousDateCount?: number;
+  detectedDateFormat?: 'ISO' | 'DMY' | 'MDY' | 'AMBIGUOUS_DMY_DEFAULT' | 'NAMED_MONTH' | null;
+  ambiguousDateSamples?: string[];
+  suggestedTransformations?: string[];
 }
 
 export interface WorksheetProfileReport {
@@ -147,7 +151,38 @@ export function parseIndianOrStandardNumber(raw: unknown): number | null {
   return Number.isFinite(n) ? n : null;
 }
 
-export function standardizeDateValue(raw: unknown, includeTime = false): string | null {
+export type DateFormatPreference = 'DMY' | 'MDY' | 'AUTO';
+
+export function detectDateAmbiguity(raw: unknown): {
+  isAmbiguous: boolean;
+  dmyInterpretation: string | null;
+  mdyInterpretation: string | null;
+} {
+  if (isNullOrBlank(raw) || raw instanceof Date || typeof raw === 'number') {
+    return { isAmbiguous: false, dmyInterpretation: null, mdyInterpretation: null };
+  }
+  const s = String(raw).trim();
+  const m = s.match(/^(\d{1,2})[-/.](\d{1,2})[-/.](\d{2,4})$/);
+  if (!m) return { isAmbiguous: false, dmyInterpretation: null, mdyInterpretation: null };
+  const p1 = Number(m[1]);
+  const p2 = Number(m[2]);
+  let y = Number(m[3]);
+  if (y < 100) y += y >= 70 ? 1900 : 2000;
+  if (p1 >= 1 && p1 <= 12 && p2 >= 1 && p2 <= 12 && p1 !== p2) {
+    return {
+      isAmbiguous: true,
+      dmyInterpretation: `${String(y).padStart(4, '0')}-${String(p2).padStart(2, '0')}-${String(p1).padStart(2, '0')}`,
+      mdyInterpretation: `${String(y).padStart(4, '0')}-${String(p1).padStart(2, '0')}-${String(p2).padStart(2, '0')}`,
+    };
+  }
+  return { isAmbiguous: false, dmyInterpretation: null, mdyInterpretation: null };
+}
+
+export function standardizeDateValue(
+  raw: unknown,
+  includeTime = false,
+  dateFormatPreference: DateFormatPreference = 'DMY'
+): string | null {
   if (isNullOrBlank(raw)) return null;
   if (raw instanceof Date && !Number.isNaN(raw.getTime())) {
     return includeTime ? raw.toISOString() : raw.toISOString().slice(0, 10);
@@ -175,16 +210,22 @@ export function standardizeDateValue(raw: unknown, includeTime = false): string 
       return datePart;
     }
   }
-  // DD/MM/YYYY or DD-MM-YYYY (Indian/international) or MM/DD/YYYY when second part > 12
+  // DD/MM/YYYY or MM/DD/YYYY with explicit preference handling
   const dmyM = s.match(/^(\d{1,2})[-/.](\d{1,2})[-/.](\d{2,4})$/);
   if (dmyM) {
-    let p1 = Number(dmyM[1]);
-    let p2 = Number(dmyM[2]);
+    const p1 = Number(dmyM[1]);
+    const p2 = Number(dmyM[2]);
     let y = Number(dmyM[3]);
     if (y < 100) y += y >= 70 ? 1900 : 2000;
     let day = p1;
     let month = p2;
     if (p2 > 12 && p1 <= 12) {
+      month = p1;
+      day = p2;
+    } else if (p1 > 12 && p2 <= 12) {
+      day = p1;
+      month = p2;
+    } else if (dateFormatPreference === 'MDY') {
       month = p1;
       day = p2;
     }
@@ -300,6 +341,13 @@ export function profileDatasetTable(table: TabularTable): WorksheetProfileReport
     let datetimeHits = 0;
     let boolHits = 0;
     let nonEmpty = 0;
+    let ambiguousDateCount = 0;
+    const ambiguousDateSamples: string[] = [];
+    let dmyProofHits = 0;
+    let mdyProofHits = 0;
+    let isoDateHits = 0;
+    let namedMonthHits = 0;
+    let leadingTrailingWsHits = 0;
 
     const headerHintsId = /(?:^|_|\s)(id|code|folio|sku|ref|no|number|key)$/i.test(colLower) && !/phone|mobile|amount|price|date/i.test(colLower);
     const headerHintsPhone = /phone|mobile|whatsapp|contact.?no|cell|tel/i.test(colLower);
@@ -322,6 +370,7 @@ export function profileDatasetTable(table: TabularTable): WorksheetProfileReport
       if (samples.length < 5 && !samples.includes(str)) {
         samples.push(str.slice(0, 80));
       }
+      if (typeof val === 'string' && val !== val.trim()) leadingTrailingWsHits++;
       if (LEADING_ZERO_ID_RE.test(str)) leadingZeroHits++;
 
       if (EMAIL_RE.test(str)) {
@@ -341,6 +390,23 @@ export function profileDatasetTable(table: TabularTable): WorksheetProfileReport
         standardizeDateValue(str) !== null
       ) {
         dateHits++;
+        if (/^\d{4}[-/]\d{1,2}[-/]\d{1,2}/.test(str)) isoDateHits++;
+        else if (/\b(?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)\b/i.test(str)) namedMonthHits++;
+        else {
+          const amb = detectDateAmbiguity(str);
+          if (amb.isAmbiguous) {
+            ambiguousDateCount++;
+            if (ambiguousDateSamples.length < 3 && !ambiguousDateSamples.includes(str)) {
+              ambiguousDateSamples.push(str);
+            }
+          } else {
+            const parts = str.match(/^(\d{1,2})[-/.](\d{1,2})[-/.](\d{2,4})$/);
+            if (parts) {
+              if (Number(parts[1]) > 12) dmyProofHits++;
+              else if (Number(parts[2]) > 12) mdyProofHits++;
+            }
+          }
+        }
       } else if (['true', 'false', 'yes', 'no'].includes(str.toLowerCase())) {
         boolHits++;
       } else if (!LEADING_ZERO_ID_RE.test(str) && parseIndianOrStandardNumber(str) !== null) {
@@ -411,11 +477,40 @@ export function profileDatasetTable(table: TabularTable): WorksheetProfileReport
       primaryKeyCandidates.push(col);
     }
 
+    const detectedDateFormat: ColumnProfileSummary['detectedDateFormat'] =
+      inferredType === 'DATE' || inferredType === 'DATETIME'
+        ? mdyProofHits > dmyProofHits
+          ? 'MDY'
+          : dmyProofHits > 0
+            ? 'DMY'
+            : ambiguousDateCount > 0
+              ? 'AMBIGUOUS_DMY_DEFAULT'
+              : namedMonthHits > 0
+                ? 'NAMED_MONTH'
+                : isoDateHits > 0
+                  ? 'ISO'
+                  : 'DMY'
+        : null;
+
+    const suggestedTransformations: string[] = [];
+    if (leadingTrailingWsHits > 0) suggestedTransformations.push('Trim extra spaces');
+    if (inferredType === 'PHONE') suggestedTransformations.push('Standardize phone numbers to international E.164 format');
+    if (inferredType === 'CURRENCY') suggestedTransformations.push('Convert currency text to numeric amounts');
+    if (inferredType === 'DATE') {
+      if (ambiguousDateCount > 0 && dmyProofHits === 0 && mdyProofHits === 0) {
+        suggestedTransformations.push(
+          `Confirm date format (DD/MM/YYYY vs MM/DD/YYYY) for ${ambiguousDateCount} ambiguous date(s) such as ${ambiguousDateSamples[0] || ''}`
+        );
+      } else {
+        suggestedTransformations.push('Standardize dates to YYYY-MM-DD');
+      }
+    }
+
     columns.push({
       name: col,
       inferredType,
       confidence,
-      uncertain: confidence < 0.75 || invalidCount > 0,
+      uncertain: confidence < 0.75 || invalidCount > 0 || (inferredType === 'DATE' && ambiguousDateCount > 0 && dmyProofHits === 0 && mdyProofHits === 0),
       totalRows,
       nullCount,
       emptyCount,
@@ -425,13 +520,17 @@ export function profileDatasetTable(table: TabularTable): WorksheetProfileReport
       isIdentifierCandidate,
       preservesLeadingZeros: leadingZeroHits > 0 || inferredType === 'IDENTIFIER' || inferredType === 'PHONE',
       sampleValues: samples,
+      ambiguousDateCount,
+      detectedDateFormat,
+      ambiguousDateSamples,
+      suggestedTransformations,
     });
   }
 
   return {
-    tableName: table.name,
+    tableName: String(table?.name || 'Sheet1'),
     totalRows,
-    totalColumns: table.columns.length,
+    totalColumns: (table?.columns || []).length,
     duplicateRowCount,
     columns,
     primaryKeyCandidates,
@@ -711,16 +810,23 @@ export function applyTransformationPipeline(
       case 'STANDARDIZE_DATES': {
         const col = String(p.column || '');
         if (!columns.includes(col)) break;
+        const pref: DateFormatPreference =
+          p.dateFormatPreference === 'MDY' || p.dateFormatPreference === 'AUTO' ? p.dateFormatPreference : 'DMY';
         let bad = 0;
+        let ambiguous = 0;
         rows = rows.map(r => {
           if (isNullOrBlank(r[col])) return r;
-          const iso = standardizeDateValue(r[col], Boolean(p.includeTime));
+          if (detectDateAmbiguity(r[col]).isAmbiguous) ambiguous++;
+          const iso = standardizeDateValue(r[col], Boolean(p.includeTime), pref);
           if (!iso) {
             bad++;
             return r;
           }
           return { ...r, [col]: iso };
         });
+        if (ambiguous > 0 && !p.dateFormatConfirmed) {
+          warnings.push(`${ambiguous} date value(s) in '${col}' could be DD/MM or MM/DD; interpreted as ${pref} (confirm format if different).`);
+        }
         if (bad > 0) warnings.push(`${bad} unrecognized date value(s) in '${col}' preserved unchanged.`);
         break;
       }
@@ -1176,4 +1282,104 @@ export async function loadLargeCustomerDatasetChunked(
     heapUsedMb: Math.round((mem.heapUsed / 1024 / 1024) * 10) / 10,
     rssMb: Math.round((mem.rss / 1024 / 1024) * 10) / 10,
   };
+}
+
+// ---------------------------------------------------------------------------
+// 6. Saved Reusable Transformation Definitions (Tenant-Scoped)
+// ---------------------------------------------------------------------------
+
+export interface TransformRecipeRecord {
+  id: string;
+  organizationId: string;
+  name: string;
+  description: string | null;
+  targetEntity: string;
+  steps: TransformationStep[];
+  dateLocalePreference: DateFormatPreference;
+  createdBy: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export function saveTransformRecipe(
+  ctx: ScopeContext,
+  input: {
+    name: string;
+    description?: string | null;
+    targetEntity?: string;
+    steps: TransformationStep[];
+    dateLocalePreference?: DateFormatPreference;
+  }
+): TransformRecipeRecord {
+  assertStaffContext(ctx);
+  const cleanName = String(input.name || '').trim();
+  if (cleanName.length < 2) {
+    throw new Error('Recipe name must be at least 2 characters.');
+  }
+  const db = getDb();
+  const id = `rcp_${crypto.randomUUID().slice(0, 12)}`;
+  const now = new Date().toISOString();
+  const actor = 'userId' in ctx && ctx.userId ? ctx.userId : 'system';
+  const targetEntity = String(input.targetEntity || 'CUSTOMERS').trim().toUpperCase().slice(0, 60);
+  const dateLocale: DateFormatPreference =
+    input.dateLocalePreference === 'MDY' || input.dateLocalePreference === 'AUTO' ? input.dateLocalePreference : 'DMY';
+
+  db.prepare(
+    `INSERT INTO data_transform_recipes (
+       id, organization_id, name, description, target_entity, steps_json, date_locale_preference, created_by, created_at, updated_at
+     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+  ).run(
+    id,
+    ctx.organizationId,
+    cleanName.slice(0, 140),
+    input.description ? String(input.description).trim().slice(0, 400) : null,
+    targetEntity,
+    JSON.stringify(Array.isArray(input.steps) ? input.steps : []),
+    dateLocale,
+    actor,
+    now,
+    now
+  );
+
+  return {
+    id,
+    organizationId: ctx.organizationId,
+    name: cleanName.slice(0, 140),
+    description: input.description ? String(input.description).trim().slice(0, 400) : null,
+    targetEntity,
+    steps: Array.isArray(input.steps) ? input.steps : [],
+    dateLocalePreference: dateLocale,
+    createdBy: actor,
+    createdAt: now,
+    updatedAt: now,
+  };
+}
+
+export function listTransformRecipes(ctx: ScopeContext): TransformRecipeRecord[] {
+  assertStaffContext(ctx);
+  const db = getDb();
+  const rows = db
+    .prepare(`SELECT * FROM data_transform_recipes WHERE organization_id = ? ORDER BY updated_at DESC LIMIT 50`)
+    .all(ctx.organizationId) as any[];
+  return rows.map(r => ({
+    id: String(r.id),
+    organizationId: String(r.organization_id),
+    name: String(r.name),
+    description: r.description ?? null,
+    targetEntity: String(r.target_entity || 'CUSTOMERS'),
+    steps: typeof r.steps_json === 'string' ? JSON.parse(r.steps_json || '[]') : [],
+    dateLocalePreference: (r.date_locale_preference as DateFormatPreference) || 'DMY',
+    createdBy: String(r.created_by || 'system'),
+    createdAt: String(r.created_at),
+    updatedAt: String(r.updated_at),
+  }));
+}
+
+export function deleteTransformRecipe(ctx: ScopeContext, recipeId: string): boolean {
+  assertStaffContext(ctx);
+  const db = getDb();
+  const info = db
+    .prepare(`DELETE FROM data_transform_recipes WHERE organization_id = ? AND id = ?`)
+    .run(ctx.organizationId, recipeId);
+  return info.changes > 0;
 }

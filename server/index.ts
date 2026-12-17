@@ -27,6 +27,7 @@ import { webhookRouter } from './routes/webhookApi.ts';
 import { connectRouter } from './routes/connectApi.ts';
 import { portalRouter } from './routes/portalApi.ts';
 import { crmRelationshipRouter, publicRelationshipRouter } from './routes/relationshipApi.ts';
+import { businessUpdateRouter } from './routes/businessUpdateApi.ts';
 import { v1CommunicationRouter } from './routes/v1CommunicationApi.ts';
 import { v1PlatformRouter } from './routes/v1PlatformApi.ts';
 import { notificationRouter } from './routes/notificationApi.ts';
@@ -313,6 +314,10 @@ app.use('/portal', portalRouter);
 app.use('/api/r', publicRelationshipRouter);
 app.use('/api/crm/relationships', crmRelationshipRouter);
 app.use('/crm/relationships', crmRelationshipRouter);
+
+// VIYAAN CONNECT: Universal Business Update Publishing & Personalized Bulk Delivery
+app.use('/api/crm/updates', businessUpdateRouter);
+app.use('/crm/updates', businessUpdateRouter);
 
 // Phase 5: Versioned Universal Communication & Notification API
 app.use('/api/v1/communications', v1CommunicationRouter);

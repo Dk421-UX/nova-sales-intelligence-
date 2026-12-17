@@ -55,11 +55,13 @@ export interface PublicRelationshipSpaceOverviewDto {
   organization: {
     slug: string;
     displayName: string;
+    logoUrl?: string | null;
     tagline: string | null;
     primaryColor: string;
     supportEmail: string | null;
     supportPhone: string | null;
     websiteUrl: string | null;
+    attribution?: string;
   };
   greetingName: string; // First name only or generic "Valued Customer" — never full PII
   requiresVerification: boolean;
@@ -70,6 +72,26 @@ export interface PublicRelationshipSpaceOverviewDto {
     hasAuthorizedDocuments: boolean;
   };
   securityNotice: string;
+  /** Explicitly allowlisted customer-facing data carried by the personal URL. */
+  dashboard?: Pick<VerifiedRelationshipSpaceDto,
+    'organization' | 'profile' | 'relevantItems' | 'updates' | 'authorizedDocuments' | 'communicationHistory' | 'supportOptions'
+  > & {
+    relationshipStatus: RelationshipSpaceStatus;
+    purchasesAndBookings: Array<Omit<RelationshipPurchaseDto, 'amount'>>;
+    vapidPublicKey?: string;
+    activePushDeviceCount?: number;
+    notificationPreferences?: {
+      webPushEnabled: boolean;
+      optedOutAll: boolean;
+      categoryPreferences: {
+        companyUpdates: boolean;
+        projectUpdates: boolean;
+        bookingUpdates: boolean;
+        appointmentReminders: boolean;
+        announcements: boolean;
+      };
+    };
+  };
 }
 
 export interface RelationshipPurchaseDto {
@@ -109,6 +131,11 @@ export interface RelationshipUpdateDto {
   summary: string;
   occurredAt: string;
   category: string;
+  imageUrl?: string | null;
+  attachmentUrl?: string | null;
+  attachmentName?: string | null;
+  isPublishedUpdate?: boolean;
+  viewedAt?: string | null;
 }
 
 export interface RelationshipPublicMessageDto {

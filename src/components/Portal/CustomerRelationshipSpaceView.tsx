@@ -1,14 +1,19 @@
 import React, { useEffect, useState } from 'react';
 import {
   Bell,
+  BellOff,
   Building2,
+  Calendar,
   CheckCircle2,
+  Download,
   FileText,
+  Globe,
   Lock,
   Mail,
   MessageSquare,
   Phone,
   Send,
+  Settings,
   ShieldCheck,
   Sparkles,
 } from 'lucide-react';
@@ -20,108 +25,87 @@ interface CustomerRelationshipSpaceViewProps {
   onReturnHome: () => void;
 }
 
-const PORTAL_TOKEN_STORAGE_KEY = 'viyaan_portal_access_token';
+type SpaceSection = 'updates' | 'projects' | 'bookings' | 'documents' | 'contact' | 'notifications' | 'settings';
+
+function urlBase64ToUint8Array(base64String: string): Uint8Array<ArrayBuffer> {
+  const padding = '='.repeat((4 - (base64String.length % 4)) % 4);
+  const base64 = (base64String + padding).replace(/-/g, '+').replace(/_/g, '/');
+  const rawData = window.atob(base64);
+  const buffer = new ArrayBuffer(rawData.length);
+  const outputArray = new Uint8Array(buffer);
+  for (let i = 0; i < rawData.length; ++i) {
+    outputArray[i] = rawData.charCodeAt(i);
+  }
+  return outputArray;
+}
+
+function arrayBufferToBase64Url(buf: ArrayBuffer | null): string {
+  if (!buf) return '';
+  const bytes = new Uint8Array(buf);
+  let bin = '';
+  for (let i = 0; i < bytes.byteLength; i++) bin += String.fromCharCode(bytes[i]);
+  return window.btoa(bin).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+}
+
+function formatCategoryLabel(cat: string): string {
+  const map: Record<string, string> = {
+    PROJECT_UPDATE: 'Project Update',
+    BOOKING_UPDATE: 'Booking Update',
+    ANNOUNCEMENT: 'Announcement',
+    APPOINTMENT_REMINDER: 'Appointment Reminder',
+    CUSTOMER_UPDATE: 'Personal Update',
+    DOCUMENT_SHARED: 'Shared Document',
+    COMPANY_NEWS: 'Company News',
+    PROMOTIONAL_APPROVED: 'Special Offer',
+  };
+  return map[String(cat || '').toUpperCase()] || 'Update';
+}
 
 export const CustomerRelationshipSpaceView: React.FC<CustomerRelationshipSpaceViewProps> = ({
   token,
-  onOpenPortal,
   onReturnHome,
 }) => {
   const [overview, setOverview] = useState<any | null>(null);
-  const [workspace, setWorkspace] = useState<any | null>(null);
+  const [dashboard, setDashboard] = useState<any | null>(null);
   const [loading, setLoading] = useState(true);
-  const [verifying, setVerifying] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const [authError, setAuthError] = useState<string | null>(null);
-  const [email, setEmail] = useState('');
-  const [password, setPassword] = useState('');
-  const [activeTab, setActiveTab] = useState<'purchases' | 'projects' | 'documents' | 'messages' | 'assistant' | 'notifications'>('purchases');
-  const [portalJwtState, setPortalJwtState] = useState<string>('');
-  const [aiMessages, setAiMessages] = useState<any[]>([]);
-  const [aiConvId, setAiConvId] = useState<string | null>(null);
-  const [aiQuestion, setAiQuestion] = useState('');
-  const [aiLoading, setAiLoading] = useState(false);
-  const [handoffNotice, setHandoffNotice] = useState<string | null>(null);
-  const [custNotifications, setCustNotifications] = useState<any[]>([]);
-  const [custUnread, setCustUnread] = useState(0);
-  const [custPrefs, setCustPrefs] = useState<any | null>(null);
-  const [pushBanner, setPushBanner] = useState<string | null>(null);
-  const [pushPermDenied, setPushPermDenied] = useState(() => typeof Notification !== 'undefined' && Notification.permission === 'denied');
+  const [activeSection, setActiveSection] = useState<SpaceSection>('updates');
 
-  const loadCustomerAuxData = async (jwt: string) => {
-    const [hist, notifRes] = await Promise.all([
-      api.getCustomerCompanionHistory(token, jwt).catch(() => ({ conversationId: null, messages: [] })),
-      api.getCustomerRelationshipNotifications(token, jwt).catch(() => ({ notifications: [], unreadCount: 0, preferences: null })),
-    ]);
-    setAiConvId(hist.conversationId || null);
-    setAiMessages(hist.messages || []);
-    setCustNotifications(notifRes.notifications || []);
-    setCustUnread(notifRes.unreadCount || 0);
-    setCustPrefs(notifRes.preferences || null);
-  };
+  // Notifications & Browser Push state (never requests browser permission automatically on load)
+  const [vapidPublicKey, setVapidPublicKey] = useState<string>('');
+  const [activeDeviceCount, setActiveDeviceCount] = useState<number>(0);
+  const [prefs, setPrefs] = useState<any>({
+    webPushEnabled: false,
+    optedOutAll: false,
+    categoryPreferences: {
+      companyUpdates: true,
+      projectUpdates: true,
+      bookingUpdates: true,
+      appointmentReminders: true,
+      announcements: true,
+    },
+  });
+  const [pushWorking, setPushWorking] = useState(false);
+  const [pushMessage, setPushMessage] = useState<string | null>(null);
+  const [pushDenied, setPushDenied] = useState(
+    () => typeof Notification !== 'undefined' && Notification.permission === 'denied'
+  );
+  const [savingPrefs, setSavingPrefs] = useState(false);
 
-  const tryLoadVerifiedWorkspace = async (portalJwt: string) => {
+  // Contact the Company request state
+  const [reqSubject, setReqSubject] = useState('');
+  const [reqMessage, setReqMessage] = useState('');
+  const [reqSubmitting, setReqSubmitting] = useState(false);
+  const [reqFeedback, setReqFeedback] = useState<string | null>(null);
+
+  const refreshNotificationState = async () => {
     try {
-      const res = await api.getVerifiedRelationshipSpace(token, portalJwt);
-      setWorkspace(res.workspace);
-      setPortalJwtState(portalJwt);
-      setAuthError(null);
-      void loadCustomerAuxData(portalJwt);
-      return true;
+      const res = await api.getPublicSpaceNotifications(token);
+      if (res.vapidPublicKey) setVapidPublicKey(res.vapidPublicKey);
+      setActiveDeviceCount(Number(res.activeDeviceCount || 0));
+      if (res.preferences) setPrefs(res.preferences);
     } catch {
-      return false;
-    }
-  };
-
-  const handleAskCompanion = async (e: React.FormEvent, preset?: string) => {
-    e.preventDefault();
-    const q = (preset || aiQuestion).trim();
-    if (!q || !portalJwtState) return;
-    setAiLoading(true);
-    setHandoffNotice(null);
-    try {
-      const res = await api.askCustomerCompanion(token, portalJwtState, { question: q, conversationId: aiConvId });
-      setAiConvId(res.conversationId);
-      setAiMessages(prev => [
-        ...prev,
-        { id: `u_${Date.now()}`, role: 'CUSTOMER', content: q, evidence: [] },
-        { id: res.messageId, role: 'ASSISTANT', content: res.reply, evidence: res.evidence || [] },
-      ]);
-      setAiQuestion('');
-    } finally {
-      setAiLoading(false);
-    }
-  };
-
-  const handleRequestHuman = async () => {
-    if (!portalJwtState) return;
-    const res = await api.requestCustomerHumanHandoff(token, portalJwtState, 'Customer requested human representative from Relationship Space.');
-    setHandoffNotice(res.message || 'Our team has been notified.');
-  };
-
-  const handleEnableBrowserPush = async () => {
-    if (typeof window === 'undefined' || !('Notification' in window) || !('serviceWorker' in navigator)) {
-      setPushBanner('Browser notifications are not supported on this device; updates remain available in your in-app Notification Center.');
-      return;
-    }
-    if (Notification.permission === 'denied') {
-      setPushPermDenied(true);
-      setPushBanner('Browser notifications were previously blocked in browser settings. You can still read all updates here.');
-      return;
-    }
-    const perm = await Notification.requestPermission();
-    if (perm !== 'granted') {
-      if (perm === 'denied') setPushPermDenied(true);
-      setPushBanner('Browser notifications remain disabled. Your updates are always available in-app.');
-      return;
-    }
-    try {
-      await navigator.serviceWorker.register('/sw.js');
-      await api.updateCustomerRelationshipPrefs(token, portalJwtState, { webPushEnabled: true });
-      setPushBanner('Browser notifications enabled for this device.');
-      await loadCustomerAuxData(portalJwtState);
-    } catch {
-      setPushBanner('Enabled in-app preference; push subscription will activate on HTTPS origin.');
+      // Non-blocking fallback
     }
   };
 
@@ -131,16 +115,18 @@ export const CustomerRelationshipSpaceView: React.FC<CustomerRelationshipSpaceVi
     setError(null);
     api
       .getPublicRelationshipSpace(token)
-      .then(async res => {
+      .then(res => {
         if (!active) return;
         setOverview(res.overview);
-        const storedJwt = sessionStorage.getItem(PORTAL_TOKEN_STORAGE_KEY) || localStorage.getItem(PORTAL_TOKEN_STORAGE_KEY);
-        if (storedJwt) {
-          await tryLoadVerifiedWorkspace(storedJwt);
-        }
+        const dash = res.overview?.dashboard || null;
+        setDashboard(dash);
+        if (dash?.vapidPublicKey) setVapidPublicKey(dash.vapidPublicKey);
+        if (typeof dash?.activePushDeviceCount === 'number') setActiveDeviceCount(dash.activePushDeviceCount);
+        if (dash?.notificationPreferences) setPrefs(dash.notificationPreferences);
+        void refreshNotificationState();
       })
       .catch((err: any) => {
-        if (active) setError(err?.message || 'This relationship link is invalid or no longer active.');
+        if (active) setError(err?.message || 'This personal link is no longer active or could not be found.');
       })
       .finally(() => {
         if (active) setLoading(false);
@@ -150,51 +136,150 @@ export const CustomerRelationshipSpaceView: React.FC<CustomerRelationshipSpaceVi
     };
   }, [token]);
 
-  const handleVerifySignIn = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!overview?.organization?.slug) return;
-    setVerifying(true);
-    setAuthError(null);
+  const handleEnableBrowserPush = async () => {
+    setPushWorking(true);
+    setPushMessage(null);
     try {
-      const loginRes = await fetch(`/api/portal/${encodeURIComponent(overview.organization.slug)}/auth/login`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ email: email.trim(), password }),
+      if (typeof window === 'undefined' || !('Notification' in window) || !('serviceWorker' in navigator)) {
+        setPushMessage('Browser notifications are not supported on this device. All your updates remain safely saved right here in your personal space.');
+        return;
+      }
+      if (Notification.permission === 'denied') {
+        setPushDenied(true);
+        setPushMessage('Notifications are currently blocked in your browser settings. You can enable them anytime in your browser site settings; all updates still appear here.');
+        return;
+      }
+      const permission = await Notification.requestPermission();
+      if (permission !== 'granted') {
+        if (permission === 'denied') setPushDenied(true);
+        setPushMessage('Browser notifications remain off. You can always check your latest updates here anytime.');
+        return;
+      }
+
+      const reg = await navigator.serviceWorker.register('/sw.js');
+      await navigator.serviceWorker.ready;
+      if (!('pushManager' in reg) || !vapidPublicKey) {
+        await api.updatePublicSpaceNotificationPrefs(token, { webPushEnabled: true });
+        setPushMessage('Notification preference saved. Push alerts will activate automatically on a secure HTTPS origin.');
+        await refreshNotificationState();
+        return;
+      }
+
+      let sub = await reg.pushManager.getSubscription();
+      if (!sub) {
+        sub = await reg.pushManager.subscribe({
+          userVisibleOnly: true,
+          applicationServerKey: urlBase64ToUint8Array(vapidPublicKey),
+        });
+      }
+
+      const p256dh = arrayBufferToBase64Url(sub.getKey('p256dh'));
+      const authSecret = arrayBufferToBase64Url(sub.getKey('auth'));
+      if (!sub.endpoint || !p256dh || !authSecret) {
+        throw new Error('Browser did not provide complete push subscription keys.');
+      }
+
+      await api.subscribePublicSpacePush(token, {
+        endpoint: sub.endpoint,
+        p256dh,
+        authSecret,
+        deviceLabel: `${navigator.platform || 'Web'} Browser`,
       });
-      const loginData = await loginRes.json();
-      const portalJwt = loginData?.token || loginData?.accessToken;
-      if (!loginRes.ok || !portalJwt) {
-        throw new Error(loginData?.error?.message || 'Verification sign-in failed.');
-      }
-      sessionStorage.setItem(PORTAL_TOKEN_STORAGE_KEY, portalJwt);
-      const ok = await tryLoadVerifiedWorkspace(portalJwt);
-      if (!ok) {
-        throw new Error('This account is not authorized to view this customer relationship space.');
-      }
-      setPassword('');
+      setPushMessage('Notifications are now active on this device. Important updates will reach you even when this page is closed.');
+      await refreshNotificationState();
     } catch (err: any) {
-      setAuthError(err?.message || 'Unable to verify customer identity.');
+      setPushMessage(err?.message || 'Could not activate push alerts on this browser, but your updates will always appear here.');
     } finally {
-      setVerifying(false);
+      setPushWorking(false);
     }
+  };
+
+  const handleDisableBrowserPush = async () => {
+    setPushWorking(true);
+    setPushMessage(null);
+    try {
+      let endpoint: string | undefined;
+      if (typeof navigator !== 'undefined' && 'serviceWorker' in navigator) {
+        const reg = await navigator.serviceWorker.getRegistration('/sw.js');
+        const sub = await reg?.pushManager?.getSubscription();
+        if (sub) {
+          endpoint = sub.endpoint;
+          await sub.unsubscribe().catch(() => {});
+        }
+      }
+      await api.unsubscribePublicSpacePush(token, endpoint);
+      setPushMessage('Browser notifications have been turned off for this device.');
+      await refreshNotificationState();
+    } catch (err: any) {
+      setPushMessage(err?.message || 'Unable to update notification settings right now.');
+    } finally {
+      setPushWorking(false);
+    }
+  };
+
+  const handleToggleCategory = async (key: string, nextVal: boolean) => {
+    setSavingPrefs(true);
+    try {
+      const nextCats = { ...(prefs?.categoryPreferences || {}), [key]: nextVal };
+      const res = await api.updatePublicSpaceNotificationPrefs(token, { categoryPreferences: nextCats });
+      if (res.preferences) setPrefs(res.preferences);
+    } finally {
+      setSavingPrefs(false);
+    }
+  };
+
+  const handleSubmitCustomerRequest = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!reqMessage.trim()) return;
+    setReqSubmitting(true);
+    setReqFeedback(null);
+    try {
+      const res = await api.submitPublicSpaceRequest(token, {
+        subject: reqSubject.trim() || undefined,
+        message: reqMessage.trim(),
+      });
+      setReqFeedback(res.message || 'Thank you. Your message has been sent to our team.');
+      setReqSubject('');
+      setReqMessage('');
+    } catch (err: any) {
+      setReqFeedback(err?.message || 'Unable to send your request right now.');
+    } finally {
+      setReqSubmitting(false);
+    }
+  };
+
+  const handleMarkUpdateViewed = async (updateId: string) => {
+    try {
+      await api.markPublicSpaceUpdateViewed(token, updateId);
+      setDashboard((prev: any) =>
+        prev
+          ? {
+              ...prev,
+              updates: (prev.updates || []).map((u: any) =>
+                u.id === updateId ? { ...u, viewedAt: u.viewedAt || new Date().toISOString() } : u
+              ),
+            }
+          : prev
+      );
+    } catch {}
   };
 
   if (loading) {
     return (
-      <div style={{ minHeight: '100vh', display: 'flex', alignItems: 'center', justifyContent: 'center', padding: '1.5rem', color: '#cbd5e1' }}>
-        Loading your relationship space...
+      <div style={{ minHeight: '100vh', display: 'flex', alignItems: 'center', justifyContent: 'center', padding: '1.5rem', color: '#cbd5e1', background: '#070b14' }}>
+        Loading your personal space...
       </div>
     );
   }
 
-  if (error || !overview) {
+  if (error || !overview || !dashboard) {
     return (
-      <div style={{ minHeight: '100vh', display: 'flex', alignItems: 'center', justifyContent: 'center', padding: '1.5rem' }}>
-        <div className="card" style={{ maxWidth: 460, width: '100%', padding: '1.5rem', textAlign: 'center' }}>
-          <Lock size={28} color="#f87171" style={{ marginBottom: '0.75rem' }} />
-          <h2 style={{ margin: '0 0 0.5rem', fontSize: '1.15rem', color: '#fff' }}>Relationship Link Unavailable</h2>
-          <p style={{ margin: '0 0 1rem', fontSize: '0.88rem', color: '#94a3b8' }}>
-            {error || 'This link may have been rotated, revoked, or mistyped.'}
+      <div style={{ minHeight: '100vh', display: 'flex', alignItems: 'center', justifyContent: 'center', padding: '1.5rem', background: '#070b14' }}>
+        <div className="card" style={{ maxWidth: 460, width: '100%', padding: '1.75rem', textAlign: 'center' }}>
+          <Lock size={30} color="#f87171" style={{ marginBottom: '0.75rem' }} />
+          <h2 style={{ margin: '0 0 0.5rem', fontSize: '1.2rem', color: '#fff' }}>Personal Space Unavailable</h2>
+          <p style={{ margin: '0 0 1.25rem', fontSize: '0.9rem', color: '#94a3b8', lineHeight: 1.55 }}>
+            {error || 'This personal link may have been refreshed or revoked. Please contact the company for your latest link.'}
           </p>
           <button type="button" className="btn btn-secondary btn-sm" onClick={onReturnHome}>
             Return Home
@@ -204,378 +289,540 @@ export const CustomerRelationshipSpaceView: React.FC<CustomerRelationshipSpaceVi
     );
   }
 
-  const org = workspace?.organization || overview.organization;
+  const org = dashboard.organization || overview.organization;
+  const brandColor = org.primaryColor || '#d4af37';
+  const customerFirstName = String(dashboard.profile?.displayName || overview.greetingName || 'Valued Customer').trim().split(/\s+/)[0];
+  const updates: any[] = Array.isArray(dashboard.updates) ? dashboard.updates : [];
+  const projects: any[] = Array.isArray(dashboard.relevantItems) ? dashboard.relevantItems : [];
+  const bookings: any[] = Array.isArray(dashboard.purchasesAndBookings) ? dashboard.purchasesAndBookings : [];
+  const documents: any[] = Array.isArray(dashboard.authorizedDocuments) ? dashboard.authorizedDocuments : [];
+  const latestUpdate = updates[0] || null;
+  const pushActive = activeDeviceCount > 0 && Boolean(prefs?.webPushEnabled);
 
   return (
-    <div style={{ minHeight: '100vh', padding: '1.25rem', maxWidth: 960, margin: '0 auto', display: 'flex', flexDirection: 'column', gap: '1.15rem' }}>
-      {/* Header Banner */}
-      <div
-        className="card"
-        style={{
-          padding: '1.25rem 1.4rem',
-          display: 'flex',
-          justifyContent: 'space-between',
-          alignItems: 'center',
-          flexWrap: 'wrap',
-          gap: '0.75rem',
-          borderLeft: `4px solid ${org.primaryColor || '#d4af37'}`,
-        }}
-      >
-        <div>
-          <div style={{ fontSize: '0.72rem', textTransform: 'uppercase', letterSpacing: '0.08em', color: '#94a3b8' }}>
-            Permanent Customer Relationship Space
-          </div>
-          <h1 style={{ margin: '0.2rem 0 0', fontSize: '1.35rem', color: '#f8fafc' }}>{org.displayName}</h1>
-          {org.tagline && <p style={{ margin: '0.2rem 0 0', fontSize: '0.82rem', color: '#94a3b8' }}>{org.tagline}</p>}
-        </div>
-        <div style={{ display: 'flex', gap: '0.5rem', flexWrap: 'wrap' }}>
-          {org.supportPhone && (
-            <a href={`tel:${org.supportPhone}`} className="btn btn-secondary btn-sm" style={{ textDecoration: 'none' }}>
-              <Phone size={13} /> {org.supportPhone}
-            </a>
-          )}
-          {org.supportEmail && (
-            <a href={`mailto:${org.supportEmail}`} className="btn btn-secondary btn-sm" style={{ textDecoration: 'none' }}>
-              <Mail size={13} /> Support
-            </a>
-          )}
-          <button type="button" className="btn btn-primary btn-sm" onClick={() => onOpenPortal(org.slug)}>
-            <MessageSquare size={13} /> Open Support Portal
-          </button>
-        </div>
-      </div>
-
-      {/* Unverified Safe Overview + Verification Gate */}
-      {!workspace ? (
-        <div className="card" style={{ padding: '1.4rem', display: 'flex', flexDirection: 'column', gap: '1rem' }}>
-          <div style={{ display: 'flex', alignItems: 'center', gap: '0.6rem' }}>
-            <ShieldCheck size={20} color="#34d399" />
-            <h2 style={{ margin: 0, fontSize: '1.08rem', color: '#fff' }}>
-              Welcome, {overview.greetingName}
-            </h2>
-          </div>
-          <p style={{ margin: 0, fontSize: '0.86rem', color: '#cbd5e1', lineHeight: 1.55 }}>
-            {overview.securityNotice}
-          </p>
-
-          <form onSubmit={handleVerifySignIn} style={{ display: 'flex', flexDirection: 'column', gap: '0.75rem', maxWidth: 420 }}>
-            <div>
-              <label style={{ display: 'block', fontSize: '0.76rem', color: '#94a3b8', marginBottom: '0.25rem' }}>
-                Customer Portal Email
-              </label>
-              <input
-                type="email"
-                required
-                placeholder="you@example.com"
-                value={email}
-                onChange={e => setEmail(e.target.value)}
-                style={{ width: '100%' }}
-              />
-            </div>
-            <div>
-              <label style={{ display: 'block', fontSize: '0.76rem', color: '#94a3b8', marginBottom: '0.25rem' }}>
-                Password
-              </label>
-              <input
-                type="password"
-                required
-                placeholder="Enter your portal password"
-                value={password}
-                onChange={e => setPassword(e.target.value)}
-                style={{ width: '100%' }}
-              />
-            </div>
-            {authError && (
-              <div style={{ fontSize: '0.8rem', color: '#fca5a5', padding: '0.5rem 0.75rem', borderRadius: 6, background: 'rgba(239,68,68,0.12)' }}>
-                {authError}
-              </div>
-            )}
-            <div style={{ display: 'flex', gap: '0.6rem', flexWrap: 'wrap' }}>
-              <button type="submit" className="btn btn-primary btn-sm" disabled={verifying}>
-                <Lock size={13} /> {verifying ? 'Verifying...' : 'Verify & Open My Space'}
-              </button>
-              <button type="button" className="btn btn-secondary btn-sm" onClick={() => onOpenPortal(org.slug)}>
-                New Customer? Register in Portal
-              </button>
-            </div>
-          </form>
-        </div>
-      ) : (
-        <>
-          {/* Verified Customer Profile Bar */}
-          <div className="card" style={{ padding: '1rem 1.25rem', display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '0.75rem' }}>
-            <div style={{ display: 'flex', alignItems: 'center', gap: '0.6rem', flexWrap: 'wrap' }}>
-              <CheckCircle2 size={18} color="#34d399" />
-              <strong style={{ color: '#fff', fontSize: '0.98rem' }}>{workspace.profile.displayName}</strong>
-              {workspace.profile.city && <span style={{ fontSize: '0.8rem', color: '#94a3b8' }}>• {workspace.profile.city}</span>}
-              <span style={{ fontSize: '0.72rem', padding: '0.15rem 0.5rem', borderRadius: 999, background: 'rgba(16,185,129,0.14)', color: '#34d399' }}>
-                Verified Relationship
-              </span>
-            </div>
-            <div style={{ display: 'flex', gap: '0.45rem', flexWrap: 'wrap' }}>
-              {[
-                { id: 'purchases', label: `Purchases & Bookings (${workspace.purchasesAndBookings.length})`, icon: Sparkles },
-                { id: 'projects', label: `Projects (${workspace.relevantItems.length})`, icon: Building2 },
-                { id: 'documents', label: `Documents & Updates (${workspace.authorizedDocuments.length + workspace.updates.length})`, icon: FileText },
-                { id: 'messages', label: `Messages (${workspace.communicationHistory.length})`, icon: MessageSquare },
-                { id: 'assistant', label: 'AI Companion', icon: Sparkles },
-                { id: 'notifications', label: `Notifications${custUnread > 0 ? ` (${custUnread})` : ''}`, icon: Bell },
-              ].map(t => (
-                <button
-                  key={t.id}
-                  type="button"
-                  className={activeTab === t.id ? 'btn btn-primary btn-sm' : 'btn btn-secondary btn-sm'}
-                  onClick={() => setActiveTab(t.id as any)}
-                >
-                  {t.label}
-                </button>
-              ))}
-            </div>
-          </div>
-
-          {/* Tab Content */}
-          {activeTab === 'purchases' && (
-            <div className="card" style={{ padding: '1.15rem 1.3rem', display: 'flex', flexDirection: 'column', gap: '0.7rem' }}>
-              <h3 style={{ margin: 0, fontSize: '1rem', color: '#fff' }}>Your Purchases & Bookings</h3>
-              {workspace.purchasesAndBookings.length === 0 ? (
-                <p style={{ margin: 0, fontSize: '0.84rem', color: '#94a3b8' }}>No purchases or bookings recorded yet.</p>
+    <div
+      className="relationship-space"
+      style={{
+        minHeight: '100vh',
+        background: 'radial-gradient(circle at top right, rgba(212,175,55,0.10), transparent 45%), #070b14',
+        padding: '1.25rem 1rem 3rem',
+        '--brand': brandColor,
+      } as React.CSSProperties}
+    >
+      <div style={{ maxWidth: 960, margin: '0 auto', display: 'flex', flexDirection: 'column', gap: '1.15rem' }}>
+        {/* Premium Branded Welcome Hero */}
+        <header
+          className="card relationship-hero"
+          style={{
+            padding: '1.5rem 1.65rem',
+            borderRadius: 16,
+            border: `1px solid ${brandColor}44`,
+            borderTop: `4px solid ${brandColor}`,
+            background: 'linear-gradient(135deg, rgba(15,23,42,0.96), rgba(15,23,42,0.82))',
+            display: 'flex',
+            flexDirection: 'column',
+            gap: '1rem',
+          }}
+        >
+          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '0.85rem' }}>
+            <div style={{ display: 'flex', alignItems: 'center', gap: '0.85rem' }}>
+              {org.logoUrl ? (
+                <img
+                  src={org.logoUrl}
+                  alt={org.displayName}
+                  style={{ height: 48, width: 'auto', maxWidth: 140, objectFit: 'contain', borderRadius: 8, background: 'rgba(255,255,255,0.04)', padding: '0.2rem 0.4rem' }}
+                />
               ) : (
-                workspace.purchasesAndBookings.map((pb: any) => (
-                  <div key={pb.id} style={{ padding: '0.8rem 0.95rem', borderRadius: 8, background: 'rgba(15,23,42,0.5)', border: '1px solid rgba(148,163,184,0.16)', display: 'flex', justifyContent: 'space-between', flexWrap: 'wrap', gap: '0.5rem' }}>
-                    <div>
-                      <strong style={{ color: '#fff', fontSize: '0.9rem' }}>{pb.projectOrGroupName} — {pb.referenceLabel}</strong>
-                      <div style={{ fontSize: '0.78rem', color: '#94a3b8' }}>
-                        {pb.category || 'Unit'} · Status: <strong style={{ color: '#34d399' }}>{pb.status}</strong>
-                        {pb.purchaseDate ? ` · ${pb.purchaseDate}` : ''}
-                      </div>
-                    </div>
-                    {pb.amount != null && (
-                      <div style={{ fontWeight: 700, color: '#d4af37', fontSize: '0.9rem' }}>
-                        ₹{Number(pb.amount).toLocaleString()}
-                      </div>
+                <div
+                  style={{
+                    width: 44,
+                    height: 44,
+                    borderRadius: 12,
+                    background: `${brandColor}24`,
+                    border: `1px solid ${brandColor}55`,
+                    display: 'flex',
+                    alignItems: 'center',
+                    justifyContent: 'center',
+                    color: brandColor,
+                    fontWeight: 800,
+                    fontSize: '1.1rem',
+                  }}
+                >
+                  {String(org.displayName || 'C').slice(0, 1).toUpperCase()}
+                </div>
+              )}
+              <div>
+                <div style={{ fontSize: '0.78rem', fontWeight: 800, letterSpacing: '0.12em', textTransform: 'uppercase', color: brandColor }}>
+                  {org.displayName}
+                </div>
+                {org.tagline && (
+                  <div style={{ fontSize: '0.78rem', color: '#94a3b8', marginTop: 2 }}>{org.tagline}</div>
+                )}
+              </div>
+            </div>
+
+            <div style={{ display: 'flex', gap: '0.5rem', flexWrap: 'wrap' }}>
+              {org.supportPhone && (
+                <a href={`tel:${org.supportPhone}`} className="btn btn-secondary btn-sm" style={{ textDecoration: 'none' }}>
+                  <Phone size={13} /> {org.supportPhone}
+                </a>
+              )}
+              {org.supportEmail && (
+                <a href={`mailto:${org.supportEmail}`} className="btn btn-secondary btn-sm" style={{ textDecoration: 'none' }}>
+                  <Mail size={13} /> Email Us
+                </a>
+              )}
+            </div>
+          </div>
+
+          <div>
+            <h1 style={{ margin: 0, fontSize: '1.75rem', fontWeight: 700, color: '#ffffff', letterSpacing: '-0.02em' }}>
+              Welcome, {customerFirstName}.
+            </h1>
+            <p style={{ margin: '0.35rem 0 0', fontSize: '0.95rem', color: '#cbd5e1', lineHeight: 1.5 }}>
+              Your personal space with {org.displayName}.
+              {dashboard.profile?.city ? ` · ${dashboard.profile.city}` : ''}
+            </p>
+          </div>
+
+          {latestUpdate && (
+            <div
+              style={{
+                padding: '0.9rem 1.05rem',
+                borderRadius: 12,
+                background: 'rgba(255,255,255,0.04)',
+                border: `1px solid ${brandColor}33`,
+                display: 'flex',
+                flexDirection: 'column',
+                gap: '0.3rem',
+              }}
+            >
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '0.4rem' }}>
+                <span style={{ fontSize: '0.7rem', fontWeight: 700, textTransform: 'uppercase', letterSpacing: '0.08em', color: brandColor }}>
+                  Latest Update · {formatCategoryLabel(latestUpdate.category)}
+                </span>
+                <span style={{ fontSize: '0.74rem', color: '#94a3b8' }}>
+                  {latestUpdate.occurredAt ? new Date(latestUpdate.occurredAt).toLocaleDateString() : ''}
+                </span>
+              </div>
+              <strong style={{ color: '#fff', fontSize: '0.96rem' }}>{latestUpdate.title}</strong>
+              <p style={{ margin: 0, fontSize: '0.86rem', color: '#cbd5e1', lineHeight: 1.5 }}>{latestUpdate.summary}</p>
+            </div>
+          )}
+        </header>
+
+        {/* Stay Connected — Customer Browser Notification Onboarding Card */}
+        <section
+          className="card"
+          style={{
+            padding: '1.15rem 1.35rem',
+            borderRadius: 14,
+            background: pushActive ? 'rgba(16,185,129,0.08)' : 'rgba(56,189,248,0.08)',
+            border: pushActive ? '1px solid rgba(52,211,153,0.35)' : '1px solid rgba(56,189,248,0.28)',
+            display: 'flex',
+            justifyContent: 'space-between',
+            alignItems: 'center',
+            flexWrap: 'wrap',
+            gap: '0.85rem',
+          }}
+        >
+          <div style={{ flex: '1 1 280px' }}>
+            <div style={{ display: 'flex', alignItems: 'center', gap: '0.45rem', marginBottom: '0.25rem' }}>
+              <Bell size={16} color={pushActive ? '#34d399' : '#38bdf8'} />
+              <strong style={{ color: '#fff', fontSize: '0.96rem' }}>
+                {pushActive ? 'Stay Connected — Notifications Active' : 'Stay Connected'}
+              </strong>
+            </div>
+            <p style={{ margin: 0, fontSize: '0.84rem', color: '#cbd5e1', lineHeight: 1.5 }}>
+              {pushActive
+                ? `You will receive important updates from ${org.displayName} directly on your subscribed device (${activeDeviceCount} active).`
+                : `Receive important updates from ${org.displayName} about your projects, bookings and other information relevant to you.`}
+            </p>
+            {pushDenied && !pushActive && (
+              <p style={{ margin: '0.35rem 0 0', fontSize: '0.78rem', color: '#fbbf24' }}>
+                Browser notifications are currently blocked in your browser settings. You can enable them later anytime—your dashboard remains fully available.
+              </p>
+            )}
+            {pushMessage && (
+              <p style={{ margin: '0.35rem 0 0', fontSize: '0.8rem', color: '#7dd3fc' }}>{pushMessage}</p>
+            )}
+          </div>
+          <div style={{ display: 'flex', gap: '0.5rem', flexWrap: 'wrap' }}>
+            {!pushActive ? (
+              <button
+                type="button"
+                className="btn btn-primary btn-sm"
+                disabled={pushWorking}
+                onClick={() => void handleEnableBrowserPush()}
+              >
+                <Bell size={14} /> {pushWorking ? 'Enabling…' : 'Enable Notifications'}
+              </button>
+            ) : (
+              <button
+                type="button"
+                className="btn btn-secondary btn-sm"
+                disabled={pushWorking}
+                onClick={() => void handleDisableBrowserPush()}
+              >
+                <BellOff size={14} /> Disable on This Device
+              </button>
+            )}
+          </div>
+        </section>
+
+        {/* Clean Mobile-First Section Navigation */}
+        <nav
+          aria-label="Personal space sections"
+          style={{ display: 'flex', gap: '0.45rem', flexWrap: 'wrap' }}
+        >
+          {[
+            { id: 'updates', label: `My Updates (${updates.length})`, icon: Sparkles },
+            { id: 'projects', label: `My Projects (${projects.length})`, icon: Building2 },
+            { id: 'bookings', label: `My Bookings & Purchases (${bookings.length})`, icon: Calendar },
+            { id: 'documents', label: `My Documents (${documents.length})`, icon: FileText },
+            { id: 'contact', label: 'Contact the Company', icon: MessageSquare },
+            { id: 'notifications', label: 'Notification Preferences', icon: Bell },
+            { id: 'settings', label: 'Personal Space Settings', icon: Settings },
+          ].map(item => {
+            const Icon = item.icon;
+            const isActive = activeSection === item.id;
+            return (
+              <button
+                key={item.id}
+                type="button"
+                className={isActive ? 'btn btn-primary btn-sm' : 'btn btn-secondary btn-sm'}
+                onClick={() => setActiveSection(item.id as SpaceSection)}
+              >
+                <Icon size={13} /> {item.label}
+              </button>
+            );
+          })}
+        </nav>
+
+        {/* SECTION: My Updates */}
+        {activeSection === 'updates' && (
+          <section className="card" style={{ padding: '1.35rem', borderRadius: 14, display: 'flex', flexDirection: 'column', gap: '0.85rem' }}>
+            <h2 style={{ margin: 0, fontSize: '1.08rem', color: '#fff' }}>My Updates</h2>
+            {updates.length === 0 ? (
+              <p style={{ margin: 0, fontSize: '0.88rem', color: '#94a3b8' }}>
+                You do not have any new updates right now. When {org.displayName} shares a project or booking update for you, it will appear here.
+              </p>
+            ) : (
+              updates.map(upd => (
+                <article
+                  key={upd.id}
+                  style={{
+                    padding: '1rem 1.1rem',
+                    borderRadius: 12,
+                    background: 'rgba(15,23,42,0.85)',
+                    border: '1px solid rgba(148,163,184,0.18)',
+                    display: 'flex',
+                    flexDirection: 'column',
+                    gap: '0.45rem',
+                  }}
+                >
+                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '0.4rem' }}>
+                    <span style={{ fontSize: '0.72rem', fontWeight: 700, padding: '0.16rem 0.55rem', borderRadius: 999, background: `${brandColor}22`, color: brandColor }}>
+                      {formatCategoryLabel(upd.category)}
+                    </span>
+                    <span style={{ fontSize: '0.76rem', color: '#94a3b8' }}>
+                      {upd.occurredAt ? new Date(upd.occurredAt).toLocaleDateString() : ''}
+                    </span>
+                  </div>
+                  <h3 style={{ margin: 0, fontSize: '1rem', color: '#fff' }}>{upd.title}</h3>
+                  <p style={{ margin: 0, fontSize: '0.88rem', color: '#cbd5e1', lineHeight: 1.6, whiteSpace: 'pre-wrap' }}>{upd.summary}</p>
+                  {upd.imageUrl && (
+                    <img
+                      src={upd.imageUrl}
+                      alt={upd.title}
+                      style={{ maxHeight: 240, width: '100%', objectFit: 'cover', borderRadius: 10, marginTop: '0.35rem' }}
+                    />
+                  )}
+                  <div style={{ display: 'flex', gap: '0.6rem', flexWrap: 'wrap', alignItems: 'center', marginTop: '0.25rem' }}>
+                    {upd.attachmentUrl && (
+                      <a
+                        href={upd.attachmentUrl}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="btn btn-secondary btn-sm"
+                        style={{ textDecoration: 'none' }}
+                      >
+                        <Download size={13} /> {upd.attachmentName || 'View Document'}
+                      </a>
+                    )}
+                    {upd.isPublishedUpdate && !upd.viewedAt && (
+                      <button
+                        type="button"
+                        className="btn btn-secondary btn-sm"
+                        onClick={() => void handleMarkUpdateViewed(upd.id)}
+                      >
+                        <CheckCircle2 size={13} /> Acknowledge Update
+                      </button>
+                    )}
+                    {upd.viewedAt && (
+                      <span style={{ fontSize: '0.74rem', color: '#34d399', display: 'inline-flex', alignItems: 'center', gap: '0.25rem' }}>
+                        <CheckCircle2 size={12} /> Viewed
+                      </span>
                     )}
                   </div>
-                ))
-              )}
-            </div>
-          )}
+                </article>
+              ))
+            )}
+          </section>
+        )}
 
-          {activeTab === 'projects' && (
-            <div className="card" style={{ padding: '1.15rem 1.3rem', display: 'flex', flexDirection: 'column', gap: '0.7rem' }}>
-              <h3 style={{ margin: 0, fontSize: '1rem', color: '#fff' }}>Relevant Projects & Properties</h3>
-              {workspace.relevantItems.length === 0 ? (
-                <p style={{ margin: 0, fontSize: '0.84rem', color: '#94a3b8' }}>No linked projects available yet.</p>
-              ) : (
-                workspace.relevantItems.map((it: any) => (
-                  <div key={it.id} style={{ padding: '0.8rem 0.95rem', borderRadius: 8, background: 'rgba(15,23,42,0.5)', border: '1px solid rgba(148,163,184,0.16)' }}>
-                    <strong style={{ color: '#fff', fontSize: '0.9rem' }}>{it.title}</strong>
-                    <div style={{ fontSize: '0.78rem', color: '#94a3b8' }}>
-                      {[it.category, it.location, it.city, it.status].filter(Boolean).join(' • ')}
-                    </div>
-                  </div>
-                ))
-              )}
-            </div>
-          )}
-
-          {activeTab === 'documents' && (
-            <div className="card" style={{ padding: '1.15rem 1.3rem', display: 'flex', flexDirection: 'column', gap: '0.85rem' }}>
-              <h3 style={{ margin: 0, fontSize: '1rem', color: '#fff' }}>Authorized Documents & Important Updates</h3>
-              {workspace.authorizedDocuments.length === 0 && workspace.updates.length === 0 ? (
-                <p style={{ margin: 0, fontSize: '0.84rem', color: '#94a3b8' }}>No published documents or updates yet.</p>
-              ) : (
-                <>
-                  {workspace.authorizedDocuments.map((doc: any) => (
-                    <div key={doc.id} style={{ padding: '0.75rem 0.9rem', borderRadius: 8, background: 'rgba(15,23,42,0.5)', border: '1px solid rgba(148,163,184,0.16)', display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '0.5rem' }}>
-                      <div>
-                        <strong style={{ color: '#fff', fontSize: '0.88rem' }}>{doc.title}</strong>
-                        <div style={{ fontSize: '0.76rem', color: '#94a3b8' }}>{doc.projectOrGroupName || doc.documentType}</div>
-                      </div>
-                      <a href={doc.url} target="_blank" rel="noreferrer" className="btn btn-secondary btn-sm" style={{ textDecoration: 'none' }}>
-                        View Document
-                      </a>
-                    </div>
-                  ))}
-                  {workspace.updates.map((u: any) => (
-                    <div key={u.id} style={{ padding: '0.7rem 0.9rem', borderRadius: 8, background: 'rgba(56,189,248,0.08)', border: '1px solid rgba(56,189,248,0.2)' }}>
-                      <strong style={{ color: '#e2e8f0', fontSize: '0.86rem' }}>{u.title}</strong>
-                      <div style={{ fontSize: '0.78rem', color: '#cbd5e1', marginTop: '0.2rem' }}>{u.summary}</div>
-                    </div>
-                  ))}
-                </>
-              )}
-            </div>
-          )}
-
-          {activeTab === 'messages' && (
-            <div className="card" style={{ padding: '1.15rem 1.3rem', display: 'flex', flexDirection: 'column', gap: '0.7rem' }}>
-              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '0.5rem' }}>
-                <h3 style={{ margin: 0, fontSize: '1rem', color: '#fff' }}>Communication History</h3>
-                <button type="button" className="btn btn-primary btn-sm" onClick={() => onOpenPortal(org.slug)}>
-                  Message Support Team
-                </button>
-              </div>
-              {workspace.communicationHistory.length === 0 ? (
-                <p style={{ margin: 0, fontSize: '0.84rem', color: '#94a3b8' }}>No public messages recorded yet.</p>
-              ) : (
-                workspace.communicationHistory.map((m: any) => (
-                  <div key={m.id} style={{ padding: '0.75rem 0.9rem', borderRadius: 8, background: 'rgba(15,23,42,0.5)', border: '1px solid rgba(148,163,184,0.16)' }}>
-                    <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: '0.76rem', color: '#94a3b8', marginBottom: '0.25rem' }}>
-                      <span><strong style={{ color: m.senderRole === 'CUSTOMER' ? '#7dd3fc' : '#34d399' }}>{m.senderRole === 'CUSTOMER' ? 'You' : org.displayName}</strong> · {m.subject}</span>
-                      <span>{new Date(m.createdAt).toLocaleString()}</span>
-                    </div>
-                    <div style={{ fontSize: '0.84rem', color: '#e2e8f0' }}>{m.bodyText}</div>
-                  </div>
-                ))
-              )}
-            </div>
-          )}
-
-          {activeTab === 'assistant' && (
-            <div className="card" style={{ padding: '1.15rem 1.3rem', display: 'flex', flexDirection: 'column', gap: '0.85rem' }}>
-              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '0.5rem' }}>
-                <div>
-                  <h3 style={{ margin: 0, fontSize: '1rem', color: '#fff' }}>{org.displayName} Relationship Assistant</h3>
-                  <p style={{ margin: '0.2rem 0 0', fontSize: '0.78rem', color: '#94a3b8' }}>
-                    Grounded strictly in your verified bookings, authorized documents, and company knowledge.
-                  </p>
-                </div>
-                <button type="button" className="btn btn-secondary btn-sm" onClick={handleRequestHuman}>
-                  Request Human Representative
-                </button>
-              </div>
-              {handoffNotice && (
-                <div style={{ padding: '0.6rem 0.85rem', borderRadius: 8, background: 'rgba(16,185,129,0.12)', color: '#6ee7b7', fontSize: '0.8rem' }}>
-                  {handoffNotice}
-                </div>
-              )}
-              <div style={{ display: 'flex', flexWrap: 'wrap', gap: '0.4rem' }}>
-                {['What is my current booking status?', 'Show my authorized documents', 'Summarize my linked projects'].map(q => (
-                  <button key={q} type="button" className="btn btn-secondary btn-sm" disabled={aiLoading} onClick={e => handleAskCompanion(e as any, q)}>
-                    {q}
-                  </button>
-                ))}
-              </div>
-              <div style={{ display: 'flex', flexDirection: 'column', gap: '0.55rem', maxHeight: 340, overflowY: 'auto' }}>
-                {aiMessages.length === 0 ? (
-                  <div style={{ fontSize: '0.82rem', color: '#94a3b8' }}>Ask a question about your bookings, updates, documents, or projects.</div>
-                ) : (
-                  aiMessages.map(m => (
-                    <div key={m.id} style={{ padding: '0.75rem 0.9rem', borderRadius: 8, background: m.role === 'CUSTOMER' ? 'rgba(56,189,248,0.1)' : 'rgba(15,23,42,0.6)', border: '1px solid rgba(148,163,184,0.16)' }}>
-                      <div style={{ fontSize: '0.72rem', color: '#94a3b8', marginBottom: 4 }}>{m.role === 'CUSTOMER' ? 'You' : `${org.displayName} Assistant`}</div>
-                      <div style={{ fontSize: '0.84rem', color: '#f8fafc', lineHeight: 1.5 }}>{m.content}</div>
-                      {Array.isArray(m.evidence) && m.evidence.length > 0 && (
-                        <div style={{ display: 'flex', flexWrap: 'wrap', gap: '0.35rem', marginTop: 6 }}>
-                          {m.evidence.map((ev: any, idx: number) => (
-                            <span key={idx} style={{ fontSize: '0.68rem', padding: '0.1rem 0.45rem', borderRadius: 999, background: 'rgba(148,163,184,0.14)', color: '#cbd5e1' }}>
-                              Source: {ev.detail}
-                            </span>
-                          ))}
-                        </div>
-                      )}
-                    </div>
-                  ))
-                )}
-              </div>
-              <form onSubmit={handleAskCompanion} style={{ display: 'flex', gap: '0.5rem' }}>
-                <input
-                  type="text"
-                  placeholder="Ask about your bookings, documents, or updates..."
-                  value={aiQuestion}
-                  onChange={e => setAiQuestion(e.target.value)}
-                  style={{ flex: 1 }}
-                />
-                <button type="submit" className="btn btn-primary btn-sm" disabled={aiLoading}>
-                  <Send size={13} /> {aiLoading ? 'Thinking...' : 'Ask'}
-                </button>
-              </form>
-            </div>
-          )}
-
-          {activeTab === 'notifications' && (
-            <div className="card" style={{ padding: '1.15rem 1.3rem', display: 'flex', flexDirection: 'column', gap: '0.85rem' }}>
-              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '0.5rem' }}>
-                <h3 style={{ margin: 0, fontSize: '1rem', color: '#fff' }}>Your Notifications &amp; Preferences</h3>
-                {custUnread > 0 && (
-                  <button
-                    type="button"
-                    className="btn btn-secondary btn-sm"
-                    onClick={async () => {
-                      await api.markAllCustomerNotificationsRead(token, portalJwtState);
-                      await loadCustomerAuxData(portalJwtState);
+        {/* SECTION: My Projects */}
+        {activeSection === 'projects' && (
+          <section className="card" style={{ padding: '1.35rem', borderRadius: 14, display: 'flex', flexDirection: 'column', gap: '0.85rem' }}>
+            <h2 style={{ margin: 0, fontSize: '1.08rem', color: '#fff' }}>My Projects</h2>
+            {projects.length === 0 ? (
+              <p style={{ margin: 0, fontSize: '0.88rem', color: '#94a3b8' }}>
+                No projects have been linked to your personal space yet.
+              </p>
+            ) : (
+              <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(240px, 1fr))', gap: '0.85rem' }}>
+                {projects.map(pr => (
+                  <div
+                    key={pr.id}
+                    style={{
+                      padding: '1rem',
+                      borderRadius: 12,
+                      background: 'rgba(15,23,42,0.85)',
+                      border: '1px solid rgba(148,163,184,0.18)',
+                      display: 'flex',
+                      flexDirection: 'column',
+                      gap: '0.35rem',
                     }}
                   >
-                    Mark All Read
-                  </button>
-                )}
-              </div>
-
-              {/* Non-intrusive Value-First Browser Notification Opt-In */}
-              {!pushPermDenied && !custPrefs?.webPushEnabled && (
-                <div style={{ padding: '0.85rem 1rem', borderRadius: 8, background: 'rgba(56,189,248,0.09)', border: '1px solid rgba(56,189,248,0.25)', display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '0.6rem' }}>
-                  <div style={{ fontSize: '0.8rem', color: '#e0f2fe', maxWidth: 560 }}>
-                    <strong>Stay updated with instant browser notifications (optional):</strong> Receive real-time alerts when your booking status changes, new documents are published, or our team replies. You can turn this off anytime.
-                  </div>
-                  <button type="button" className="btn btn-primary btn-sm" onClick={handleEnableBrowserPush}>
-                    <Bell size={13} /> Enable Browser Alerts
-                  </button>
-                </div>
-              )}
-              {pushBanner && <div style={{ fontSize: '0.8rem', color: '#7dd3fc' }}>{pushBanner}</div>}
-
-              {custPrefs && (
-                <div style={{ display: 'flex', flexWrap: 'wrap', gap: '0.75rem', fontSize: '0.8rem', color: '#cbd5e1', padding: '0.7rem 0.85rem', borderRadius: 8, background: 'rgba(15,23,42,0.5)' }}>
-                  {[
-                    ['webPushEnabled', 'Browser Push'],
-                    ['emailEnabled', 'Email'],
-                    ['whatsappEnabled', 'WhatsApp'],
-                    ['smsEnabled', 'SMS'],
-                  ].map(([k, lbl]) => (
-                    <label key={k} style={{ display: 'inline-flex', alignItems: 'center', gap: '0.35rem', cursor: 'pointer' }}>
-                      <input
-                        type="checkbox"
-                        checked={Boolean(custPrefs[k])}
-                        onChange={async e => {
-                          await api.updateCustomerRelationshipPrefs(token, portalJwtState, { [k]: e.target.checked });
-                          await loadCustomerAuxData(portalJwtState);
-                        }}
-                      />
-                      {lbl}
-                    </label>
-                  ))}
-                </div>
-              )}
-
-              {custNotifications.length === 0 ? (
-                <div style={{ fontSize: '0.82rem', color: '#94a3b8' }}>No notifications yet.</div>
-              ) : (
-                <div style={{ display: 'flex', flexDirection: 'column', gap: '0.5rem' }}>
-                  {custNotifications.map(n => (
-                    <div key={n.id} style={{ padding: '0.75rem 0.9rem', borderRadius: 8, background: n.isRead ? 'rgba(15,23,42,0.4)' : 'rgba(16,185,129,0.08)', border: '1px solid rgba(148,163,184,0.16)', display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '0.5rem' }}>
-                      <div>
-                        <strong style={{ color: '#fff', fontSize: '0.86rem' }}>{n.title}</strong>
-                        <div style={{ fontSize: '0.79rem', color: '#cbd5e1' }}>{n.body}</div>
-                      </div>
-                      {!n.isRead && (
-                        <button
-                          type="button"
-                          className="btn btn-secondary btn-sm"
-                          onClick={async () => {
-                            await api.markCustomerNotificationRead(token, portalJwtState, n.id);
-                            await loadCustomerAuxData(portalJwtState);
-                          }}
-                        >
-                          Read
-                        </button>
-                      )}
+                    <strong style={{ color: '#fff', fontSize: '1rem' }}>{pr.title}</strong>
+                    <div style={{ fontSize: '0.82rem', color: '#94a3b8' }}>
+                      {[pr.location, pr.city].filter(Boolean).join(', ') || 'Location details available on request'}
                     </div>
-                  ))}
+                    <div style={{ display: 'flex', gap: '0.45rem', flexWrap: 'wrap', marginTop: '0.25rem' }}>
+                      {pr.category && (
+                        <span style={{ fontSize: '0.72rem', padding: '0.15rem 0.5rem', borderRadius: 999, background: `${brandColor}22`, color: brandColor }}>
+                          {pr.category}
+                        </span>
+                      )}
+                      <span style={{ fontSize: '0.72rem', padding: '0.15rem 0.5rem', borderRadius: 999, background: 'rgba(52,211,153,0.14)', color: '#34d399' }}>
+                        {pr.status || 'Active'}
+                      </span>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            )}
+          </section>
+        )}
+
+        {/* SECTION: My Bookings and Purchases */}
+        {activeSection === 'bookings' && (
+          <section className="card" style={{ padding: '1.35rem', borderRadius: 14, display: 'flex', flexDirection: 'column', gap: '0.85rem' }}>
+            <h2 style={{ margin: 0, fontSize: '1.08rem', color: '#fff' }}>My Bookings &amp; Purchases</h2>
+            {bookings.length === 0 ? (
+              <p style={{ margin: 0, fontSize: '0.88rem', color: '#94a3b8' }}>
+                You don&apos;t have any purchase or booking information here yet.
+              </p>
+            ) : (
+              bookings.map(pb => (
+                <div
+                  key={pb.id}
+                  style={{
+                    padding: '1rem 1.1rem',
+                    borderRadius: 12,
+                    background: 'rgba(15,23,42,0.85)',
+                    border: '1px solid rgba(148,163,184,0.18)',
+                    display: 'flex',
+                    justifyContent: 'space-between',
+                    alignItems: 'center',
+                    flexWrap: 'wrap',
+                    gap: '0.6rem',
+                  }}
+                >
+                  <div>
+                    <strong style={{ color: '#fff', fontSize: '0.96rem' }}>
+                      {pb.projectOrGroupName} {pb.referenceLabel ? `· ${pb.referenceLabel}` : ''}
+                    </strong>
+                    <div style={{ fontSize: '0.82rem', color: '#94a3b8', marginTop: 3 }}>
+                      {pb.purchaseDate ? `Recorded on ${pb.purchaseDate}` : 'Date to be confirmed'}
+                      {pb.category ? ` · ${pb.category}` : ''}
+                    </div>
+                  </div>
+                  <span style={{ fontSize: '0.74rem', fontWeight: 700, padding: '0.2rem 0.65rem', borderRadius: 999, background: 'rgba(52,211,153,0.14)', color: '#34d399' }}>
+                    {pb.status}
+                  </span>
                 </div>
+              ))
+            )}
+          </section>
+        )}
+
+        {/* SECTION: My Documents */}
+        {activeSection === 'documents' && (
+          <section className="card" style={{ padding: '1.35rem', borderRadius: 14, display: 'flex', flexDirection: 'column', gap: '0.85rem' }}>
+            <h2 style={{ margin: 0, fontSize: '1.08rem', color: '#fff' }}>My Documents</h2>
+            {documents.length === 0 ? (
+              <p style={{ margin: 0, fontSize: '0.88rem', color: '#94a3b8' }}>
+                No documents have been shared with your personal space yet.
+              </p>
+            ) : (
+              documents.map(doc => (
+                <div
+                  key={doc.id}
+                  style={{
+                    padding: '0.95rem 1.1rem',
+                    borderRadius: 12,
+                    background: 'rgba(15,23,42,0.85)',
+                    border: '1px solid rgba(148,163,184,0.18)',
+                    display: 'flex',
+                    justifyContent: 'space-between',
+                    alignItems: 'center',
+                    flexWrap: 'wrap',
+                    gap: '0.6rem',
+                  }}
+                >
+                  <div>
+                    <strong style={{ color: '#fff', fontSize: '0.94rem' }}>{doc.title}</strong>
+                    <div style={{ fontSize: '0.8rem', color: '#94a3b8', marginTop: 2 }}>
+                      {doc.projectOrGroupName || org.displayName}
+                      {doc.publishedAt ? ` · Shared ${new Date(doc.publishedAt).toLocaleDateString()}` : ''}
+                    </div>
+                  </div>
+                  <a
+                    href={doc.url}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="btn btn-secondary btn-sm"
+                    style={{ textDecoration: 'none' }}
+                  >
+                    <Download size={13} /> Open Document
+                  </a>
+                </div>
+              ))
+            )}
+          </section>
+        )}
+
+        {/* SECTION: Contact the Company */}
+        {activeSection === 'contact' && (
+          <section className="card" style={{ padding: '1.35rem', borderRadius: 14, display: 'flex', flexDirection: 'column', gap: '1rem' }}>
+            <h2 style={{ margin: 0, fontSize: '1.08rem', color: '#fff' }}>Contact {org.displayName}</h2>
+            <div style={{ display: 'flex', gap: '0.65rem', flexWrap: 'wrap' }}>
+              {org.supportPhone && (
+                <a href={`tel:${org.supportPhone}`} className="btn btn-secondary btn-sm" style={{ textDecoration: 'none' }}>
+                  <Phone size={13} /> Call {org.supportPhone}
+                </a>
+              )}
+              {org.supportEmail && (
+                <a href={`mailto:${org.supportEmail}`} className="btn btn-secondary btn-sm" style={{ textDecoration: 'none' }}>
+                  <Mail size={13} /> {org.supportEmail}
+                </a>
+              )}
+              {org.websiteUrl && (
+                <a href={org.websiteUrl} target="_blank" rel="noopener noreferrer" className="btn btn-secondary btn-sm" style={{ textDecoration: 'none' }}>
+                  <Globe size={13} /> Visit Website
+                </a>
               )}
             </div>
-          )}
-        </>
-      )}
+
+            <form onSubmit={handleSubmitCustomerRequest} style={{ display: 'flex', flexDirection: 'column', gap: '0.65rem', maxWidth: 560 }}>
+              <strong style={{ color: '#e2e8f0', fontSize: '0.9rem' }}>Send a Request or Question</strong>
+              <input
+                type="text"
+                placeholder="Topic (e.g., Site visit, booking query, document request)"
+                value={reqSubject}
+                onChange={e => setReqSubject(e.target.value)}
+              />
+              <textarea
+                rows={4}
+                required
+                placeholder="Write your message here…"
+                value={reqMessage}
+                onChange={e => setReqMessage(e.target.value)}
+                style={{ width: '100%', padding: '0.65rem', borderRadius: 8, background: '#0f172a', color: '#fff', border: '1px solid rgba(148,163,184,0.28)' }}
+              />
+              <div>
+                <button type="submit" className="btn btn-primary btn-sm" disabled={reqSubmitting}>
+                  <Send size={13} /> {reqSubmitting ? 'Sending…' : 'Send to Team'}
+                </button>
+              </div>
+              {reqFeedback && (
+                <div style={{ fontSize: '0.84rem', color: '#6ee7b7', padding: '0.55rem 0.75rem', borderRadius: 8, background: 'rgba(16,185,129,0.12)' }}>
+                  {reqFeedback}
+                </div>
+              )}
+            </form>
+          </section>
+        )}
+
+        {/* SECTION: Notification Preferences */}
+        {activeSection === 'notifications' && (
+          <section className="card" style={{ padding: '1.35rem', borderRadius: 14, display: 'flex', flexDirection: 'column', gap: '0.9rem' }}>
+            <h2 style={{ margin: 0, fontSize: '1.08rem', color: '#fff' }}>Notification Preferences</h2>
+            <p style={{ margin: 0, fontSize: '0.85rem', color: '#94a3b8' }}>
+              Choose which updates you would like to receive from {org.displayName}. Browser notifications are managed separately from WhatsApp or SMS preferences.
+            </p>
+            <div style={{ display: 'flex', flexDirection: 'column', gap: '0.55rem' }}>
+              {[
+                { key: 'companyUpdates', label: 'Important company updates' },
+                { key: 'projectUpdates', label: 'Project updates' },
+                { key: 'bookingUpdates', label: 'Booking & purchase updates' },
+                { key: 'appointmentReminders', label: 'Appointment reminders' },
+                { key: 'announcements', label: 'Relevant announcements' },
+              ].map(cat => {
+                const checked = Boolean(prefs?.categoryPreferences?.[cat.key] ?? true);
+                return (
+                  <label
+                    key={cat.key}
+                    style={{
+                      display: 'flex',
+                      justifyContent: 'space-between',
+                      alignItems: 'center',
+                      padding: '0.75rem 0.9rem',
+                      borderRadius: 10,
+                      background: 'rgba(15,23,42,0.85)',
+                      border: '1px solid rgba(148,163,184,0.16)',
+                      cursor: 'pointer',
+                    }}
+                  >
+                    <span style={{ color: '#e2e8f0', fontSize: '0.88rem' }}>{cat.label}</span>
+                    <input
+                      type="checkbox"
+                      checked={checked}
+                      disabled={savingPrefs}
+                      onChange={e => void handleToggleCategory(cat.key, e.target.checked)}
+                    />
+                  </label>
+                );
+              })}
+            </div>
+          </section>
+        )}
+
+        {/* SECTION: Personal Space Settings */}
+        {activeSection === 'settings' && (
+          <section className="card" style={{ padding: '1.35rem', borderRadius: 14, display: 'flex', flexDirection: 'column', gap: '0.8rem' }}>
+            <h2 style={{ margin: 0, fontSize: '1.08rem', color: '#fff' }}>Personal Space Settings</h2>
+            <div style={{ display: 'flex', alignItems: 'flex-start', gap: '0.6rem', padding: '0.85rem', borderRadius: 10, background: 'rgba(15,23,42,0.85)' }}>
+              <ShieldCheck size={18} color="#34d399" style={{ flexShrink: 0, marginTop: 2 }} />
+              <div style={{ fontSize: '0.85rem', color: '#cbd5e1', lineHeight: 1.55 }}>
+                <strong style={{ color: '#fff', display: 'block', marginBottom: 4 }}>Private Personal Link</strong>
+                Your link is unique to you and opens your personal space directly without a password. Please keep this link private. If you ever believe someone else has it, contact {org.displayName} so they can refresh your link right away.
+              </div>
+            </div>
+            <div style={{ fontSize: '0.84rem', color: '#94a3b8' }}>
+              Active notification devices connected to this space: <strong style={{ color: '#fff' }}>{activeDeviceCount}</strong>
+            </div>
+          </section>
+        )}
+
+        {/* Subtle Footer Attribution */}
+        <footer style={{ textAlign: 'center', paddingTop: '0.85rem', fontSize: '0.76rem', color: '#64748b' }}>
+          <span>{org.displayName}</span>
+          <span style={{ margin: '0 0.45rem' }}>·</span>
+          <span>{org.attribution || 'Powered by VIYAAN AI'}</span>
+        </footer>
+      </div>
     </div>
   );
 };

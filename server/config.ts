@@ -17,6 +17,7 @@ const defaultUploadsDir = isServerless
   : path.join(rootDir, 'uploads');
 const databaseUrl = process.env.DATABASE_URL || '';
 const postgresEnabled = process.env.POSTGRES_ENABLED === 'true';
+const configuredPublicUrl = process.env.PUBLIC_APP_URL || process.env.PUBLIC_BASE_URL || process.env.VIYAAN_DOMAIN || '';
 const positiveInt = (value: string | undefined, fallback: number) => {
   const parsed = Number.parseInt(value || '', 10);
   return Number.isInteger(parsed) && parsed > 0 ? parsed : fallback;
@@ -35,6 +36,10 @@ export const config = {
   isServerless,
   corsOrigins: (process.env.CORS_ALLOWED_ORIGINS || '').split(',').map(origin => origin.trim()).filter(Boolean),
   trustProxy: process.env.TRUST_PROXY === 'true',
+  // Customer-facing links must have an explicit public origin in production.
+  publicAppUrl: configuredPublicUrl
+    ? (/^https?:\/\//i.test(configuredPublicUrl) ? configuredPublicUrl : `https://${configuredPublicUrl}`).replace(/\/+$/, '')
+    : '',
   postgres: {
     enabled: postgresEnabled,
     databaseUrl,

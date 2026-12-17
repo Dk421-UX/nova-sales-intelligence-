@@ -596,7 +596,15 @@ export async function answerBusinessQuestion(input: {
       };
     }
 
-    const toolResults = await Promise.all(enabledToRun.map(t => executeUnifiedAiTool(ctx, t)));
+    const toolResults = await Promise.all(
+      enabledToRun.map(t =>
+        executeUnifiedAiTool(ctx, t, {
+          question: trimmedQ,
+          customerId: askContext.customerId || null,
+          projectId: askContext.projectId || null,
+        })
+      )
+    );
     const calcNotes: string[] = [];
     let anyHasData = false;
     let anyDenied = false;

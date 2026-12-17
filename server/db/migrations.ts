@@ -2564,4 +2564,115 @@ export function runMigrations(db: DatabaseType = getDb()) {
     applyM40();
     console.log('[Migration] Applied: 040_phase8_webhooks_and_onboarding_progress');
   }
+
+  // Migration 41: VIYAAN CONNECT — Universal Business Update Publishing, Delivery Lifecycle,
+  // Granular Notification Categories, Organization Branding Logo, and Saved Transform Recipes
+  if (!appliedVersions.has(41)) {
+    const safeAlter = (sql: string) => {
+      try {
+        db.exec(sql);
+      } catch {
+        // Column may already exist
+      }
+    };
+    const applyM41 = db.transaction(() => {
+      db.exec(`
+        CREATE TABLE IF NOT EXISTS business_updates (
+          id TEXT PRIMARY KEY,
+          organization_id TEXT NOT NULL,
+          title TEXT NOT NULL,
+          message TEXT NOT NULL,
+          category TEXT NOT NULL DEFAULT 'ANNOUNCEMENT',
+          image_url TEXT,
+          attachment_url TEXT,
+          attachment_name TEXT,
+          audience_rule TEXT NOT NULL DEFAULT 'INDIVIDUAL',
+          target_customer_id TEXT,
+          target_project_id TEXT,
+          target_location TEXT,
+          channels_json TEXT NOT NULL DEFAULT '["PERSONAL_SPACE","WEB_PUSH"]',
+          template_id TEXT,
+          status TEXT NOT NULL DEFAULT 'DRAFT',
+          scheduled_at TEXT,
+          published_at TEXT,
+          expires_at TEXT,
+          archived_at TEXT,
+          created_by TEXT NOT NULL,
+          created_at TEXT NOT NULL,
+          updated_at TEXT NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS business_update_deliveries (
+          id TEXT PRIMARY KEY,
+          organization_id TEXT NOT NULL,
+          update_id TEXT NOT NULL REFERENCES business_updates(id) ON DELETE CASCADE,
+          customer_id TEXT NOT NULL,
+          rendered_title TEXT NOT NULL,
+          rendered_body TEXT NOT NULL,
+          relationship_space_url TEXT,
+          channel TEXT NOT NULL DEFAULT 'PERSONAL_SPACE',
+          delivery_status TEXT NOT NULL DEFAULT 'CREATED',
+          outbox_message_id TEXT,
+          provider_message_id TEXT,
+          error_message TEXT,
+          viewed_at TEXT,
+          created_at TEXT NOT NULL,
+          updated_at TEXT NOT NULL,
+          UNIQUE (organization_id, update_id, customer_id, channel)
+        );
+
+        CREATE TABLE IF NOT EXISTS data_transform_recipes (
+          id TEXT PRIMARY KEY,
+          organization_id TEXT NOT NULL,
+          name TEXT NOT NULL,
+          description TEXT,
+          target_entity TEXT NOT NULL DEFAULT 'CUSTOMERS',
+          steps_json TEXT NOT NULL DEFAULT '[]',
+          date_locale_preference TEXT NOT NULL DEFAULT 'DMY',
+          created_by TEXT NOT NULL,
+          created_at TEXT NOT NULL,
+          updated_at TEXT NOT NULL
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_sq_bupd_org_status ON business_updates (organization_id, status, updated_at DESC);
+        CREATE INDEX IF NOT EXISTS idx_sq_bupddel_org_cust ON business_update_deliveries (organization_id, customer_id, channel, created_at DESC);
+        CREATE INDEX IF NOT EXISTS idx_sq_bupddel_org_upd ON business_update_deliveries (organization_id, update_id, delivery_status);
+        CREATE INDEX IF NOT EXISTS idx_sq_bupddel_outbox ON business_update_deliveries (outbox_message_id) WHERE outbox_message_id IS NOT NULL;
+        CREATE INDEX IF NOT EXISTS idx_sq_dtr_org ON data_transform_recipes (organization_id, updated_at DESC);
+      `);
+
+      const prefExists = Boolean(db.prepare(`SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'customer_notification_preferences'`).get());
+      if (prefExists) {
+        safeAlter(`ALTER TABLE customer_notification_preferences ADD COLUMN category_prefs_json TEXT NOT NULL DEFAULT '{}';`);
+      }
+
+      const orgSettingsExists = Boolean(db.prepare(`SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'saas_organization_settings'`).get());
+      if (orgSettingsExists) {
+        safeAlter(`ALTER TABLE saas_organization_settings ADD COLUMN logo_url TEXT;`);
+        safeAlter(`ALTER TABLE saas_organization_settings ADD COLUMN tagline TEXT;`);
+        safeAlter(`ALTER TABLE saas_organization_settings ADD COLUMN primary_color TEXT;`);
+        safeAlter(`ALTER TABLE saas_organization_settings ADD COLUMN support_email TEXT;`);
+        safeAlter(`ALTER TABLE saas_organization_settings ADD COLUMN support_phone TEXT;`);
+        safeAlter(`ALTER TABLE saas_organization_settings ADD COLUMN website_url TEXT;`);
+        // Backfill NOVA tenant settings row with real existing logo asset if blank (tenant data only)
+        try {
+          db.prepare(
+            `UPDATE saas_organization_settings
+             SET logo_url = COALESCE(NULLIF(logo_url, ''), '/nova-logo.png'),
+                 tagline = COALESCE(NULLIF(tagline, ''), 'Verified Real Estate & Plot Intelligence'),
+                 primary_color = COALESCE(NULLIF(primary_color, ''), '#d4af37')
+             WHERE organization_id IN (SELECT id FROM saas_organizations WHERE slug = 'nova')`
+          ).run();
+        } catch {}
+      }
+
+      db.prepare('INSERT INTO schema_migrations (version, name, applied_at) VALUES (?, ?, ?)').run(
+        41,
+        '041_viyaan_connect_business_updates',
+        new Date().toISOString()
+      );
+    });
+    applyM41();
+    console.log('[Migration] Applied: 041_viyaan_connect_business_updates');
+  }
 }

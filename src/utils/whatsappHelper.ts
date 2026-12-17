@@ -74,15 +74,24 @@ export function buildWhatsAppClickToChatUrl(
   return `${base}?text=${encodeURIComponent(msg)}`;
 }
 
+export function isLocalhostUrl(url: string | null | undefined): boolean {
+  if (!url) return false;
+  return /^https?:\/\/(?:localhost|127\.0\.0\.1|0\.0\.0\.0|\[::1\])(?::\d+)?(?:\/|$)/i.test(url.trim());
+}
+
 export function buildRelationshipSpaceWhatsAppMessage(input: {
   customerName: string;
   relationshipUrl?: string | null;
   companyName?: string | null;
 }): string {
   const firstName = String(input.customerName || 'Customer').trim().split(/\s+/)[0] || 'there';
-  const companySuffix = input.companyName ? ` from ${input.companyName}` : '';
-  if (input.relationshipUrl) {
-    return `Hello ${firstName}, here is your personalized customer space${companySuffix} where you can view your updates and information: ${input.relationshipUrl}`;
+  const company = String(input.companyName || '').trim();
+  const safeUrl = input.relationshipUrl && !isLocalhostUrl(input.relationshipUrl) ? input.relationshipUrl.trim() : null;
+
+  if (safeUrl) {
+    const orgPhrase = company ? ` with ${company}` : '';
+    return `Hello ${firstName},\n\nYour personal space${orgPhrase} is ready.\n\nYou can view your relevant information and updates here:\n\n${safeUrl}\n\nWe look forward to staying connected with you.`;
   }
-  return `Hello ${firstName}, reaching out${companySuffix} to share your latest updates. Please let us know how we can help.`;
+  const companySuffix = company ? ` from ${company}` : '';
+  return `Hello ${firstName},\n\nReaching out${companySuffix} to share your latest updates. Please let us know how we can help.`;
 }

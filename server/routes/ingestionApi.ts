@@ -251,6 +251,60 @@ ingestionRouter.post(
   }
 );
 
+ingestionRouter.get(
+  '/transform/recipes',
+  authenticateToken,
+  withIngestionTenant('imports:apply'),
+  async (req: AuthRequest, res: Response) => {
+    try {
+      const ctx = getScopeContext(req);
+      const { listTransformRecipes } = await import('../services/ingestion/powerQueryEngine.ts');
+      const recipes = listTransformRecipes(ctx);
+      res.json({ success: true, recipes });
+    } catch (err) {
+      handleIngestionError(res, err, 'Unable to load saved transformation recipes.');
+    }
+  }
+);
+
+ingestionRouter.post(
+  '/transform/recipes',
+  authenticateToken,
+  withIngestionTenant('imports:apply'),
+  async (req: AuthRequest, res: Response) => {
+    try {
+      const ctx = getScopeContext(req);
+      const { saveTransformRecipe } = await import('../services/ingestion/powerQueryEngine.ts');
+      const recipe = saveTransformRecipe(ctx, {
+        name: String(req.body?.name || ''),
+        description: typeof req.body?.description === 'string' ? req.body.description : null,
+        targetEntity: typeof req.body?.targetEntity === 'string' ? req.body.targetEntity : 'CUSTOMERS',
+        steps: Array.isArray(req.body?.steps) ? req.body.steps : [],
+        dateLocalePreference: req.body?.dateLocalePreference === 'MDY' ? 'MDY' : 'DMY',
+      });
+      res.status(201).json({ success: true, recipe });
+    } catch (err) {
+      handleIngestionError(res, err, 'Unable to save transformation recipe.');
+    }
+  }
+);
+
+ingestionRouter.delete(
+  '/transform/recipes/:recipeId',
+  authenticateToken,
+  withIngestionTenant('imports:apply'),
+  async (req: AuthRequest, res: Response) => {
+    try {
+      const ctx = getScopeContext(req);
+      const { deleteTransformRecipe } = await import('../services/ingestion/powerQueryEngine.ts');
+      const deleted = deleteTransformRecipe(ctx, String(req.params.recipeId));
+      res.json({ success: true, deleted });
+    } catch (err) {
+      handleIngestionError(res, err, 'Unable to delete transformation recipe.');
+    }
+  }
+);
+
 ingestionRouter.get('/schema', authenticateToken, withIngestionTenant('imports:apply'), (_req, res: Response) => {
   res.json({
     success: true,

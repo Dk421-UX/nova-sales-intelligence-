@@ -145,6 +145,16 @@ export const webPushService = {
     }
 
     const db = getDb();
+    const existingOwner = db
+      .prepare(`SELECT customer_id, status FROM customer_web_push_subscriptions WHERE organization_id = ? AND endpoint = ?`)
+      .get(ctx.organizationId, input.endpoint) as { customer_id: string; status: string } | undefined;
+    if (existingOwner && existingOwner.customer_id !== input.customerId && existingOwner.status === 'ACTIVE') {
+      throw new TenantDomainError(
+        409,
+        'SUBSCRIPTION_OWNED_BY_OTHER_CUSTOMER',
+        'This browser push subscription is already bound to another customer account.'
+      );
+    }
     db.prepare(
       `INSERT INTO customer_web_push_subscriptions (
          id, organization_id, customer_id, endpoint, p256dh, auth_secret, device_label, user_agent, status, created_at, updated_at
@@ -224,14 +234,26 @@ export const webPushService = {
 
   async markSubscriptionInvalid(organizationId: string, endpoint: string, errorMessage: string) {
     const now = new Date().toISOString();
-    if (!isPostgresEnabled()) {
-      getDb()
-        .prepare(
-          `UPDATE customer_web_push_subscriptions SET status = 'INVALID', last_error = ?, updated_at = ?
-           WHERE organization_id = ? AND endpoint = ?`
-        )
-        .run(errorMessage.slice(0, 240), now, organizationId, endpoint);
+    if (isPostgresEnabled()) {
+      try {
+        const { withPostgresTransaction } = await import('../../db/postgres/transaction.ts');
+        await withPostgresTransaction({}, async db => {
+          await db.query(`SELECT set_config('app.current_organization_id', $1, true)`, [organizationId]);
+          await db.query(
+            `UPDATE customer_web_push_subscriptions SET status = 'INVALID', last_error = $3, updated_at = $4::timestamptz
+             WHERE organization_id = $1 AND endpoint = $2`,
+            [organizationId, endpoint, errorMessage.slice(0, 240), now]
+          );
+        });
+      } catch {}
+      return;
     }
+    getDb()
+      .prepare(
+        `UPDATE customer_web_push_subscriptions SET status = 'INVALID', last_error = ?, updated_at = ?
+         WHERE organization_id = ? AND endpoint = ?`
+      )
+      .run(errorMessage.slice(0, 240), now, organizationId, endpoint);
   },
 
   async dispatchWebPush(input: {
@@ -240,10 +262,14 @@ export const webPushService = {
     subject: string;
     title: string;
     body: string;
+    url?: string | null;
+    tag?: string | null;
+    icon?: string | null;
     isMock?: boolean;
     fetchImpl?: typeof fetch;
   }): Promise<{
     accepted: boolean;
+    pushDeliveryStatus: 'ACCEPTED_BY_PUSH_SERVICE' | 'EXPIRED' | 'FAILED';
     providerMessageId: string | null;
     invalidSubscription?: boolean;
     failureClass?: 'RETRYABLE' | 'NON_RETRYABLE';
@@ -255,6 +281,7 @@ export const webPushService = {
         await this.markSubscriptionInvalid(input.organizationId, input.endpoint, 'Push subscription expired (410 Gone)');
         return {
           accepted: false,
+          pushDeliveryStatus: 'EXPIRED',
           providerMessageId: null,
           invalidSubscription: true,
           failureClass: 'NON_RETRYABLE',
@@ -264,6 +291,7 @@ export const webPushService = {
       }
       return {
         accepted: true,
+        pushDeliveryStatus: 'ACCEPTED_BY_PUSH_SERVICE',
         providerMessageId: `wpush_mock_${crypto.randomUUID().slice(0, 10)}`,
       };
     }
@@ -272,6 +300,7 @@ export const webPushService = {
     if (!vapid.privateKeyPem) {
       return {
         accepted: false,
+        pushDeliveryStatus: 'FAILED',
         providerMessageId: null,
         failureClass: 'NON_RETRYABLE',
         errorCode: 'VAPID_NOT_CONFIGURED',
@@ -294,13 +323,20 @@ export const webPushService = {
           Authorization: authHeader,
           'Content-Type': 'application/octet-stream',
         },
-        body: JSON.stringify({ title: input.title, body: input.body }),
+        body: JSON.stringify({
+          title: input.title,
+          body: input.body,
+          url: input.url || '/',
+          tag: input.tag || undefined,
+          icon: input.icon || undefined,
+        }),
       });
 
       if (res.status === 404 || res.status === 410) {
         await this.markSubscriptionInvalid(input.organizationId, input.endpoint, `Push service returned HTTP ${res.status}`);
         return {
           accepted: false,
+          pushDeliveryStatus: 'EXPIRED',
           providerMessageId: null,
           invalidSubscription: true,
           failureClass: 'NON_RETRYABLE',
@@ -311,6 +347,7 @@ export const webPushService = {
       if (!res.ok) {
         return {
           accepted: false,
+          pushDeliveryStatus: 'FAILED',
           providerMessageId: null,
           failureClass: res.status === 429 || res.status >= 500 ? 'RETRYABLE' : 'NON_RETRYABLE',
           errorCode: `PUSH_HTTP_${res.status}`,
@@ -319,11 +356,13 @@ export const webPushService = {
       }
       return {
         accepted: true,
+        pushDeliveryStatus: 'ACCEPTED_BY_PUSH_SERVICE',
         providerMessageId: res.headers.get('location') || `wpush_${Date.now()}`,
       };
     } catch (err: any) {
       return {
         accepted: false,
+        pushDeliveryStatus: 'FAILED',
         providerMessageId: null,
         failureClass: 'RETRYABLE',
         errorCode: 'PUSH_NETWORK_ERROR',

@@ -2,6 +2,7 @@ import crypto from 'crypto';
 import express, { Request, Response } from 'express';
 import { z } from 'zod';
 import { getDb } from '../db/database.ts';
+import { config } from '../config.ts';
 import { authenticateToken, AuthRequest } from '../middleware/auth.ts';
 import { rateLimit, validateBody } from '../middleware/security.ts';
 import { customerAiCompanionService } from '../services/ai/customerAiCompanionService.ts';
@@ -18,6 +19,10 @@ function handleRelationshipError(res: Response, err: unknown, fallback = 'Relati
   }
   console.error('[Relationship API Error]', { message: err instanceof Error ? err.message : 'unknown error' });
   return res.status(500).json({ error: fallback });
+}
+
+function shareUrl(path: string | null) {
+  return path && config.publicAppUrl ? `${config.publicAppUrl}${path}` : null;
 }
 
 const reasonSchema = z.object({
@@ -38,7 +43,79 @@ const customerPrefSchema = z.object({
   quietHoursStart: z.string().regex(/^\d{1,2}:\d{2}$/).nullable().optional(),
   quietHoursEnd: z.string().regex(/^\d{1,2}:\d{2}$/).nullable().optional(),
   optedOutAll: z.boolean().optional(),
+  categoryPreferences: z.object({
+    companyUpdates: z.boolean().optional(),
+    projectUpdates: z.boolean().optional(),
+    bookingUpdates: z.boolean().optional(),
+    appointmentReminders: z.boolean().optional(),
+    announcements: z.boolean().optional(),
+  }).strict().optional(),
 }).strict();
+
+const customerRequestSchema = z.object({
+  subject: z.string().trim().min(2).max(160).optional(),
+  message: z.string().trim().min(2).max(2000),
+}).strict();
+
+const customerPushUnsubSchema = z.object({
+  endpoint: z.string().trim().url().max(1000).optional(),
+}).strict();
+
+/**
+ * Resolves customer identity strictly from an active SHA-256 hashed personal Relationship Space token.
+ * Enables passwordless customer actions (push subscription, category preferences, reading notifications,
+ * submitting company inquiries) while enforcing strict tenant + customer ownership.
+ */
+async function resolvePublicBearerCustomerIdentity(rawToken: string): Promise<{
+  organizationId: string;
+  customerId: string;
+  relationshipSpaceId: string;
+  customerName: string;
+  systemCtx: TenantContext;
+}> {
+  if (!rawToken || rawToken.length < 16 || rawToken.length > 128) {
+    throw new TenantDomainError(404, 'RELATIONSHIP_URL_INVALID', 'This relationship link is invalid or no longer active.');
+  }
+  const db = getDb();
+  const tokRow = db
+    .prepare(
+      `SELECT t.organization_id, t.relationship_space_id, s.customer_id, s.status AS space_status, c.customer_name
+       FROM relationship_space_tokens t
+       JOIN customer_relationship_spaces s ON s.id = t.relationship_space_id AND s.organization_id = t.organization_id
+       JOIN customers c ON c.id = s.customer_id AND c.organization_id = s.organization_id
+       WHERE t.token_hash = ? AND t.status = 'ACTIVE'`
+    )
+    .get(hashRelationshipToken(rawToken)) as
+    | { organization_id: string; relationship_space_id: string; customer_id: string; space_status: string; customer_name: string }
+    | undefined;
+  if (!tokRow || tokRow.space_status !== 'ACTIVE') {
+    throw new TenantDomainError(404, 'RELATIONSHIP_URL_INVALID', 'This relationship link is invalid or no longer active.');
+  }
+  const uid = crypto.randomUUID();
+  return {
+    organizationId: String(tokRow.organization_id),
+    customerId: String(tokRow.customer_id),
+    relationshipSpaceId: String(tokRow.relationship_space_id),
+    customerName: String(tokRow.customer_name || 'Customer'),
+    systemCtx: {
+      source: 'staff',
+      organizationId: String(tokRow.organization_id),
+      userId: uid,
+      membershipId: uid,
+      membershipVersion: 1,
+      roleKeys: ['CUSTOMER_SELF'],
+      permissions: ['org:read'] as any,
+      requestId: crypto.randomUUID(),
+    },
+  };
+}
+
+async function resolveBearerOrVerifiedCustomerIdentity(rawToken: string, authHeader: string) {
+  if (authHeader && authHeader.startsWith('Bearer ') && authHeader.slice(7).trim()) {
+    return resolveVerifiedCustomerIdentity(rawToken, authHeader);
+  }
+  return resolvePublicBearerCustomerIdentity(rawToken);
+}
 
 const customerPushSubSchema = z.object({
   endpoint: z.string().trim().url().max(1000),
@@ -193,20 +270,27 @@ publicRelationshipRouter.post(
   }
 );
 
-// Phase 6: Customer Relationship Space Notification Center & Browser Push Opt-In
+// Phase 6 + VIYAAN CONNECT: Passwordless Customer Relationship Space Notification Center, Push & Requests
 publicRelationshipRouter.get(
   '/:token/notifications',
   rateLimit('relationship-notifs', 60, 60_000),
   async (req: Request, res: Response) => {
     try {
-      const ident = await resolveVerifiedCustomerIdentity(String(req.params.token || ''), String(req.headers.authorization || ''));
-      const [notifData, prefs] = await Promise.all([
+      const ident = await resolveBearerOrVerifiedCustomerIdentity(String(req.params.token || ''), String(req.headers.authorization || ''));
+      const [notifData, prefs, devices] = await Promise.all([
         notificationIntelligenceService.listCustomerNotifications(ident.organizationId, ident.customerId, { limit: 30 }),
         universalCommEngine.getNotificationPreferences(ident.systemCtx, ident.customerId),
+        webPushService.listActiveSubscriptions(ident.systemCtx, ident.customerId),
       ]);
       const vapid = getRuntimeVapidKeys();
       res.setHeader('Cache-Control', 'no-store');
-      res.json({ success: true, ...notifData, preferences: prefs, vapidPublicKey: vapid.publicKey });
+      res.json({
+        success: true,
+        ...notifData,
+        preferences: prefs,
+        activeDeviceCount: devices.length,
+        vapidPublicKey: vapid.publicKey,
+      });
     } catch (err) {
       handleRelationshipError(res, err, 'Unable to load customer notifications.');
     }
@@ -218,7 +302,7 @@ publicRelationshipRouter.post(
   rateLimit('relationship-notifs-read', 60, 60_000),
   async (req: Request, res: Response) => {
     try {
-      const ident = await resolveVerifiedCustomerIdentity(String(req.params.token || ''), String(req.headers.authorization || ''));
+      const ident = await resolveBearerOrVerifiedCustomerIdentity(String(req.params.token || ''), String(req.headers.authorization || ''));
       const notification = await notificationIntelligenceService.markRead(
         ident.organizationId,
         'CUSTOMER',
@@ -237,7 +321,7 @@ publicRelationshipRouter.post(
   rateLimit('relationship-notifs-read', 30, 60_000),
   async (req: Request, res: Response) => {
     try {
-      const ident = await resolveVerifiedCustomerIdentity(String(req.params.token || ''), String(req.headers.authorization || ''));
+      const ident = await resolveBearerOrVerifiedCustomerIdentity(String(req.params.token || ''), String(req.headers.authorization || ''));
       const updatedCount = await notificationIntelligenceService.markAllRead(ident.organizationId, 'CUSTOMER', {
         customerId: ident.customerId,
       });
@@ -254,7 +338,7 @@ publicRelationshipRouter.put(
   validateBody(customerPrefSchema),
   async (req: Request, res: Response) => {
     try {
-      const ident = await resolveVerifiedCustomerIdentity(String(req.params.token || ''), String(req.headers.authorization || ''));
+      const ident = await resolveBearerOrVerifiedCustomerIdentity(String(req.params.token || ''), String(req.headers.authorization || ''));
       const preferences = await universalCommEngine.upsertNotificationPreferences(ident.systemCtx, ident.customerId, req.body);
       res.json({ success: true, preferences });
     } catch (err) {
@@ -269,16 +353,168 @@ publicRelationshipRouter.post(
   validateBody(customerPushSubSchema),
   async (req: Request, res: Response) => {
     try {
-      const ident = await resolveVerifiedCustomerIdentity(String(req.params.token || ''), String(req.headers.authorization || ''));
+      const ident = await resolveBearerOrVerifiedCustomerIdentity(String(req.params.token || ''), String(req.headers.authorization || ''));
       const subscription = await webPushService.registerSubscription(ident.systemCtx, {
         customerId: ident.customerId,
         ...req.body,
         userAgent: req.headers['user-agent'] || null,
       });
       await universalCommEngine.upsertNotificationPreferences(ident.systemCtx, ident.customerId, { webPushEnabled: true });
+      const now = new Date().toISOString();
+      try {
+        getDb()
+          .prepare(
+            `INSERT OR IGNORE INTO customer_activities (
+               id, organization_id, customer_id, activity_type, title, details, source, dedupe_key, performed_by, occurred_at, created_at
+             ) VALUES (?, ?, ?, 'NOTIFICATIONS_ENABLED', 'Customer enabled browser notifications', ?, 'RELATIONSHIP_SPACE', ?, 'customer', ?, ?)`
+          )
+          .run(
+            `act_${crypto.randomUUID().slice(0, 12)}`,
+            ident.organizationId,
+            ident.customerId,
+            JSON.stringify({ subscriptionId: subscription.id, deviceLabel: subscription.deviceLabel }),
+            `push_sub:${subscription.id}:${now.slice(0, 10)}`,
+            now,
+            now
+          );
+      } catch {}
       res.status(201).json({ success: true, subscription });
     } catch (err) {
       handleRelationshipError(res, err, 'Unable to enable browser notifications.');
+    }
+  }
+);
+
+publicRelationshipRouter.delete(
+  '/:token/notifications/push-subscribe',
+  rateLimit('relationship-push-unsub', 20, 60_000),
+  validateBody(customerPushUnsubSchema),
+  async (req: Request, res: Response) => {
+    try {
+      const ident = await resolveBearerOrVerifiedCustomerIdentity(String(req.params.token || ''), String(req.headers.authorization || ''));
+      await webPushService.unsubscribe(ident.systemCtx, {
+        customerId: ident.customerId,
+        endpoint: req.body?.endpoint,
+      });
+      const remaining = await webPushService.listActiveSubscriptions(ident.systemCtx, ident.customerId);
+      if (remaining.length === 0) {
+        await universalCommEngine.upsertNotificationPreferences(ident.systemCtx, ident.customerId, { webPushEnabled: false });
+      }
+      const now = new Date().toISOString();
+      try {
+        getDb()
+          .prepare(
+            `INSERT OR IGNORE INTO customer_activities (
+               id, organization_id, customer_id, activity_type, title, details, source, dedupe_key, performed_by, occurred_at, created_at
+             ) VALUES (?, ?, ?, 'NOTIFICATIONS_DISABLED', 'Customer disabled browser notifications', ?, 'RELATIONSHIP_SPACE', ?, 'customer', ?, ?)`
+          )
+          .run(
+            `act_${crypto.randomUUID().slice(0, 12)}`,
+            ident.organizationId,
+            ident.customerId,
+            JSON.stringify({ remainingDevices: remaining.length }),
+            `push_unsub:${ident.customerId}:${now.slice(0, 13)}`,
+            now,
+            now
+          );
+      } catch {}
+      res.json({ success: true, remainingActiveDevices: remaining.length });
+    } catch (err) {
+      handleRelationshipError(res, err, 'Unable to disable browser notifications.');
+    }
+  }
+);
+
+publicRelationshipRouter.post(
+  '/:token/requests',
+  rateLimit('relationship-cust-request', 15, 60_000),
+  validateBody(customerRequestSchema),
+  async (req: Request, res: Response) => {
+    try {
+      const ident = await resolveBearerOrVerifiedCustomerIdentity(String(req.params.token || ''), String(req.headers.authorization || ''));
+      const subject = (req.body.subject || 'Customer Inquiry from Personal Space').trim();
+      const message = req.body.message.trim();
+      const now = new Date().toISOString();
+      const reqId = `creq_${crypto.randomUUID().slice(0, 12)}`;
+
+      try {
+        getDb()
+          .prepare(
+            `INSERT OR IGNORE INTO customer_activities (
+               id, organization_id, customer_id, activity_type, title, details, source, dedupe_key, performed_by, occurred_at, created_at
+             ) VALUES (?, ?, ?, 'CUSTOMER_REQUEST', ?, ?, 'RELATIONSHIP_SPACE', ?, 'customer', ?, ?)`
+          )
+          .run(
+            `act_${crypto.randomUUID().slice(0, 12)}`,
+            ident.organizationId,
+            ident.customerId,
+            `Customer submitted a request: ${subject}`,
+            JSON.stringify({ requestId: reqId, subject, message }),
+            `cust_req:${reqId}`,
+            now,
+            now
+          );
+      } catch {}
+
+      await notificationIntelligenceService.emitNotification(ident.systemCtx, {
+        audienceType: 'STAFF',
+        customerId: ident.customerId,
+        eventType: 'NEW_INQUIRY',
+        priority: 'IMPORTANT',
+        title: `New Customer Request — ${ident.customerName}`,
+        body: `${subject}: ${message.slice(0, 260)}`,
+        deepLink: `/workspaces/${ident.organizationId}/customers`,
+        groupKey: `cust-request:${ident.customerId}`,
+        dedupeKey: `staff-cust-req:${reqId}`,
+      });
+
+      res.status(201).json({
+        success: true,
+        requestId: reqId,
+        message: 'Thank you. Your request has been shared with our team.',
+      });
+    } catch (err) {
+      handleRelationshipError(res, err, 'Unable to submit your request right now.');
+    }
+  }
+);
+
+publicRelationshipRouter.post(
+  '/:token/updates/:updateId/viewed',
+  rateLimit('relationship-update-view', 60, 60_000),
+  async (req: Request, res: Response) => {
+    try {
+      const ident = await resolveBearerOrVerifiedCustomerIdentity(String(req.params.token || ''), String(req.headers.authorization || ''));
+      const updateId = String(req.params.updateId || '').trim();
+      const now = new Date().toISOString();
+      const db = getDb();
+      const info = db
+        .prepare(
+          `UPDATE business_update_deliveries
+           SET viewed_at = COALESCE(viewed_at, ?), updated_at = ?
+           WHERE organization_id = ? AND update_id = ? AND customer_id = ? AND channel = 'PERSONAL_SPACE'`
+        )
+        .run(now, now, ident.organizationId, updateId, ident.customerId);
+      if (info.changes > 0) {
+        try {
+          db.prepare(
+            `INSERT OR IGNORE INTO customer_activities (
+               id, organization_id, customer_id, activity_type, title, details, source, dedupe_key, performed_by, occurred_at, created_at
+             ) VALUES (?, ?, ?, 'UPDATE_VIEWED', 'Customer viewed a published update', ?, 'RELATIONSHIP_SPACE', ?, 'customer', ?, ?)`
+          ).run(
+            `act_${crypto.randomUUID().slice(0, 12)}`,
+            ident.organizationId,
+            ident.customerId,
+            JSON.stringify({ updateId }),
+            `upd_view:${updateId}:${ident.customerId}`,
+            now,
+            now
+          );
+        } catch {}
+      }
+      res.json({ success: true, recorded: info.changes > 0 });
+    } catch (err) {
+      handleRelationshipError(res, err, 'Unable to record update view.');
     }
   }
 );
@@ -295,9 +531,54 @@ crmRelationshipRouter.get(
   async (req: AuthRequest, res: Response) => {
     try {
       const detail = await relationshipSpaceService.getSpaceForCustomer(req.tenantContext!, String(req.params.customerId));
-      res.json({ success: true, relationshipSpace: detail });
+      const canonicalPath = detail?.canonicalSharePath || null;
+      res.json({
+        success: true,
+        relationshipSpace: detail,
+        canonicalSharePath: canonicalPath,
+        shareUrl: shareUrl(canonicalPath),
+        shareWarning:
+          canonicalPath && !config.publicAppUrl
+            ? 'Your customer space is ready for local testing. Configure your public domain before sharing it with customers.'
+            : null,
+      });
     } catch (err) {
       handleRelationshipError(res, err, 'Failed to load customer relationship space.');
+    }
+  }
+);
+
+crmRelationshipRouter.post(
+  '/customer/:customerId/whatsapp-review',
+  authenticateToken,
+  withSaasTenant('org:read'),
+  async (req: AuthRequest, res: Response) => {
+    try {
+      const ctx = req.tenantContext!;
+      const customerId = String(req.params.customerId);
+      const now = new Date().toISOString();
+      const actor = 'userId' in ctx && ctx.userId ? ctx.userId : 'staff';
+      try {
+        getDb()
+          .prepare(
+            `INSERT OR IGNORE INTO customer_activities (
+               id, organization_id, customer_id, activity_type, title, details, source, dedupe_key, performed_by, occurred_at, created_at
+             ) VALUES (?, ?, ?, 'WHATSAPP_REVIEW_OPENED', 'Employee opened WhatsApp message for review', ?, 'CRM_WHATSAPP', ?, ?, ?, ?)`
+          )
+          .run(
+            `act_${crypto.randomUUID().slice(0, 12)}`,
+            ctx.organizationId,
+            customerId,
+            JSON.stringify({ includedPersonalLink: Boolean(req.body?.includedPersonalLink) }),
+            `wa_review:${customerId}:${now.slice(0, 16)}`,
+            actor,
+            now,
+            now
+          );
+      } catch {}
+      res.json({ success: true });
+    } catch (err) {
+      handleRelationshipError(res, err, 'Unable to log WhatsApp review event.');
     }
   }
 );
@@ -312,7 +593,7 @@ crmRelationshipRouter.post(
         customerId: String(req.params.customerId),
         source: 'STAFF_PROVISION',
       });
-      res.status(result.created ? 201 : 200).json({ success: true, ...result });
+      res.status(result.created ? 201 : 200).json({ success: true, ...result, shareUrl: shareUrl(result.relationshipPath), shareWarning: result.relationshipPath && !config.publicAppUrl ? 'Your customer space is ready for local testing. Configure your public domain before sharing it with customers.' : null });
     } catch (err) {
       handleRelationshipError(res, err, 'Failed to provision customer relationship space.');
     }
@@ -331,7 +612,7 @@ crmRelationshipRouter.post(
         String(req.params.customerId),
         req.body?.reason
       );
-      res.json({ success: true, ...result });
+      res.json({ success: true, ...result, shareUrl: shareUrl(result.relationshipPath) });
     } catch (err) {
       handleRelationshipError(res, err, 'Failed to rotate relationship URL token.');
     }
@@ -367,7 +648,7 @@ crmRelationshipRouter.post(
         customerId: String(req.params.customerId),
         rotateIfExists: Boolean(req.body?.rotateIfExists),
       });
-      res.status(201).json({ success: true, ...result });
+      res.status(201).json({ success: true, ...result, shareUrl: shareUrl(result.shortRelationshipPath), shareWarning: !config.publicAppUrl ? 'Your customer space is ready for local testing. Configure your public domain before sharing it with customers.' : null });
     } catch (err) {
       handleRelationshipError(res, err, 'Unable to generate short customer relationship link.');
     }

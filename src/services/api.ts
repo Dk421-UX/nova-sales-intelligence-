@@ -2285,7 +2285,7 @@ export const api = {
   },
 
   async getCustomerRelationshipSpace(customerId: string) {
-    return request<{ success: boolean; relationshipSpace: any }>(
+    return request<{ success: boolean; relationshipSpace: any; canonicalSharePath?: string | null; shareUrl?: string | null; shareWarning?: string | null }>(
       `/crm/relationships/customer/${encodeURIComponent(customerId)}`,
       { headers: getCrmHeaders() },
       'Failed to load customer relationship space'
@@ -3169,10 +3169,132 @@ export const api = {
     );
   },
   async issueShortRelationshipLink(customerId: string, rotateIfExists = false) {
-    return request<{ success: boolean; space: any; shortCode: string; shortRelationshipPath: string; tokenVersion: number; entropyBits: number }>(
+    return request<{ success: boolean; space: any; shortCode: string; shortRelationshipPath: string; shareUrl: string | null; shareWarning?: string | null; tokenVersion: number; entropyBits: number }>(
       `/crm/relationships/customer/${encodeURIComponent(customerId)}/short-link`,
       { method: 'POST', headers: getCrmHeaders({ 'Content-Type': 'application/json' }), body: JSON.stringify({ rotateIfExists }) },
       'Unable to create short customer link.'
+    );
+  },
+  async revokeCustomerRelationshipSpace(customerId: string, reason = 'Staff revoked personal space access') {
+    return request<{ success: boolean; space: any }>(
+      `/crm/relationships/customer/${encodeURIComponent(customerId)}/revoke`,
+      { method: 'POST', headers: getCrmHeaders({ 'Content-Type': 'application/json' }), body: JSON.stringify({ reason }) },
+      'Unable to revoke personal space access.'
+    );
+  },
+  async logWhatsAppReviewOpened(customerId: string, includedPersonalLink: boolean) {
+    return request<{ success: boolean }>(
+      `/crm/relationships/customer/${encodeURIComponent(customerId)}/whatsapp-review`,
+      { method: 'POST', headers: getCrmHeaders({ 'Content-Type': 'application/json' }), body: JSON.stringify({ includedPersonalLink }) },
+      'Unable to record WhatsApp action.'
+    );
+  },
+  // Passwordless Customer Personal Space Interactive APIs (/api/r/:token/*)
+  async getPublicSpaceNotifications(token: string) {
+    return request<{ success: boolean; notifications: any[]; unreadCount: number; preferences: any; activeDeviceCount: number; vapidPublicKey: string }>(
+      `/r/${encodeURIComponent(token)}/notifications`,
+      {},
+      'Unable to load notifications.'
+    );
+  },
+  async subscribePublicSpacePush(token: string, payload: { endpoint: string; p256dh: string; authSecret: string; deviceLabel?: string | null }) {
+    return request<{ success: boolean; subscription: any }>(
+      `/r/${encodeURIComponent(token)}/notifications/push-subscribe`,
+      { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload) },
+      'Unable to activate browser notifications.'
+    );
+  },
+  async unsubscribePublicSpacePush(token: string, endpoint?: string) {
+    return request<{ success: boolean; remainingActiveDevices: number }>(
+      `/r/${encodeURIComponent(token)}/notifications/push-subscribe`,
+      { method: 'DELETE', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(endpoint ? { endpoint } : {}) },
+      'Unable to disable browser notifications.'
+    );
+  },
+  async updatePublicSpaceNotificationPrefs(token: string, payload: any) {
+    return request<{ success: boolean; preferences: any }>(
+      `/r/${encodeURIComponent(token)}/notifications/preferences`,
+      { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload) },
+      'Unable to save notification preferences.'
+    );
+  },
+  async submitPublicSpaceRequest(token: string, payload: { subject?: string; message: string }) {
+    return request<{ success: boolean; requestId: string; message: string }>(
+      `/r/${encodeURIComponent(token)}/requests`,
+      { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload) },
+      'Unable to send your request right now.'
+    );
+  },
+  async markPublicSpaceUpdateViewed(token: string, updateId: string) {
+    return request<{ success: boolean; recorded: boolean }>(
+      `/r/${encodeURIComponent(token)}/updates/${encodeURIComponent(updateId)}/viewed`,
+      { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' },
+      'Unable to mark update viewed.'
+    );
+  },
+  // Universal Business Update Publishing APIs (/api/crm/updates/*)
+  async listBusinessUpdates(status?: string) {
+    const qs = status ? `?status=${encodeURIComponent(status)}` : '';
+    return request<{ success: boolean; updates: any[] }>(
+      `/crm/updates${qs}`,
+      { headers: getCrmHeaders() },
+      'Unable to load business updates.'
+    );
+  },
+  async previewBusinessUpdate(payload: any) {
+    return request<{ success: boolean; preview: any }>(
+      '/crm/updates/preview',
+      { method: 'POST', headers: getCrmHeaders({ 'Content-Type': 'application/json' }), body: JSON.stringify(payload) },
+      'Unable to preview update audience.'
+    );
+  },
+  async createBusinessUpdate(payload: any) {
+    return request<{ success: boolean; update: any }>(
+      '/crm/updates',
+      { method: 'POST', headers: getCrmHeaders({ 'Content-Type': 'application/json' }), body: JSON.stringify(payload) },
+      'Unable to create business update.'
+    );
+  },
+  async publishBusinessUpdate(updateId: string) {
+    return request<{ success: boolean; update: any; totalRecipients: number; personalSpaceDelivered: number; webPushQueued: number; whatsappQueued: number; suppressedCount: number }>(
+      `/crm/updates/${encodeURIComponent(updateId)}/publish`,
+      { method: 'POST', headers: getCrmHeaders({ 'Content-Type': 'application/json' }), body: '{}' },
+      'Unable to publish business update.'
+    );
+  },
+  async cancelPendingBusinessUpdate(updateId: string) {
+    return request<{ success: boolean; cancelledOutboxCount: number }>(
+      `/crm/updates/${encodeURIComponent(updateId)}/cancel-pending`,
+      { method: 'POST', headers: getCrmHeaders({ 'Content-Type': 'application/json' }), body: '{}' },
+      'Unable to cancel pending deliveries.'
+    );
+  },
+  async archiveBusinessUpdate(updateId: string) {
+    return request<{ success: boolean; update: any }>(
+      `/crm/updates/${encodeURIComponent(updateId)}/archive`,
+      { method: 'POST', headers: getCrmHeaders({ 'Content-Type': 'application/json' }), body: '{}' },
+      'Unable to archive update.'
+    );
+  },
+  async listTransformRecipes() {
+    return request<{ success: boolean; recipes: any[] }>(
+      '/crm/ingestion/transform/recipes',
+      { headers: getCrmHeaders() },
+      'Unable to load saved transformation recipes.'
+    );
+  },
+  async saveTransformRecipe(payload: { name: string; description?: string; targetEntity?: string; steps: any[]; dateLocalePreference?: 'DMY' | 'MDY' | 'AUTO' }) {
+    return request<{ success: boolean; recipe: any }>(
+      '/crm/ingestion/transform/recipes',
+      { method: 'POST', headers: getCrmHeaders({ 'Content-Type': 'application/json' }), body: JSON.stringify(payload) },
+      'Unable to save transformation recipe.'
+    );
+  },
+  async deleteTransformRecipe(recipeId: string) {
+    return request<{ success: boolean; deleted: boolean }>(
+      `/crm/ingestion/transform/recipes/${encodeURIComponent(recipeId)}`,
+      { method: 'DELETE', headers: getCrmHeaders() },
+      'Unable to delete transformation recipe.'
     );
   },
 };

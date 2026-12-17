@@ -1921,6 +1921,30 @@ img {
   word-break: break-word;
 }
 
+/* Customer Relationship Space — deliberately separate from the employee CRM shell. */
+.relationship-space {
+  --brand: #d4af37;
+  min-height: 100vh;
+  max-width: 1080px;
+  margin: 0 auto;
+  padding: clamp(1rem, 3vw, 2.5rem);
+  display: flex;
+  flex-direction: column;
+  gap: 1rem;
+  color: #edf3ff;
+}
+.relationship-space::before { content: ''; position: fixed; z-index: -1; inset: 0; background: radial-gradient(circle at 5% 0%, color-mix(in srgb, var(--brand) 16%, transparent), transparent 34%), radial-gradient(circle at 95% 100%, rgba(56,189,248,.12), transparent 38%), #07111f; }
+.relationship-hero { position: relative; overflow: hidden; padding: clamp(1.35rem, 3vw, 2.5rem) !important; border: 1px solid color-mix(in srgb, var(--brand) 44%, #334155) !important; border-left: 4px solid var(--brand) !important; border-radius: 20px !important; background: linear-gradient(125deg, rgba(15,23,42,.96), rgba(12,30,48,.92)) !important; box-shadow: 0 24px 60px rgba(0,0,0,.22); }
+.relationship-hero::after { content: ''; position: absolute; width: 260px; height: 260px; border-radius: 999px; right: -100px; top: -130px; background: color-mix(in srgb, var(--brand) 18%, transparent); filter: blur(3px); }
+.relationship-hero > * { position: relative; z-index: 1; }
+.relationship-hero-copy { margin: .55rem 0 0; max-width: 37rem; color: #b8c6da; font-size: .94rem; line-height: 1.55; }
+.relationship-overview { border-radius: 16px !important; background: rgba(15,27,46,.78) !important; border-color: rgba(148,163,184,.22) !important; }
+.relationship-space .card { border-radius: 16px; box-shadow: 0 10px 30px rgba(0,0,0,.13); }
+.relationship-space .btn-primary { background: var(--brand); border-color: var(--brand); color: #101827; font-weight: 750; }
+.relationship-space .btn-primary:hover { filter: brightness(1.08); transform: translateY(-1px); }
+.relationship-space .btn { transition: transform .18s ease, filter .18s ease, border-color .18s ease; }
+@media (max-width: 640px) { .relationship-space { padding: .75rem; gap: .75rem; } .relationship-hero { border-radius: 14px !important; } .relationship-space .btn { min-height: 40px; } }
+
 @media (max-width: 640px) {
   .viyaan-ask-panel {
     padding: 0.9rem;

@@ -1,15 +1,23 @@
-// VIYAAN AI — Standards-based Web Push Service Worker
-// Handles push payloads and notification clicks without storing secrets or PII.
+// VIYAAN CONNECT — Standards-based Web Push Service Worker
+// Handles push payloads, tag deduplication, and deep-link navigation to the exact customer Personal Space.
 
 self.addEventListener('push', event => {
-  let data = { title: 'New Update', body: 'You have a new notification.', url: '/' };
+  let data = {
+    title: 'New Update',
+    body: 'You have a new update in your personal space.',
+    url: '/',
+    icon: '/viyaan-ai-logo.png',
+    tag: undefined,
+  };
   try {
     if (event.data) {
       const parsed = event.data.json();
       data = {
         title: parsed.title || data.title,
         body: parsed.body || data.body,
-        url: parsed.url || data.url,
+        url: typeof parsed.url === 'string' && parsed.url.trim() ? parsed.url.trim() : data.url,
+        icon: typeof parsed.icon === 'string' && parsed.icon.trim() ? parsed.icon.trim() : data.icon,
+        tag: typeof parsed.tag === 'string' && parsed.tag.trim() ? parsed.tag.trim() : undefined,
       };
     }
   } catch {
@@ -18,14 +26,18 @@ self.addEventListener('push', event => {
     }
   }
 
-  event.waitUntil(
-    self.registration.showNotification(data.title, {
-      body: data.body,
-      icon: '/viyaan-ai-logo.png',
-      badge: '/viyaan-ai-logo.png',
-      data: { url: data.url },
-    })
-  );
+  const options = {
+    body: data.body,
+    icon: data.icon,
+    badge: data.icon,
+    data: { url: data.url },
+    renotify: false,
+  };
+  if (data.tag) {
+    options.tag = data.tag;
+  }
+
+  event.waitUntil(self.registration.showNotification(data.title, options));
 });
 
 self.addEventListener('notificationclick', event => {
@@ -34,7 +46,7 @@ self.addEventListener('notificationclick', event => {
   event.waitUntil(
     self.clients.matchAll({ type: 'window', includeUncontrolled: true }).then(clientList => {
       for (const client of clientList) {
-        if (client.url.includes(targetUrl) && 'focus' in client) {
+        if (client.url.endsWith(targetUrl) && 'focus' in client) {
           return client.focus();
         }
       }

@@ -77,6 +77,22 @@ export interface DeliveryEventRecord {
   createdAt: string;
 }
 
+export interface NotificationCategoryPreferences {
+  companyUpdates: boolean;
+  projectUpdates: boolean;
+  bookingUpdates: boolean;
+  appointmentReminders: boolean;
+  announcements: boolean;
+}
+
+export const DEFAULT_CATEGORY_PREFS: NotificationCategoryPreferences = {
+  companyUpdates: true,
+  projectUpdates: true,
+  bookingUpdates: true,
+  appointmentReminders: true,
+  announcements: true,
+};
+
 export interface CustomerNotificationPreferences {
   organizationId: string;
   customerId: string;
@@ -90,6 +106,7 @@ export interface CustomerNotificationPreferences {
   timezone: string;
   maxMessagesPerDay: number;
   optedOutAll: boolean;
+  categoryPreferences: NotificationCategoryPreferences;
   updatedAt: string | null;
 }
 
@@ -222,12 +239,12 @@ function evaluateDeterministicSendPolicy(input: {
   }
   const db = getDb();
 
-  // 1. Check comm_suppressions (global org suppression list)
+  // 1. Check comm_suppressions (global org suppression list using canonical normalized_contact + customer_id)
   try {
     const sup = db
       .prepare(
         `SELECT id, reason FROM comm_suppressions
-         WHERE organization_id = ? AND (customer_id = ? OR LOWER(recipient_address) = LOWER(?))
+         WHERE organization_id = ? AND (customer_id = ? OR LOWER(normalized_contact) = LOWER(?))
          LIMIT 1`
       )
       .get(input.organizationId, input.customerId, input.recipientAddress) as any;
@@ -554,6 +571,7 @@ export const universalCommEngine = {
     let errorCode: string | null = null;
     let errorMessage: string | null = null;
 
+    let pushExpired = false;
     if (opts?.simulateFailure) {
       accepted = false;
       failureClass = opts.simulateFailure;
@@ -566,9 +584,13 @@ export const universalCommEngine = {
         subject: 'mailto:notifications@viyaan.ai',
         title: msg.subject || 'Notification',
         body: msg.bodyText,
+        url: typeof msg.payload?.deepLink === 'string' ? msg.payload.deepLink : null,
+        tag: typeof msg.payload?.updateId === 'string' ? `upd:${msg.payload.updateId}` : `notif:${msg.id}`,
+        icon: typeof msg.payload?.icon === 'string' ? msg.payload.icon : null,
         isMock: process.env.NODE_ENV === 'test' || msg.providerName.includes('mock'),
       });
       accepted = res.accepted;
+      pushExpired = Boolean(res.invalidSubscription || res.pushDeliveryStatus === 'EXPIRED');
       providerMessageId = res.providerMessageId;
       failureClass = res.failureClass || 'NON_RETRYABLE';
       errorCode = res.errorCode || null;
@@ -666,6 +688,40 @@ export const universalCommEngine = {
           eventSource: 'WORKER_DISPATCH',
           detail: `Provider accepted submission (providerMessageId=${providerMessageId || 'n/a'}). Awaiting delivery receipt.`,
         });
+
+        // Synchronize linked business_update_deliveries & Customer 360 timeline without duplicating events
+        try {
+          const delStatus = msg.channel === 'WEB_PUSH' ? 'ACCEPTED_BY_PUSH_SERVICE' : 'SENT';
+          db.prepare(
+            `UPDATE business_update_deliveries
+             SET delivery_status = ?, provider_message_id = COALESCE(?, provider_message_id), error_message = NULL, updated_at = ?
+             WHERE organization_id = ? AND outbox_message_id = ?`
+          ).run(delStatus, providerMessageId, now, msg.organizationId, msg.id);
+
+          if (msg.customerId) {
+            const label =
+              msg.channel === 'WEB_PUSH'
+                ? 'Browser notification accepted by push service'
+                : msg.channel === 'WHATSAPP'
+                  ? 'WhatsApp message accepted by provider'
+                  : `${msg.channel} message accepted by provider`;
+            db.prepare(
+              `INSERT OR IGNORE INTO customer_activities (
+                 id, organization_id, customer_id, activity_type, title, details, source, dedupe_key, performed_by, occurred_at, created_at
+               ) VALUES (?, ?, ?, ?, ?, ?, 'COMM_WORKER', ?, 'system', ?, ?)`
+            ).run(
+              `act_${crypto.randomUUID().slice(0, 12)}`,
+              msg.organizationId,
+              msg.customerId,
+              msg.channel === 'WEB_PUSH' ? 'NOTIFICATION_ACCEPTED' : 'COMM_SENT',
+              label,
+              JSON.stringify({ outboxMessageId: msg.id, channel: msg.channel, providerMessageId, subject: msg.subject }),
+              `outbox_sent:${msg.id}`,
+              now,
+              now
+            );
+          }
+        } catch {}
       })();
       return { finalStatus: 'SENT', providerMessageId };
     }
@@ -703,6 +759,32 @@ export const universalCommEngine = {
           ? `Retryable failure (${errorCode}); scheduled retry #${nextAttempt} at ${nextRetryAt}`
           : `Dead-lettered after ${nextAttempt} attempt(s): ${errorMessage}`,
       });
+
+      try {
+        const delStatus = pushExpired ? 'EXPIRED' : finalStatus === 'RETRY_WAIT' ? 'QUEUED' : 'FAILED';
+        db.prepare(
+          `UPDATE business_update_deliveries
+           SET delivery_status = ?, error_message = ?, updated_at = ?
+           WHERE organization_id = ? AND outbox_message_id = ?`
+        ).run(delStatus, errorMessage || errorCode || 'Delivery failed', now, msg.organizationId, msg.id);
+
+        if (!canRetry && msg.customerId) {
+          db.prepare(
+            `INSERT OR IGNORE INTO customer_activities (
+               id, organization_id, customer_id, activity_type, title, details, source, dedupe_key, performed_by, occurred_at, created_at
+             ) VALUES (?, ?, ?, 'NOTIFICATION_FAILED', ?, ?, 'COMM_WORKER', ?, 'system', ?, ?)`
+          ).run(
+            `act_${crypto.randomUUID().slice(0, 12)}`,
+            msg.organizationId,
+            msg.customerId,
+            pushExpired ? 'Browser push subscription expired and cleaned up' : `${msg.channel} delivery failed`,
+            JSON.stringify({ outboxMessageId: msg.id, channel: msg.channel, errorCode, errorMessage }),
+            `outbox_fail:${msg.id}`,
+            now,
+            now
+          );
+        }
+      } catch {}
     })();
 
     return { finalStatus, providerMessageId: null };
@@ -753,6 +835,35 @@ export const universalCommEngine = {
         providerEventId: input.providerEventId,
         detail: input.detail || `Provider confirmed ${input.status}`,
       });
+
+      // Synchronize business_update_deliveries and Customer 360 timeline on provider webhook confirmation
+      try {
+        db.prepare(
+          `UPDATE business_update_deliveries
+           SET delivery_status = ?, error_message = CASE WHEN ? = 'FAILED' THEN ? ELSE error_message END, updated_at = ?
+           WHERE organization_id = ? AND outbox_message_id = ?`
+        ).run(input.status, input.status, input.detail || null, now, organizationId, msg.id);
+
+        if (msg.customer_id) {
+          db.prepare(
+            `INSERT OR IGNORE INTO customer_activities (
+               id, organization_id, customer_id, activity_type, title, details, source, dedupe_key, performed_by, occurred_at, created_at
+             ) VALUES (?, ?, ?, ?, ?, ?, 'DELIVERY_WEBHOOK', ?, 'system', ?, ?)`
+          ).run(
+            `act_${crypto.randomUUID().slice(0, 12)}`,
+            organizationId,
+            msg.customer_id,
+            input.status === 'DELIVERED' ? 'COMM_DELIVERED' : 'NOTIFICATION_FAILED',
+            input.status === 'DELIVERED'
+              ? `${msg.channel} delivery confirmed by provider`
+              : `${msg.channel} delivery failed (provider webhook)`,
+            JSON.stringify({ outboxMessageId: msg.id, providerMessageId: input.providerMessageId, providerEventId: input.providerEventId, status: input.status }),
+            `webhook:${input.providerEventId}`,
+            now,
+            now
+          );
+        }
+      } catch {}
     })();
 
     return { applied: true, duplicate: false, messageId: String(msg.id) };
@@ -873,9 +984,11 @@ export const universalCommEngine = {
         timezone: 'Asia/Kolkata',
         maxMessagesPerDay: 5,
         optedOutAll: false,
+        categoryPreferences: { ...DEFAULT_CATEGORY_PREFS },
         updatedAt: null,
       };
     }
+    const parsedCats = parseJsonSafe<Partial<NotificationCategoryPreferences>>(row.category_prefs_json, {});
     return {
       organizationId: String(row.organization_id),
       customerId: String(row.customer_id),
@@ -889,6 +1002,10 @@ export const universalCommEngine = {
       timezone: String(row.timezone || 'Asia/Kolkata'),
       maxMessagesPerDay: Number(row.max_messages_per_day || 5),
       optedOutAll: Boolean(row.opted_out_all),
+      categoryPreferences: {
+        ...DEFAULT_CATEGORY_PREFS,
+        ...parsedCats,
+      },
       updatedAt: row.updated_at ? String(row.updated_at) : null,
     };
   },
@@ -903,6 +1020,10 @@ export const universalCommEngine = {
     const next: CustomerNotificationPreferences = {
       ...cur,
       ...patch,
+      categoryPreferences: {
+        ...cur.categoryPreferences,
+        ...(patch.categoryPreferences || {}),
+      },
       maxMessagesPerDay: Math.max(1, Math.min(50, Number(patch.maxMessagesPerDay ?? cur.maxMessagesPerDay))),
       updatedAt: new Date().toISOString(),
     };
@@ -911,8 +1032,8 @@ export const universalCommEngine = {
       .prepare(
         `INSERT INTO customer_notification_preferences (
            id, organization_id, customer_id, whatsapp_enabled, sms_enabled, telegram_enabled, email_enabled, web_push_enabled,
-           quiet_hours_start, quiet_hours_end, timezone, max_messages_per_day, opted_out_all, updated_at
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+           quiet_hours_start, quiet_hours_end, timezone, max_messages_per_day, opted_out_all, category_prefs_json, updated_at
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
          ON CONFLICT(organization_id, customer_id) DO UPDATE SET
            whatsapp_enabled = excluded.whatsapp_enabled,
            sms_enabled = excluded.sms_enabled,
@@ -924,6 +1045,7 @@ export const universalCommEngine = {
            timezone = excluded.timezone,
            max_messages_per_day = excluded.max_messages_per_day,
            opted_out_all = excluded.opted_out_all,
+           category_prefs_json = excluded.category_prefs_json,
            updated_at = excluded.updated_at`
       )
       .run(
@@ -940,6 +1062,7 @@ export const universalCommEngine = {
         next.timezone,
         next.maxMessagesPerDay,
         next.optedOutAll ? 1 : 0,
+        JSON.stringify(next.categoryPreferences),
         next.updatedAt
       );
     return next;

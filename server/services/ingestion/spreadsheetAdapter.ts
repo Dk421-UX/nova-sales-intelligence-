@@ -404,7 +404,11 @@ export function readXlsxWorkbookSync(
   if (defs.length === 0) {
     throw new Error('Spreadsheet workbook contains no sheets.');
   }
-  const sheetNames = defs.map(d => d.name);
+  const validDefs = defs.filter((d): d is NonNullable<typeof d> => Boolean(d && typeof d.name === 'string' && d.name.trim()));
+  if (validDefs.length === 0) {
+    throw new Error('Spreadsheet workbook contains no readable sheets.');
+  }
+  const sheetNames = validDefs.map((d, idx) => String(d.name || `Sheet${idx + 1}`));
 
   if (options.sheetNamesOnly) {
     return { sheetNames, sheets: {}, hasExternalLinks };
@@ -418,10 +422,11 @@ export function readXlsxWorkbookSync(
   }
 
   const sheets: Record<string, ParsedSheetData> = {};
-  const targetDefs = options.sheetName ? defs.filter(d => d.name === options.sheetName) : defs;
-  const defsToRead = targetDefs.length > 0 ? targetDefs : [defs[0]];
+  const targetDefs = options.sheetName ? validDefs.filter(d => d.name === options.sheetName) : validDefs;
+  const defsToRead = targetDefs.length > 0 ? targetDefs : [validDefs[0]];
 
   for (const def of defsToRead) {
+    if (!def?.name) continue;
     const entry = entries.get(def.target);
     if (!entry) continue;
     const sheetXml = readZipEntryBuffer(buffer, entry, policy.maxEntryBytes).toString('utf8');

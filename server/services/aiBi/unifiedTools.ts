@@ -1,3 +1,4 @@
+import { getDb } from '../../db/database.ts';
 import { campaignStudioRepository } from '../../repositories/campaignStudioRepository.ts';
 import { communicationRepository } from '../../repositories/communicationRepository.ts';
 import { customerRepository } from '../../repositories/customerRepository.ts';
@@ -16,7 +17,10 @@ export type UnifiedAiToolName =
   | 'inventory_and_recent_changes'
   | 'communication_execution_performance'
   | 'data_intelligence_and_quality'
-  | 'opportunities_summary';
+  | 'opportunities_summary'
+  | 'notification_enabled_customers'
+  | 'customer_relationship_activity_summary'
+  | 'prepare_business_update_draft';
 
 export interface ToolEvidenceRef {
   sourceType:
@@ -105,6 +109,24 @@ export const UNIFIED_AI_TOOL_REGISTRY: Record<UnifiedAiToolName, UnifiedToolDefi
     requiredPermissions: ['org:read', 'projects:read'],
     description: 'Open business opportunities ranked by priority with supporting explanations.',
   },
+  notification_enabled_customers: {
+    name: 'notification_enabled_customers',
+    moduleKey: 'communicationExecution',
+    requiredPermissions: ['org:read'],
+    description: 'Customers with active browser push notification subscriptions.',
+  },
+  customer_relationship_activity_summary: {
+    name: 'customer_relationship_activity_summary',
+    moduleKey: 'customerIntelligence',
+    requiredPermissions: ['org:read'],
+    description: 'Specific customer personal space status, latest published update, and recorded interactions.',
+  },
+  prepare_business_update_draft: {
+    name: 'prepare_business_update_draft',
+    moduleKey: 'campaignStudio',
+    requiredPermissions: ['org:read', 'projects:read'],
+    description: 'Prepares a draft business update and audience review preview without publishing automatically.',
+  },
 };
 
 export function hasRequiredPermissions(
@@ -132,6 +154,15 @@ export function detectCrossModuleTools(question: string): UnifiedAiToolName[] {
     if (!selected.includes(t)) selected.push(t);
   };
 
+  if (/\b(enabled\s+(?:browser\s+)?notifications?|push\s+subscriptions?|subscribed\s+to\s+notifications?|who\s+has\s+notifications?\s+on)\b/i.test(q)) {
+    pushUnique('notification_enabled_customers');
+  }
+  if (/\b(prepare|draft|compose|create)\s+(?:an?\s+)?(?:project\s+|customer\s+)?update\b/i.test(q)) {
+    pushUnique('prepare_business_update_draft');
+  }
+  if (/\b(what\s+happened\s+with|status\s+of|latest\s+update\s+for|personal\s+space\s+(?:for|of))\b/i.test(q)) {
+    pushUnique('customer_relationship_activity_summary');
+  }
   if (/\b(follow-?up\w*|callback\w*|overdue|pending\s+call\w*|outstanding\s+follow)/i.test(q)) {
     pushUnique('outstanding_followups_summary');
   }
@@ -177,7 +208,8 @@ export function detectCrossModuleTools(question: string): UnifiedAiToolName[] {
 
 export async function executeUnifiedAiTool(
   ctx: ScopeContext,
-  toolName: UnifiedAiToolName
+  toolName: UnifiedAiToolName,
+  options?: { question?: string; customerId?: string | null; projectId?: string | null }
 ): Promise<UnifiedToolResult> {
   const def = UNIFIED_AI_TOOL_REGISTRY[toolName];
   const permCheck = hasRequiredPermissions(ctx, def.requiredPermissions);
@@ -672,6 +704,198 @@ export async function executeUnifiedAiTool(
         evidenceReferences: refs,
         limitations: [],
         suggestedNextAction: 'Review and approve next steps in Business Intelligence → Opportunity Centre.',
+      };
+    }
+
+    case 'notification_enabled_customers': {
+      const db = getDb();
+      const rows = db
+        .prepare(
+          `SELECT c.id, c.customer_name, c.city, COUNT(s.id) AS device_count, MAX(s.updated_at) AS last_updated
+           FROM customers c
+           JOIN customer_web_push_subscriptions s ON s.organization_id = c.organization_id AND s.customer_id = c.id
+           WHERE c.organization_id = ? AND COALESCE(c.customer_status, 'ACTIVE') <> 'MERGED' AND s.status = 'ACTIVE'
+           GROUP BY c.id, c.customer_name, c.city
+           ORDER BY last_updated DESC`
+        )
+        .all(ctx.organizationId) as Array<{ id: string; customer_name: string; city: string | null; device_count: number; last_updated: string }>;
+
+      if (rows.length === 0) {
+        return {
+          toolName,
+          executed: true,
+          hasData: false,
+          summaryLines: ['No customers have enabled browser notifications on an active device yet.'],
+          calculationNote: 'Checked active browser push subscriptions in this organization (0 customers).',
+          evidenceReferences: [],
+          limitations: ['Share customers’ personal spaces so they can enable browser notifications when ready.'],
+          suggestedNextAction: 'Open Customer 360 and share a customer’s personal space link.',
+        };
+      }
+
+      const lines = [
+        `I found ${rows.length} customer(s) with active browser notification subscriptions.`,
+        ...rows.slice(0, 8).map(r => `• ${r.customer_name}${r.city ? ` (${r.city})` : ''} — ${r.device_count} active device(s)`),
+      ];
+      return {
+        toolName,
+        executed: true,
+        hasData: true,
+        summaryLines: lines,
+        calculationNote: `Counted ${rows.length} distinct customer(s) with ACTIVE browser push subscriptions.`,
+        evidenceReferences: rows.slice(0, 8).map(r => ({
+          sourceType: 'CUSTOMER',
+          sourceId: r.id,
+          label: `${r.customer_name} (${r.device_count} active push device)`,
+          timestamp: r.last_updated,
+          organizationScoped: true,
+        })),
+        limitations: [],
+        suggestedNextAction: 'You can publish a targeted update to customers with enabled notifications from Campaigns → Updates.',
+      };
+    }
+
+    case 'customer_relationship_activity_summary': {
+      const db = getDb();
+      const q = String(options?.question || '');
+      let customer: any = null;
+
+      if (options?.customerId) {
+        customer = db
+          .prepare(`SELECT id, customer_name, city, customer_status FROM customers WHERE organization_id = ? AND id = ?`)
+          .get(ctx.organizationId, options.customerId);
+      }
+      if (!customer && q) {
+        const allCusts = db
+          .prepare(`SELECT id, customer_name, city, customer_status FROM customers WHERE organization_id = ? AND COALESCE(customer_status, 'ACTIVE') <> 'MERGED' LIMIT 200`)
+          .all(ctx.organizationId) as any[];
+        const qLower = q.toLowerCase();
+        customer = allCusts.find(c => {
+          const full = String(c.customer_name || '').toLowerCase();
+          const first = full.split(/\s+/)[0];
+          return (full.length >= 3 && qLower.includes(full)) || (first.length >= 3 && new RegExp(`\\b${first.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\b`, 'i').test(qLower));
+        });
+      }
+
+      if (!customer) {
+        return {
+          toolName,
+          executed: true,
+          hasData: false,
+          summaryLines: ['I could not match a specific customer name in your workspace for that question.'],
+          calculationNote: 'Searched active workspace customers by name.',
+          evidenceReferences: [],
+          limitations: ['Specify the customer’s name or select them in the Customer Context picker.'],
+          suggestedNextAction: 'Select a customer in Customer Directory to inspect their complete Customer 360 profile.',
+        };
+      }
+
+      const space = db
+        .prepare(`SELECT id, status, last_accessed_at FROM customer_relationship_spaces WHERE organization_id = ? AND customer_id = ?`)
+        .get(ctx.organizationId, customer.id) as any;
+      const latestUpd = db
+        .prepare(
+          `SELECT rendered_title, created_at, viewed_at FROM business_update_deliveries
+           WHERE organization_id = ? AND customer_id = ? AND channel = 'PERSONAL_SPACE'
+           ORDER BY created_at DESC LIMIT 1`
+        )
+        .get(ctx.organizationId, customer.id) as any;
+      const acts = db
+        .prepare(
+          `SELECT id, activity_type, title, occurred_at FROM customer_activities
+           WHERE organization_id = ? AND customer_id = ?
+           ORDER BY occurred_at DESC LIMIT 5`
+        )
+        .all(ctx.organizationId, customer.id) as any[];
+
+      const lines: string[] = [];
+      const spaceText = space
+        ? `Personal space for ${customer.customer_name} is ${String(space.status).toLowerCase()}${space.last_accessed_at ? ` (last visited ${String(space.last_accessed_at).slice(0, 10)})` : ''}.`
+        : `${customer.customer_name} does not have an active personal space link created yet.`;
+      lines.push(spaceText);
+      if (latestUpd) {
+        lines.push(
+          `The latest recorded update ("${latestUpd.rendered_title}") was published on ${String(latestUpd.created_at).slice(0, 10)}${latestUpd.viewed_at ? ` and viewed on ${String(latestUpd.viewed_at).slice(0, 10)}` : ''}.`
+        );
+      } else {
+        lines.push('No published updates have been shared to their personal space yet.');
+      }
+      if (acts.length > 0) {
+        lines.push(`Recent recorded activity (${acts.length}): ${acts.slice(0, 3).map(a => `${a.title} (${String(a.occurred_at || '').slice(0, 10)})`).join('; ')}.`);
+      } else {
+        lines.push('There are no further recorded interactions.');
+      }
+
+      return {
+        toolName,
+        executed: true,
+        hasData: true,
+        summaryLines: lines,
+        calculationNote: `Checked personal space, published update history, and customer activities for ${customer.customer_name}.`,
+        evidenceReferences: [
+          {
+            sourceType: 'CUSTOMER',
+            sourceId: String(customer.id),
+            label: `Customer 360: ${customer.customer_name}`,
+            timestamp: acts[0]?.occurred_at || latestUpd?.created_at || null,
+            organizationScoped: true,
+          },
+        ],
+        limitations: [],
+        suggestedNextAction: `Open ${customer.customer_name}'s Customer 360 profile to send an update or schedule a follow-up.`,
+      };
+    }
+
+    case 'prepare_business_update_draft': {
+      const db = getDb();
+      const q = String(options?.question || '');
+      let matchedProject: { id: string; name: string } | null = null;
+      if (options?.projectId) {
+        const pr = db.prepare(`SELECT id, name FROM projects WHERE organization_id = ? AND id = ?`).get(ctx.organizationId, options.projectId) as any;
+        if (pr) matchedProject = { id: String(pr.id), name: String(pr.name) };
+      }
+      if (!matchedProject && q) {
+        const projs = db.prepare(`SELECT id, name FROM projects WHERE organization_id = ? LIMIT 100`).all(ctx.organizationId) as any[];
+        const qLower = q.toLowerCase();
+        const found = projs.find(p => String(p.name || '').length >= 3 && qLower.includes(String(p.name).toLowerCase()));
+        if (found) matchedProject = { id: String(found.id), name: String(found.name) };
+      }
+
+      const { businessUpdateService } = await import('../connect/businessUpdateService.ts');
+      const audienceRule = matchedProject ? 'PROJECT_INTEREST' : 'ALL_ELIGIBLE';
+      const draftTitle = matchedProject ? `Latest Update on ${matchedProject.name}` : 'Important Update from {{company_name}}';
+      const draftMessage = matchedProject
+        ? `Hello {{customer_name}}, we have a fresh update regarding ${matchedProject.name}. View all details in your personal space: {{relationship_space_url}}`
+        : 'Hello {{customer_name}}, we have an important update for you from {{company_name}}. Visit your personal space here: {{relationship_space_url}}';
+
+      const preview = await businessUpdateService.previewAudienceAndContent(ctx, {
+        title: draftTitle,
+        message: draftMessage,
+        category: matchedProject ? 'PROJECT_UPDATE' : 'ANNOUNCEMENT',
+        audienceRule,
+        targetProjectId: matchedProject?.id || null,
+        channels: ['PERSONAL_SPACE', 'WEB_PUSH'],
+      });
+
+      const lines = [
+        `I have prepared a draft update for review${matchedProject ? ` targeting customers interested in ${matchedProject.name}` : ''}.`,
+        `Audience matched: ${preview.totalMatched} customer(s) (${preview.pushEligibleCount} ready for browser push notifications, ${preview.personalSpaceEligibleCount} personal spaces).`,
+        `Draft Title: "${draftTitle}"`,
+        `Draft Message: "${draftMessage}"`,
+        'Nothing has been published or sent automatically. Please review the audience and personalized previews before publishing.',
+      ];
+
+      return {
+        toolName,
+        executed: true,
+        hasData: preview.totalMatched > 0 || Boolean(matchedProject),
+        summaryLines: lines,
+        calculationNote: `Prepared draft update preview using audience rule '${audienceRule}' (${preview.totalMatched} matched, ${preview.pushEligibleCount} push-eligible).`,
+        evidenceReferences: matchedProject
+          ? [{ sourceType: 'PROJECT', sourceId: matchedProject.id, label: matchedProject.name, organizationScoped: true }]
+          : [],
+        limitations: preview.totalMatched === 0 ? ['No customers currently match this project interest filter.'] : [],
+        suggestedNextAction: 'Open Campaigns → Updates to inspect the audience preview, edit the message, and confirm publication.',
       };
     }
   }
