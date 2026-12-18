@@ -15,6 +15,7 @@ export interface RelationshipSpaceRecord {
   activeTokenVersion: number;
   requiresVerification: boolean;
   lastAccessedAt: string | null;
+  lastSharedAt?: string | null;
   createdBy: string;
   createdAt: string;
   updatedAt: string;

@@ -2675,4 +2675,85 @@ export function runMigrations(db: DatabaseType = getDb()) {
     applyM41();
     console.log('[Migration] Applied: 041_viyaan_connect_business_updates');
   }
+
+  // Migration 42: VIYAAN CONNECT — Unified Communication Center, Bulk Relationship URL Distribution,
+  // Manual vs Automated Delivery Tracking, and Relationship Space Last-Shared Timestamp
+  if (!appliedVersions.has(42)) {
+    const safeAlter = (sql: string) => {
+      try {
+        db.exec(sql);
+      } catch {
+        // Column may already exist
+      }
+    };
+    const applyM42 = db.transaction(() => {
+      db.exec(`
+        CREATE TABLE IF NOT EXISTS comm_distribution_batches (
+          id TEXT PRIMARY KEY,
+          organization_id TEXT NOT NULL,
+          name TEXT NOT NULL,
+          purpose TEXT NOT NULL DEFAULT 'RELATIONSHIP_URL_SHARE',
+          channel TEXT NOT NULL,
+          delivery_mode TEXT NOT NULL,
+          subject_template TEXT,
+          body_template TEXT NOT NULL,
+          template_id TEXT,
+          target_project_id TEXT,
+          segment_id TEXT,
+          status TEXT NOT NULL DEFAULT 'READY',
+          total_recipients INTEGER NOT NULL DEFAULT 0,
+          eligible_count INTEGER NOT NULL DEFAULT 0,
+          excluded_count INTEGER NOT NULL DEFAULT 0,
+          created_by TEXT NOT NULL,
+          created_at TEXT NOT NULL,
+          updated_at TEXT NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS comm_distribution_items (
+          id TEXT PRIMARY KEY,
+          organization_id TEXT NOT NULL,
+          batch_id TEXT NOT NULL REFERENCES comm_distribution_batches(id) ON DELETE CASCADE,
+          customer_id TEXT NOT NULL,
+          customer_name TEXT NOT NULL,
+          recipient_address TEXT,
+          relationship_space_id TEXT,
+          relationship_space_url TEXT,
+          rendered_subject TEXT,
+          rendered_body TEXT NOT NULL,
+          channel TEXT NOT NULL,
+          delivery_mode TEXT NOT NULL,
+          status TEXT NOT NULL DEFAULT 'ELIGIBLE',
+          exclusion_reason TEXT,
+          outbox_message_id TEXT,
+          provider_message_id TEXT,
+          error_message TEXT,
+          opened_at TEXT,
+          confirmed_sent_at TEXT,
+          delivered_at TEXT,
+          confirmed_by TEXT,
+          created_at TEXT NOT NULL,
+          updated_at TEXT NOT NULL,
+          UNIQUE (organization_id, batch_id, customer_id)
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_sq_cdb_org_created ON comm_distribution_batches (organization_id, created_at DESC);
+        CREATE INDEX IF NOT EXISTS idx_sq_cdi_org_batch ON comm_distribution_items (organization_id, batch_id, status);
+        CREATE INDEX IF NOT EXISTS idx_sq_cdi_org_cust ON comm_distribution_items (organization_id, customer_id, created_at DESC);
+        CREATE INDEX IF NOT EXISTS idx_sq_cdi_outbox ON comm_distribution_items (outbox_message_id) WHERE outbox_message_id IS NOT NULL;
+      `);
+
+      const spaceExists = Boolean(db.prepare(`SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'customer_relationship_spaces'`).get());
+      if (spaceExists) {
+        safeAlter(`ALTER TABLE customer_relationship_spaces ADD COLUMN last_shared_at TEXT;`);
+      }
+
+      db.prepare('INSERT INTO schema_migrations (version, name, applied_at) VALUES (?, ?, ?)').run(
+        42,
+        '042_viyaan_connect_distribution_center',
+        new Date().toISOString()
+      );
+    });
+    applyM42();
+    console.log('[Migration] Applied: 042_viyaan_connect_distribution_center');
+  }
 }

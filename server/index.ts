@@ -28,6 +28,7 @@ import { connectRouter } from './routes/connectApi.ts';
 import { portalRouter } from './routes/portalApi.ts';
 import { crmRelationshipRouter, publicRelationshipRouter } from './routes/relationshipApi.ts';
 import { businessUpdateRouter } from './routes/businessUpdateApi.ts';
+import { communicationCenterRouter } from './routes/communicationCenterApi.ts';
 import { v1CommunicationRouter } from './routes/v1CommunicationApi.ts';
 import { v1PlatformRouter } from './routes/v1PlatformApi.ts';
 import { notificationRouter } from './routes/notificationApi.ts';
@@ -318,6 +319,10 @@ app.use('/crm/relationships', crmRelationshipRouter);
 // VIYAAN CONNECT: Universal Business Update Publishing & Personalized Bulk Delivery
 app.use('/api/crm/updates', businessUpdateRouter);
 app.use('/crm/updates', businessUpdateRouter);
+
+// VIYAAN CONNECT: Unified Communication Center & Bulk Relationship URL Distribution
+app.use('/api/crm/comm-center', communicationCenterRouter);
+app.use('/crm/comm-center', communicationCenterRouter);
 
 // Phase 5: Versioned Universal Communication & Notification API
 app.use('/api/v1/communications', v1CommunicationRouter);

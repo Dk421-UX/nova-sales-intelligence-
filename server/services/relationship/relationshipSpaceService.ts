@@ -230,6 +230,7 @@ function mapSpaceRow(r: any): RelationshipSpaceRecord {
     activeTokenVersion: Number(r.active_token_version || 1),
     requiresVerification: Boolean(r.requires_verification),
     lastAccessedAt: r.last_accessed_at ? String(r.last_accessed_at) : null,
+    lastSharedAt: r.last_shared_at ? String(r.last_shared_at) : null,
     createdBy: String(r.created_by || 'system'),
     createdAt: String(r.created_at),
     updatedAt: String(r.updated_at),

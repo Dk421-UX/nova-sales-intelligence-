@@ -21,8 +21,9 @@ import { CampaignAudienceConsentPanel } from './CampaignAudienceConsentPanel.tsx
 import { CampaignPerformancePanel } from './CampaignPerformancePanel.tsx';
 import { CampaignManagerPanel } from './CampaignManagerPanel.tsx';
 import { BusinessUpdatesPublisherPanel } from './BusinessUpdatesPublisherPanel.tsx';
+import { UniversalCommunicationCenter } from './UniversalCommunicationCenter.tsx';
 
-export type CampaignsHubTab = 'OVERVIEW' | 'UPDATES' | 'STUDIO' | 'AUDIENCE' | 'APPROVALS' | 'DELIVERY' | 'PERFORMANCE';
+export type CampaignsHubTab = 'OVERVIEW' | 'COMM_CENTER' | 'UPDATES' | 'STUDIO' | 'AUDIENCE' | 'APPROVALS' | 'DELIVERY' | 'PERFORMANCE';
 
 interface CampaignsHubWorkspaceProps {
   organizationId: string;
@@ -144,6 +145,7 @@ export const CampaignsHubWorkspace: React.FC<CampaignsHubWorkspaceProps> = ({
       <div className="viyaan-subtabs" role="tablist" aria-label="Campaigns Workspace Sections">
         {[
           { key: 'OVERVIEW' as CampaignsHubTab, label: 'Campaign Overview', icon: LayoutDashboard },
+          { key: 'COMM_CENTER' as CampaignsHubTab, label: 'Communication Center', icon: Megaphone },
           { key: 'UPDATES' as CampaignsHubTab, label: 'Customer Updates', icon: Sparkles },
           { key: 'STUDIO' as CampaignsHubTab, label: 'Campaign Studio', icon: Megaphone },
           { key: 'AUDIENCE' as CampaignsHubTab, label: 'Audience', icon: Users },
@@ -304,6 +306,11 @@ export const CampaignsHubWorkspace: React.FC<CampaignsHubWorkspaceProps> = ({
             Consent and active opt-out suppressions are revalidated immediately before dispatch. Approved audience snapshots cannot silently change after approval. Uncertain provider timeouts are marked <strong>UNKNOWN</strong> for human reconciliation instead of blindly resending duplicates.
           </div>
         </div>
+      )}
+
+      {/* ==================== TAB: UNIVERSAL COMMUNICATION CENTER ==================== */}
+      {tab === 'COMM_CENTER' && (
+        <UniversalCommunicationCenter key={`ch-comm-${organizationId}`} organizationId={organizationId} projects={projects} />
       )}
 
       {/* ==================== TAB: CUSTOMER UPDATES PUBLISHER ==================== */}

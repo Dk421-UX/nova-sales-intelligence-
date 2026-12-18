@@ -91,6 +91,10 @@ interface CustomerMasterWorkspaceProps {
   onInitialCustomerConsumed?: () => void;
   onFindMatchingProperties?: (customerId: string) => void;
   onOpenCampaigns?: () => void;
+  onOpenCommunicationCenter?: (
+    customerIds: string[],
+    channel?: 'WHATSAPP_MESSENGER' | 'WHATSAPP_CLOUD_API' | 'SMS' | 'EMAIL'
+  ) => void;
   onAskAi?: (
     prompt: string,
     context?: { customerId?: string | null; projectId?: string | null; contextLabel?: string | null }
@@ -108,6 +112,7 @@ export const CustomerMasterWorkspace: React.FC<CustomerMasterWorkspaceProps> = (
   onInitialCustomerConsumed,
   onFindMatchingProperties,
   onOpenCampaigns,
+  onOpenCommunicationCenter,
   onAskAi,
 }) => {
   const loadEpochRef = useRef(0);
@@ -125,6 +130,11 @@ export const CustomerMasterWorkspace: React.FC<CustomerMasterWorkspaceProps> = (
   const [noticeMsg, setNoticeMsg] = useState<string | null>(null);
 
   const [selectedProfile, setSelectedProfile] = useState<any | null>(null);
+  const [profileTab, setProfileTab] = useState<'OVERVIEW' | 'SPACE' | 'COMMUNICATIONS' | 'PROJECTS' | 'FOLLOWUPS' | 'TIMELINE'>('OVERVIEW');
+  const [selectedCustomerIds, setSelectedCustomerIds] = useState<string[]>([]);
+  const [commHistory, setCommHistory] = useState<any[]>([]);
+  const [commHistoryLoading, setCommHistoryLoading] = useState(false);
+  const [waManualItemId, setWaManualItemId] = useState<string | null>(null);
   const [showNewCustomer, setShowNewCustomer] = useState(false);
   const [newName, setNewName] = useState('');
   const [newPhone, setNewPhone] = useState('');
@@ -168,6 +178,7 @@ export const CustomerMasterWorkspace: React.FC<CustomerMasterWorkspaceProps> = (
     shareUrl: string | null;
     shareWarning: string | null;
     lastAccessedAt: string | null;
+    lastSharedAt: string | null;
     loading: boolean;
   } | null>(null);
 
@@ -251,6 +262,7 @@ export const CustomerMasterWorkspace: React.FC<CustomerMasterWorkspaceProps> = (
       shareUrl: prev?.shareUrl || null,
       shareWarning: prev?.shareWarning || null,
       lastAccessedAt: prev?.lastAccessedAt || null,
+      lastSharedAt: prev?.lastSharedAt || null,
       loading: true,
     }));
     try {
@@ -264,6 +276,7 @@ export const CustomerMasterWorkspace: React.FC<CustomerMasterWorkspaceProps> = (
             shareUrl: null,
             shareWarning: null,
             lastAccessedAt: existing.relationshipSpace.space.lastAccessedAt || null,
+            lastSharedAt: existing.relationshipSpace.space.lastSharedAt || null,
             loading: false,
           });
           return;
@@ -276,6 +289,7 @@ export const CustomerMasterWorkspace: React.FC<CustomerMasterWorkspaceProps> = (
         shareUrl: res.shareUrl || null,
         shareWarning: res.shareWarning || null,
         lastAccessedAt: res.space?.lastAccessedAt || null,
+        lastSharedAt: res.space?.lastSharedAt || null,
         loading: false,
       });
     } catch (err: any) {
@@ -285,8 +299,21 @@ export const CustomerMasterWorkspace: React.FC<CustomerMasterWorkspaceProps> = (
         shareUrl: null,
         shareWarning: err?.message || null,
         lastAccessedAt: null,
+        lastSharedAt: null,
         loading: false,
       });
+    }
+  };
+
+  const loadCustomerCommHistory = async (customerId: string) => {
+    setCommHistoryLoading(true);
+    try {
+      const res = await api.getCustomerCommunicationHistory(customerId);
+      setCommHistory(res.history || []);
+    } catch {
+      setCommHistory([]);
+    } finally {
+      setCommHistoryLoading(false);
     }
   };
 
@@ -294,6 +321,7 @@ export const CustomerMasterWorkspace: React.FC<CustomerMasterWorkspaceProps> = (
     setErrorMsg(null);
     setIsEditingCustomer(false);
     setShowSendUpdate(false);
+    setWaManualItemId(null);
     try {
       const profile = await api.getCustomer360(customerId);
       setSelectedProfile(profile);
@@ -307,8 +335,74 @@ export const CustomerMasterWorkspace: React.FC<CustomerMasterWorkspaceProps> = (
       setPrefFacing(profile?.preferences?.preferred_facing || '');
       setPrefNotes(profile?.preferences?.notes || '');
       void loadPersonalSpaceForCustomer(customerId, false);
+      void loadCustomerCommHistory(customerId);
     } catch (err: any) {
       setErrorMsg(err?.message || 'Failed to load customer 360 profile.');
+    }
+  };
+
+  const handleCompleteInlineFollowup = async (followupId: string) => {
+    if (!selectedProfile?.customer?.id) return;
+    try {
+      await api.updateCustomerFollowup(followupId, { status: 'COMPLETED' });
+      setNoticeMsg('Follow-up marked completed.');
+      await handleOpenProfile(selectedProfile.customer.id);
+    } catch (err: any) {
+      setErrorMsg(err?.message || 'Unable to update follow-up.');
+    }
+  };
+
+  const handleOpenTrackedWhatsApp = async (customerId: string, customerName: string, rawPhone: string, message: string, urlForMessage: string | null) => {
+    const waHref = buildWhatsAppClickToChatUrl(rawPhone, message);
+    if (!waHref) return;
+    window.open(waHref, '_blank', 'noopener,noreferrer');
+    try {
+      const created = await api.createCommunicationBatch({
+        name: `WhatsApp Link Share — ${customerName}`,
+        channel: 'WHATSAPP_MESSENGER',
+        deliveryMode: 'MANUAL_ASSISTED',
+        purpose: 'RELATIONSHIP_URL_SHARE',
+        bodyTemplate: message,
+        customerIds: [customerId],
+        requirePublicUrl: Boolean(urlForMessage),
+      });
+      const item = created.items?.[0];
+      if (item && item.status !== 'EXCLUDED') {
+        await api.recordManualDistributionAction(item.id, 'OPEN_COMPOSER');
+        setWaManualItemId(item.id);
+        setNoticeMsg('WhatsApp opened (Composer Opened — Not Sent). Click "Confirm Manually Sent" once you send it in WhatsApp.');
+        void loadCustomerCommHistory(customerId);
+      } else {
+        await api.logWhatsAppReviewOpened(customerId, Boolean(urlForMessage)).catch(() => {});
+      }
+    } catch {
+      await api.logWhatsAppReviewOpened(customerId, Boolean(urlForMessage)).catch(() => {});
+    }
+  };
+
+  const handleConfirmManualWhatsAppSent = async () => {
+    if (!waManualItemId || !selectedProfile?.customer?.id) return;
+    try {
+      await api.recordManualDistributionAction(waManualItemId, 'CONFIRM_SENT');
+      setWaManualItemId(null);
+      setNoticeMsg('Recorded as Manually Confirmed Sent in Customer 360 timeline.');
+      await handleOpenProfile(selectedProfile.customer.id);
+    } catch (err: any) {
+      setErrorMsg(err?.message || 'Unable to confirm manual send.');
+    }
+  };
+
+  const toggleSelectCustomer = (id: string) => {
+    setSelectedCustomerIds(prev => (prev.includes(id) ? prev.filter(x => x !== id) : [...prev, id]));
+  };
+
+  const toggleSelectAllVisible = () => {
+    const visibleIds = sortedCustomers.map(c => c.id);
+    const allSelected = visibleIds.length > 0 && visibleIds.every(id => selectedCustomerIds.includes(id));
+    if (allSelected) {
+      setSelectedCustomerIds(prev => prev.filter(id => !visibleIds.includes(id)));
+    } else {
+      setSelectedCustomerIds(prev => Array.from(new Set([...prev, ...visibleIds])));
     }
   };
 
@@ -684,6 +778,44 @@ export const CustomerMasterWorkspace: React.FC<CustomerMasterWorkspaceProps> = (
               </button>
             </div>
 
+            {selectedCustomerIds.length > 0 && (
+              <div style={{ marginBottom: '0.75rem', padding: '0.65rem 0.85rem', borderRadius: 8, background: 'rgba(56,189,248,0.10)', border: '1px solid rgba(56,189,248,0.38)', display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '0.5rem' }}>
+                <span style={{ fontSize: '0.82rem', color: '#e2e8f0' }}>
+                  <strong style={{ color: '#fff' }}>{selectedCustomerIds.length}</strong> customer(s) selected for individualized outreach
+                </span>
+                <div style={{ display: 'flex', gap: '0.45rem', flexWrap: 'wrap' }}>
+                  {onOpenCommunicationCenter && (
+                    <>
+                      <button
+                        type="button"
+                        className="btn btn-primary btn-sm"
+                        onClick={() => onOpenCommunicationCenter(selectedCustomerIds, 'WHATSAPP_MESSENGER')}
+                      >
+                        <Send size={13} /> Distribute Relationship Links ({selectedCustomerIds.length})
+                      </button>
+                      <button
+                        type="button"
+                        className="btn btn-secondary btn-sm"
+                        onClick={() => onOpenCommunicationCenter(selectedCustomerIds, 'SMS')}
+                      >
+                        SMS
+                      </button>
+                      <button
+                        type="button"
+                        className="btn btn-secondary btn-sm"
+                        onClick={() => onOpenCommunicationCenter(selectedCustomerIds, 'EMAIL')}
+                      >
+                        Email
+                      </button>
+                    </>
+                  )}
+                  <button type="button" className="btn btn-secondary btn-sm" onClick={() => setSelectedCustomerIds([])}>
+                    Clear Selection
+                  </button>
+                </div>
+              </div>
+            )}
+
             {sortedCustomers.length === 0 ? (
               <p style={{ color: 'var(--text-muted)', margin: '1rem 0', fontSize: '0.86rem' }}>
                 {searchQ.trim() || statusFilter
@@ -696,10 +828,18 @@ export const CustomerMasterWorkspace: React.FC<CustomerMasterWorkspaceProps> = (
                 <table className="inventory-table" style={{ width: '100%' }}>
                   <thead>
                     <tr>
+                      <th style={{ width: 32 }}>
+                        <input
+                          type="checkbox"
+                          aria-label="Select all visible customers"
+                          checked={sortedCustomers.length > 0 && sortedCustomers.every(c => selectedCustomerIds.includes(c.id))}
+                          onChange={toggleSelectAllVisible}
+                        />
+                      </th>
                       <th>Customer</th>
                       <th>Contacts</th>
                       <th>Status &amp; Stage</th>
-                      <th>Trust</th>
+                      <th>Information</th>
                       <th>Purchases</th>
                       <th>Action</th>
                     </tr>
@@ -710,6 +850,14 @@ export const CustomerMasterWorkspace: React.FC<CustomerMasterWorkspaceProps> = (
                       const trustBadge = TRUST_BADGE_MAP[trustKey] || TRUST_BADGE_MAP.UNKNOWN;
                       return (
                         <tr key={c.id}>
+                          <td>
+                            <input
+                              type="checkbox"
+                              aria-label={`Select ${c.customer_name}`}
+                              checked={selectedCustomerIds.includes(c.id)}
+                              onChange={() => toggleSelectCustomer(c.id)}
+                            />
+                          </td>
                           <td>
                             <div style={{ fontWeight: 600, color: '#fff' }}>{c.customer_name}</div>
                             <div style={{ fontSize: '0.72rem', color: 'var(--text-muted)' }}>
@@ -884,6 +1032,24 @@ export const CustomerMasterWorkspace: React.FC<CustomerMasterWorkspaceProps> = (
                 >
                   <CalendarClock size={13} /> Schedule Follow-up
                 </button>
+                {onOpenCommunicationCenter && (
+                  <>
+                    <button
+                      type="button"
+                      className="btn btn-secondary btn-sm"
+                      onClick={() => onOpenCommunicationCenter([selectedProfile.customer.id], 'SMS')}
+                    >
+                      SMS
+                    </button>
+                    <button
+                      type="button"
+                      className="btn btn-secondary btn-sm"
+                      onClick={() => onOpenCommunicationCenter([selectedProfile.customer.id], 'EMAIL')}
+                    >
+                      <Mail size={13} /> Email
+                    </button>
+                  </>
+                )}
                 {onOpenCampaigns && (
                   <button type="button" className="btn btn-secondary btn-sm" onClick={onOpenCampaigns}>
                     <Megaphone size={13} /> Campaign Audience
@@ -903,7 +1069,46 @@ export const CustomerMasterWorkspace: React.FC<CustomerMasterWorkspaceProps> = (
                 </div>
               )}
 
-              {/* Persisted Personal Customer Space Management Card */}
+              {/* Structured Customer 360 KPI Strip & Section Navigation */}
+              <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(110px, 1fr))', gap: '0.45rem' }}>
+                {[
+                  { label: 'Purchases', value: selectedProfile.purchases?.length || 0 },
+                  { label: 'Open Follow-ups', value: (selectedProfile.followups || []).filter((f: any) => ['OPEN', 'PENDING'].includes(String(f.status || '').toUpperCase())).length },
+                  { label: 'Communications', value: commHistory.length },
+                  { label: 'Personal Space', value: personalSpace?.status === 'ACTIVE' ? 'Active' : personalSpace?.status === 'REVOKED' ? 'Revoked' : 'Ready' },
+                ].map(kpi => (
+                  <div key={kpi.label} style={{ padding: '0.5rem 0.65rem', borderRadius: 8, background: '#0f172a', border: '1px solid var(--border-subtle)' }}>
+                    <div style={{ fontSize: '0.68rem', color: '#94a3b8' }}>{kpi.label}</div>
+                    <div style={{ fontSize: '0.96rem', fontWeight: 700, color: '#fff', marginTop: 2 }}>{kpi.value}</div>
+                  </div>
+                ))}
+              </div>
+
+              <div role="tablist" aria-label="Customer 360 sections" style={{ display: 'flex', gap: '0.35rem', flexWrap: 'wrap' }}>
+                {[
+                  { id: 'OVERVIEW', label: 'Overview' },
+                  { id: 'SPACE', label: 'Relationship Space' },
+                  { id: 'COMMUNICATIONS', label: `Communications (${commHistory.length})` },
+                  { id: 'PROJECTS', label: `Projects & Purchases (${selectedProfile.purchases?.length || 0})` },
+                  { id: 'FOLLOWUPS', label: `Follow-ups (${selectedProfile.followups?.length || 0})` },
+                  { id: 'TIMELINE', label: 'Timeline & Details' },
+                ].map(t => (
+                  <button
+                    key={t.id}
+                    type="button"
+                    role="tab"
+                    aria-selected={profileTab === t.id}
+                    className={profileTab === t.id ? 'btn btn-primary btn-sm' : 'btn btn-secondary btn-sm'}
+                    style={{ fontSize: '0.73rem' }}
+                    onClick={() => setProfileTab(t.id as any)}
+                  >
+                    {t.label}
+                  </button>
+                ))}
+              </div>
+
+              {/* Persisted Personal Customer Space Management Card (Overview & Space tabs) */}
+              {(profileTab === 'OVERVIEW' || profileTab === 'SPACE') && (
               <div style={{ padding: '0.85rem 0.95rem', background: 'rgba(56,189,248,0.07)', borderRadius: 10, border: '1px solid rgba(56,189,248,0.28)', display: 'flex', flexDirection: 'column', gap: '0.55rem' }}>
                 <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '0.4rem' }}>
                   <strong style={{ color: '#fff', fontSize: '0.86rem', display: 'inline-flex', alignItems: 'center', gap: '0.4rem' }}>
@@ -923,11 +1128,10 @@ export const CustomerMasterWorkspace: React.FC<CustomerMasterWorkspaceProps> = (
                         {personalSpace.shareWarning}
                       </div>
                     )}
-                    {personalSpace.lastAccessedAt && (
-                      <div style={{ fontSize: '0.72rem', color: '#94a3b8' }}>
-                        Last visited: {new Date(personalSpace.lastAccessedAt).toLocaleString()}
-                      </div>
-                    )}
+                    <div style={{ display: 'flex', gap: '0.8rem', flexWrap: 'wrap', fontSize: '0.72rem', color: '#94a3b8' }}>
+                      {personalSpace.lastSharedAt && <span>Last shared: {new Date(personalSpace.lastSharedAt).toLocaleString()}</span>}
+                      {personalSpace.lastAccessedAt && <span>Last visited: {new Date(personalSpace.lastAccessedAt).toLocaleString()}</span>}
+                    </div>
                     <div style={{ display: 'flex', gap: '0.4rem', flexWrap: 'wrap' }}>
                       <button
                         type="button"
@@ -935,6 +1139,7 @@ export const CustomerMasterWorkspace: React.FC<CustomerMasterWorkspaceProps> = (
                         onClick={() => {
                           const toCopy = personalSpace.shareUrl || `${window.location.origin}${personalSpace.shortRelationshipPath}`;
                           try { navigator.clipboard.writeText(toCopy); setNoticeMsg('Personal Customer Space link copied.'); } catch {}
+                          void api.logRelationshipUrlCopied(selectedProfile.customer.id).catch(() => {});
                         }}
                       >
                         <Copy size={12} /> Copy Link
@@ -946,12 +1151,25 @@ export const CustomerMasterWorkspace: React.FC<CustomerMasterWorkspaceProps> = (
                         className="btn btn-secondary btn-sm"
                         style={{ textDecoration: 'none' }}
                       >
-                        <ExternalLink size={12} /> Open Customer Space
+                        <ExternalLink size={12} /> Preview Customer Space
                       </a>
+                      {onOpenCommunicationCenter && (
+                        <button
+                          type="button"
+                          className="btn btn-secondary btn-sm"
+                          onClick={() => onOpenCommunicationCenter([selectedProfile.customer.id], 'WHATSAPP_MESSENGER')}
+                        >
+                          <Send size={12} /> Share Link
+                        </button>
+                      )}
                       <button
                         type="button"
                         className="btn btn-secondary btn-sm"
-                        onClick={() => void loadPersonalSpaceForCustomer(selectedProfile.customer.id, true)}
+                        onClick={() => {
+                          if (window.confirm('Rotate this customer’s personal link? Their previous link will stop working immediately.')) {
+                            void loadPersonalSpaceForCustomer(selectedProfile.customer.id, true);
+                          }
+                        }}
                       >
                         <RefreshCw size={12} /> Rotate Link
                       </button>
@@ -959,7 +1177,11 @@ export const CustomerMasterWorkspace: React.FC<CustomerMasterWorkspaceProps> = (
                         type="button"
                         className="btn btn-secondary btn-sm"
                         style={{ color: '#fca5a5' }}
-                        onClick={() => void handleRevokePersonalSpace()}
+                        onClick={() => {
+                          if (window.confirm('Revoke access to this customer’s personal space? Their current link will stop working immediately.')) {
+                            void handleRevokePersonalSpace();
+                          }
+                        }}
                       >
                         <ShieldAlert size={12} /> Revoke Access
                       </button>
@@ -984,6 +1206,39 @@ export const CustomerMasterWorkspace: React.FC<CustomerMasterWorkspaceProps> = (
                   </div>
                 )}
               </div>
+              )}
+
+              {/* Unified Per-Customer Communication History (Communications tab) */}
+              {profileTab === 'COMMUNICATIONS' && (
+                <div style={{ display: 'flex', flexDirection: 'column', gap: '0.5rem', padding: '0.8rem', borderRadius: 8, background: '#0f172a', border: '1px solid var(--border-subtle)' }}>
+                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '0.4rem' }}>
+                    <strong style={{ color: '#fff', fontSize: '0.86rem' }}>Unified Communication History ({commHistory.length})</strong>
+                    <button type="button" className="btn btn-secondary btn-sm" onClick={() => void loadCustomerCommHistory(selectedProfile.customer.id)}>
+                      <RefreshCw size={12} /> Refresh
+                    </button>
+                  </div>
+                  {commHistoryLoading ? (
+                    <div style={{ fontSize: '0.78rem', color: '#94a3b8' }}>Loading communication history…</div>
+                  ) : commHistory.length === 0 ? (
+                    <div style={{ fontSize: '0.78rem', color: '#94a3b8' }}>No WhatsApp, SMS, or email communication events recorded for this customer yet.</div>
+                  ) : (
+                    commHistory.slice(0, 20).map((ev: any) => (
+                      <div key={ev.id} style={{ padding: '0.55rem 0.7rem', borderRadius: 6, background: '#070b14', border: '1px solid var(--border-subtle)', fontSize: '0.76rem' }}>
+                        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '0.35rem' }}>
+                          <strong style={{ color: '#fff' }}>{ev.title}</strong>
+                          <span style={{ fontSize: '0.68rem', fontWeight: 700, padding: '0.12rem 0.48rem', borderRadius: 999, background: 'rgba(56,189,248,0.14)', color: '#7dd3fc' }}>
+                            {String(ev.status).replace(/_/g, ' ')}
+                          </span>
+                        </div>
+                        <div style={{ color: '#94a3b8', marginTop: 2 }}>
+                          {String(ev.channel).replace(/_/g, ' ')} · {ev.deliveryMode === 'MANUAL_ASSISTED' ? 'Manual Assisted' : 'Automated Provider'} · {ev.recipientAddress || '—'} · {ev.timestamp ? new Date(ev.timestamp).toLocaleString() : ''}
+                        </div>
+                        {ev.errorMessage && <div style={{ color: '#fca5a5', marginTop: 2 }}>{ev.errorMessage}</div>}
+                      </div>
+                    ))
+                  )}
+                </div>
+              )}
 
               {showSendUpdate && (
                 <form onSubmit={handleSendIndividualUpdate} style={{ display: 'flex', flexDirection: 'column', gap: '0.45rem', padding: '0.8rem', background: '#0f172a', borderRadius: 8, border: '1px solid rgba(56,189,248,0.35)' }}>
@@ -1156,16 +1411,30 @@ export const CustomerMasterWorkspace: React.FC<CustomerMasterWorkspaceProps> = (
                         {waComposer.loadingLink ? 'Generating Link…' : 'Insert Short Customer Link'}
                       </button>
                       {!waComposer.optedOut && buildWhatsAppClickToChatUrl(waComposer.rawPhone, waComposer.message) && (
-                        <a
-                          href={buildWhatsAppClickToChatUrl(waComposer.rawPhone, waComposer.message)!}
-                          target="_blank"
-                          rel="noopener noreferrer"
+                        <button
+                          type="button"
                           className="btn btn-primary btn-sm"
-                          style={{ textDecoration: 'none' }}
-                          onClick={() => void api.logWhatsAppReviewOpened(waComposer.customerId, Boolean(waComposer.shortUrl)).catch(() => {})}
+                          onClick={() =>
+                            void handleOpenTrackedWhatsApp(
+                              waComposer.customerId,
+                              waComposer.customerName,
+                              waComposer.rawPhone,
+                              waComposer.message,
+                              waComposer.shortUrl
+                            )
+                          }
                         >
                           Open in WhatsApp (Review &amp; Send)
-                        </a>
+                        </button>
+                      )}
+                      {waManualItemId && (
+                        <button
+                          type="button"
+                          className="btn btn-outline-gold btn-sm"
+                          onClick={() => void handleConfirmManualWhatsAppSent()}
+                        >
+                          Confirm Manually Sent
+                        </button>
                       )}
                       <button
                         type="button"
@@ -1415,11 +1684,21 @@ export const CustomerMasterWorkspace: React.FC<CustomerMasterWorkspaceProps> = (
                   <div style={{ fontSize: '0.78rem', fontWeight: 700, color: '#cbd5e1', marginBottom: '0.4rem' }}>
                     Scheduled Follow-ups ({selectedProfile.followups.length})
                   </div>
-                  {selectedProfile.followups.map((f: any) => (
-                    <div key={f.id} style={{ padding: '0.45rem 0.6rem', background: '#0f172a', borderRadius: 6, marginBottom: '0.3rem', fontSize: '0.75rem', color: '#94a3b8' }}>
-                      <strong style={{ color: '#f8fafc' }}>{f.title}</strong> · {f.status} · Due {new Date(f.due_at).toLocaleDateString()}
-                    </div>
-                  ))}
+                  {selectedProfile.followups.map((f: any) => {
+                    const isOpen = ['OPEN', 'PENDING'].includes(String(f.status || '').toUpperCase());
+                    return (
+                      <div key={f.id} style={{ padding: '0.45rem 0.6rem', background: '#0f172a', borderRadius: 6, marginBottom: '0.3rem', fontSize: '0.75rem', color: '#94a3b8', display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '0.4rem', flexWrap: 'wrap' }}>
+                        <span>
+                          <strong style={{ color: '#f8fafc' }}>{f.title}</strong> · {f.status} · Due {new Date(f.due_at).toLocaleDateString()}
+                        </span>
+                        {isOpen && (
+                          <button type="button" className="btn btn-secondary btn-sm" style={{ fontSize: '0.68rem', padding: '0.18rem 0.45rem' }} onClick={() => void handleCompleteInlineFollowup(f.id)}>
+                            Mark Completed
+                          </button>
+                        )}
+                      </div>
+                    );
+                  })}
                 </div>
               )}
 

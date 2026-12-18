@@ -945,6 +945,10 @@ async function runSuite() {
   const { runViyaanConnectFinalAcceptanceTests } = await import('./viyaanConnectFinalAcceptanceTests.ts');
   await runViyaanConnectFinalAcceptanceTests(assert);
 
+  // Test Group 49: Customer 360, Permanent Relationship URL Distribution & Universal Communication Center (Tests A-H)
+  const { runUltimateCommCenterAcceptanceTests } = await import('./ultimateCommCenterAcceptanceTests.ts');
+  await runUltimateCommCenterAcceptanceTests(assert);
+
   // -------------------------------------------------------------
   // SUMMARY & CLEANUP
   // -------------------------------------------------------------

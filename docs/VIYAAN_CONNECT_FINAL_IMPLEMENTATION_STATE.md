@@ -2,50 +2,74 @@
 
 **Updated:** 2026-12-18  
 **Branch:** `viyaan-connect/phase-2-to-6-unified`  
-**Stage:** Stages 1–10 Implemented & Automated Acceptance Suite (Tests A–N) Verified
+**Status:** Customer 360 Transformation + Permanent Relationship URL Distribution (Individual & Bulk) + Universal Communication Center Implemented & Automated-Test Verified
 
 ---
 
-## 1. Reproduced Defects & Verified Root Causes
-1. **Customer 360 excessive technical jargon:** `CustomerMasterWorkspace.tsx` exposed raw internal strings (`Profile Reliability`, `Completeness: 95%`, `SOURCE_BACKED`, `NO_RECORDED_INTERACTION`, `Purchase Cohort`, `INSUFFICIENT_DATA`, `UNVERIFIED`, `UNSPECIFIED — not eligible for campaigns`).
-2. **Relationship Space URL disappearing after closing/reopening Customer 360:** `ensureRelationshipSpace` returned `opaqueToken: null` on subsequent opens, `getSpaceForCustomer` returned no canonical share path, and `CustomerMasterWorkspace.tsx` never auto-loaded the customer's persisted space card on profile open.
-3. **Passwordless Customer Space crash & auth wall:** `buildBearerDashboard` omitted `communicationHistory` (triggering `Cannot read properties of undefined (reading 'length')` on `/r/:token`), and `/api/r/:token/notifications/*` required a Portal JWT (`resolveVerifiedCustomerIdentity`), blocking passwordless customers from enabling browser notifications or saving preferences.
-4. **Incomplete browser push onboarding:** `CustomerRelationshipSpaceView.tsx` previously registered `/sw.js` without calling `registration.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey })` or sending real subscription keys to the backend.
-5. **Localhost URL leakage into WhatsApp messages:** Local testing URLs could leak when `PUBLIC_APP_URL` was unset; fixed via `config.publicAppUrl`, explicit `isLocalhostUrl` guard, and local-testing notice.
-6. **Canonical `comm_suppressions` mismatch:** `universalCommEngine.ts` queried `recipient_address` instead of canonical `normalized_contact`; fixed to align with `024_stage56_communication_execution` / `0017_stage56_communication_execution.sql`.
-7. **Excel `.name` safety & date ambiguity:** Added null-safe `.name` guards across `spreadsheetAdapter.ts` and `powerQueryEngine.ts`, plus explicit `03/04/2026` DMY/MDY ambiguity detection and saved reusable transformation recipes.
+## 1. Unified Architecture Delivered
+```
+CUSTOMER MASTER
+  → CUSTOMER 360 WORKSPACE (Tabbed 6-section relationship hub + Quick Actions)
+  → PERMANENT RELATIONSHIP URL SERVICE (Hash-only canonical code, zero token regeneration)
+  → UNIVERSAL COMMUNICATION ORCHESTRATOR (communicationOrchestrator.ts + /api/crm/comm-center)
+  → CHANNEL DELIVERY MODES:
+       • Manual Assisted: WhatsApp Messenger (wa.me), Manual SMS (sms:), Manual Email (mailto:)
+       • Automated Provider: Official WhatsApp Cloud API, SMS Gateway, Email SMTP/Relay (durable comm_outbox_messages + DurableCommunicationWorker)
+  → DELIVERY & ACTIVITY TRACKING (comm_distribution_batches + comm_distribution_items + webhook sync)
+  → CUSTOMER 360 TIMELINE & UNIFIED COMMUNICATION HISTORY
+```
 
 ---
 
-## 2. Completed Capabilities & Files Changed
-- **Additive Migrations:**
-  - SQLite Migration `041_viyaan_connect_business_updates` (`server/db/migrations.ts`): `business_updates`, `business_update_deliveries`, `data_transform_recipes`, `customer_notification_preferences.category_prefs_json`, and `saas_organization_settings` branding columns (`logo_url`, `tagline`, `primary_color`, `support_email`, `support_phone`, `website_url`, backfilling NOVA's tenant settings row with `/nova-logo.png`).
-  - PostgreSQL Migration `0036_viyaan_connect_business_updates.sql` (`server/db/postgres/migrations/0036_viyaan_connect_business_updates.sql`) with strict tenant RLS (`ENABLE` + `FORCE`) and `nova_app`/`nova_worker` grants.
-- **Excel Intelligence:** `server/services/ingestion/powerQueryEngine.ts`, `server/services/ingestion/spreadsheetAdapter.ts`, `server/routes/ingestionApi.ts` (date ambiguity detection, saved recipes CRUD, real repo workbook verified).
-- **Customer 360 Redesign:** `src/components/CRM/CustomerMasterWorkspace.tsx` (human-friendly terminology, collapsible Internal Diagnostics for Admin, persistent Personal Customer Space card with Copy/Open/Share/Rotate/Revoke, inline Send Update drawer, Call/WhatsApp/Copy Number actions).
-- **Permanent Passwordless Personal Customer Space:** `server/services/relationship/relationshipSpaceService.ts`, `server/services/relationship/types.ts`, `server/routes/relationshipApi.ts`, `src/components/Portal/CustomerRelationshipSpaceView.tsx` (hash-only canonical HMAC share URL, zero generic login, strict allowlisted DTO, dynamic org logo/colors/contacts + subtle "Powered by VIYAAN AI" footer, passwordless push subscribe/unsubscribe, category preferences, Contact the Company request form, update view acknowledgment).
-- **Browser Push (VAPID) & Universal Business Update Publishing:** `server/services/communications/webPushService.ts`, `public/sw.js`, `server/services/communications/universalCommEngine.ts`, `server/services/connect/businessUpdateService.ts`, `server/routes/businessUpdateApi.ts`, `server/index.ts`, `src/components/CRM/BusinessUpdatesPublisherPanel.tsx`, `src/components/CRM/CampaignsHubWorkspace.tsx`, `src/services/api.ts`, `src/utils/whatsappHelper.ts`.
-- **AI Business Assistant Integration:** `server/services/aiBi/unifiedTools.ts`, `server/services/aiBi/orchestrator.ts` (`notification_enabled_customers`, `customer_relationship_activity_summary`, `prepare_business_update_draft`).
-- **Acceptance Tests A–N:** `tests/viyaanConnectFinalAcceptanceTests.ts` (Group 48) + `tests/runAllTests.ts`.
+## 2. Additive Migrations Applied (Historical `001–041` / `0001–0036` Preserved Untouched)
+- **SQLite Migration `042_viyaan_connect_distribution_center`** (`server/db/migrations.ts`) & **PostgreSQL Migration `0037_viyaan_connect_distribution_center.sql`** (`server/db/postgres/migrations/0037_viyaan_connect_distribution_center.sql`, with `ENABLE` + `FORCE ROW LEVEL SECURITY` and `nova_app`/`nova_worker` grants):
+  - `comm_distribution_batches`: durable bulk & individual distribution records across channels and manual vs automated modes.
+  - `comm_distribution_items`: per-recipient status (`ELIGIBLE`, `EXCLUDED`, `QUEUED`, `PROCESSING`, `MANUAL_COMPOSER_OPENED`, `MANUALLY_CONFIRMED_SENT`, `PROVIDER_ACCEPTED`, `SENT`, `DELIVERED`, `READ`, `FAILED`, `SUPPRESSED`, `CANCELLED`), exclusion reasons, outbox/provider IDs, opened/confirmed/delivered timestamps, unique `(organization_id, batch_id, customer_id)`.
+  - `customer_relationship_spaces.last_shared_at`: tracks when a customer's permanent Relationship Space link was last shared.
 
 ---
 
-## 3. Verification Evidence
-- **`npm run build` (`tsc && vite build`):** PASSED (`0` errors, `1,862` modules transformed, built in `3.54s`).
-- **`npm test` (Groups `0–48`, including Tests A–N & 10k/50k/100k row benchmarks):** **`1,031 PASSED, 0 FAILED`** (exit code `0`, `26s`).
+## 3. Core Capabilities Implemented
+1. **Production-Grade Customer 360 (`src/components/CRM/CustomerMasterWorkspace.tsx`):**
+   - KPI summary strip + structured 6-tab workspace (`Overview`, `Relationship Space`, `Communications`, `Projects & Purchases`, `Follow-ups`, `Timeline & Details`).
+   - Quick actions: WhatsApp (tracked `MANUAL_COMPOSER_OPENED` + explicit `Confirm Manually Sent`), SMS, Email, Send Update, Record Interaction, Schedule Follow-up (with inline Mark Completed), Ask AI, Edit, Archive.
+   - Relationship Space panel: permanent URL, `Last shared` & `Last visited` timestamps, Copy Link (logs `RELATIONSHIP_URL_COPIED`), Preview Customer Space, Share Link, confirmed Rotate Link / Revoke Access.
+   - Unified per-customer Communication History (`GET /api/crm/comm-center/customers/:id/history`) distinguishing manual composer open, manual staff confirmation, provider acceptance, delivery receipt, suppression, and failure.
+2. **Customer Directory Multi-Select & Bulk Relationship URL Distribution (`CustomerMasterWorkspace.tsx`, `UniversalCommunicationCenter.tsx`):**
+   - Checkbox column + select-all header + bulk action bar (`Distribute Relationship Links (N)`, `SMS`, `Email`, `Clear Selection`).
+   - Pre-send recipient validator (`POST /api/crm/comm-center/preview`) checking tenant ownership, valid E.164 phone/email, active permanent URL (reuses existing, refuses revoked/localhost), consent, suppressions, approved templates, and strict 1:1 URL isolation.
+   - Bulk Assisted WhatsApp Messenger workspace (individualized `wa.me` links, `MANUAL_COMPOSER_OPENED` vs `MANUALLY_CONFIRMED_SENT`, copy fallback, resume unfinished recipients across restarts).
+   - Automated Bulk WhatsApp Cloud API, SMS (with GSM-7/Unicode segment calculator), and Email via durable `comm_outbox_messages` + `DurableCommunicationWorker` with explicit confirmation (`confirmed: true`), resume without duplicates, pending cancellation, and webhook `SENT -> DELIVERED` sync.
+3. **Universal Communication Center (`src/components/CRM/UniversalCommunicationCenter.tsx`):**
+   - Accessible from Customer Directory bulk selection, Customer 360 quick actions, Customers Hub (`Communication Center` tab), and Campaigns Hub (`Communication Center` tab).
 
 ---
 
-## 4. Unverified Functionality & External Host Blockers
-1. **Docker Desktop offline on host** → Live PostgreSQL 16 execution of `0001–0036`, restricted `nova_app`/`nova_worker` RLS verification, and Docker Compose production build not live-executed in this session.
-2. **Chrome remote debugging disabled on host** → Interactive live browser UI click-through not executed in this session.
-3. **Real external device Web Push delivery** → Requires an HTTPS public origin (`PUBLIC_APP_URL`), configured `VAPID_PUBLIC_KEY`/`VAPID_PRIVATE_KEY_PEM`, and an authorized browser/device subscription (VAPID ES256 JWT signing, payload routing, 410 expiry cleanup, and worker recovery are unit/integration verified with mock push endpoints).
-4. **Live Official WhatsApp Business Cloud API delivery** → Requires real Meta Cloud API credentials, verified sender phone ID, approved templates, HTTPS webhook, and an authorized test phone number (mock provider path, consent/suppression enforcement, template checks, and webhook `SENT -> DELIVERED` transitions are integration verified).
+## 4. Verification Evidence
+- **`npm run build` (`tsc && vite build`):** **PASSED** (`0` errors, `1,863` modules transformed, built in `2.56s`).
+- **`npm test` (Groups `0–49`, including new Group 49 Tests A–H):** **`1,060 PASSED, 0 FAILED`** (exit code `0`, `28s`).
+- **Live HTTP Express Smoke Probe (isolated temp DB):** `/api/health` -> `200`, built SPA `/` -> `200` (`id="root"` present), invalid `/api/r/invalid-short-tok` -> `404`; authenticated `/api/crm/*` gated cleanly by Supabase hydration readiness when offline (`503`).
 
 ---
 
-## 5. Required Production Deployment Configuration
-- `PUBLIC_APP_URL=https://your-public-domain`
-- `RELATIONSHIP_LINK_SECRET=<strong independent 32+ byte secret>`
-- `VAPID_PUBLIC_KEY` and `VAPID_PRIVATE_KEY_PEM` (served over HTTPS)
-- Official WhatsApp Business Cloud API credentials & approved templates configured per organization in Settings → Channels
+## 5. Unverified / Externally Blocked Items (Honest Classification)
+- **Live Interactive Browser Visual QA:** Not executed — Chrome remote debugging (`DevToolsActivePort`) is disabled on this host, and sandboxed local servers are unreachable from external browsers on Windows.
+- **Live PostgreSQL 16 + RLS (`0001–0037`) & Docker Compose:** Not executed — Docker Desktop daemon is offline on this host.
+- **Real External Provider / Device Delivery:** Live Meta WhatsApp Cloud API, live SMS gateway, live SMTP/Email relay, and real HTTPS browser/mobile VAPID push popups require production credentials and an HTTPS `PUBLIC_APP_URL` domain; all automated tests used clearly labelled mock providers.
+
+---
+
+## 6. Local Startup & Testing Commands
+```bash
+# Run full automated test suite (Groups 0-49)
+npm test
+
+# Production TypeScript check & Vite build
+npm run build
+
+# Start local development frontend (5173) + Express API server (3001)
+npm run dev
+
+# Run background durable communication worker separately
+npm run worker:comm
+```

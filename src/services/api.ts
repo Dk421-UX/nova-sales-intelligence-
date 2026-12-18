@@ -3297,4 +3297,95 @@ export const api = {
       'Unable to delete transformation recipe.'
     );
   },
+  // Universal Communication Center & Bulk Relationship URL Distribution (/api/crm/comm-center/*)
+  async previewCommunicationDistribution(payload: {
+    channel: 'WHATSAPP_MESSENGER' | 'WHATSAPP_CLOUD_API' | 'SMS' | 'EMAIL';
+    deliveryMode?: 'MANUAL_ASSISTED' | 'AUTOMATED_PROVIDER';
+    purpose?: 'RELATIONSHIP_URL_SHARE' | 'PROJECT_UPDATE' | 'FOLLOWUP' | 'GENERAL' | 'CAMPAIGN';
+    subjectTemplate?: string | null;
+    bodyTemplate: string;
+    templateId?: string | null;
+    customerIds?: string[];
+    segmentId?: string | null;
+    audienceRule?: string | null;
+    targetProjectId?: string | null;
+    targetLocation?: string | null;
+    requirePublicUrl?: boolean;
+  }) {
+    return request<{ success: boolean; preview: any }>(
+      '/crm/comm-center/preview',
+      { method: 'POST', headers: getCrmHeaders({ 'Content-Type': 'application/json' }), body: JSON.stringify(payload) },
+      'Unable to validate recipients and preview messages.'
+    );
+  },
+  async listCommunicationBatches(limit = 30) {
+    return request<{ success: boolean; batches: any[] }>(
+      `/crm/comm-center/batches?limit=${limit}`,
+      { headers: getCrmHeaders() },
+      'Unable to load communication batches.'
+    );
+  },
+  async createCommunicationBatch(payload: {
+    name: string;
+    channel: 'WHATSAPP_MESSENGER' | 'WHATSAPP_CLOUD_API' | 'SMS' | 'EMAIL';
+    deliveryMode?: 'MANUAL_ASSISTED' | 'AUTOMATED_PROVIDER';
+    purpose?: 'RELATIONSHIP_URL_SHARE' | 'PROJECT_UPDATE' | 'FOLLOWUP' | 'GENERAL' | 'CAMPAIGN';
+    subjectTemplate?: string | null;
+    bodyTemplate: string;
+    templateId?: string | null;
+    customerIds?: string[];
+    segmentId?: string | null;
+    audienceRule?: string | null;
+    targetProjectId?: string | null;
+    targetLocation?: string | null;
+    requirePublicUrl?: boolean;
+  }) {
+    return request<{ success: boolean; batch: any; items: any[]; publicUrlWarning?: string | null }>(
+      '/crm/comm-center/batches',
+      { method: 'POST', headers: getCrmHeaders({ 'Content-Type': 'application/json' }), body: JSON.stringify(payload) },
+      'Unable to create communication batch.'
+    );
+  },
+  async getCommunicationBatchDetail(batchId: string) {
+    return request<{ success: boolean; batch: any; items: any[] }>(
+      `/crm/comm-center/batches/${encodeURIComponent(batchId)}`,
+      { headers: getCrmHeaders() },
+      'Unable to load communication batch details.'
+    );
+  },
+  async dispatchCommunicationBatch(batchId: string, confirmed: boolean, resumeOnly = false) {
+    return request<{ success: boolean; batch: any; queuedCount: number; suppressedCount: number; skippedAlreadyProcessed: number }>(
+      `/crm/comm-center/batches/${encodeURIComponent(batchId)}/dispatch`,
+      { method: 'POST', headers: getCrmHeaders({ 'Content-Type': 'application/json' }), body: JSON.stringify({ confirmed, resumeOnly }) },
+      'Unable to start communication batch.'
+    );
+  },
+  async cancelCommunicationBatch(batchId: string) {
+    return request<{ success: boolean; cancelledCount: number }>(
+      `/crm/comm-center/batches/${encodeURIComponent(batchId)}/cancel`,
+      { method: 'POST', headers: getCrmHeaders({ 'Content-Type': 'application/json' }), body: '{}' },
+      'Unable to cancel communication batch.'
+    );
+  },
+  async recordManualDistributionAction(itemId: string, action: 'OPEN_COMPOSER' | 'CONFIRM_SENT' | 'CANCEL') {
+    return request<{ success: boolean; item: any }>(
+      `/crm/comm-center/items/${encodeURIComponent(itemId)}/manual-action`,
+      { method: 'POST', headers: getCrmHeaders({ 'Content-Type': 'application/json' }), body: JSON.stringify({ action }) },
+      'Unable to record manual communication state.'
+    );
+  },
+  async getCustomerCommunicationHistory(customerId: string) {
+    return request<{ success: boolean; history: any[] }>(
+      `/crm/comm-center/customers/${encodeURIComponent(customerId)}/history`,
+      { headers: getCrmHeaders() },
+      'Unable to load customer communication history.'
+    );
+  },
+  async logRelationshipUrlCopied(customerId: string) {
+    return request<{ success: boolean; logged: boolean; timestamp: string }>(
+      `/crm/comm-center/customers/${encodeURIComponent(customerId)}/url-copied`,
+      { method: 'POST', headers: getCrmHeaders({ 'Content-Type': 'application/json' }), body: '{}' },
+      'Unable to record link copy.'
+    );
+  },
 };

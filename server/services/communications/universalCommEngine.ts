@@ -698,6 +698,21 @@ export const universalCommEngine = {
              WHERE organization_id = ? AND outbox_message_id = ?`
           ).run(delStatus, providerMessageId, now, msg.organizationId, msg.id);
 
+          db.prepare(
+            `UPDATE comm_distribution_items
+             SET status = 'PROVIDER_ACCEPTED', provider_message_id = COALESCE(?, provider_message_id), error_message = NULL, updated_at = ?
+             WHERE organization_id = ? AND outbox_message_id = ?`
+          ).run(providerMessageId, now, msg.organizationId, msg.id);
+
+          if (msg.customerId) {
+            try {
+              db.prepare(
+                `UPDATE customer_relationship_spaces SET last_shared_at = ?, updated_at = ?
+                 WHERE organization_id = ? AND customer_id = ?`
+              ).run(now, now, msg.organizationId, msg.customerId);
+            } catch {}
+          }
+
           if (msg.customerId) {
             const label =
               msg.channel === 'WEB_PUSH'
@@ -767,6 +782,12 @@ export const universalCommEngine = {
            SET delivery_status = ?, error_message = ?, updated_at = ?
            WHERE organization_id = ? AND outbox_message_id = ?`
         ).run(delStatus, errorMessage || errorCode || 'Delivery failed', now, msg.organizationId, msg.id);
+
+        db.prepare(
+          `UPDATE comm_distribution_items
+           SET status = ?, error_message = ?, updated_at = ?
+           WHERE organization_id = ? AND outbox_message_id = ?`
+        ).run(finalStatus === 'RETRY_WAIT' ? 'QUEUED' : 'FAILED', errorMessage || errorCode || 'Delivery failed', now, msg.organizationId, msg.id);
 
         if (!canRetry && msg.customerId) {
           db.prepare(
@@ -843,6 +864,13 @@ export const universalCommEngine = {
            SET delivery_status = ?, error_message = CASE WHEN ? = 'FAILED' THEN ? ELSE error_message END, updated_at = ?
            WHERE organization_id = ? AND outbox_message_id = ?`
         ).run(input.status, input.status, input.detail || null, now, organizationId, msg.id);
+
+        db.prepare(
+          `UPDATE comm_distribution_items
+           SET status = ?, delivered_at = CASE WHEN ? = 'DELIVERED' THEN ? ELSE delivered_at END,
+               error_message = CASE WHEN ? = 'FAILED' THEN ? ELSE error_message END, updated_at = ?
+           WHERE organization_id = ? AND outbox_message_id = ?`
+        ).run(input.status, input.status, now, input.status, input.detail || null, now, organizationId, msg.id);
 
         if (msg.customer_id) {
           db.prepare(

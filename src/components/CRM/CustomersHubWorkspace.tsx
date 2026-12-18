@@ -1,12 +1,13 @@
 import React, { useEffect, useState } from 'react';
-import { CalendarClock, Receipt, TrendingUp, Users } from 'lucide-react';
+import { CalendarClock, Receipt, Send, TrendingUp, Users } from 'lucide-react';
 import { Project } from '../../types/models.ts';
 import { api } from '../../services/api.ts';
 import { CustomerMasterWorkspace } from './CustomerMasterWorkspace.tsx';
 import { CustomerFollowupsPanel } from './CustomerFollowupsPanel.tsx';
 import { CustomerRetentionWorkspace } from './CustomerRetentionWorkspace.tsx';
+import { UniversalCommunicationCenter } from './UniversalCommunicationCenter.tsx';
 
-export type CustomersHubTab = 'DIRECTORY' | 'FOLLOWUPS' | 'PURCHASES' | 'SEGMENTS';
+export type CustomersHubTab = 'DIRECTORY' | 'COMMUNICATION_CENTER' | 'FOLLOWUPS' | 'PURCHASES' | 'SEGMENTS';
 
 interface CustomersHubWorkspaceProps {
   organizationId: string;
@@ -35,6 +36,8 @@ export const CustomersHubWorkspace: React.FC<CustomersHubWorkspaceProps> = ({
 }) => {
   const [tab, setTab] = useState<CustomersHubTab>(initialTab);
   const [pendingCustomerId, setPendingCustomerId] = useState<string | null>(null);
+  const [commCustomerIds, setCommCustomerIds] = useState<string[]>([]);
+  const [commChannel, setCommChannel] = useState<'WHATSAPP_MESSENGER' | 'WHATSAPP_CLOUD_API' | 'SMS' | 'EMAIL'>('WHATSAPP_MESSENGER');
   const [intelMetrics, setIntelMetrics] = useState<any | null>(null);
 
   useEffect(() => {
@@ -110,6 +113,7 @@ export const CustomersHubWorkspace: React.FC<CustomersHubWorkspaceProps> = ({
       <div className="viyaan-subtabs" role="tablist" aria-label="Customers Workspace Sections">
         {[
           { key: 'DIRECTORY' as CustomersHubTab, label: 'Directory & 360°', icon: Users },
+          { key: 'COMMUNICATION_CENTER' as CustomersHubTab, label: `Communication Center${commCustomerIds.length > 0 ? ` (${commCustomerIds.length})` : ''}`, icon: Send },
           { key: 'FOLLOWUPS' as CustomersHubTab, label: 'Follow-ups', icon: CalendarClock },
           { key: 'PURCHASES' as CustomersHubTab, label: 'Purchases', icon: Receipt },
           { key: 'SEGMENTS' as CustomersHubTab, label: 'Segments & Retention', icon: TrendingUp },
@@ -145,7 +149,23 @@ export const CustomersHubWorkspace: React.FC<CustomersHubWorkspaceProps> = ({
           onInitialCustomerConsumed={() => setPendingCustomerId(null)}
           onFindMatchingProperties={onFindMatchingProperties}
           onOpenCampaigns={onOpenCampaigns}
+          onOpenCommunicationCenter={(customerIds, ch) => {
+            setCommCustomerIds(customerIds);
+            if (ch) setCommChannel(ch);
+            setTab('COMMUNICATION_CENTER');
+          }}
           onAskAi={onAskAi}
+        />
+      )}
+
+      {tab === 'COMMUNICATION_CENTER' && (
+        <UniversalCommunicationCenter
+          key={`cust-comm-${organizationId}`}
+          organizationId={organizationId}
+          projects={projects}
+          preselectedCustomerIds={commCustomerIds}
+          preselectedChannel={commChannel}
+          onClearPreselection={() => setCommCustomerIds([])}
         />
       )}
 

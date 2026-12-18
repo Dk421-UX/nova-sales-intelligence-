@@ -1,0 +1,203 @@
+/**
+ * VIYAAN CONNECT — Universal Communication Center API (`/api/crm/comm-center/*`)
+ * Unified endpoints for Individual & Bulk Relationship URL Distribution across
+ * WhatsApp Messenger (manual assisted), WhatsApp Cloud API, SMS, and Email.
+ */
+import express, { Response } from 'express';
+import { z } from 'zod';
+import { authenticateToken, AuthRequest } from '../middleware/auth.ts';
+import { rateLimit, validateBody } from '../middleware/security.ts';
+import { communicationOrchestrator } from '../services/communications/communicationOrchestrator.ts';
+import { TenantDomainError } from '../services/tenant/types.ts';
+import { withSaasTenant } from './saasApi.ts';
+
+function handleCommCenterError(res: Response, err: unknown, fallback = 'Communication Center operation failed.') {
+  if (err instanceof TenantDomainError) {
+    return res.status(err.statusCode).json({ error: err.message, code: err.code });
+  }
+  console.error('[Comm Center API Error]', { message: err instanceof Error ? err.message : 'unknown error' });
+  return res.status(500).json({ error: fallback });
+}
+
+const channelEnum = z.enum(['WHATSAPP_MESSENGER', 'WHATSAPP_CLOUD_API', 'SMS', 'EMAIL']);
+const modeEnum = z.enum(['MANUAL_ASSISTED', 'AUTOMATED_PROVIDER']);
+const purposeEnum = z.enum(['RELATIONSHIP_URL_SHARE', 'PROJECT_UPDATE', 'FOLLOWUP', 'GENERAL', 'CAMPAIGN']);
+
+const previewSchema = z.object({
+  channel: channelEnum,
+  deliveryMode: modeEnum.optional(),
+  purpose: purposeEnum.optional(),
+  subjectTemplate: z.string().trim().max(200).nullable().optional(),
+  bodyTemplate: z.string().trim().min(2).max(4000),
+  templateId: z.string().trim().max(160).nullable().optional(),
+  customerIds: z.array(z.string().trim().min(1).max(160)).max(500).optional(),
+  segmentId: z.string().trim().max(160).nullable().optional(),
+  audienceRule: z.string().trim().max(80).nullable().optional(),
+  targetProjectId: z.string().trim().max(160).nullable().optional(),
+  targetLocation: z.string().trim().max(160).nullable().optional(),
+  requirePublicUrl: z.boolean().optional(),
+}).strict();
+
+const createBatchSchema = previewSchema.extend({
+  name: z.string().trim().min(2).max(180),
+}).strict();
+
+const dispatchSchema = z.object({
+  confirmed: z.boolean(),
+  resumeOnly: z.boolean().optional(),
+}).strict();
+
+const manualActionSchema = z.object({
+  action: z.enum(['OPEN_COMPOSER', 'CONFIRM_SENT', 'CANCEL']),
+}).strict();
+
+export const communicationCenterRouter = express.Router();
+
+communicationCenterRouter.post(
+  '/preview',
+  authenticateToken,
+  withSaasTenant('org:read'),
+  rateLimit('comm-center-preview', 60, 60_000),
+  validateBody(previewSchema),
+  async (req: AuthRequest, res: Response) => {
+    try {
+      const preview = await communicationOrchestrator.validateAndPreviewDistribution(req.tenantContext!, req.body);
+      res.json({ success: true, preview });
+    } catch (err) {
+      handleCommCenterError(res, err, 'Failed to validate recipients and preview messages.');
+    }
+  }
+);
+
+communicationCenterRouter.get(
+  '/batches',
+  authenticateToken,
+  withSaasTenant('org:read'),
+  async (req: AuthRequest, res: Response) => {
+    try {
+      const limit = req.query.limit ? Number(req.query.limit) : 30;
+      const batches = await communicationOrchestrator.listBatches(req.tenantContext!, limit);
+      res.json({ success: true, batches });
+    } catch (err) {
+      handleCommCenterError(res, err, 'Failed to load communication batches.');
+    }
+  }
+);
+
+communicationCenterRouter.post(
+  '/batches',
+  authenticateToken,
+  withSaasTenant('projects:write'),
+  rateLimit('comm-center-create', 30, 60_000),
+  validateBody(createBatchSchema),
+  async (req: AuthRequest, res: Response) => {
+    try {
+      const result = await communicationOrchestrator.createDistributionBatch(req.tenantContext!, req.body);
+      res.status(201).json({ success: true, ...result });
+    } catch (err) {
+      handleCommCenterError(res, err, 'Failed to create communication batch.');
+    }
+  }
+);
+
+communicationCenterRouter.get(
+  '/batches/:batchId',
+  authenticateToken,
+  withSaasTenant('org:read'),
+  async (req: AuthRequest, res: Response) => {
+    try {
+      const detail = await communicationOrchestrator.getBatchDetail(req.tenantContext!, String(req.params.batchId));
+      if (!detail) return res.status(404).json({ error: 'Communication batch not found.' });
+      res.json({ success: true, ...detail });
+    } catch (err) {
+      handleCommCenterError(res, err, 'Failed to load communication batch details.');
+    }
+  }
+);
+
+communicationCenterRouter.post(
+  '/batches/:batchId/dispatch',
+  authenticateToken,
+  withSaasTenant('projects:write'),
+  rateLimit('comm-center-dispatch', 20, 60_000),
+  validateBody(dispatchSchema),
+  async (req: AuthRequest, res: Response) => {
+    try {
+      const result = await communicationOrchestrator.dispatchAutomatedBatch(
+        req.tenantContext!,
+        String(req.params.batchId),
+        req.body
+      );
+      res.json({ success: true, ...result });
+    } catch (err) {
+      handleCommCenterError(res, err, 'Failed to dispatch automated communication batch.');
+    }
+  }
+);
+
+communicationCenterRouter.post(
+  '/batches/:batchId/cancel',
+  authenticateToken,
+  withSaasTenant('projects:write'),
+  async (req: AuthRequest, res: Response) => {
+    try {
+      const result = await communicationOrchestrator.cancelBatch(req.tenantContext!, String(req.params.batchId));
+      res.json({ success: true, ...result });
+    } catch (err) {
+      handleCommCenterError(res, err, 'Failed to cancel communication batch.');
+    }
+  }
+);
+
+communicationCenterRouter.post(
+  '/items/:itemId/manual-action',
+  authenticateToken,
+  withSaasTenant('org:read'),
+  validateBody(manualActionSchema),
+  async (req: AuthRequest, res: Response) => {
+    try {
+      const item = await communicationOrchestrator.recordManualItemAction(
+        req.tenantContext!,
+        String(req.params.itemId),
+        req.body.action
+      );
+      res.json({ success: true, item });
+    } catch (err) {
+      handleCommCenterError(res, err, 'Failed to record manual communication state.');
+    }
+  }
+);
+
+communicationCenterRouter.get(
+  '/customers/:customerId/history',
+  authenticateToken,
+  withSaasTenant('org:read'),
+  async (req: AuthRequest, res: Response) => {
+    try {
+      const history = await communicationOrchestrator.getCustomerCommunicationHistory(
+        req.tenantContext!,
+        String(req.params.customerId)
+      );
+      res.json({ success: true, history });
+    } catch (err) {
+      handleCommCenterError(res, err, 'Failed to load customer communication history.');
+    }
+  }
+);
+
+communicationCenterRouter.post(
+  '/customers/:customerId/url-copied',
+  authenticateToken,
+  withSaasTenant('org:read'),
+  async (req: AuthRequest, res: Response) => {
+    try {
+      const resData = await communicationOrchestrator.logRelationshipUrlCopied(
+        req.tenantContext!,
+        String(req.params.customerId)
+      );
+      res.json({ success: true, ...resData });
+    } catch (err) {
+      handleCommCenterError(res, err, 'Failed to record URL copy event.');
+    }
+  }
+);
