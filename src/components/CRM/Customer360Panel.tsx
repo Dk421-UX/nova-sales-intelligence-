@@ -1,0 +1,1664 @@
+import React, { useMemo } from 'react';
+import {
+  Archive,
+  Bell,
+  Building2,
+  CalendarClock,
+  CheckCircle2,
+  ChevronDown,
+  Clock,
+  Copy,
+  Edit3,
+  ExternalLink,
+  FileText,
+  Link2,
+  Mail,
+  MapPin,
+  Megaphone,
+  MessageCircle,
+  MessageSquarePlus,
+  MoreHorizontal,
+  Phone,
+  Plus,
+  RefreshCw,
+  RotateCcw,
+  Send,
+  ShieldAlert,
+  ShieldCheck,
+  ShoppingBag,
+  Sparkles,
+  Trash2,
+  UserCheck,
+  X,
+} from 'lucide-react';
+import { Project } from '../../types/models.ts';
+import {
+  buildRelationshipSpaceWhatsAppMessage,
+  buildWhatsAppClickToChatUrl,
+  normalizePhoneForWhatsApp,
+} from '../../utils/whatsappHelper.ts';
+
+function humanizeCompleteness(score: number): string {
+  if (score >= 95) return 'All key customer details are available';
+  if (score >= 75) return 'Most customer details are available';
+  if (score >= 45) return 'Some customer details are missing';
+  return 'Basic details recorded — more information needed';
+}
+
+function humanizeTrustStatus(raw?: string | null): string {
+  const s = String(raw || '').toUpperCase();
+  if (s === 'VERIFIED') return 'Verified information';
+  if (s === 'SOURCE_BACKED') return 'Information from company records';
+  if (s === 'CONFLICTING') return 'Conflicting details need review';
+  return 'Not yet verified';
+}
+
+function humanizeActivityState(raw?: string | null): string {
+  const s = String(raw || '').toUpperCase();
+  if (s === 'NO_RECORDED_INTERACTION' || s === 'INSUFFICIENT_DATA') return 'No previous conversations recorded';
+  if (s === 'ACTIVE_RECENT') return 'Recently active';
+  if (s === 'INACTIVE_OVERDUE' || s === 'DORMANT') return 'No recent conversation';
+  return s ? s.toLowerCase().replace(/_/g, ' ') : 'No previous conversations recorded';
+}
+
+function humanizeVerificationLabel(raw?: string | null): string {
+  const s = String(raw || '').toUpperCase();
+  if (s === 'VERIFIED') return 'Verified';
+  if (s === 'SOURCE_BACKED') return 'From company records';
+  if (s === 'CONFLICTING') return 'Needs review';
+  return 'Not yet verified';
+}
+
+function humanizeCohortLabel(raw?: string | null): string {
+  const s = String(raw || '').trim();
+  if (!s || /INSUFFICIENT_DATA|NO_RECORDED_PURCHASES/i.test(s)) return 'No purchases recorded yet';
+  return s.replace(/_/g, ' ');
+}
+
+function initialsOf(name?: string | null): string {
+  const parts = String(name || 'C').trim().split(/\s+/).filter(Boolean);
+  if (parts.length === 0) return 'C';
+  if (parts.length === 1) return parts[0].slice(0, 2).toUpperCase();
+  return `${parts[0][0]}${parts[parts.length - 1][0]}`.toUpperCase();
+}
+
+const COMM_STATUS_STYLE: Record<string, { label: string; color: string; bg: string }> = {
+  MANUAL_COMPOSER_OPENED: { label: 'WhatsApp Composer Opened (Not Sent)', color: '#fbbf24', bg: 'rgba(251,191,36,0.16)' },
+  MANUALLY_CONFIRMED_SENT: { label: 'Employee Confirmed Sent', color: '#34d399', bg: 'rgba(16,185,129,0.16)' },
+  PROVIDER_ACCEPTED: { label: 'Provider Accepted', color: '#38bdf8', bg: 'rgba(56,189,248,0.16)' },
+  SENT: { label: 'Provider Accepted', color: '#38bdf8', bg: 'rgba(56,189,248,0.16)' },
+  DELIVERED: { label: 'Delivered', color: '#34d399', bg: 'rgba(16,185,129,0.22)' },
+  READ: { label: 'Read', color: '#22c55e', bg: 'rgba(34,197,94,0.22)' },
+  SKIPPED: { label: 'Skipped', color: '#94a3b8', bg: 'rgba(148,163,184,0.18)' },
+  SUPPRESSED: { label: 'Suppressed', color: '#f97316', bg: 'rgba(249,115,22,0.16)' },
+  FAILED: { label: 'Failed', color: '#f87171', bg: 'rgba(248,113,113,0.16)' },
+  EXCLUDED: { label: 'Excluded', color: '#94a3b8', bg: 'rgba(148,163,184,0.16)' },
+  CANCELLED: { label: 'Cancelled', color: '#94a3b8', bg: 'rgba(148,163,184,0.16)' },
+  QUEUED: { label: 'Queued', color: '#fbbf24', bg: 'rgba(251,191,36,0.14)' },
+  ELIGIBLE: { label: 'Ready', color: '#38bdf8', bg: 'rgba(56,189,248,0.14)' },
+};
+
+const SPACE_EVENT_LABELS: Record<string, string> = {
+  SPACE_CREATED: 'Relationship Space created',
+  TOKEN_ROTATED: 'Relationship link rotated',
+  SPACE_REVOKED: 'Relationship Space access revoked',
+  LINK_SHARED: 'Relationship link shared',
+  SPACE_ACCESSED: 'Customer visited Relationship Space',
+  SHORT_LINK_ISSUED: 'Permanent Relationship link resolved',
+};
+
+export interface Customer360PanelProps {
+  selectedProfile: any;
+  projects: Project[];
+  propertiesEnabled: boolean;
+  noticeMsg: string | null;
+  profileTab: 'OVERVIEW' | 'PROJECTS' | 'FOLLOWUPS' | 'COMMUNICATIONS' | 'SPACE' | 'TIMELINE';
+  setProfileTab: (tab: 'OVERVIEW' | 'PROJECTS' | 'FOLLOWUPS' | 'COMMUNICATIONS' | 'SPACE' | 'TIMELINE') => void;
+  moreMenuOpen: boolean;
+  setMoreMenuOpen: React.Dispatch<React.SetStateAction<boolean>>;
+  personalSpace: {
+    status: string;
+    shortRelationshipPath: string | null;
+    shareUrl: string | null;
+    shareWarning: string | null;
+    lastAccessedAt: string | null;
+    lastSharedAt: string | null;
+    loading: boolean;
+  } | null;
+  commHistory: any[];
+  commHistoryLoading: boolean;
+  waComposer: any | null;
+  setWaComposer: React.Dispatch<React.SetStateAction<any | null>>;
+  waManualItemId: string | null;
+  showSendUpdate: boolean;
+  setShowSendUpdate: React.Dispatch<React.SetStateAction<boolean>>;
+  updCategory: 'CUSTOMER_UPDATE' | 'PROJECT_UPDATE' | 'BOOKING_UPDATE' | 'APPOINTMENT_REMINDER';
+  setUpdCategory: (v: 'CUSTOMER_UPDATE' | 'PROJECT_UPDATE' | 'BOOKING_UPDATE' | 'APPOINTMENT_REMINDER') => void;
+  updTitle: string;
+  setUpdTitle: (v: string) => void;
+  updMessage: string;
+  setUpdMessage: (v: string) => void;
+  updSending: boolean;
+  showLogInteraction: boolean;
+  setShowLogInteraction: React.Dispatch<React.SetStateAction<boolean>>;
+  interactionType: string;
+  setInteractionType: (v: string) => void;
+  interactionTitle: string;
+  setInteractionTitle: (v: string) => void;
+  showScheduleFollowup: boolean;
+  setShowScheduleFollowup: React.Dispatch<React.SetStateAction<boolean>>;
+  quickFupTitle: string;
+  setQuickFupTitle: (v: string) => void;
+  quickFupDueAt: string;
+  setQuickFupDueAt: (v: string) => void;
+  quickFupNotes: string;
+  setQuickFupNotes: (v: string) => void;
+  isEditingCustomer: boolean;
+  setIsEditingCustomer: React.Dispatch<React.SetStateAction<boolean>>;
+  editName: string;
+  setEditName: (v: string) => void;
+  editCity: string;
+  setEditCity: (v: string) => void;
+  editAddress: string;
+  setEditAddress: (v: string) => void;
+  editNotes: string;
+  setEditNotes: (v: string) => void;
+  showAddContactForm: boolean;
+  setShowAddContactForm: React.Dispatch<React.SetStateAction<boolean>>;
+  contactType: 'PHONE' | 'ALTERNATE_PHONE' | 'EMAIL' | 'ALTERNATE_EMAIL';
+  setContactType: (v: 'PHONE' | 'ALTERNATE_PHONE' | 'EMAIL' | 'ALTERNATE_EMAIL') => void;
+  contactValue: string;
+  setContactValue: (v: string) => void;
+  editingContactId: string | null;
+  setEditingContactId: (v: string | null) => void;
+  editingContactValue: string;
+  setEditingContactValue: (v: string) => void;
+  editingContactVer: 'UNVERIFIED' | 'PENDING_REVIEW' | 'VERIFIED' | 'DISPUTED';
+  setEditingContactVer: (v: 'UNVERIFIED' | 'PENDING_REVIEW' | 'VERIFIED' | 'DISPUTED') => void;
+  showEditPrefsForm: boolean;
+  setShowEditPrefsForm: React.Dispatch<React.SetStateAction<boolean>>;
+  prefCities: string;
+  setPrefCities: (v: string) => void;
+  prefBudgetMax: string;
+  setPrefBudgetMax: (v: string) => void;
+  prefAreaMin: string;
+  setPrefAreaMin: (v: string) => void;
+  prefFacing: string;
+  setPrefFacing: (v: string) => void;
+  prefNotes: string;
+  setPrefNotes: (v: string) => void;
+  showRecordPurchaseForm: boolean;
+  setShowRecordPurchaseForm: React.Dispatch<React.SetStateAction<boolean>>;
+  purchProjectId: string;
+  setPurchProjectId: (v: string) => void;
+  purchAmount: string;
+  setPurchAmount: (v: string) => void;
+  purchDate: string;
+  setPurchDate: (v: string) => void;
+  purchRef: string;
+  setPurchRef: (v: string) => void;
+  idType: 'EXTERNAL_CODE' | 'ALTERNATE_NAME';
+  setIdType: (v: 'EXTERNAL_CODE' | 'ALTERNATE_NAME') => void;
+  idValue: string;
+  setIdValue: (v: string) => void;
+  idSystem: string;
+  setIdSystem: (v: string) => void;
+  deleteModal: {
+    open: boolean;
+    loading: boolean;
+    impact: any | null;
+    confirmName: string;
+    reason: string;
+    permanent: boolean;
+    submitting: boolean;
+    error: string | null;
+  };
+  setDeleteModal: React.Dispatch<React.SetStateAction<any>>;
+  onClose: () => void;
+  onNotice: (msg: string) => void;
+  onError: (msg: string) => void;
+  onAskAi?: (prompt: string, context?: { customerId?: string | null; projectId?: string | null; contextLabel?: string | null }) => void;
+  onFindMatchingProperties?: (customerId: string) => void;
+  onOpenCampaigns?: () => void;
+  onOpenCommunicationCenter?: (
+    customerIds: string[],
+    channel?: 'WHATSAPP_MESSENGER' | 'WHATSAPP_CLOUD_API' | 'SMS' | 'EMAIL'
+  ) => void;
+  onOpenPrimaryWhatsApp: () => void;
+  onOpenTrackedWhatsApp: (customerId: string, customerName: string, rawPhone: string, message: string, urlForMessage: string | null) => Promise<void>;
+  onConfirmManualWhatsAppSent: () => Promise<void>;
+  onIssueShortLink: (customerId: string, rotateIfExists?: boolean) => Promise<any>;
+  onLoadPersonalSpace: (customerId: string, rotateIfExists?: boolean) => Promise<void>;
+  onRevokePersonalSpace: () => Promise<void>;
+  onLogUrlCopied: (customerId: string) => Promise<void>;
+  onRefreshCommHistory: (customerId: string) => Promise<void>;
+  onSendIndividualUpdate: (e: React.FormEvent) => Promise<void>;
+  onLogQuickInteraction: (e: React.FormEvent) => Promise<void>;
+  onScheduleQuickFollowup: (e: React.FormEvent) => Promise<void>;
+  onCompleteInlineFollowup: (followupId: string) => Promise<void>;
+  onSaveCustomerEdit: (e: React.FormEvent) => Promise<void>;
+  onToggleArchiveCustomer: () => Promise<void>;
+  onOpenDeleteModal: () => Promise<void>;
+  onConfirmDeleteCustomer: (e: React.FormEvent) => Promise<void>;
+  onRestoreDeletedCustomer: () => Promise<void>;
+  onAddContact: (e: React.FormEvent) => Promise<void>;
+  onSaveContactEdit: (contactId: string) => Promise<void>;
+  onRecordPurchase: (e: React.FormEvent) => Promise<void>;
+  onSavePreferences: (e: React.FormEvent) => Promise<void>;
+  onAddIdentifier: (e: React.FormEvent) => Promise<void>;
+}
+
+export const Customer360Panel: React.FC<Customer360PanelProps> = props => {
+  const {
+    selectedProfile,
+    projects,
+    propertiesEnabled,
+    noticeMsg,
+    profileTab,
+    setProfileTab,
+    moreMenuOpen,
+    setMoreMenuOpen,
+    personalSpace,
+    commHistory,
+    commHistoryLoading,
+    waComposer,
+    setWaComposer,
+    waManualItemId,
+    showSendUpdate,
+    setShowSendUpdate,
+    updCategory,
+    setUpdCategory,
+    updTitle,
+    setUpdTitle,
+    updMessage,
+    setUpdMessage,
+    updSending,
+    showLogInteraction,
+    setShowLogInteraction,
+    interactionType,
+    setInteractionType,
+    interactionTitle,
+    setInteractionTitle,
+    showScheduleFollowup,
+    setShowScheduleFollowup,
+    quickFupTitle,
+    setQuickFupTitle,
+    quickFupDueAt,
+    setQuickFupDueAt,
+    quickFupNotes,
+    setQuickFupNotes,
+    isEditingCustomer,
+    setIsEditingCustomer,
+    editName,
+    setEditName,
+    editCity,
+    setEditCity,
+    editAddress,
+    setEditAddress,
+    editNotes,
+    setEditNotes,
+    showAddContactForm,
+    setShowAddContactForm,
+    contactType,
+    setContactType,
+    contactValue,
+    setContactValue,
+    editingContactId,
+    setEditingContactId,
+    editingContactValue,
+    setEditingContactValue,
+    editingContactVer,
+    setEditingContactVer,
+    showEditPrefsForm,
+    setShowEditPrefsForm,
+    prefCities,
+    setPrefCities,
+    prefBudgetMax,
+    setPrefBudgetMax,
+    prefAreaMin,
+    setPrefAreaMin,
+    prefFacing,
+    setPrefFacing,
+    prefNotes,
+    setPrefNotes,
+    showRecordPurchaseForm,
+    setShowRecordPurchaseForm,
+    purchProjectId,
+    setPurchProjectId,
+    purchAmount,
+    setPurchAmount,
+    purchDate,
+    setPurchDate,
+    purchRef,
+    setPurchRef,
+    idType,
+    setIdType,
+    idValue,
+    setIdValue,
+    idSystem,
+    setIdSystem,
+    deleteModal,
+    setDeleteModal,
+  } = props;
+
+  const customer = selectedProfile.customer;
+  const isDeleted = String(customer.customer_status || '').toUpperCase() === 'DELETED' || Boolean(customer.deleted_at);
+  const isArchived = String(customer.customer_status || '').toUpperCase() === 'ARCHIVED';
+
+  const primaryPhone = useMemo(() => {
+    const p = (selectedProfile.contacts || []).find((ct: any) => !String(ct.contact_type || '').toUpperCase().includes('EMAIL'));
+    return p ? String(p.normalized_value || p.raw_value) : null;
+  }, [selectedProfile.contacts]);
+
+  const primaryEmail = useMemo(() => {
+    const e = (selectedProfile.contacts || []).find((ct: any) => String(ct.contact_type || '').toUpperCase().includes('EMAIL'));
+    return e ? String(e.normalized_value || e.raw_value) : null;
+  }, [selectedProfile.contacts]);
+
+  const lastInteractionDate = useMemo(() => {
+    const candidate =
+      customer.last_interaction_at ||
+      selectedProfile.activities?.[0]?.occurred_at ||
+      commHistory?.[0]?.timestamp ||
+      null;
+    return candidate ? new Date(candidate).toLocaleDateString() : 'None recorded';
+  }, [customer.last_interaction_at, selectedProfile.activities, commHistory]);
+
+  const openFollowupsCount = useMemo(
+    () => (selectedProfile.followups || []).filter((f: any) => ['OPEN', 'PENDING'].includes(String(f.status || '').toUpperCase())).length,
+    [selectedProfile.followups]
+  );
+
+  const consentForChannel = (isEmail: boolean): { status: string; label: string; color: string } => {
+    const list = selectedProfile.consents || [];
+    const match = list.find((c: any) => {
+      const ch = String(c.channel_type || '').toUpperCase();
+      return isEmail ? ch.includes('EMAIL') : ch.includes('WHATSAPP') || ch.includes('SMS');
+    });
+    const st = String(match?.consent_status || '').toUpperCase();
+    if (st === 'OPTED_IN') return { status: 'OPTED_IN', label: 'Consent: Opted In', color: '#34d399' };
+    if (st === 'OPTED_OUT' || st === 'SUPPRESSED') return { status: st, label: 'Consent: Opted Out', color: '#f87171' };
+    return { status: 'UNCONFIRMED', label: 'Marketing Consent Missing', color: '#fbbf24' };
+  };
+
+  // Unified chronological timeline combining relationshipTimeline + commHistory + Relationship Space events
+  const chronologicalTimeline = useMemo(() => {
+    const items: Array<{ id: string; title: string; subtitle: string; category: string; timestamp: string }> = [];
+    const seen = new Set<string>();
+
+    if (customer.created_at) {
+      items.push({
+        id: `created_${customer.id}`,
+        title: 'Customer profile created',
+        subtitle: `Status: ${customer.customer_status || 'ACTIVE'}`,
+        category: 'Customer',
+        timestamp: String(customer.created_at),
+      });
+    }
+
+    for (const ev of selectedProfile.relationshipTimeline?.events || []) {
+      const key = `rt_${ev.eventId}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      items.push({
+        id: key,
+        title: String(ev.title || 'Relationship event'),
+        subtitle: String(ev.summary || ev.sourceModule || ''),
+        category: String(ev.sourceModule || 'Activity'),
+        timestamp: String(ev.occurredAt || ''),
+      });
+    }
+
+    for (const ev of commHistory || []) {
+      const key = `cm_${ev.id}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      const st = COMM_STATUS_STYLE[ev.status]?.label || String(ev.status).replace(/_/g, ' ');
+      items.push({
+        id: key,
+        title: `${ev.title} — ${st}`,
+        subtitle: `${String(ev.channel).replace(/_/g, ' ')} · ${ev.deliveryMode === 'MANUAL_ASSISTED' ? 'Manual Assisted' : 'Automated Provider'}${ev.recipientAddress ? ` · ${ev.recipientAddress}` : ''}`,
+        category: 'Communication',
+        timestamp: String(ev.timestamp || ''),
+      });
+    }
+
+    for (const se of selectedProfile.relationshipSpace?.sharingHistory || []) {
+      const key = `rs_${se.id}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      items.push({
+        id: key,
+        title: SPACE_EVENT_LABELS[se.eventType] || String(se.eventType).replace(/_/g, ' '),
+        subtitle: `Triggered by ${String(se.actorType || 'STAFF').toLowerCase()}`,
+        category: 'Relationship Space',
+        timestamp: String(se.createdAt || ''),
+      });
+    }
+
+    items.sort((a, b) => (b.timestamp || '').localeCompare(a.timestamp || ''));
+    return items.slice(0, 40);
+  }, [customer, selectedProfile.relationshipTimeline, commHistory, selectedProfile.relationshipSpace]);
+
+  const spaceStatusColor =
+    personalSpace?.status === 'ACTIVE'
+      ? { label: 'Active', color: '#34d399', bg: 'rgba(16,185,129,0.18)' }
+      : personalSpace?.status === 'REVOKED'
+      ? { label: 'Revoked', color: '#fca5a5', bg: 'rgba(248,113,113,0.18)' }
+      : personalSpace?.status === 'EXPIRED'
+      ? { label: 'Expired', color: '#fbbf24', bg: 'rgba(251,191,36,0.18)' }
+      : { label: personalSpace?.loading ? 'Loading…' : 'Ready', color: '#7dd3fc', bg: 'rgba(56,189,248,0.16)' };
+
+  const locationStr = [customer.city, customer.state, customer.country].filter(Boolean).join(', ') || 'Location not set';
+  const confirmNameMatches =
+    deleteModal.confirmName.trim().length > 0 &&
+    deleteModal.confirmName.trim().toLowerCase() === String(customer.customer_name || '').trim().toLowerCase();
+
+  return (
+    <div className="c360-shell" aria-label="Customer 360 Workspace">
+      {/* A. CUSTOMER IDENTITY HEADER */}
+      <div className="c360-header">
+        <div className="c360-identity-row">
+          <div style={{ display: 'flex', gap: '0.75rem', alignItems: 'flex-start', minWidth: 0 }}>
+            <div className="c360-avatar" aria-hidden="true">{initialsOf(customer.customer_name)}</div>
+            <div style={{ minWidth: 0 }}>
+              <div style={{ display: 'flex', alignItems: 'center', gap: '0.45rem', flexWrap: 'wrap' }}>
+                <h4 style={{ margin: 0, color: '#fff', fontSize: '1.12rem', lineHeight: 1.25, wordBreak: 'break-word' }}>
+                  {customer.customer_name}
+                </h4>
+                <span
+                  style={{
+                    fontSize: '0.68rem',
+                    fontWeight: 700,
+                    padding: '0.14rem 0.5rem',
+                    borderRadius: 999,
+                    background: isDeleted ? 'rgba(239,68,68,0.2)' : isArchived ? 'rgba(148,163,184,0.2)' : 'rgba(16,185,129,0.18)',
+                    color: isDeleted ? '#fca5a5' : isArchived ? '#cbd5e1' : '#34d399',
+                  }}
+                >
+                  {customer.customer_status || 'ACTIVE'}
+                </span>
+                <span
+                  style={{
+                    fontSize: '0.68rem',
+                    fontWeight: 700,
+                    padding: '0.14rem 0.5rem',
+                    borderRadius: 999,
+                    background: 'rgba(56,189,248,0.14)',
+                    color: '#7dd3fc',
+                  }}
+                >
+                  {String(customer.lifecycle_stage || 'NEW_CUSTOMER').replace(/_/g, ' ')}
+                </span>
+              </div>
+              <div style={{ fontSize: '0.74rem', color: '#94a3b8', marginTop: 3, display: 'flex', gap: '0.55rem', flexWrap: 'wrap' }}>
+                <span>ID: <strong style={{ color: '#cbd5e1' }}>{customer.external_customer_code || customer.id}</strong></span>
+                <span>·</span>
+                <span style={{ display: 'inline-flex', alignItems: 'center', gap: 3 }}>
+                  <MapPin size={11} /> {locationStr}
+                </span>
+              </div>
+            </div>
+          </div>
+
+          <button type="button" className="btn btn-secondary btn-sm" onClick={props.onClose} aria-label="Close Customer 360">
+            <X size={14} />
+          </button>
+        </div>
+
+        {/* Compact Identity Metadata Strip */}
+        <div className="c360-meta-grid">
+          <div>
+            <div style={{ color: '#64748b', fontSize: '0.67rem', textTransform: 'uppercase' }}>Primary Phone</div>
+            <div style={{ color: '#e2e8f0', fontWeight: 600, marginTop: 2 }}>{primaryPhone || 'Not recorded'}</div>
+          </div>
+          <div>
+            <div style={{ color: '#64748b', fontSize: '0.67rem', textTransform: 'uppercase' }}>Primary Email</div>
+            <div style={{ color: '#e2e8f0', fontWeight: 600, marginTop: 2, wordBreak: 'break-all' }}>{primaryEmail || 'Not recorded'}</div>
+          </div>
+          <div>
+            <div style={{ color: '#64748b', fontSize: '0.67rem', textTransform: 'uppercase' }}>Assigned Employee</div>
+            <div style={{ color: '#e2e8f0', fontWeight: 600, marginTop: 2, display: 'inline-flex', alignItems: 'center', gap: 4 }}>
+              <UserCheck size={11} color="#38bdf8" /> {selectedProfile.assignedEmployee?.displayName || 'Unassigned'}
+            </div>
+          </div>
+          <div>
+            <div style={{ color: '#64748b', fontSize: '0.67rem', textTransform: 'uppercase' }}>Last Interaction</div>
+            <div style={{ color: '#e2e8f0', fontWeight: 600, marginTop: 2, display: 'inline-flex', alignItems: 'center', gap: 4 }}>
+              <Clock size={11} color="#94a3b8" /> {lastInteractionDate}
+            </div>
+          </div>
+          <div>
+            <div style={{ color: '#64748b', fontSize: '0.67rem', textTransform: 'uppercase' }}>Relationship Space</div>
+            <div style={{ marginTop: 2 }}>
+              <span style={{ fontSize: '0.69rem', fontWeight: 700, padding: '0.12rem 0.45rem', borderRadius: 999, background: spaceStatusColor.bg, color: spaceStatusColor.color }}>
+                {spaceStatusColor.label}
+              </span>
+            </div>
+          </div>
+        </div>
+
+        {isDeleted && (
+          <div style={{ padding: '0.65rem 0.85rem', borderRadius: 8, background: 'rgba(239,68,68,0.14)', border: '1px solid rgba(248,113,113,0.4)', display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '0.5rem', fontSize: '0.78rem', color: '#fecaca' }}>
+            <span>
+              <strong>Soft-deleted record</strong> — excluded from active CRM, campaigns, and Relationship Space access.
+              {customer.delete_reason ? ` Reason: ${customer.delete_reason}` : ''}
+            </span>
+            <button type="button" className="btn btn-secondary btn-sm" onClick={() => void props.onRestoreDeletedCustomer()}>
+              <RotateCcw size={12} /> Restore Customer
+            </button>
+          </div>
+        )}
+
+        {/* B. GROUPED ACTION TOOLBAR */}
+        <div className="c360-toolbar">
+          <div className="c360-primary-actions">
+            {props.onAskAi && (
+              <button
+                type="button"
+                className="btn btn-primary btn-sm"
+                onClick={() =>
+                  props.onAskAi!(`Summarize ${customer.customer_name}'s relationship history and suggest the next follow-up.`, {
+                    customerId: customer.id,
+                    contextLabel: `Customer: ${customer.customer_name}`,
+                  })
+                }
+              >
+                <Sparkles size={13} /> Ask AI
+              </button>
+            )}
+            <button
+              type="button"
+              className="btn btn-primary btn-sm"
+              disabled={isDeleted}
+              onClick={() => {
+                setShowSendUpdate(v => !v);
+                setShowLogInteraction(false);
+                setShowScheduleFollowup(false);
+                setIsEditingCustomer(false);
+                setMoreMenuOpen(false);
+              }}
+            >
+              <Send size={13} /> Send Update
+            </button>
+            <button
+              type="button"
+              className="btn btn-secondary btn-sm"
+              disabled={isDeleted}
+              style={{ borderColor: 'rgba(52,211,153,0.45)', color: '#6ee7b7' }}
+              onClick={props.onOpenPrimaryWhatsApp}
+            >
+              <MessageCircle size={13} /> WhatsApp
+            </button>
+            <button
+              type="button"
+              className="btn btn-secondary btn-sm"
+              disabled={isDeleted}
+              onClick={() => {
+                setShowLogInteraction(v => !v);
+                setShowSendUpdate(false);
+                setShowScheduleFollowup(false);
+                setIsEditingCustomer(false);
+                setMoreMenuOpen(false);
+              }}
+            >
+              <MessageSquarePlus size={13} /> Record Interaction
+            </button>
+          </div>
+
+          {/* Secondary & Administrative Actions Menu */}
+          <div className="c360-menu-wrap">
+            <button
+              type="button"
+              className="btn btn-secondary btn-sm"
+              aria-expanded={moreMenuOpen}
+              aria-haspopup="menu"
+              onClick={() => setMoreMenuOpen(v => !v)}
+            >
+              <MoreHorizontal size={14} /> More Actions <ChevronDown size={12} />
+            </button>
+
+            {moreMenuOpen && (
+              <div className="c360-dropdown" role="menu" aria-label="Secondary and administrative customer actions">
+                <button
+                  type="button"
+                  role="menuitem"
+                  className="c360-dropdown-item"
+                  disabled={isDeleted}
+                  onClick={() => {
+                    setShowScheduleFollowup(true);
+                    setShowSendUpdate(false);
+                    setShowLogInteraction(false);
+                    setMoreMenuOpen(false);
+                  }}
+                >
+                  <CalendarClock size={13} /> Schedule Follow-up
+                </button>
+                {props.onOpenCommunicationCenter && !isDeleted && (
+                  <>
+                    <button
+                      type="button"
+                      role="menuitem"
+                      className="c360-dropdown-item"
+                      onClick={() => {
+                        setMoreMenuOpen(false);
+                        props.onOpenCommunicationCenter!([customer.id], 'SMS');
+                      }}
+                    >
+                      <Phone size={13} /> Send SMS
+                    </button>
+                    <button
+                      type="button"
+                      role="menuitem"
+                      className="c360-dropdown-item"
+                      onClick={() => {
+                        setMoreMenuOpen(false);
+                        props.onOpenCommunicationCenter!([customer.id], 'EMAIL');
+                      }}
+                    >
+                      <Mail size={13} /> Send Email
+                    </button>
+                    <button
+                      type="button"
+                      role="menuitem"
+                      className="c360-dropdown-item"
+                      onClick={() => {
+                        setMoreMenuOpen(false);
+                        props.onOpenCommunicationCenter!([customer.id], 'WHATSAPP_MESSENGER');
+                      }}
+                    >
+                      <Link2 size={13} /> Share Relationship Link
+                    </button>
+                  </>
+                )}
+                {propertiesEnabled && props.onFindMatchingProperties && !isDeleted && (
+                  <button
+                    type="button"
+                    role="menuitem"
+                    className="c360-dropdown-item"
+                    onClick={() => {
+                      setMoreMenuOpen(false);
+                      props.onFindMatchingProperties!(customer.id);
+                    }}
+                  >
+                    <Building2 size={13} /> Find Matching Properties
+                  </button>
+                )}
+                {props.onOpenCampaigns && (
+                  <button
+                    type="button"
+                    role="menuitem"
+                    className="c360-dropdown-item"
+                    onClick={() => {
+                      setMoreMenuOpen(false);
+                      props.onOpenCampaigns!();
+                    }}
+                  >
+                    <Megaphone size={13} /> Campaign Audience
+                  </button>
+                )}
+                <button
+                  type="button"
+                  role="menuitem"
+                  className="c360-dropdown-item"
+                  onClick={() => {
+                    setIsEditingCustomer(v => !v);
+                    setShowSendUpdate(false);
+                    setShowLogInteraction(false);
+                    setShowScheduleFollowup(false);
+                    setMoreMenuOpen(false);
+                  }}
+                >
+                  <Edit3 size={13} /> {isEditingCustomer ? 'Cancel Edit' : 'Edit Customer'}
+                </button>
+
+                <div className="c360-dropdown-sep" />
+
+                {!isDeleted && (
+                  <button
+                    type="button"
+                    role="menuitem"
+                    className="c360-dropdown-item"
+                    onClick={() => {
+                      setMoreMenuOpen(false);
+                      void props.onToggleArchiveCustomer();
+                    }}
+                  >
+                    {isArchived ? <><RotateCcw size={13} /> Restore from Archive</> : <><Archive size={13} /> Archive Customer</>}
+                  </button>
+                )}
+                <button
+                  type="button"
+                  role="menuitem"
+                  className="c360-dropdown-item danger"
+                  onClick={() => void props.onOpenDeleteModal()}
+                >
+                  <Trash2 size={13} /> Delete Customer…
+                </button>
+              </div>
+            )}
+          </div>
+        </div>
+      </div>
+
+      {/* CLEAN SINGLE-ROW SCROLLABLE SECTION TABS */}
+      <div className="c360-tabs" role="tablist" aria-label="Customer 360 sections">
+        {[
+          { id: 'OVERVIEW' as const, label: 'Overview' },
+          { id: 'PROJECTS' as const, label: `Projects & Purchases (${selectedProfile.purchases?.length || 0})` },
+          { id: 'FOLLOWUPS' as const, label: `Follow-ups (${openFollowupsCount})` },
+          { id: 'COMMUNICATIONS' as const, label: `Communications (${commHistory.length})` },
+          { id: 'SPACE' as const, label: 'Relationship Space' },
+          { id: 'TIMELINE' as const, label: `Timeline (${chronologicalTimeline.length})` },
+        ].map(t => (
+          <button
+            key={t.id}
+            type="button"
+            role="tab"
+            aria-selected={profileTab === t.id}
+            className={`c360-tab ${profileTab === t.id ? 'active' : ''}`}
+            onClick={() => setProfileTab(t.id)}
+          >
+            {t.label}
+          </button>
+        ))}
+      </div>
+
+      {/* MAIN WORKSPACE BODY */}
+      <div className="c360-body">
+        {noticeMsg && (
+          <div style={{ padding: '0.55rem 0.8rem', borderRadius: 8, background: 'rgba(16,185,129,0.12)', border: '1px solid rgba(16,185,129,0.32)', color: '#6ee7b7', fontSize: '0.78rem' }}>
+            {noticeMsg}
+          </div>
+        )}
+
+        {/* Contextual Action Drawers (appear cleanly at top when triggered) */}
+        {showSendUpdate && (
+          <form onSubmit={props.onSendIndividualUpdate} className="c360-section" style={{ borderColor: 'rgba(56,189,248,0.4)' }}>
+            <div className="c360-section-head">
+              <strong className="c360-section-title" style={{ color: '#7dd3fc' }}>
+                <Bell size={14} /> Publish Update to {customer.customer_name}&apos;s Personal Space
+              </strong>
+              <button type="button" className="btn btn-secondary btn-sm" onClick={() => setShowSendUpdate(false)}>Close</button>
+            </div>
+            <select value={updCategory} onChange={e => setUpdCategory(e.target.value as any)}>
+              <option value="CUSTOMER_UPDATE">Personal Update</option>
+              <option value="PROJECT_UPDATE">Project Update</option>
+              <option value="BOOKING_UPDATE">Booking Update</option>
+              <option value="APPOINTMENT_REMINDER">Appointment Reminder</option>
+            </select>
+            <input type="text" required value={updTitle} onChange={e => setUpdTitle(e.target.value)} placeholder="Update headline *" />
+            <textarea rows={3} required value={updMessage} onChange={e => setUpdMessage(e.target.value)} placeholder="Write the update message for this customer…" style={{ padding: '0.55rem', borderRadius: 6, background: '#070b14', color: '#fff', border: '1px solid var(--border-medium)' }} />
+            <button type="submit" className="btn btn-primary btn-sm" disabled={updSending}>
+              <Send size={13} /> {updSending ? 'Publishing…' : 'Publish Update & Queue Notification'}
+            </button>
+          </form>
+        )}
+
+        {showLogInteraction && (
+          <form onSubmit={props.onLogQuickInteraction} className="c360-section">
+            <div className="c360-section-head">
+              <strong className="c360-section-title"><MessageSquarePlus size={14} color="#38bdf8" /> Record Customer Interaction</strong>
+              <button type="button" className="btn btn-secondary btn-sm" onClick={() => setShowLogInteraction(false)}>Close</button>
+            </div>
+            <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(160px, 1fr))', gap: '0.5rem' }}>
+              <select value={interactionType} onChange={e => setInteractionType(e.target.value)}>
+                <option value="FOLLOWUP_CALL">Phone Call</option>
+                <option value="SITE_VISIT">Site Visit</option>
+                <option value="MEETING">Meeting</option>
+                <option value="NOTE">Relationship Note</option>
+              </select>
+              <input type="text" required value={interactionTitle} onChange={e => setInteractionTitle(e.target.value)} placeholder="Interaction summary *" />
+            </div>
+            <button type="submit" className="btn btn-primary btn-sm">Save Interaction</button>
+          </form>
+        )}
+
+        {showScheduleFollowup && (
+          <form onSubmit={props.onScheduleQuickFollowup} className="c360-section">
+            <div className="c360-section-head">
+              <strong className="c360-section-title"><CalendarClock size={14} color="#38bdf8" /> Schedule Follow-up</strong>
+              <button type="button" className="btn btn-secondary btn-sm" onClick={() => setShowScheduleFollowup(false)}>Close</button>
+            </div>
+            <input type="text" required value={quickFupTitle} onChange={e => setQuickFupTitle(e.target.value)} placeholder="Follow-up purpose *" />
+            <input type="datetime-local" required value={quickFupDueAt} onChange={e => setQuickFupDueAt(e.target.value)} />
+            <input type="text" value={quickFupNotes} onChange={e => setQuickFupNotes(e.target.value)} placeholder="Notes (optional)" />
+            <button type="submit" className="btn btn-primary btn-sm">Save Follow-up</button>
+          </form>
+        )}
+
+        {isEditingCustomer && (
+          <form onSubmit={props.onSaveCustomerEdit} className="c360-section">
+            <div className="c360-section-head">
+              <strong className="c360-section-title"><Edit3 size={14} color="#38bdf8" /> Edit Customer Details</strong>
+              <button type="button" className="btn btn-secondary btn-sm" onClick={() => setIsEditingCustomer(false)}>Cancel</button>
+            </div>
+            <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(160px, 1fr))', gap: '0.5rem' }}>
+              <input type="text" value={editName} onChange={e => setEditName(e.target.value)} placeholder="Customer Name *" required />
+              <input type="text" value={editCity} onChange={e => setEditCity(e.target.value)} placeholder="City" />
+              <input type="text" value={editAddress} onChange={e => setEditAddress(e.target.value)} placeholder="Address" style={{ gridColumn: '1 / -1' }} />
+              <input type="text" value={editNotes} onChange={e => setEditNotes(e.target.value)} placeholder="Notes" style={{ gridColumn: '1 / -1' }} />
+            </div>
+            <button type="submit" className="btn btn-primary btn-sm">Save Changes</button>
+          </form>
+        )}
+
+        {/* Tracked WhatsApp Click-to-Chat Composer */}
+        {waComposer && (
+          <div className="c360-section" style={{ background: 'rgba(16,185,129,0.08)', borderColor: 'rgba(52,211,153,0.38)' }}>
+            <div className="c360-section-head">
+              <strong className="c360-section-title" style={{ color: '#6ee7b7' }}>
+                <MessageCircle size={14} /> WhatsApp Message to {waComposer.customerName} ({waComposer.displayE164})
+              </strong>
+              <button type="button" className="btn btn-secondary btn-sm" onClick={() => setWaComposer(null)}>Close</button>
+            </div>
+            {waComposer.optedOut && (
+              <div role="alert" style={{ padding: '0.55rem 0.7rem', borderRadius: 6, background: 'rgba(239,68,68,0.14)', color: '#fca5a5', fontSize: '0.78rem' }}>
+                This customer has opted out of WhatsApp messages. Respect their consent preference before contacting them.
+              </div>
+            )}
+            <textarea
+              rows={3}
+              value={waComposer.message}
+              onChange={e => setWaComposer((prev: any) => (prev ? { ...prev, message: e.target.value } : null))}
+              style={{ width: '100%', padding: '0.55rem', borderRadius: 6, background: '#0f172a', color: '#fff', border: '1px solid rgba(148,163,184,0.28)', fontSize: '0.8rem' }}
+            />
+            <div style={{ display: 'flex', gap: '0.45rem', flexWrap: 'wrap', alignItems: 'center' }}>
+              <button
+                type="button"
+                className="btn btn-secondary btn-sm"
+                disabled={waComposer.loadingLink}
+                onClick={async () => {
+                  setWaComposer((prev: any) => (prev ? { ...prev, loadingLink: true } : null));
+                  try {
+                    const res = await props.onIssueShortLink(waComposer.customerId, false);
+                    const fullUrl = res.shareUrl;
+                    if (!fullUrl) {
+                      throw new Error(res.shareWarning || 'A public customer domain must be configured before sharing this link.');
+                    }
+                    setWaComposer((prev: any) =>
+                      prev
+                        ? {
+                            ...prev,
+                            shortUrl: fullUrl,
+                            message: buildRelationshipSpaceWhatsAppMessage({ customerName: prev.customerName, relationshipUrl: fullUrl }),
+                            loadingLink: false,
+                          }
+                        : null
+                    );
+                  } catch (err: any) {
+                    props.onError(err?.message || 'Unable to resolve customer link.');
+                    setWaComposer((prev: any) => (prev ? { ...prev, loadingLink: false } : null));
+                  }
+                }}
+              >
+                {waComposer.loadingLink ? 'Resolving Permanent Link…' : 'Insert Permanent Customer Link'}
+              </button>
+              {!waComposer.optedOut && buildWhatsAppClickToChatUrl(waComposer.rawPhone, waComposer.message) && (
+                <button
+                  type="button"
+                  className="btn btn-primary btn-sm"
+                  onClick={() =>
+                    void props.onOpenTrackedWhatsApp(
+                      waComposer.customerId,
+                      waComposer.customerName,
+                      waComposer.rawPhone,
+                      waComposer.message,
+                      waComposer.shortUrl
+                    )
+                  }
+                >
+                  <ExternalLink size={12} /> Open in WhatsApp (Review &amp; Send)
+                </button>
+              )}
+              {waManualItemId && (
+                <button type="button" className="btn btn-outline-gold btn-sm" onClick={() => void props.onConfirmManualWhatsAppSent()}>
+                  <CheckCircle2 size={12} /> Confirm Manually Sent
+                </button>
+              )}
+              <button
+                type="button"
+                className="btn btn-secondary btn-sm"
+                onClick={() => {
+                  try {
+                    navigator.clipboard.writeText(waComposer.message);
+                    props.onNotice('WhatsApp message copied to clipboard.');
+                  } catch {}
+                }}
+              >
+                <Copy size={12} /> Copy Message
+              </button>
+            </div>
+          </div>
+        )}
+
+        {/* ==================== TAB 1: OVERVIEW ==================== */}
+        {profileTab === 'OVERVIEW' && (
+          <>
+            {/* 1. Relationship Overview */}
+            <section className="c360-section" aria-label="Relationship Overview">
+              <div className="c360-section-head">
+                <h5 className="c360-section-title"><ShieldCheck size={14} color="#34d399" /> Relationship Overview</h5>
+                {selectedProfile.dataReliability && (
+                  <span style={{ fontSize: '0.72rem', fontWeight: 600, color: '#38bdf8' }}>
+                    {humanizeTrustStatus(selectedProfile.dataReliability.overallTrustStatus)}
+                  </span>
+                )}
+              </div>
+              <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(110px, 1fr))', gap: '0.5rem' }}>
+                {[
+                  { label: 'Purchases', value: selectedProfile.purchases?.length || 0 },
+                  { label: 'Open Follow-ups', value: openFollowupsCount },
+                  { label: 'Communications', value: commHistory.length },
+                  { label: 'Personal Space', value: spaceStatusColor.label },
+                ].map(kpi => (
+                  <div key={kpi.label} style={{ padding: '0.55rem 0.7rem', borderRadius: 8, background: '#070b14', border: '1px solid var(--border-subtle)' }}>
+                    <div style={{ fontSize: '0.68rem', color: '#94a3b8' }}>{kpi.label}</div>
+                    <div style={{ fontSize: '0.98rem', fontWeight: 700, color: '#fff', marginTop: 2 }}>{kpi.value}</div>
+                  </div>
+                ))}
+              </div>
+              {selectedProfile.dataReliability && (
+                <div style={{ fontSize: '0.78rem', color: '#cbd5e1', display: 'flex', flexDirection: 'column', gap: '0.25rem' }}>
+                  <div>
+                    {humanizeCompleteness(Number(selectedProfile.dataReliability.completenessScore || 0))} ·{' '}
+                    {humanizeActivityState(selectedProfile.inactivityState?.classification)}
+                  </div>
+                  {selectedProfile.purchaseCohort && (
+                    <div style={{ color: '#94a3b8', fontSize: '0.75rem' }}>
+                      <strong style={{ color: '#e2e8f0' }}>Purchase Cohort:</strong> {humanizeCohortLabel(selectedProfile.purchaseCohort.cohortLabel)}
+                    </div>
+                  )}
+                  {selectedProfile.relationshipPriority?.recommendedNextAction && (
+                    <div style={{ color: '#7dd3fc', fontSize: '0.76rem' }}>
+                      <strong>Recommended Next Action:</strong> {selectedProfile.relationshipPriority.recommendedNextAction}
+                    </div>
+                  )}
+                  {customer.notes && (
+                    <div style={{ color: '#94a3b8', fontSize: '0.75rem', marginTop: 2 }}>
+                      <strong style={{ color: '#cbd5e1' }}>Notes:</strong> {customer.notes}
+                    </div>
+                  )}
+                </div>
+              )}
+            </section>
+
+            {/* 2. Contact Information (Enhanced Contact Channels) */}
+            <section className="c360-section" aria-label="Contact Information">
+              <div className="c360-section-head">
+                <h5 className="c360-section-title"><Phone size={14} color="#38bdf8" /> Contact Information ({selectedProfile.contacts?.length || 0})</h5>
+                <button type="button" className="btn btn-secondary btn-sm" onClick={() => setShowAddContactForm(v => !v)}>
+                  <Plus size={12} /> {showAddContactForm ? 'Close' : 'Add Contact'}
+                </button>
+              </div>
+
+              {(!selectedProfile.contacts || selectedProfile.contacts.length === 0) ? (
+                <div style={{ fontSize: '0.78rem', color: '#fbbf24' }}>
+                  No phone number or email recorded yet. Add a contact channel to enable WhatsApp, SMS, or Email outreach.
+                </div>
+              ) : (
+                <div style={{ display: 'flex', flexDirection: 'column', gap: '0.45rem' }}>
+                  {selectedProfile.contacts.map((ct: any) => {
+                    const isEmail = String(ct.contact_type || '').toUpperCase().includes('EMAIL');
+                    const phoneNorm = !isEmail ? normalizePhoneForWhatsApp(ct.normalized_value || ct.raw_value) : null;
+                    const isVerified = String(ct.verification_status || '').toUpperCase() === 'VERIFIED';
+                    const consentInfo = consentForChannel(isEmail);
+                    const isEditing = editingContactId === ct.id;
+
+                    return (
+                      <div key={ct.id} style={{ padding: '0.65rem 0.75rem', borderRadius: 8, background: '#070b14', border: '1px solid var(--border-subtle)', display: 'flex', flexDirection: 'column', gap: '0.45rem' }}>
+                        {isEditing ? (
+                          <div style={{ display: 'flex', gap: '0.45rem', flexWrap: 'wrap', alignItems: 'center' }}>
+                            <input
+                              type="text"
+                              value={editingContactValue}
+                              onChange={e => setEditingContactValue(e.target.value)}
+                              style={{ flex: '1 1 180px' }}
+                            />
+                            <select value={editingContactVer} onChange={e => setEditingContactVer(e.target.value as any)}>
+                              <option value="UNVERIFIED">Not Verified</option>
+                              <option value="PENDING_REVIEW">Pending Review</option>
+                              <option value="VERIFIED">Verified</option>
+                              <option value="DISPUTED">Disputed</option>
+                            </select>
+                            <button type="button" className="btn btn-primary btn-sm" onClick={() => void props.onSaveContactEdit(ct.id)}>Save</button>
+                            <button type="button" className="btn btn-secondary btn-sm" onClick={() => setEditingContactId(null)}>Cancel</button>
+                          </div>
+                        ) : (
+                          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', flexWrap: 'wrap', gap: '0.5rem' }}>
+                            <div style={{ display: 'flex', flexDirection: 'column', gap: '0.25rem', minWidth: 0 }}>
+                              <div style={{ display: 'flex', alignItems: 'center', gap: '0.4rem', flexWrap: 'wrap' }}>
+                                {isEmail ? <Mail size={13} color="#38bdf8" /> : <Phone size={13} color="#34d399" />}
+                                <strong style={{ color: '#fff', fontSize: '0.84rem', wordBreak: 'break-all' }}>
+                                  {!isEmail && phoneNorm?.valid ? phoneNorm.displayE164 : (ct.normalized_value || ct.raw_value)}
+                                </strong>
+                                <span style={{ fontSize: '0.67rem', color: '#94a3b8', textTransform: 'uppercase' }}>
+                                  {String(ct.contact_type).replace(/_/g, ' ')}
+                                </span>
+                                {ct.is_primary ? (
+                                  <span style={{ fontSize: '0.66rem', fontWeight: 700, padding: '0.1rem 0.4rem', borderRadius: 999, background: 'rgba(56,189,248,0.16)', color: '#7dd3fc' }}>
+                                    Primary
+                                  </span>
+                                ) : null}
+                              </div>
+                              <div style={{ display: 'flex', gap: '0.4rem', flexWrap: 'wrap', fontSize: '0.7rem' }}>
+                                <span style={{ padding: '0.1rem 0.45rem', borderRadius: 999, background: isVerified ? 'rgba(16,185,129,0.16)' : 'rgba(251,191,36,0.14)', color: isVerified ? '#34d399' : '#fbbf24', fontWeight: 600 }}>
+                                  {isVerified ? 'Verified' : 'Verification Missing'}
+                                </span>
+                                <span style={{ padding: '0.1rem 0.45rem', borderRadius: 999, background: 'rgba(148,163,184,0.14)', color: !isEmail && !phoneNorm?.valid ? '#fca5a5' : '#cbd5e1' }}>
+                                  {isEmail ? 'Channel: Email' : phoneNorm?.valid ? 'Channels: WhatsApp · SMS · Call' : 'Invalid phone format'}
+                                </span>
+                                <span style={{ padding: '0.1rem 0.45rem', borderRadius: 999, background: 'rgba(15,23,42,0.9)', border: `1px solid ${consentInfo.color}44`, color: consentInfo.color, fontWeight: 600 }}>
+                                  {consentInfo.label}
+                                </span>
+                              </div>
+                            </div>
+
+                            <div style={{ display: 'flex', gap: '0.35rem', flexWrap: 'wrap' }}>
+                              {!isEmail && phoneNorm?.valid && (
+                                <a href={`tel:${phoneNorm.displayE164}`} className="btn btn-secondary btn-sm" style={{ textDecoration: 'none' }}>
+                                  Call
+                                </a>
+                              )}
+                              <button
+                                type="button"
+                                className="btn btn-secondary btn-sm"
+                                onClick={() => {
+                                  try {
+                                    navigator.clipboard.writeText(String(ct.normalized_value || ct.raw_value));
+                                    props.onNotice(`${isEmail ? 'Email' : 'Phone'} copied.`);
+                                  } catch {}
+                                }}
+                              >
+                                <Copy size={11} /> Copy
+                              </button>
+                              <button
+                                type="button"
+                                className="btn btn-secondary btn-sm"
+                                onClick={() => {
+                                  setEditingContactId(ct.id);
+                                  setEditingContactValue(String(ct.raw_value || ct.normalized_value || ''));
+                                  setEditingContactVer((ct.verification_status || 'UNVERIFIED') as any);
+                                }}
+                              >
+                                <Edit3 size={11} /> Edit
+                              </button>
+                            </div>
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+
+              {showAddContactForm && (
+                <form onSubmit={props.onAddContact} style={{ display: 'flex', gap: '0.45rem', flexWrap: 'wrap', marginTop: '0.25rem' }}>
+                  <select value={contactType} onChange={e => setContactType(e.target.value as any)}>
+                    <option value="PHONE">Phone</option>
+                    <option value="ALTERNATE_PHONE">Alt Phone</option>
+                    <option value="EMAIL">Email</option>
+                    <option value="ALTERNATE_EMAIL">Alt Email</option>
+                  </select>
+                  <input type="text" required value={contactValue} onChange={e => setContactValue(e.target.value)} placeholder="Add phone or email" style={{ flex: '1 1 180px' }} />
+                  <button type="submit" className="btn btn-primary btn-sm">Add Contact</button>
+                </form>
+              )}
+            </section>
+
+            {/* 3. Customer Interests */}
+            <section className="c360-section" aria-label="Customer Interests">
+              <div className="c360-section-head">
+                <h5 className="c360-section-title"><Building2 size={14} color="#38bdf8" /> Customer Interests &amp; Preferences</h5>
+                <button type="button" className="btn btn-secondary btn-sm" onClick={() => setShowEditPrefsForm(v => !v)}>
+                  <Edit3 size={12} /> {showEditPrefsForm ? 'Close' : 'Edit Interests'}
+                </button>
+              </div>
+              {!showEditPrefsForm ? (
+                <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(140px, 1fr))', gap: '0.5rem', fontSize: '0.76rem' }}>
+                  <div>
+                    <div style={{ color: '#64748b', fontSize: '0.68rem' }}>Preferred Locations</div>
+                    <div style={{ color: '#e2e8f0', marginTop: 2 }}>{prefCities || 'Not recorded'}</div>
+                  </div>
+                  <div>
+                    <div style={{ color: '#64748b', fontSize: '0.68rem' }}>Max Budget</div>
+                    <div style={{ color: '#e2e8f0', marginTop: 2 }}>{prefBudgetMax ? `₹${Number(prefBudgetMax).toLocaleString()}` : 'Not recorded'}</div>
+                  </div>
+                  <div>
+                    <div style={{ color: '#64748b', fontSize: '0.68rem' }}>Min Area (Sq.Ft)</div>
+                    <div style={{ color: '#e2e8f0', marginTop: 2 }}>{prefAreaMin || 'Not recorded'}</div>
+                  </div>
+                  <div>
+                    <div style={{ color: '#64748b', fontSize: '0.68rem' }}>Preferred Facing</div>
+                    <div style={{ color: '#e2e8f0', marginTop: 2 }}>{prefFacing || 'Not recorded'}</div>
+                  </div>
+                  {prefNotes && (
+                    <div style={{ gridColumn: '1 / -1', color: '#94a3b8' }}>
+                      <strong style={{ color: '#cbd5e1' }}>Notes:</strong> {prefNotes}
+                    </div>
+                  )}
+                </div>
+              ) : (
+                <form onSubmit={props.onSavePreferences} style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(160px, 1fr))', gap: '0.45rem' }}>
+                  <input type="text" value={prefCities} onChange={e => setPrefCities(e.target.value)} placeholder="Preferred Cities (comma separated)" />
+                  <input type="text" value={prefFacing} onChange={e => setPrefFacing(e.target.value)} placeholder="Preferred Facing (e.g., East)" />
+                  <input type="number" value={prefBudgetMax} onChange={e => setPrefBudgetMax(e.target.value)} placeholder="Max Budget (INR)" />
+                  <input type="number" value={prefAreaMin} onChange={e => setPrefAreaMin(e.target.value)} placeholder="Min Area (Sq.Ft)" />
+                  <input type="text" value={prefNotes} onChange={e => setPrefNotes(e.target.value)} placeholder="Preference notes" style={{ gridColumn: '1 / -1' }} />
+                  <button type="submit" className="btn btn-primary btn-sm" style={{ gridColumn: '1 / -1' }}>Save Customer Interests</button>
+                </form>
+              )}
+            </section>
+
+            {/* 4. AI-Generated Customer Insights */}
+            <section className="c360-section" aria-label="AI-generated Customer Insights">
+              <div className="c360-section-head">
+                <h5 className="c360-section-title"><Sparkles size={14} color="#38bdf8" /> AI-Generated Customer Insights</h5>
+              </div>
+              {Array.isArray(selectedProfile.relationshipInsights) && selectedProfile.relationshipInsights.length > 0 ? (
+                <div style={{ display: 'flex', flexDirection: 'column', gap: '0.4rem' }}>
+                  {selectedProfile.relationshipInsights.slice(0, 5).map((ins: any, idx: number) => (
+                    <div key={idx} style={{ padding: '0.55rem 0.7rem', background: 'rgba(56,189,248,0.08)', border: '1px solid rgba(56,189,248,0.22)', borderRadius: 8, fontSize: '0.76rem', color: '#cbd5e1' }}>
+                      <strong style={{ color: '#7dd3fc' }}>{String(ins.insightType).replace(/_/g, ' ')}:</strong> {ins.explanation}
+                    </div>
+                  ))}
+                </div>
+              ) : (
+                <div style={{ fontSize: '0.76rem', color: '#94a3b8' }}>No automated relationship insights generated yet. Use Ask AI above for a live summary.</div>
+              )}
+              {Array.isArray(selectedProfile.recommendations) && selectedProfile.recommendations.length > 0 && (
+                <div style={{ display: 'flex', flexDirection: 'column', gap: '0.35rem', marginTop: '0.25rem' }}>
+                  {selectedProfile.recommendations.slice(0, 4).map((rec: any) => (
+                    <div key={rec.id} style={{ padding: '0.5rem 0.7rem', background: '#070b14', border: '1px solid var(--border-subtle)', borderRadius: 8, fontSize: '0.75rem', color: '#cbd5e1' }}>
+                      <strong style={{ color: '#34d399' }}>{rec.title}</strong> — {rec.explanation}
+                    </div>
+                  ))}
+                </div>
+              )}
+            </section>
+          </>
+        )}
+
+        {/* ==================== TAB 2: PROJECTS & PURCHASES ==================== */}
+        {profileTab === 'PROJECTS' && (
+          <>
+            <section className="c360-section" aria-label="Projects and Purchases">
+              <div className="c360-section-head">
+                <h5 className="c360-section-title"><ShoppingBag size={14} color="#38bdf8" /> Projects &amp; Purchases ({selectedProfile.purchases?.length || 0})</h5>
+                <button type="button" className="btn btn-secondary btn-sm" onClick={() => setShowRecordPurchaseForm(v => !v)}>
+                  <Plus size={12} /> {showRecordPurchaseForm ? 'Close' : 'Record Purchase'}
+                </button>
+              </div>
+              {(!selectedProfile.purchases || selectedProfile.purchases.length === 0) ? (
+                <div style={{ fontSize: '0.78rem', color: '#94a3b8' }}>No purchases have been recorded for this customer yet.</div>
+              ) : (
+                selectedProfile.purchases.map((p: any) => (
+                  <div key={p.id} style={{ padding: '0.65rem 0.75rem', background: '#070b14', border: '1px solid var(--border-subtle)', borderRadius: 8, fontSize: '0.79rem' }}>
+                    <div style={{ fontWeight: 700, color: '#fff' }}>
+                      {p.project_name || p.project_name_raw || 'Unlinked Project'}
+                      {p.property_number || p.property_number_raw ? ` · Unit ${p.property_number || p.property_number_raw}` : ''}
+                    </div>
+                    <div style={{ color: '#94a3b8', marginTop: 3 }}>
+                      Amount: <strong style={{ color: '#e2e8f0' }}>{p.amount !== null ? `${p.currency} ${Number(p.amount).toLocaleString()}` : '—'}</strong> · Date: {p.purchase_date || '—'} · {p.transaction_status} ({humanizeVerificationLabel(p.verification_status)})
+                    </div>
+                  </div>
+                ))
+              )}
+
+              {showRecordPurchaseForm && (
+                <form onSubmit={props.onRecordPurchase} style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(150px, 1fr))', gap: '0.45rem', marginTop: '0.35rem' }}>
+                  <select value={purchProjectId} onChange={e => setPurchProjectId(e.target.value)}>
+                    <option value="">Project (Optional)</option>
+                    {projects.map(p => <option key={p.id} value={p.id}>{p.name}</option>)}
+                  </select>
+                  <input type="number" step="0.01" value={purchAmount} onChange={e => setPurchAmount(e.target.value)} placeholder="Amount (INR)" />
+                  <input type="date" value={purchDate} onChange={e => setPurchDate(e.target.value)} />
+                  <input type="text" value={purchRef} onChange={e => setPurchRef(e.target.value)} placeholder="Reference #" />
+                  <button type="submit" className="btn btn-primary btn-sm" style={{ gridColumn: '1 / -1' }}>Save Purchase</button>
+                </form>
+              )}
+            </section>
+
+            <section className="c360-section" aria-label="Property Matching History">
+              <h5 className="c360-section-title"><Building2 size={14} color="#38bdf8" /> Property Matching History ({selectedProfile.matchingHistory?.length || 0})</h5>
+              {Array.isArray(selectedProfile.matchingHistory) && selectedProfile.matchingHistory.length > 0 ? (
+                selectedProfile.matchingHistory.slice(0, 6).map((run: any) => (
+                  <div key={run.id} style={{ padding: '0.55rem 0.7rem', background: '#070b14', borderRadius: 8, border: '1px solid var(--border-subtle)', fontSize: '0.76rem', color: '#94a3b8' }}>
+                    <strong style={{ color: '#e2e8f0' }}>{run.matchedCount} matched</strong> / {run.candidateCount} evaluated · {run.algorithmVersion} (v{run.configVersion}) · {run.createdAt ? new Date(run.createdAt).toLocaleDateString() : ''}
+                  </div>
+                ))
+              ) : (
+                <div style={{ fontSize: '0.76rem', color: '#94a3b8' }}>No property matching runs recorded for this customer yet.</div>
+              )}
+            </section>
+          </>
+        )}
+
+        {/* ==================== TAB 3: FOLLOW-UPS ==================== */}
+        {profileTab === 'FOLLOWUPS' && (
+          <section className="c360-section" aria-label="Follow-ups">
+            <div className="c360-section-head">
+              <h5 className="c360-section-title"><CalendarClock size={14} color="#38bdf8" /> Scheduled Follow-ups ({selectedProfile.followups?.length || 0})</h5>
+              <button type="button" className="btn btn-primary btn-sm" disabled={isDeleted} onClick={() => setShowScheduleFollowup(true)}>
+                <Plus size={12} /> Schedule Follow-up
+              </button>
+            </div>
+            {(!selectedProfile.followups || selectedProfile.followups.length === 0) ? (
+              <div style={{ fontSize: '0.78rem', color: '#94a3b8' }}>No follow-ups scheduled for this customer yet.</div>
+            ) : (
+              selectedProfile.followups.map((f: any) => {
+                const isOpen = ['OPEN', 'PENDING'].includes(String(f.status || '').toUpperCase());
+                return (
+                  <div key={f.id} style={{ padding: '0.6rem 0.75rem', background: '#070b14', border: '1px solid var(--border-subtle)', borderRadius: 8, fontSize: '0.78rem', display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '0.5rem', flexWrap: 'wrap' }}>
+                    <div>
+                      <strong style={{ color: '#f8fafc' }}>{f.title}</strong>
+                      <div style={{ color: '#94a3b8', fontSize: '0.73rem', marginTop: 2 }}>
+                        Status: <strong style={{ color: isOpen ? '#fbbf24' : '#34d399' }}>{f.status}</strong> · Due {new Date(f.due_at).toLocaleString()}
+                      </div>
+                    </div>
+                    {isOpen && (
+                      <button type="button" className="btn btn-secondary btn-sm" onClick={() => void props.onCompleteInlineFollowup(f.id)}>
+                        <CheckCircle2 size={12} /> Mark Completed
+                      </button>
+                    )}
+                  </div>
+                );
+              })
+            )}
+          </section>
+        )}
+
+        {/* ==================== TAB 4: COMMUNICATIONS ==================== */}
+        {profileTab === 'COMMUNICATIONS' && (
+          <>
+            <section className="c360-section" aria-label="Communication Activity">
+              <div className="c360-section-head">
+                <h5 className="c360-section-title"><Send size={14} color="#38bdf8" /> Communication Activity ({commHistory.length})</h5>
+                <button type="button" className="btn btn-secondary btn-sm" onClick={() => void props.onRefreshCommHistory(customer.id)}>
+                  <RefreshCw size={12} /> Refresh
+                </button>
+              </div>
+              {commHistoryLoading ? (
+                <div style={{ fontSize: '0.78rem', color: '#94a3b8' }}>Loading communication history…</div>
+              ) : commHistory.length === 0 ? (
+                <div style={{ fontSize: '0.78rem', color: '#94a3b8' }}>No WhatsApp, SMS, or email communications recorded for this customer yet.</div>
+              ) : (
+                <div style={{ display: 'flex', flexDirection: 'column', gap: '0.45rem' }}>
+                  {commHistory.slice(0, 25).map((ev: any) => {
+                    const st = COMM_STATUS_STYLE[ev.status] || { label: String(ev.status).replace(/_/g, ' '), color: '#7dd3fc', bg: 'rgba(56,189,248,0.14)' };
+                    return (
+                      <div key={ev.id} style={{ padding: '0.6rem 0.75rem', borderRadius: 8, background: '#070b14', border: '1px solid var(--border-subtle)', fontSize: '0.77rem' }}>
+                        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '0.4rem' }}>
+                          <strong style={{ color: '#fff' }}>{ev.title}</strong>
+                          <span style={{ fontSize: '0.68rem', fontWeight: 700, padding: '0.14rem 0.5rem', borderRadius: 999, background: st.bg, color: st.color }}>
+                            {st.label}
+                          </span>
+                        </div>
+                        <div style={{ color: '#94a3b8', marginTop: 3 }}>
+                          {String(ev.channel).replace(/_/g, ' ')} · {ev.deliveryMode === 'MANUAL_ASSISTED' ? 'Manual Assisted' : 'Automated Provider'} · {ev.recipientAddress || '—'} · {ev.timestamp ? new Date(ev.timestamp).toLocaleString() : ''}
+                        </div>
+                        {ev.errorMessage && <div style={{ color: '#fca5a5', marginTop: 3 }}>{ev.errorMessage}</div>}
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+            </section>
+
+            <section className="c360-section" aria-label="Consent and Campaign Participation">
+              <h5 className="c360-section-title"><ShieldCheck size={14} color="#34d399" /> Channel Consent &amp; Campaign Participation</h5>
+              {Array.isArray(selectedProfile.consents) && selectedProfile.consents.length > 0 ? (
+                <div style={{ display: 'flex', gap: '0.45rem', flexWrap: 'wrap' }}>
+                  {selectedProfile.consents.map((c: any) => (
+                    <span key={c.id} style={{ fontSize: '0.73rem', padding: '0.24rem 0.55rem', borderRadius: 999, background: '#070b14', border: '1px solid var(--border-subtle)', color: c.consent_status === 'OPTED_IN' ? '#6ee7b7' : c.consent_status === 'OPTED_OUT' ? '#fca5a5' : '#fbbf24' }}>
+                      {String(c.channel_type).replace(/_/g, ' ')}: {c.consent_status === 'OPTED_IN' ? 'Opted In' : c.consent_status === 'OPTED_OUT' ? 'Opted Out' : 'Unconfirmed'}
+                    </span>
+                  ))}
+                </div>
+              ) : (
+                <div style={{ fontSize: '0.76rem', color: '#fbbf24' }}>Marketing communication consents have not been confirmed yet.</div>
+              )}
+
+              {Array.isArray(selectedProfile.campaignParticipation) && selectedProfile.campaignParticipation.length > 0 && (
+                <div style={{ display: 'flex', flexDirection: 'column', gap: '0.35rem', marginTop: '0.25rem' }}>
+                  {selectedProfile.campaignParticipation.slice(0, 6).map((cp: any) => (
+                    <div key={`${cp.snapshotId}-${cp.campaignId}`} style={{ padding: '0.5rem 0.65rem', background: '#070b14', borderRadius: 6, fontSize: '0.75rem', color: '#94a3b8' }}>
+                      <strong style={{ color: '#e2e8f0' }}>{cp.campaignName}</strong> ({cp.channelType}) · {cp.eligibilityStatus}
+                      {cp.exclusionReason ? ` — ${cp.exclusionReason}` : ''}
+                    </div>
+                  ))}
+                </div>
+              )}
+            </section>
+          </>
+        )}
+
+        {/* ==================== TAB 5: RELATIONSHIP SPACE ==================== */}
+        {profileTab === 'SPACE' && (
+          <section className="c360-section" aria-label="Relationship Space" style={{ borderColor: 'rgba(56,189,248,0.32)' }}>
+            <div className="c360-section-head">
+              <h5 className="c360-section-title"><Link2 size={14} color="#38bdf8" /> Permanent Customer Relationship Space</h5>
+              <span style={{ fontSize: '0.7rem', fontWeight: 700, padding: '0.16rem 0.55rem', borderRadius: 999, background: spaceStatusColor.bg, color: spaceStatusColor.color }}>
+                {spaceStatusColor.label}
+              </span>
+            </div>
+
+            {personalSpace?.shortRelationshipPath ? (
+              <>
+                <div style={{ fontSize: '0.8rem', color: '#e2e8f0', wordBreak: 'break-all', padding: '0.6rem 0.75rem', borderRadius: 8, background: '#070b14', border: '1px solid rgba(56,189,248,0.28)' }}>
+                  {personalSpace.shareUrl || personalSpace.shortRelationshipPath}
+                </div>
+                {personalSpace.shareWarning && (
+                  <div style={{ fontSize: '0.74rem', color: '#fbbf24' }}>{personalSpace.shareWarning}</div>
+                )}
+                <div style={{ display: 'flex', gap: '1rem', flexWrap: 'wrap', fontSize: '0.74rem', color: '#94a3b8' }}>
+                  <span>Last shared: <strong style={{ color: '#e2e8f0' }}>{personalSpace.lastSharedAt ? new Date(personalSpace.lastSharedAt).toLocaleString() : 'Never shared yet'}</strong></span>
+                  <span>Last visited: <strong style={{ color: '#e2e8f0' }}>{personalSpace.lastAccessedAt ? new Date(personalSpace.lastAccessedAt).toLocaleString() : 'Not visited yet'}</strong></span>
+                </div>
+                <div style={{ display: 'flex', gap: '0.45rem', flexWrap: 'wrap' }}>
+                  <button
+                    type="button"
+                    className="btn btn-primary btn-sm"
+                    onClick={() => {
+                      const toCopy = personalSpace.shareUrl || `${window.location.origin}${personalSpace.shortRelationshipPath}`;
+                      try {
+                        navigator.clipboard.writeText(toCopy);
+                        props.onNotice('Permanent Relationship Space link copied.');
+                      } catch {}
+                      void props.onLogUrlCopied(customer.id);
+                    }}
+                  >
+                    <Copy size={12} /> Copy Link
+                  </button>
+                  <a
+                    href={personalSpace.shortRelationshipPath}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="btn btn-secondary btn-sm"
+                    style={{ textDecoration: 'none' }}
+                  >
+                    <ExternalLink size={12} /> Preview
+                  </a>
+                  {props.onOpenCommunicationCenter && !isDeleted && (
+                    <button
+                      type="button"
+                      className="btn btn-secondary btn-sm"
+                      onClick={() => props.onOpenCommunicationCenter!([customer.id], 'WHATSAPP_MESSENGER')}
+                    >
+                      <Send size={12} /> Share Link
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    className="btn btn-secondary btn-sm"
+                    disabled={isDeleted}
+                    onClick={() => {
+                      if (window.confirm('Rotate this customer’s permanent link? Their previous link will stop working immediately.')) {
+                        void props.onLoadPersonalSpace(customer.id, true);
+                      }
+                    }}
+                  >
+                    <RefreshCw size={12} /> Rotate Link
+                  </button>
+                  <button
+                    type="button"
+                    className="btn btn-secondary btn-sm"
+                    style={{ color: '#fca5a5' }}
+                    onClick={() => {
+                      if (window.confirm('Revoke access to this customer’s personal space? Their current link will stop working immediately.')) {
+                        void props.onRevokePersonalSpace();
+                      }
+                    }}
+                  >
+                    <ShieldAlert size={12} /> Revoke Access
+                  </button>
+                </div>
+              </>
+            ) : personalSpace?.status === 'REVOKED' ? (
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '0.5rem' }}>
+                <span style={{ fontSize: '0.78rem', color: '#fca5a5' }}>
+                  This customer&apos;s previous link was revoked and no longer works.
+                </span>
+                {!isDeleted && (
+                  <button type="button" className="btn btn-primary btn-sm" onClick={() => void props.onLoadPersonalSpace(customer.id, true)}>
+                    Issue New Permanent Link
+                  </button>
+                )}
+              </div>
+            ) : (
+              <div style={{ fontSize: '0.78rem', color: '#94a3b8' }}>Preparing permanent personal space link…</div>
+            )}
+
+            {/* Sharing History */}
+            <div style={{ marginTop: '0.4rem', paddingTop: '0.65rem', borderTop: '1px solid var(--border-subtle)' }}>
+              <div style={{ fontSize: '0.76rem', fontWeight: 700, color: '#cbd5e1', marginBottom: '0.4rem' }}>
+                Relationship Space Sharing &amp; Access History
+              </div>
+              {(() => {
+                const spaceEvents = (selectedProfile.relationshipSpace?.sharingHistory || []).map((se: any) => ({
+                  id: se.id,
+                  label: SPACE_EVENT_LABELS[se.eventType] || String(se.eventType).replace(/_/g, ' '),
+                  detail: `Actor: ${se.actorType || 'STAFF'}`,
+                  ts: se.createdAt,
+                }));
+                const shareComms = (commHistory || [])
+                  .filter((ev: any) => /link|relationship|space/i.test(String(ev.title || '')))
+                  .map((ev: any) => ({
+                    id: `sh_${ev.id}`,
+                    label: `${ev.title} (${COMM_STATUS_STYLE[ev.status]?.label || ev.status})`,
+                    detail: `${String(ev.channel).replace(/_/g, ' ')} · ${ev.recipientAddress || ''}`,
+                    ts: ev.timestamp,
+                  }));
+                const combined = [...spaceEvents, ...shareComms].sort((a, b) => (b.ts || '').localeCompare(a.ts || '')).slice(0, 12);
+                if (combined.length === 0) {
+                  return <div style={{ fontSize: '0.75rem', color: '#94a3b8' }}>No sharing or access events recorded yet.</div>;
+                }
+                return combined.map(ev => (
+                  <div key={ev.id} style={{ padding: '0.45rem 0.65rem', background: '#070b14', borderRadius: 6, marginBottom: '0.3rem', fontSize: '0.74rem', color: '#94a3b8' }}>
+                    <strong style={{ color: '#e2e8f0' }}>{ev.label}</strong> · {ev.detail} · {ev.ts ? new Date(ev.ts).toLocaleString() : ''}
+                  </div>
+                ));
+              })()}
+            </div>
+          </section>
+        )}
+
+        {/* ==================== TAB 6: TIMELINE & DETAILS ==================== */}
+        {profileTab === 'TIMELINE' && (
+          <>
+            <section className="c360-section" aria-label="Relationship Timeline">
+              <h5 className="c360-section-title"><Clock size={14} color="#38bdf8" /> Chronological Relationship Timeline ({chronologicalTimeline.length})</h5>
+              {chronologicalTimeline.length === 0 ? (
+                <div style={{ fontSize: '0.78rem', color: '#94a3b8' }}>No persisted relationship events recorded yet.</div>
+              ) : (
+                <div style={{ display: 'flex', flexDirection: 'column', gap: '0.4rem' }}>
+                  {chronologicalTimeline.map(ev => (
+                    <div key={ev.id} style={{ padding: '0.55rem 0.75rem', background: '#070b14', border: '1px solid var(--border-subtle)', borderRadius: 8, fontSize: '0.76rem' }}>
+                      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '0.35rem' }}>
+                        <strong style={{ color: '#f1f5f9' }}>{ev.title}</strong>
+                        <span style={{ fontSize: '0.68rem', color: '#7dd3fc', padding: '0.1rem 0.45rem', borderRadius: 999, background: 'rgba(56,189,248,0.12)' }}>
+                          {ev.category}
+                        </span>
+                      </div>
+                      <div style={{ color: '#94a3b8', marginTop: 2 }}>
+                        {ev.subtitle ? `${ev.subtitle} · ` : ''}
+                        {ev.timestamp ? new Date(ev.timestamp).toLocaleString() : 'Unknown Date'}
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </section>
+
+            {/* Collapsible Admin Diagnostics */}
+            <details className="c360-section">
+              <summary style={{ cursor: 'pointer', fontSize: '0.78rem', fontWeight: 700, color: '#94a3b8' }}>
+                Internal Record Details, Source Provenance &amp; Aliases (Admin)
+              </summary>
+              <div style={{ display: 'flex', flexDirection: 'column', gap: '0.75rem', marginTop: '0.55rem' }}>
+                {selectedProfile.dataReliability && (
+                  <div style={{ fontSize: '0.73rem', color: '#94a3b8' }}>
+                    Diagnostic completeness: {selectedProfile.dataReliability.completenessScore}% · Trust status: {selectedProfile.dataReliability.overallTrustStatus}
+                  </div>
+                )}
+                <div>
+                  <div style={{ fontSize: '0.75rem', fontWeight: 700, color: '#cbd5e1', marginBottom: '0.35rem', display: 'flex', alignItems: 'center', gap: '0.35rem' }}>
+                    <FileText size={12} /> Record Provenance ({selectedProfile.provenance?.length || 0})
+                  </div>
+                  {(selectedProfile.provenance || []).map((pv: any) => (
+                    <div key={pv.id} style={{ padding: '0.45rem 0.6rem', background: '#070b14', borderRadius: 6, marginBottom: '0.3rem', fontSize: '0.72rem', color: '#94a3b8' }}>
+                      <strong>{pv.source_filename || 'Manual Entry'}</strong> {pv.source_row ? `(Row #${pv.source_row})` : ''} · {pv.entity_type} · {humanizeVerificationLabel(pv.verification_status)}
+                    </div>
+                  ))}
+                </div>
+                <div>
+                  <div style={{ fontSize: '0.75rem', fontWeight: 700, color: '#cbd5e1', marginBottom: '0.35rem' }}>
+                    Source Identifiers &amp; Aliases ({selectedProfile.aliases?.length || 0})
+                  </div>
+                  {(selectedProfile.aliases || []).map((al: any) => (
+                    <div key={al.id} style={{ padding: '0.4rem 0.6rem', background: '#070b14', borderRadius: 6, marginBottom: '0.3rem', fontSize: '0.72rem', color: '#94a3b8' }}>
+                      <strong>{String(al.alias_type).replace(/_/g, ' ')}:</strong> {al.raw_value}
+                      {al.source_system ? ` · ${al.source_system}` : ''} ({humanizeVerificationLabel(al.verification_status)})
+                    </div>
+                  ))}
+                  <form onSubmit={props.onAddIdentifier} style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '0.4rem', marginTop: '0.4rem' }}>
+                    <select value={idType} onChange={e => setIdType(e.target.value as any)}>
+                      <option value="EXTERNAL_CODE">External Code</option>
+                      <option value="ALTERNATE_NAME">Alternate Name</option>
+                    </select>
+                    <input type="text" value={idSystem} onChange={e => setIdSystem(e.target.value)} placeholder="Source System (e.g., Tally)" />
+                    <input type="text" value={idValue} onChange={e => setIdValue(e.target.value)} placeholder="Identifier value" style={{ gridColumn: '1 / -1' }} />
+                    <button type="submit" className="btn btn-secondary btn-sm" style={{ gridColumn: '1 / -1' }}>+ Add Source Identifier</button>
+                  </form>
+                </div>
+                {Array.isArray(selectedProfile.mergeHistory) && selectedProfile.mergeHistory.length > 0 && (
+                  <div>
+                    <div style={{ fontSize: '0.75rem', fontWeight: 700, color: '#cbd5e1', marginBottom: '0.35rem' }}>
+                      Merge History ({selectedProfile.mergeHistory.length})
+                    </div>
+                    {selectedProfile.mergeHistory.map((mh: any) => (
+                      <div key={mh.id} style={{ padding: '0.45rem 0.6rem', background: '#070b14', borderRadius: 6, marginBottom: '0.3rem', fontSize: '0.73rem', color: '#94a3b8' }}>
+                        Status: <strong style={{ color: mh.status === 'COMPLETED' ? '#34d399' : '#fbbf24' }}>{mh.status}</strong> · Preserved {mh.reassigned_contacts_count} contact(s) &amp; {mh.reassigned_purchases_count} purchase(s)
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+            </details>
+          </>
+        )}
+      </div>
+
+      {/* SAFE DELETE CUSTOMER CONFIRMATION MODAL */}
+      {deleteModal.open && (
+        <div className="c360-modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="delete-customer-title">
+          <form className="c360-modal" onSubmit={props.onConfirmDeleteCustomer}>
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '0.5rem' }}>
+              <h4 id="delete-customer-title" style={{ margin: 0, color: '#fca5a5', display: 'inline-flex', alignItems: 'center', gap: '0.45rem', fontSize: '1rem' }}>
+                <Trash2 size={16} /> Delete Customer
+              </h4>
+              <button
+                type="button"
+                className="btn btn-secondary btn-sm"
+                onClick={() => setDeleteModal((prev: any) => ({ ...prev, open: false }))}
+              >
+                <X size={14} />
+              </button>
+            </div>
+
+            <div style={{ padding: '0.7rem 0.85rem', borderRadius: 8, background: '#070b14', border: '1px solid var(--border-subtle)', fontSize: '0.82rem' }}>
+              <div style={{ color: '#fff', fontWeight: 700 }}>{customer.customer_name}</div>
+              <div style={{ color: '#94a3b8', fontSize: '0.74rem', marginTop: 2 }}>
+                Identifier: {customer.external_customer_code || customer.id}
+              </div>
+            </div>
+
+            {deleteModal.loading ? (
+              <div style={{ fontSize: '0.8rem', color: '#94a3b8' }}>Evaluating customer dependencies and retention policy…</div>
+            ) : deleteModal.impact ? (
+              <div style={{ display: 'flex', flexDirection: 'column', gap: '0.55rem', fontSize: '0.78rem', color: '#cbd5e1' }}>
+                <div style={{ display: 'grid', gridTemplateColumns: 'repeat(2, minmax(0, 1fr))', gap: '0.4rem' }}>
+                  <div style={{ padding: '0.45rem 0.6rem', borderRadius: 6, background: '#0f172a' }}>Purchases: <strong>{deleteModal.impact.dependencies.purchasesCount}</strong></div>
+                  <div style={{ padding: '0.45rem 0.6rem', borderRadius: 6, background: '#0f172a' }}>Communications: <strong>{deleteModal.impact.dependencies.communicationsCount}</strong></div>
+                  <div style={{ padding: '0.45rem 0.6rem', borderRadius: 6, background: '#0f172a' }}>Follow-ups: <strong>{deleteModal.impact.dependencies.followupsCount}</strong></div>
+                  <div style={{ padding: '0.45rem 0.6rem', borderRadius: 6, background: '#0f172a' }}>Active Links: <strong>{deleteModal.impact.dependencies.activeRelationshipSpaces}</strong></div>
+                </div>
+                <div style={{ padding: '0.6rem 0.75rem', borderRadius: 8, background: 'rgba(251,191,36,0.1)', border: '1px solid rgba(251,191,36,0.3)', color: '#fde68a', fontSize: '0.76rem' }}>
+                  <strong>Consequences (Safe Soft Delete — Default):</strong>
+                  <ul style={{ margin: '0.3rem 0 0', paddingLeft: '1.15rem' }}>
+                    <li>Removes customer from normal active CRM directory, campaigns, and bulk communications.</li>
+                    <li>Immediately revokes their permanent Relationship Space access link.</li>
+                    <li>Preserves immutable audit history and allows authorized admin recovery.</li>
+                  </ul>
+                </div>
+
+                {deleteModal.impact.permanentDeleteAllowed ? (
+                  <label style={{ display: 'flex', alignItems: 'center', gap: '0.45rem', color: '#fca5a5', fontSize: '0.77rem', cursor: 'pointer' }}>
+                    <input
+                      type="checkbox"
+                      checked={deleteModal.permanent}
+                      onChange={e => setDeleteModal((prev: any) => ({ ...prev, permanent: e.target.checked }))}
+                    />
+                    Permanently delete profile (Admin only — irreversible; audit record preserved)
+                  </label>
+                ) : deleteModal.impact.permanentDeleteBlockedReason ? (
+                  <div style={{ fontSize: '0.73rem', color: '#94a3b8' }}>
+                    Permanent deletion unavailable: {deleteModal.impact.permanentDeleteBlockedReason}
+                  </div>
+                ) : null}
+              </div>
+            ) : null}
+
+            {deleteModal.error && (
+              <div role="alert" style={{ padding: '0.55rem 0.75rem', borderRadius: 6, background: 'rgba(239,68,68,0.16)', color: '#fca5a5', fontSize: '0.78rem' }}>
+                {deleteModal.error}
+              </div>
+            )}
+
+            <div style={{ display: 'flex', flexDirection: 'column', gap: '0.45rem' }}>
+              <label style={{ fontSize: '0.77rem', color: '#e2e8f0' }}>
+                Type <strong style={{ color: '#fff' }}>{customer.customer_name}</strong> to confirm deletion:
+              </label>
+              <input
+                type="text"
+                required
+                value={deleteModal.confirmName}
+                onChange={e => setDeleteModal((prev: any) => ({ ...prev, confirmName: e.target.value }))}
+                placeholder={`Type "${customer.customer_name}"`}
+              />
+              <input
+                type="text"
+                value={deleteModal.reason}
+                onChange={e => setDeleteModal((prev: any) => ({ ...prev, reason: e.target.value }))}
+                placeholder="Reason for deletion (optional, recorded in audit log)"
+              />
+            </div>
+
+            <div style={{ display: 'flex', justifyContent: 'flex-end', gap: '0.5rem', flexWrap: 'wrap' }}>
+              <button
+                type="button"
+                className="btn btn-secondary btn-sm"
+                onClick={() => setDeleteModal((prev: any) => ({ ...prev, open: false }))}
+              >
+                Cancel
+              </button>
+              <button
+                type="submit"
+                className="btn btn-sm"
+                disabled={!confirmNameMatches || deleteModal.submitting || deleteModal.loading}
+                style={{
+                  background: confirmNameMatches ? '#dc2626' : '#334155',
+                  color: '#fff',
+                  border: 'none',
+                  cursor: confirmNameMatches ? 'pointer' : 'not-allowed',
+                }}
+              >
+                <Trash2 size={13} /> {deleteModal.submitting ? 'Deleting…' : deleteModal.permanent ? 'Permanently Delete Customer' : 'Confirm Soft Delete'}
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
+    </div>
+  );
+};

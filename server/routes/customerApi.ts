@@ -154,6 +154,22 @@ customerRouter.post('/purchases', authenticateToken, withSaasTenant('properties:
   }
 });
 
+customerRouter.get('/ids', authenticateToken, withSaasTenant('properties:read'), async (req: AuthRequest, res: Response) => {
+  try {
+    const result = await customerRepository.listCustomerIds(req.tenantContext!, {
+      q: req.query.q ? String(req.query.q) : undefined,
+      city: req.query.city ? String(req.query.city) : undefined,
+      status: req.query.status ? String(req.query.status) : undefined,
+      verificationStatus: req.query.verificationStatus ? String(req.query.verificationStatus) : undefined,
+      segmentId: req.query.segmentId ? String(req.query.segmentId) : undefined,
+      limit: req.query.limit ? Number(req.query.limit) : 500,
+    });
+    res.json({ success: true, ...result });
+  } catch (err) {
+    handleCustomerError(res, err, 'Failed to resolve filtered customer IDs.');
+  }
+});
+
 customerRouter.get('/', authenticateToken, withSaasTenant('properties:read'), async (req: AuthRequest, res: Response) => {
   try {
     const limit = req.query.limit ? Number(req.query.limit) : 50;
@@ -163,6 +179,7 @@ customerRouter.get('/', authenticateToken, withSaasTenant('properties:read'), as
       city: req.query.city ? String(req.query.city) : undefined,
       status: req.query.status ? String(req.query.status) : undefined,
       verificationStatus: req.query.verificationStatus ? String(req.query.verificationStatus) : undefined,
+      segmentId: req.query.segmentId ? String(req.query.segmentId) : undefined,
       sortBy: req.query.sortBy ? String(req.query.sortBy) : undefined,
       limit,
       offset,
@@ -258,6 +275,67 @@ customerRouter.post('/:customerId/identifiers', authenticateToken, withSaasTenan
     res.status(201).json({ success: true, identifier });
   } catch (err) {
     handleCustomerError(res, err, 'Failed to add source identifier.');
+  }
+});
+
+const updateContactSchema = z.object({
+  value: z.string().trim().min(2).max(200).optional(),
+  isPrimary: z.boolean().optional(),
+  verificationStatus: z.enum(['UNVERIFIED', 'PENDING_REVIEW', 'VERIFIED', 'DISPUTED']).optional(),
+}).strict();
+
+const deleteCustomerSchema = z.object({
+  confirmName: z.string().trim().min(1).max(200),
+  reason: z.string().trim().max(500).nullable().optional(),
+  permanent: z.boolean().optional(),
+}).strict();
+
+customerRouter.get('/:customerId/deletion-impact', authenticateToken, withSaasTenant('properties:write'), async (req: AuthRequest, res: Response) => {
+  try {
+    const impact = await customerRepository.getDeletionImpact(req.tenantContext!, String(req.params.customerId));
+    res.json({ success: true, impact });
+  } catch (err) {
+    handleCustomerError(res, err, 'Failed to evaluate customer deletion impact.');
+  }
+});
+
+customerRouter.delete('/:customerId', authenticateToken, withSaasTenant('properties:write'), validateBody(deleteCustomerSchema), async (req: AuthRequest, res: Response) => {
+  try {
+    const { confirmName, reason, permanent } = req.body;
+    if (permanent) {
+      const ctx = req.tenantContext!;
+      const canPermDelete = ctx.permissions.includes('org:manage') && (ctx.roleKeys.includes('OWNER') || ctx.roleKeys.includes('ADMIN'));
+      if (!canPermDelete) {
+        return res.status(403).json({
+          error: 'Permanent customer deletion is restricted to authorized Organization Owners and Admins.',
+          code: 'ADMIN_REQUIRED',
+        });
+      }
+      const result = await customerRepository.permanentlyDeleteCustomer(ctx, String(req.params.customerId), { confirmName, reason });
+      return res.json({ success: true, ...result });
+    }
+    const result = await customerRepository.softDeleteCustomer(req.tenantContext!, String(req.params.customerId), { confirmName, reason });
+    res.json({ success: true, ...result });
+  } catch (err) {
+    handleCustomerError(res, err, 'Failed to delete customer record.');
+  }
+});
+
+customerRouter.post('/:customerId/restore', authenticateToken, withSaasTenant('org:manage'), async (req: AuthRequest, res: Response) => {
+  try {
+    const customer = await customerRepository.restoreDeletedCustomer(req.tenantContext!, String(req.params.customerId));
+    res.json({ success: true, customer });
+  } catch (err) {
+    handleCustomerError(res, err, 'Failed to restore soft-deleted customer.');
+  }
+});
+
+customerRouter.patch('/:customerId/contacts/:contactId', authenticateToken, withSaasTenant('properties:write'), validateBody(updateContactSchema), async (req: AuthRequest, res: Response) => {
+  try {
+    const contact = await customerRepository.updateContact(req.tenantContext!, String(req.params.customerId), String(req.params.contactId), req.body);
+    res.json({ success: true, contact });
+  } catch (err) {
+    handleCustomerError(res, err, 'Failed to update customer contact.');
   }
 });
 

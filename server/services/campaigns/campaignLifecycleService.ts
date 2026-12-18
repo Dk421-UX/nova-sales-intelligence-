@@ -510,7 +510,7 @@ export const campaignLifecycleService = {
           `SELECT DISTINCT c.id, c.customer_name
            FROM customers c
            JOIN customer_followups f ON f.organization_id = c.organization_id AND f.customer_id = c.id
-           WHERE c.organization_id = ? AND COALESCE(c.customer_status, 'ACTIVE') <> 'MERGED'
+           WHERE c.organization_id = ? AND COALESCE(c.customer_status, 'ACTIVE') NOT IN ('MERGED', 'DELETED') AND c.deleted_at IS NULL
              AND UPPER(f.status) IN ('OPEN', 'PENDING') AND f.due_at < ?`
         )
         .all(orgId, nowIso) as any[];
@@ -520,7 +520,7 @@ export const campaignLifecycleService = {
           `SELECT DISTINCT c.id, c.customer_name
            FROM customers c
            JOIN customer_purchases p ON p.organization_id = c.organization_id AND p.customer_id = c.id
-           WHERE c.organization_id = ? AND COALESCE(c.customer_status, 'ACTIVE') <> 'MERGED'`
+           WHERE c.organization_id = ? AND COALESCE(c.customer_status, 'ACTIVE') NOT IN ('MERGED', 'DELETED') AND c.deleted_at IS NULL`
         )
         .all(orgId) as any[];
     } else if (input.segmentRule === 'REPEAT_BUYERS') {
@@ -529,7 +529,7 @@ export const campaignLifecycleService = {
           `SELECT c.id, c.customer_name
            FROM customers c
            JOIN customer_purchases p ON p.organization_id = c.organization_id AND p.customer_id = c.id
-           WHERE c.organization_id = ? AND COALESCE(c.customer_status, 'ACTIVE') <> 'MERGED'
+           WHERE c.organization_id = ? AND COALESCE(c.customer_status, 'ACTIVE') NOT IN ('MERGED', 'DELETED') AND c.deleted_at IS NULL
            GROUP BY c.id, c.customer_name HAVING COUNT(p.id) >= 2`
         )
         .all(orgId) as any[];
@@ -538,7 +538,7 @@ export const campaignLifecycleService = {
         .prepare(
           `SELECT c.id, c.customer_name
            FROM customers c
-           WHERE c.organization_id = ? AND COALESCE(c.customer_status, 'ACTIVE') <> 'MERGED'
+           WHERE c.organization_id = ? AND COALESCE(c.customer_status, 'ACTIVE') NOT IN ('MERGED', 'DELETED') AND c.deleted_at IS NULL
              AND (c.last_interaction_at IS NULL OR c.last_interaction_at < ?)`
         )
         .all(orgId, cutoffIso) as any[];
@@ -549,7 +549,7 @@ export const campaignLifecycleService = {
         .prepare(
           `SELECT DISTINCT c.id, c.customer_name
            FROM customers c
-           WHERE c.organization_id = ? AND COALESCE(c.customer_status, 'ACTIVE') <> 'MERGED'
+           WHERE c.organization_id = ? AND COALESCE(c.customer_status, 'ACTIVE') NOT IN ('MERGED', 'DELETED') AND c.deleted_at IS NULL
              AND (
                EXISTS (SELECT 1 FROM customer_purchases cp WHERE cp.organization_id = c.organization_id AND cp.customer_id = c.id AND (? = '' OR cp.project_id = ?))
                OR EXISTS (SELECT 1 FROM matching_recommendation_feedback mf WHERE mf.organization_id = c.organization_id AND mf.customer_id = c.id AND mf.feedback_status IN ('INTERESTED', 'SHORTLISTED', 'SITE_VISIT_SCHEDULED'))
@@ -669,7 +669,7 @@ export const campaignLifecycleService = {
       if (s.customer_id) suppressedCustomerIds.add(String(s.customer_id));
     }
 
-    const filterClauses = [`organization_id = ?`, `COALESCE(customer_status, 'ACTIVE') <> 'MERGED'`];
+    const filterClauses = [`organization_id = ?`, `COALESCE(customer_status, 'ACTIVE') NOT IN ('MERGED', 'DELETED')`, `deleted_at IS NULL`];
     const filterParams: unknown[] = [orgId];
     if (input.cityFilter?.trim()) {
       filterClauses.push(`LOWER(COALESCE(city, '')) = ?`);

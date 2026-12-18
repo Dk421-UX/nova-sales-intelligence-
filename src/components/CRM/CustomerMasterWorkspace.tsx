@@ -1,29 +1,12 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
-  Archive,
-  Bell,
-  Building2,
-  CalendarClock,
-  Copy,
-  Edit3,
-  ExternalLink,
-  FileText,
-  Link2,
-  Mail,
-  Megaphone,
-  MessageSquarePlus,
-  Phone,
   Plus,
   RefreshCw,
-  RotateCcw,
   Search,
   Send,
-  ShieldAlert,
-  ShieldCheck,
   ShoppingBag,
   Sparkles,
   User,
-  X,
 } from 'lucide-react';
 import { api } from '../../services/api.ts';
 import {
@@ -32,6 +15,7 @@ import {
   normalizePhoneForWhatsApp,
 } from '../../utils/whatsappHelper.ts';
 import { Project } from '../../types/models.ts';
+import { Customer360Panel } from './Customer360Panel.tsx';
 
 const TRUST_BADGE_MAP: Record<string, { label: string; color: string; bg: string }> = {
   VERIFIED: { label: 'Verified', color: '#34d399', bg: 'rgba(16,185,129,0.14)' },
@@ -41,43 +25,6 @@ const TRUST_BADGE_MAP: Record<string, { label: string; color: string; bg: string
   UNVERIFIED: { label: 'Not yet verified', color: '#fbbf24', bg: 'rgba(251,191,36,0.14)' },
   UNKNOWN: { label: 'Not yet verified', color: '#94a3b8', bg: 'rgba(148,163,184,0.16)' },
 };
-
-function humanizeCompleteness(score: number): string {
-  if (score >= 95) return 'All key customer details are available';
-  if (score >= 75) return 'Most customer details are available';
-  if (score >= 45) return 'Some customer details are missing';
-  return 'Basic details recorded — more information needed';
-}
-
-function humanizeTrustStatus(raw?: string | null): string {
-  const s = String(raw || '').toUpperCase();
-  if (s === 'VERIFIED') return 'Verified information';
-  if (s === 'SOURCE_BACKED') return 'Information from company records';
-  if (s === 'CONFLICTING') return 'Conflicting details need review';
-  return 'Not yet verified';
-}
-
-function humanizeActivityState(raw?: string | null): string {
-  const s = String(raw || '').toUpperCase();
-  if (s === 'NO_RECORDED_INTERACTION' || s === 'INSUFFICIENT_DATA') return 'No previous conversations recorded';
-  if (s === 'ACTIVE_RECENT') return 'Recently active';
-  if (s === 'INACTIVE_OVERDUE' || s === 'DORMANT') return 'No recent conversation';
-  return s ? s.toLowerCase().replace(/_/g, ' ') : 'No previous conversations recorded';
-}
-
-function humanizeVerificationLabel(raw?: string | null): string {
-  const s = String(raw || '').toUpperCase();
-  if (s === 'VERIFIED') return 'Verified';
-  if (s === 'SOURCE_BACKED') return 'From company records';
-  if (s === 'CONFLICTING') return 'Needs review';
-  return 'Not yet verified';
-}
-
-function humanizeCohortLabel(raw?: string | null): string {
-  const s = String(raw || '').trim();
-  if (!s || /INSUFFICIENT_DATA|NO_RECORDED_PURCHASES/i.test(s)) return 'No purchases have been added yet';
-  return s.replace(/_/g, ' ');
-}
 
 interface CustomerMasterWorkspaceProps {
   organizationId: string;
@@ -124,13 +71,43 @@ export const CustomerMasterWorkspace: React.FC<CustomerMasterWorkspaceProps> = (
   const [purchases, setPurchases] = useState<any[]>([]);
   const [searchQ, setSearchQ] = useState('');
   const [statusFilter, setStatusFilter] = useState('');
+  const [segmentFilter, setSegmentFilter] = useState('');
+  const [segments, setSegments] = useState<any[]>([]);
+  const [selectingFiltered, setSelectingFiltered] = useState(false);
   const [sortBy, setSortBy] = useState<'NAME_ASC' | 'PURCHASES_DESC' | 'RECENT'>('RECENT');
   const [isLoading, setIsLoading] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [noticeMsg, setNoticeMsg] = useState<string | null>(null);
 
   const [selectedProfile, setSelectedProfile] = useState<any | null>(null);
-  const [profileTab, setProfileTab] = useState<'OVERVIEW' | 'SPACE' | 'COMMUNICATIONS' | 'PROJECTS' | 'FOLLOWUPS' | 'TIMELINE'>('OVERVIEW');
+  const [profileTab, setProfileTab] = useState<'OVERVIEW' | 'PROJECTS' | 'FOLLOWUPS' | 'COMMUNICATIONS' | 'SPACE' | 'TIMELINE'>('OVERVIEW');
+  const [moreMenuOpen, setMoreMenuOpen] = useState(false);
+  const [showAddContactForm, setShowAddContactForm] = useState(false);
+  const [showEditPrefsForm, setShowEditPrefsForm] = useState(false);
+  const [showRecordPurchaseForm, setShowRecordPurchaseForm] = useState(false);
+  const [editingContactId, setEditingContactId] = useState<string | null>(null);
+  const [editingContactValue, setEditingContactValue] = useState('');
+  const [editingContactVer, setEditingContactVer] = useState<'UNVERIFIED' | 'PENDING_REVIEW' | 'VERIFIED' | 'DISPUTED'>('UNVERIFIED');
+  const [deleteModal, setDeleteModal] = useState<{
+    open: boolean;
+    loading: boolean;
+    impact: any | null;
+    confirmName: string;
+    reason: string;
+    permanent: boolean;
+    submitting: boolean;
+    error: string | null;
+  }>({
+    open: false,
+    loading: false,
+    impact: null,
+    confirmName: '',
+    reason: '',
+    permanent: false,
+    submitting: false,
+    error: null,
+  });
+
   const [selectedCustomerIds, setSelectedCustomerIds] = useState<string[]>([]);
   const [commHistory, setCommHistory] = useState<any[]>([]);
   const [commHistoryLoading, setCommHistoryLoading] = useState(false);
@@ -200,6 +177,7 @@ export const CustomerMasterWorkspace: React.FC<CustomerMasterWorkspaceProps> = (
     optedOut: boolean;
     loadingLink: boolean;
   } | null>(null);
+
   const [purchAmount, setPurchAmount] = useState('');
   const [purchProjectId, setPurchProjectId] = useState('');
   const [purchDate, setPurchDate] = useState('');
@@ -207,19 +185,21 @@ export const CustomerMasterWorkspace: React.FC<CustomerMasterWorkspaceProps> = (
 
   const loadData = async (
     epoch = loadEpochRef.current,
-    overrides?: { page?: number; q?: string; status?: string; sortBy?: 'NAME_ASC' | 'PURCHASES_DESC' | 'RECENT' }
+    overrides?: { page?: number; q?: string; status?: string; segmentId?: string; sortBy?: 'NAME_ASC' | 'PURCHASES_DESC' | 'RECENT' }
   ) => {
     setIsLoading(true);
     setErrorMsg(null);
     const activePage = overrides?.page ?? page;
     const activeQ = overrides?.q !== undefined ? overrides.q : searchQ;
     const activeStatus = overrides?.status !== undefined ? overrides.status : statusFilter;
+    const activeSegment = overrides?.segmentId !== undefined ? overrides.segmentId : segmentFilter;
     const activeSort = overrides?.sortBy ?? sortBy;
     try {
       const [cRes, pRes] = await Promise.all([
         api.listCustomers({
           q: activeQ || undefined,
           status: activeStatus || undefined,
+          segmentId: activeSegment || undefined,
           sortBy: activeSort,
           limit: pageSize,
           offset: activePage * pageSize,
@@ -239,9 +219,13 @@ export const CustomerMasterWorkspace: React.FC<CustomerMasterWorkspaceProps> = (
     }
   };
 
-  // Preserve the user's active search/filter/sort choices, but drop a selected
-  // profile and reload both directory and purchase records after a committed
-  // import cleanup. This avoids keeping a deleted Customer 360 record open.
+  useEffect(() => {
+    api
+      .listCustomerSegments()
+      .then(res => setSegments(res.segments || []))
+      .catch(() => setSegments([]));
+  }, [organizationId, dataVersion]);
+
   useEffect(() => {
     loadEpochRef.current += 1;
     setSelectedProfile(null);
@@ -266,7 +250,6 @@ export const CustomerMasterWorkspace: React.FC<CustomerMasterWorkspaceProps> = (
       loading: true,
     }));
     try {
-      // First check current space state so a REVOKED space stays clearly marked REVOKED unless explicitly rotated
       if (!rotateIfExists) {
         const existing = await api.getCustomerRelationshipSpace(customerId).catch(() => null);
         if (existing?.relationshipSpace?.space?.status === 'REVOKED') {
@@ -321,6 +304,13 @@ export const CustomerMasterWorkspace: React.FC<CustomerMasterWorkspaceProps> = (
     setErrorMsg(null);
     setIsEditingCustomer(false);
     setShowSendUpdate(false);
+    setShowLogInteraction(false);
+    setShowScheduleFollowup(false);
+    setMoreMenuOpen(false);
+    setShowAddContactForm(false);
+    setShowEditPrefsForm(false);
+    setShowRecordPurchaseForm(false);
+    setEditingContactId(null);
     setWaManualItemId(null);
     try {
       const profile = await api.getCustomer360(customerId);
@@ -339,6 +329,155 @@ export const CustomerMasterWorkspace: React.FC<CustomerMasterWorkspaceProps> = (
     } catch (err: any) {
       setErrorMsg(err?.message || 'Failed to load customer 360 profile.');
     }
+  };
+
+  const handleSelectAllFiltered = async () => {
+    setSelectingFiltered(true);
+    setErrorMsg(null);
+    try {
+      const res = await api.listCustomerIds({
+        q: searchQ || undefined,
+        status: statusFilter || undefined,
+        segmentId: segmentFilter || undefined,
+        limit: 500,
+      });
+      setSelectedCustomerIds(res.ids || []);
+      setNoticeMsg(
+        res.truncated
+          ? `Selected first ${res.ids.length} of ${res.totalCount} matching customers (batch limit 500).`
+          : `Selected all ${res.ids.length} matching customer(s) from current filter.`
+      );
+    } catch (err: any) {
+      setErrorMsg(err?.message || 'Unable to select all filtered customers.');
+    } finally {
+      setSelectingFiltered(false);
+    }
+  };
+
+  const handleOpenDeleteModal = async () => {
+    if (!selectedProfile?.customer?.id) return;
+    setMoreMenuOpen(false);
+    setDeleteModal({
+      open: true,
+      loading: true,
+      impact: null,
+      confirmName: '',
+      reason: '',
+      permanent: false,
+      submitting: false,
+      error: null,
+    });
+    try {
+      const res = await api.getCustomerDeletionImpact(selectedProfile.customer.id);
+      setDeleteModal(prev => ({ ...prev, loading: false, impact: res.impact }));
+    } catch (err: any) {
+      setDeleteModal(prev => ({
+        ...prev,
+        loading: false,
+        error: err?.message || 'You may not have permission to delete this customer.',
+      }));
+    }
+  };
+
+  const handleConfirmDeleteCustomer = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!selectedProfile?.customer?.id) return;
+    setDeleteModal(prev => ({ ...prev, submitting: true, error: null }));
+    try {
+      const res = await api.deleteCustomer(selectedProfile.customer.id, {
+        confirmName: deleteModal.confirmName.trim(),
+        reason: deleteModal.reason.trim() || null,
+        permanent: deleteModal.permanent,
+      });
+      setDeleteModal({
+        open: false,
+        loading: false,
+        impact: null,
+        confirmName: '',
+        reason: '',
+        permanent: false,
+        submitting: false,
+        error: null,
+      });
+      setSelectedCustomerIds(prev => prev.filter(id => id !== selectedProfile.customer.id));
+      setSelectedProfile(null);
+      setNoticeMsg(
+        res.mode === 'PERMANENT_DELETE'
+          ? `Customer "${res.customerName}" was permanently deleted and recorded in audit history.`
+          : `Customer "${res.customerName}" was soft-deleted, removed from active CRM & campaigns, and their Relationship Space access was revoked.`
+      );
+      await loadData();
+    } catch (err: any) {
+      setDeleteModal(prev => ({
+        ...prev,
+        submitting: false,
+        error: err?.message || 'Unable to delete customer.',
+      }));
+    }
+  };
+
+  const handleRestoreDeletedCustomer = async () => {
+    if (!selectedProfile?.customer?.id) return;
+    setErrorMsg(null);
+    try {
+      await api.restoreCustomer(selectedProfile.customer.id);
+      setNoticeMsg('Soft-deleted customer restored to Active status. Re-issue their Relationship Space link if needed.');
+      await handleOpenProfile(selectedProfile.customer.id);
+      await loadData();
+    } catch (err: any) {
+      setErrorMsg(err?.message || 'Failed to restore customer.');
+    }
+  };
+
+  const handleSaveContactEdit = async (contactId: string) => {
+    if (!selectedProfile?.customer?.id || !editingContactValue.trim()) return;
+    setErrorMsg(null);
+    try {
+      await api.updateCustomerContact(selectedProfile.customer.id, contactId, {
+        value: editingContactValue.trim(),
+        verificationStatus: editingContactVer,
+      });
+      setEditingContactId(null);
+      setNoticeMsg('Contact channel updated.');
+      await handleOpenProfile(selectedProfile.customer.id);
+      await loadData();
+    } catch (err: any) {
+      setErrorMsg(err?.message || 'Failed to update contact channel.');
+    }
+  };
+
+  const handleOpenPrimaryWhatsApp = () => {
+    if (!selectedProfile) return;
+    const phoneContacts = (selectedProfile.contacts || []).filter((ct: any) => !String(ct.contact_type || '').toUpperCase().includes('EMAIL'));
+    const validEntry = phoneContacts
+      .map((ct: any) => ({ ct, norm: normalizePhoneForWhatsApp(ct.normalized_value || ct.raw_value) }))
+      .find((x: any) => x.norm?.valid);
+    if (!validEntry) {
+      setErrorMsg('No valid phone number is recorded for this customer. Add a valid phone number under Contact Information first.');
+      setProfileTab('OVERVIEW');
+      setShowAddContactForm(true);
+      return;
+    }
+    const waOptedOut = (selectedProfile.consents || []).some(
+      (cs: any) =>
+        String(cs.channel_type || '').toUpperCase().includes('WHATSAPP') &&
+        String(cs.consent_status || '').toUpperCase() === 'OPTED_OUT'
+    );
+    const persistedPublicUrl = personalSpace?.shareUrl || null;
+    setWaComposer({
+      customerId: selectedProfile.customer.id,
+      customerName: selectedProfile.customer.customer_name,
+      rawPhone: validEntry.ct.normalized_value || validEntry.ct.raw_value,
+      displayE164: validEntry.norm.displayE164!,
+      message: buildRelationshipSpaceWhatsAppMessage({
+        customerName: selectedProfile.customer.customer_name,
+        relationshipUrl: persistedPublicUrl,
+      }),
+      shortUrl: persistedPublicUrl,
+      optedOut: waOptedOut,
+      loadingLink: false,
+    });
+    setProfileTab('OVERVIEW');
   };
 
   const handleCompleteInlineFollowup = async (followupId: string) => {
@@ -385,7 +524,7 @@ export const CustomerMasterWorkspace: React.FC<CustomerMasterWorkspaceProps> = (
     try {
       await api.recordManualDistributionAction(waManualItemId, 'CONFIRM_SENT');
       setWaManualItemId(null);
-      setNoticeMsg('Recorded as Manually Confirmed Sent in Customer 360 timeline.');
+      setNoticeMsg('Recorded as Employee Confirmed Sent in Customer 360 timeline.');
       await handleOpenProfile(selectedProfile.customer.id);
     } catch (err: any) {
       setErrorMsg(err?.message || 'Unable to confirm manual send.');
@@ -516,6 +655,7 @@ export const CustomerMasterWorkspace: React.FC<CustomerMasterWorkspaceProps> = (
         notes: prefNotes.trim() || null,
         preferenceSource: 'STAFF_RECORDED',
       });
+      setShowEditPrefsForm(false);
       setNoticeMsg('Recorded customer preferences saved.');
       await handleOpenProfile(selectedProfile.customer.id);
     } catch (err: any) {
@@ -553,6 +693,8 @@ export const CustomerMasterWorkspace: React.FC<CustomerMasterWorkspaceProps> = (
     try {
       await api.addCustomerContact(selectedProfile.customer.id, { contactType, value: contactValue.trim() });
       setContactValue('');
+      setShowAddContactForm(false);
+      setNoticeMsg('Contact channel added.');
       await handleOpenProfile(selectedProfile.customer.id);
       await loadData();
     } catch (err: any) {
@@ -575,6 +717,8 @@ export const CustomerMasterWorkspace: React.FC<CustomerMasterWorkspaceProps> = (
       setPurchProjectId('');
       setPurchDate('');
       setPurchRef('');
+      setShowRecordPurchaseForm(false);
+      setNoticeMsg('Purchase recorded.');
       await handleOpenProfile(selectedProfile.customer.id);
       await loadData();
     } catch (err: any) {
@@ -671,7 +815,7 @@ export const CustomerMasterWorkspace: React.FC<CustomerMasterWorkspaceProps> = (
               ) : (
                 <>
                   Showing <strong style={{ color: '#fff' }}>{page * pageSize + 1}–{Math.min(totalCount, page * pageSize + sortedCustomers.length)}</strong> of{' '}
-                  <strong style={{ color: '#fff' }}>{totalCount}</strong> customer record(s). Select any customer to open their unified 360° profile.
+                  <strong style={{ color: '#fff' }}>{totalCount}</strong> customer record(s). Select any customer to open Customer 360, or select multiple to send Relationship Links.
                 </>
               )}
             </div>
@@ -703,6 +847,12 @@ export const CustomerMasterWorkspace: React.FC<CustomerMasterWorkspaceProps> = (
         </div>
       )}
 
+      {noticeMsg && !selectedProfile && (
+        <div style={{ padding: '0.75rem 1rem', borderRadius: 8, background: 'rgba(16,185,129,0.12)', border: '1px solid rgba(16,185,129,0.35)', color: '#6ee7b7', fontSize: '0.84rem' }}>
+          {noticeMsg}
+        </div>
+      )}
+
       {showNewCustomer && (
         <form onSubmit={handleCreateCustomer} style={{ background: 'var(--bg-surface)', border: '1px solid var(--border-medium)', borderRadius: 'var(--radius-md)', padding: '1.15rem', display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(min(180px, 100%), 1fr))', gap: '0.65rem', alignItems: 'end' }}>
           <input type="text" required value={newName} onChange={e => setNewName(e.target.value)} placeholder="Customer Full Name *" />
@@ -716,7 +866,7 @@ export const CustomerMasterWorkspace: React.FC<CustomerMasterWorkspaceProps> = (
       {subTab === 'CUSTOMERS' ? (
         <div className={`saas-customer-layout ${selectedProfile ? '' : 'single'}`}>
           <div style={{ background: 'var(--bg-surface)', border: '1px solid var(--border-medium)', borderRadius: 'var(--radius-md)', padding: '1.1rem', minWidth: 0 }}>
-            <div style={{ display: 'flex', gap: '0.55rem', marginBottom: '1rem', flexWrap: 'wrap' }}>
+            <div style={{ display: 'flex', gap: '0.55rem', marginBottom: '0.9rem', flexWrap: 'wrap' }}>
               <div style={{ position: 'relative', flex: '1 1 200px', minWidth: 0 }}>
                 <Search size={14} style={{ position: 'absolute', left: '0.75rem', top: '50%', transform: 'translateY(-50%)', color: 'var(--text-muted)' }} />
                 <input
@@ -745,12 +895,33 @@ export const CustomerMasterWorkspace: React.FC<CustomerMasterWorkspaceProps> = (
                 }}
                 style={{ padding: '0.45rem 0.65rem', background: 'var(--bg-surface-raised)', color: '#fff', border: '1px solid var(--border-medium)', borderRadius: 6 }}
               >
-                <option value="">All Statuses</option>
+                <option value="">All Active Statuses</option>
                 <option value="ACTIVE">Active</option>
                 <option value="PROSPECT">Prospect</option>
                 <option value="INACTIVE">Inactive</option>
                 <option value="ARCHIVED">Archived</option>
+                <option value="DELETED">Deleted (Recovery)</option>
               </select>
+              {segments.length > 0 && (
+                <select
+                  aria-label="Filter by saved segment"
+                  value={segmentFilter}
+                  onChange={e => {
+                    const nextSeg = e.target.value;
+                    setSegmentFilter(nextSeg);
+                    setPage(0);
+                    void loadData(loadEpochRef.current, { page: 0, segmentId: nextSeg });
+                  }}
+                  style={{ padding: '0.45rem 0.65rem', background: 'var(--bg-surface-raised)', color: '#fff', border: '1px solid var(--border-medium)', borderRadius: 6 }}
+                >
+                  <option value="">All Segments</option>
+                  {segments.map((seg: any) => (
+                    <option key={seg.id} value={seg.id}>
+                      Segment: {seg.name}
+                    </option>
+                  ))}
+                </select>
+              )}
               <select
                 aria-label="Sort customers"
                 value={sortBy}
@@ -779,10 +950,23 @@ export const CustomerMasterWorkspace: React.FC<CustomerMasterWorkspaceProps> = (
             </div>
 
             {selectedCustomerIds.length > 0 && (
-              <div style={{ marginBottom: '0.75rem', padding: '0.65rem 0.85rem', borderRadius: 8, background: 'rgba(56,189,248,0.10)', border: '1px solid rgba(56,189,248,0.38)', display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '0.5rem' }}>
-                <span style={{ fontSize: '0.82rem', color: '#e2e8f0' }}>
-                  <strong style={{ color: '#fff' }}>{selectedCustomerIds.length}</strong> customer(s) selected for individualized outreach
-                </span>
+              <div style={{ marginBottom: '0.75rem', padding: '0.7rem 0.9rem', borderRadius: 10, background: 'rgba(56,189,248,0.10)', border: '1px solid rgba(56,189,248,0.42)', display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '0.55rem' }}>
+                <div style={{ display: 'flex', alignItems: 'center', gap: '0.6rem', flexWrap: 'wrap', fontSize: '0.82rem', color: '#e2e8f0' }}>
+                  <span>
+                    <strong style={{ color: '#fff' }}>{selectedCustomerIds.length}</strong> customer(s) selected
+                  </span>
+                  {totalCount > selectedCustomerIds.length && (
+                    <button
+                      type="button"
+                      className="btn btn-secondary btn-sm"
+                      disabled={selectingFiltered}
+                      style={{ fontSize: '0.73rem', padding: '0.2rem 0.55rem' }}
+                      onClick={() => void handleSelectAllFiltered()}
+                    >
+                      {selectingFiltered ? 'Selecting…' : `Select all ${Math.min(500, totalCount)} filtered`}
+                    </button>
+                  )}
+                </div>
                 <div style={{ display: 'flex', gap: '0.45rem', flexWrap: 'wrap' }}>
                   {onOpenCommunicationCenter && (
                     <>
@@ -791,7 +975,7 @@ export const CustomerMasterWorkspace: React.FC<CustomerMasterWorkspaceProps> = (
                         className="btn btn-primary btn-sm"
                         onClick={() => onOpenCommunicationCenter(selectedCustomerIds, 'WHATSAPP_MESSENGER')}
                       >
-                        <Send size={13} /> Distribute Relationship Links ({selectedCustomerIds.length})
+                        <Send size={13} /> Send Relationship Links ({selectedCustomerIds.length})
                       </button>
                       <button
                         type="button"
@@ -818,903 +1002,273 @@ export const CustomerMasterWorkspace: React.FC<CustomerMasterWorkspaceProps> = (
 
             {sortedCustomers.length === 0 ? (
               <p style={{ color: 'var(--text-muted)', margin: '1rem 0', fontSize: '0.86rem' }}>
-                {searchQ.trim() || statusFilter
-                  ? 'No customers match the current search or status filter.'
+                {searchQ.trim() || statusFilter || segmentFilter
+                  ? 'No customers match the current search, segment, or status filter.'
                   : <>No customers in this organization yet. Upload a Customer or Purchase dataset in <strong>Data Hub</strong> or add one manually above.</>}
               </p>
             ) : (
               <>
-              <div className="saas-table-wrap">
-                <table className="inventory-table" style={{ width: '100%' }}>
-                  <thead>
-                    <tr>
-                      <th style={{ width: 32 }}>
-                        <input
-                          type="checkbox"
-                          aria-label="Select all visible customers"
-                          checked={sortedCustomers.length > 0 && sortedCustomers.every(c => selectedCustomerIds.includes(c.id))}
-                          onChange={toggleSelectAllVisible}
-                        />
-                      </th>
-                      <th>Customer</th>
-                      <th>Contacts</th>
-                      <th>Status &amp; Stage</th>
-                      <th>Information</th>
-                      <th>Purchases</th>
-                      <th>Action</th>
-                    </tr>
-                  </thead>
-                  <tbody>
-                    {sortedCustomers.map(c => {
-                      const trustKey = String(c.verification_status || 'UNKNOWN').toUpperCase();
-                      const trustBadge = TRUST_BADGE_MAP[trustKey] || TRUST_BADGE_MAP.UNKNOWN;
-                      return (
-                        <tr key={c.id}>
-                          <td>
-                            <input
-                              type="checkbox"
-                              aria-label={`Select ${c.customer_name}`}
-                              checked={selectedCustomerIds.includes(c.id)}
-                              onChange={() => toggleSelectCustomer(c.id)}
-                            />
-                          </td>
-                          <td>
-                            <div style={{ fontWeight: 600, color: '#fff' }}>{c.customer_name}</div>
-                            <div style={{ fontSize: '0.72rem', color: 'var(--text-muted)' }}>
-                              {c.external_customer_code || c.city || 'No external code'}
-                            </div>
-                          </td>
-                          <td style={{ fontSize: '0.8rem' }}>
-                            {(c.contacts || []).slice(0, 2).map((ct: any) => {
-                              const isPhone = String(ct.contactType || '').toUpperCase().includes('PHONE');
-                              const phoneNorm = isPhone ? normalizePhoneForWhatsApp(ct.normalizedValue || ct.rawValue) : null;
-                              return (
-                                <div key={ct.id} style={{ display: 'flex', alignItems: 'center', gap: '0.35rem', flexWrap: 'wrap' }}>
-                                  <span>{ct.contactType}:</span>
-                                  {isPhone && phoneNorm?.valid ? (
-                                    <button
-                                      type="button"
-                                      onClick={() => {
-                                        setWaComposer({
-                                          customerId: c.id,
-                                          customerName: c.customer_name,
-                                          rawPhone: ct.normalizedValue || ct.rawValue,
-                                          displayE164: phoneNorm.displayE164!,
-                                          message: buildRelationshipSpaceWhatsAppMessage({ customerName: c.customer_name }),
-                                          shortUrl: null,
-                                          optedOut: false,
-                                          loadingLink: false,
-                                        });
-                                      }}
-                                      title={`Open WhatsApp chat with ${phoneNorm.displayE164}`}
-                                      style={{ background: 'none', border: 'none', padding: 0, color: '#34d399', fontWeight: 600, cursor: 'pointer', textDecoration: 'underline' }}
-                                    >
-                                      {phoneNorm.displayE164} (WhatsApp)
-                                    </button>
-                                  ) : (
-                                    <span>{ct.normalizedValue || ct.rawValue}</span>
-                                  )}
-                                </div>
-                              );
-                            })}
-                            {(!c.contacts || c.contacts.length === 0) && '—'}
-                          </td>
-                          <td style={{ fontSize: '0.78rem' }}>
-                            <div style={{ color: '#e2e8f0', fontWeight: 600 }}>{c.customer_status || 'ACTIVE'}</div>
-                            <div style={{ color: 'var(--text-muted)', fontSize: '0.72rem' }}>
-                              {String(c.lifecycle_stage || 'NEW_CUSTOMER').replace(/_/g, ' ')}
-                            </div>
-                          </td>
-                          <td>
-                            <span style={{ fontSize: '0.7rem', fontWeight: 700, padding: '0.16rem 0.5rem', borderRadius: 999, color: trustBadge.color, background: trustBadge.bg }}>
-                              {trustBadge.label}
-                            </span>
-                          </td>
-                          <td style={{ fontWeight: 600, color: '#fff' }}>{c.purchase_count || 0}</td>
-                          <td>
-                            <button type="button" className="btn btn-secondary btn-sm" onClick={() => void handleOpenProfile(c.id)}>
-                              Customer 360
-                            </button>
-                          </td>
-                        </tr>
-                      );
-                    })}
-                  </tbody>
-                </table>
-              </div>
-              {totalCount > pageSize && (
-                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginTop: '0.85rem', paddingTop: '0.75rem', borderTop: '1px solid var(--border-subtle)', fontSize: '0.8rem', color: 'var(--text-muted)' }}>
-                  <span>
-                    Page {page + 1} of {Math.max(1, Math.ceil(totalCount / pageSize))}
-                  </span>
-                  <div style={{ display: 'flex', gap: '0.45rem' }}>
-                    <button
-                      type="button"
-                      className="btn btn-secondary btn-sm"
-                      disabled={page === 0 || isLoading}
-                      onClick={() => {
-                        const prev = Math.max(0, page - 1);
-                        setPage(prev);
-                        void loadData(loadEpochRef.current, { page: prev });
-                      }}
-                    >
-                      Previous
-                    </button>
-                    <button
-                      type="button"
-                      className="btn btn-secondary btn-sm"
-                      disabled={(page + 1) * pageSize >= totalCount || isLoading}
-                      onClick={() => {
-                        const next = page + 1;
-                        setPage(next);
-                        void loadData(loadEpochRef.current, { page: next });
-                      }}
-                    >
-                      Next
-                    </button>
-                  </div>
+                <div className="saas-table-wrap">
+                  <table className="inventory-table" style={{ width: '100%' }}>
+                    <thead>
+                      <tr>
+                        <th style={{ width: 32 }}>
+                          <input
+                            type="checkbox"
+                            aria-label="Select all visible customers"
+                            checked={sortedCustomers.length > 0 && sortedCustomers.every(c => selectedCustomerIds.includes(c.id))}
+                            onChange={toggleSelectAllVisible}
+                          />
+                        </th>
+                        <th>Customer</th>
+                        <th>Contacts</th>
+                        <th>Status &amp; Stage</th>
+                        <th>Information</th>
+                        <th>Purchases</th>
+                        <th>Action</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {sortedCustomers.map(c => {
+                        const trustKey = String(c.verification_status || 'UNKNOWN').toUpperCase();
+                        const trustBadge = TRUST_BADGE_MAP[trustKey] || TRUST_BADGE_MAP.UNKNOWN;
+                        return (
+                          <tr key={c.id} style={selectedProfile?.customer?.id === c.id ? { background: 'rgba(56,189,248,0.08)' } : undefined}>
+                            <td>
+                              <input
+                                type="checkbox"
+                                aria-label={`Select ${c.customer_name}`}
+                                checked={selectedCustomerIds.includes(c.id)}
+                                onChange={() => toggleSelectCustomer(c.id)}
+                              />
+                            </td>
+                            <td>
+                              <div style={{ fontWeight: 600, color: '#fff' }}>{c.customer_name}</div>
+                              <div style={{ fontSize: '0.72rem', color: 'var(--text-muted)' }}>
+                                {c.external_customer_code || c.city || 'No external code'}
+                              </div>
+                            </td>
+                            <td style={{ fontSize: '0.8rem' }}>
+                              {(c.contacts || []).slice(0, 2).map((ct: any) => {
+                                const isPhone = String(ct.contactType || '').toUpperCase().includes('PHONE');
+                                const phoneNorm = isPhone ? normalizePhoneForWhatsApp(ct.normalizedValue || ct.rawValue) : null;
+                                return (
+                                  <div key={ct.id} style={{ display: 'flex', alignItems: 'center', gap: '0.35rem', flexWrap: 'wrap' }}>
+                                    <span>{ct.contactType}:</span>
+                                    {isPhone && phoneNorm?.valid ? (
+                                      <button
+                                        type="button"
+                                        onClick={() => {
+                                          setWaComposer({
+                                            customerId: c.id,
+                                            customerName: c.customer_name,
+                                            rawPhone: ct.normalizedValue || ct.rawValue,
+                                            displayE164: phoneNorm.displayE164!,
+                                            message: buildRelationshipSpaceWhatsAppMessage({ customerName: c.customer_name }),
+                                            shortUrl: null,
+                                            optedOut: false,
+                                            loadingLink: false,
+                                          });
+                                          void handleOpenProfile(c.id);
+                                        }}
+                                        title={`Open WhatsApp chat with ${phoneNorm.displayE164}`}
+                                        style={{ background: 'none', border: 'none', padding: 0, color: '#34d399', fontWeight: 600, cursor: 'pointer', textDecoration: 'underline' }}
+                                      >
+                                        {phoneNorm.displayE164} (WhatsApp)
+                                      </button>
+                                    ) : (
+                                      <span>{ct.normalizedValue || ct.rawValue}</span>
+                                    )}
+                                  </div>
+                                );
+                              })}
+                              {(!c.contacts || c.contacts.length === 0) && '—'}
+                            </td>
+                            <td style={{ fontSize: '0.78rem' }}>
+                              <div style={{ color: c.customer_status === 'DELETED' ? '#fca5a5' : '#e2e8f0', fontWeight: 600 }}>
+                                {c.customer_status || 'ACTIVE'}
+                              </div>
+                              <div style={{ color: 'var(--text-muted)', fontSize: '0.72rem' }}>
+                                {String(c.lifecycle_stage || 'NEW_CUSTOMER').replace(/_/g, ' ')}
+                              </div>
+                            </td>
+                            <td>
+                              <span style={{ fontSize: '0.7rem', fontWeight: 700, padding: '0.16rem 0.5rem', borderRadius: 999, color: trustBadge.color, background: trustBadge.bg }}>
+                                {trustBadge.label}
+                              </span>
+                            </td>
+                            <td style={{ fontWeight: 600, color: '#fff' }}>{c.purchase_count || 0}</td>
+                            <td>
+                              <button type="button" className="btn btn-secondary btn-sm" onClick={() => void handleOpenProfile(c.id)}>
+                                Customer 360
+                              </button>
+                            </td>
+                          </tr>
+                        );
+                      })}
+                    </tbody>
+                  </table>
                 </div>
-              )}
+                {totalCount > pageSize && (
+                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginTop: '0.85rem', paddingTop: '0.75rem', borderTop: '1px solid var(--border-subtle)', fontSize: '0.8rem', color: 'var(--text-muted)' }}>
+                    <span>
+                      Page {page + 1} of {Math.max(1, Math.ceil(totalCount / pageSize))}
+                    </span>
+                    <div style={{ display: 'flex', gap: '0.45rem' }}>
+                      <button
+                        type="button"
+                        className="btn btn-secondary btn-sm"
+                        disabled={page === 0 || isLoading}
+                        onClick={() => {
+                          const prev = Math.max(0, page - 1);
+                          setPage(prev);
+                          void loadData(loadEpochRef.current, { page: prev });
+                        }}
+                      >
+                        Previous
+                      </button>
+                      <button
+                        type="button"
+                        className="btn btn-secondary btn-sm"
+                        disabled={(page + 1) * pageSize >= totalCount || isLoading}
+                        onClick={() => {
+                          const next = page + 1;
+                          setPage(next);
+                          void loadData(loadEpochRef.current, { page: next });
+                        }}
+                      >
+                        Next
+                      </button>
+                    </div>
+                  </div>
+                )}
               </>
             )}
           </div>
 
           {selectedProfile && (
-            <div style={{ background: 'var(--bg-surface)', border: '1px solid rgba(56, 189, 248, 0.35)', borderRadius: 'var(--radius-md)', padding: '1.15rem', display: 'flex', flexDirection: 'column', gap: '1rem', minWidth: 0 }}>
-              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', gap: '0.5rem' }}>
-                <div style={{ minWidth: 0 }}>
-                  <span style={{ fontSize: '0.72rem', color: '#38bdf8', fontWeight: 700, textTransform: 'uppercase' }}>Customer 360 Profile</span>
-                  <h4 style={{ margin: '0.2rem 0 0', color: '#fff', fontSize: '1.15rem', wordBreak: 'break-word' }}>{selectedProfile.customer.customer_name}</h4>
-                  <div style={{ fontSize: '0.78rem', color: 'var(--text-muted)' }}>
-                    {selectedProfile.customer.city || 'No city'} · Stage: {String(selectedProfile.customer.lifecycle_stage || 'NEW_CUSTOMER').replace(/_/g, ' ')} · Status: {selectedProfile.customer.customer_status}
-                  </div>
-                </div>
-                <button type="button" className="btn btn-secondary btn-sm" onClick={() => setSelectedProfile(null)} aria-label="Close profile">
-                  <X size={14} />
-                </button>
-              </div>
-
-              {/* Contextual Action Bar */}
-              <div style={{ display: 'flex', gap: '0.45rem', flexWrap: 'wrap', paddingBottom: '0.65rem', borderBottom: '1px solid var(--border-subtle)' }}>
-                {onAskAi && (
-                  <button
-                    type="button"
-                    className="btn btn-primary btn-sm"
-                    onClick={() =>
-                      onAskAi(`Summarize ${selectedProfile.customer.customer_name}'s relationship history and suggest the next follow-up.`, {
-                        customerId: selectedProfile.customer.id,
-                        contextLabel: `Customer: ${selectedProfile.customer.customer_name}`,
-                      })
-                    }
-                  >
-                    <Sparkles size={13} /> Ask AI
-                  </button>
-                )}
-                {propertiesEnabled && onFindMatchingProperties && (
-                  <button
-                    type="button"
-                    className="btn btn-outline-gold btn-sm"
-                    onClick={() => onFindMatchingProperties(selectedProfile.customer.id)}
-                  >
-                    <Building2 size={13} /> Find Matching Properties
-                  </button>
-                )}
-                <button
-                  type="button"
-                  className="btn btn-primary btn-sm"
-                  onClick={() => {
-                    setShowSendUpdate(v => !v);
-                    setShowLogInteraction(false);
-                    setShowScheduleFollowup(false);
-                  }}
-                >
-                  <Send size={13} /> Send Update
-                </button>
-                <button
-                  type="button"
-                  className="btn btn-secondary btn-sm"
-                  onClick={() => {
-                    setShowLogInteraction(v => !v);
-                    setShowScheduleFollowup(false);
-                    setShowSendUpdate(false);
-                  }}
-                >
-                  <MessageSquarePlus size={13} /> Record Interaction
-                </button>
-                <button
-                  type="button"
-                  className="btn btn-secondary btn-sm"
-                  onClick={() => {
-                    setShowScheduleFollowup(v => !v);
-                    setShowLogInteraction(false);
-                    setShowSendUpdate(false);
-                  }}
-                >
-                  <CalendarClock size={13} /> Schedule Follow-up
-                </button>
-                {onOpenCommunicationCenter && (
-                  <>
-                    <button
-                      type="button"
-                      className="btn btn-secondary btn-sm"
-                      onClick={() => onOpenCommunicationCenter([selectedProfile.customer.id], 'SMS')}
-                    >
-                      SMS
-                    </button>
-                    <button
-                      type="button"
-                      className="btn btn-secondary btn-sm"
-                      onClick={() => onOpenCommunicationCenter([selectedProfile.customer.id], 'EMAIL')}
-                    >
-                      <Mail size={13} /> Email
-                    </button>
-                  </>
-                )}
-                {onOpenCampaigns && (
-                  <button type="button" className="btn btn-secondary btn-sm" onClick={onOpenCampaigns}>
-                    <Megaphone size={13} /> Campaign Audience
-                  </button>
-                )}
-                <button type="button" className="btn btn-secondary btn-sm" onClick={() => setIsEditingCustomer(v => !v)}>
-                  <Edit3 size={13} /> {isEditingCustomer ? 'Cancel Edit' : 'Edit'}
-                </button>
-                <button type="button" className="btn btn-secondary btn-sm" onClick={() => void handleToggleArchiveCustomer()}>
-                  {selectedProfile.customer.customer_status === 'ARCHIVED' ? <><RotateCcw size={13} /> Restore</> : <><Archive size={13} /> Archive</>}
-                </button>
-              </div>
-
-              {noticeMsg && (
-                <div style={{ padding: '0.5rem 0.7rem', borderRadius: 6, background: 'rgba(16,185,129,0.12)', border: '1px solid rgba(16,185,129,0.3)', color: '#6ee7b7', fontSize: '0.78rem' }}>
-                  {noticeMsg}
-                </div>
-              )}
-
-              {/* Structured Customer 360 KPI Strip & Section Navigation */}
-              <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(110px, 1fr))', gap: '0.45rem' }}>
-                {[
-                  { label: 'Purchases', value: selectedProfile.purchases?.length || 0 },
-                  { label: 'Open Follow-ups', value: (selectedProfile.followups || []).filter((f: any) => ['OPEN', 'PENDING'].includes(String(f.status || '').toUpperCase())).length },
-                  { label: 'Communications', value: commHistory.length },
-                  { label: 'Personal Space', value: personalSpace?.status === 'ACTIVE' ? 'Active' : personalSpace?.status === 'REVOKED' ? 'Revoked' : 'Ready' },
-                ].map(kpi => (
-                  <div key={kpi.label} style={{ padding: '0.5rem 0.65rem', borderRadius: 8, background: '#0f172a', border: '1px solid var(--border-subtle)' }}>
-                    <div style={{ fontSize: '0.68rem', color: '#94a3b8' }}>{kpi.label}</div>
-                    <div style={{ fontSize: '0.96rem', fontWeight: 700, color: '#fff', marginTop: 2 }}>{kpi.value}</div>
-                  </div>
-                ))}
-              </div>
-
-              <div role="tablist" aria-label="Customer 360 sections" style={{ display: 'flex', gap: '0.35rem', flexWrap: 'wrap' }}>
-                {[
-                  { id: 'OVERVIEW', label: 'Overview' },
-                  { id: 'SPACE', label: 'Relationship Space' },
-                  { id: 'COMMUNICATIONS', label: `Communications (${commHistory.length})` },
-                  { id: 'PROJECTS', label: `Projects & Purchases (${selectedProfile.purchases?.length || 0})` },
-                  { id: 'FOLLOWUPS', label: `Follow-ups (${selectedProfile.followups?.length || 0})` },
-                  { id: 'TIMELINE', label: 'Timeline & Details' },
-                ].map(t => (
-                  <button
-                    key={t.id}
-                    type="button"
-                    role="tab"
-                    aria-selected={profileTab === t.id}
-                    className={profileTab === t.id ? 'btn btn-primary btn-sm' : 'btn btn-secondary btn-sm'}
-                    style={{ fontSize: '0.73rem' }}
-                    onClick={() => setProfileTab(t.id as any)}
-                  >
-                    {t.label}
-                  </button>
-                ))}
-              </div>
-
-              {/* Persisted Personal Customer Space Management Card (Overview & Space tabs) */}
-              {(profileTab === 'OVERVIEW' || profileTab === 'SPACE') && (
-              <div style={{ padding: '0.85rem 0.95rem', background: 'rgba(56,189,248,0.07)', borderRadius: 10, border: '1px solid rgba(56,189,248,0.28)', display: 'flex', flexDirection: 'column', gap: '0.55rem' }}>
-                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '0.4rem' }}>
-                  <strong style={{ color: '#fff', fontSize: '0.86rem', display: 'inline-flex', alignItems: 'center', gap: '0.4rem' }}>
-                    <Link2 size={14} color="#38bdf8" /> Personal Customer Space
-                  </strong>
-                  <span style={{ fontSize: '0.7rem', fontWeight: 700, padding: '0.15rem 0.5rem', borderRadius: 999, background: personalSpace?.status === 'ACTIVE' ? 'rgba(16,185,129,0.18)' : 'rgba(248,113,113,0.16)', color: personalSpace?.status === 'ACTIVE' ? '#34d399' : '#fca5a5' }}>
-                    {personalSpace?.loading ? 'Loading…' : personalSpace?.status === 'ACTIVE' ? 'Active' : personalSpace?.status === 'REVOKED' ? 'Access Revoked' : 'Ready'}
-                  </span>
-                </div>
-                {personalSpace?.shortRelationshipPath ? (
-                  <>
-                    <div style={{ fontSize: '0.78rem', color: '#e2e8f0', wordBreak: 'break-all', padding: '0.45rem 0.6rem', borderRadius: 6, background: '#0f172a', border: '1px solid rgba(148,163,184,0.2)' }}>
-                      {personalSpace.shareUrl || personalSpace.shortRelationshipPath}
-                    </div>
-                    {personalSpace.shareWarning && (
-                      <div style={{ fontSize: '0.73rem', color: '#fbbf24' }}>
-                        {personalSpace.shareWarning}
-                      </div>
-                    )}
-                    <div style={{ display: 'flex', gap: '0.8rem', flexWrap: 'wrap', fontSize: '0.72rem', color: '#94a3b8' }}>
-                      {personalSpace.lastSharedAt && <span>Last shared: {new Date(personalSpace.lastSharedAt).toLocaleString()}</span>}
-                      {personalSpace.lastAccessedAt && <span>Last visited: {new Date(personalSpace.lastAccessedAt).toLocaleString()}</span>}
-                    </div>
-                    <div style={{ display: 'flex', gap: '0.4rem', flexWrap: 'wrap' }}>
-                      <button
-                        type="button"
-                        className="btn btn-secondary btn-sm"
-                        onClick={() => {
-                          const toCopy = personalSpace.shareUrl || `${window.location.origin}${personalSpace.shortRelationshipPath}`;
-                          try { navigator.clipboard.writeText(toCopy); setNoticeMsg('Personal Customer Space link copied.'); } catch {}
-                          void api.logRelationshipUrlCopied(selectedProfile.customer.id).catch(() => {});
-                        }}
-                      >
-                        <Copy size={12} /> Copy Link
-                      </button>
-                      <a
-                        href={personalSpace.shortRelationshipPath}
-                        target="_blank"
-                        rel="noopener noreferrer"
-                        className="btn btn-secondary btn-sm"
-                        style={{ textDecoration: 'none' }}
-                      >
-                        <ExternalLink size={12} /> Preview Customer Space
-                      </a>
-                      {onOpenCommunicationCenter && (
-                        <button
-                          type="button"
-                          className="btn btn-secondary btn-sm"
-                          onClick={() => onOpenCommunicationCenter([selectedProfile.customer.id], 'WHATSAPP_MESSENGER')}
-                        >
-                          <Send size={12} /> Share Link
-                        </button>
-                      )}
-                      <button
-                        type="button"
-                        className="btn btn-secondary btn-sm"
-                        onClick={() => {
-                          if (window.confirm('Rotate this customer’s personal link? Their previous link will stop working immediately.')) {
-                            void loadPersonalSpaceForCustomer(selectedProfile.customer.id, true);
-                          }
-                        }}
-                      >
-                        <RefreshCw size={12} /> Rotate Link
-                      </button>
-                      <button
-                        type="button"
-                        className="btn btn-secondary btn-sm"
-                        style={{ color: '#fca5a5' }}
-                        onClick={() => {
-                          if (window.confirm('Revoke access to this customer’s personal space? Their current link will stop working immediately.')) {
-                            void handleRevokePersonalSpace();
-                          }
-                        }}
-                      >
-                        <ShieldAlert size={12} /> Revoke Access
-                      </button>
-                    </div>
-                  </>
-                ) : personalSpace?.status === 'REVOKED' ? (
-                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '0.5rem' }}>
-                    <span style={{ fontSize: '0.76rem', color: '#fca5a5' }}>
-                      This customer&apos;s previous link was revoked and no longer works.
-                    </span>
-                    <button
-                      type="button"
-                      className="btn btn-primary btn-sm"
-                      onClick={() => void loadPersonalSpaceForCustomer(selectedProfile.customer.id, true)}
-                    >
-                      Issue New Personal Link
-                    </button>
-                  </div>
-                ) : (
-                  <div style={{ fontSize: '0.76rem', color: '#94a3b8' }}>
-                    Preparing permanent personal space link…
-                  </div>
-                )}
-              </div>
-              )}
-
-              {/* Unified Per-Customer Communication History (Communications tab) */}
-              {profileTab === 'COMMUNICATIONS' && (
-                <div style={{ display: 'flex', flexDirection: 'column', gap: '0.5rem', padding: '0.8rem', borderRadius: 8, background: '#0f172a', border: '1px solid var(--border-subtle)' }}>
-                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '0.4rem' }}>
-                    <strong style={{ color: '#fff', fontSize: '0.86rem' }}>Unified Communication History ({commHistory.length})</strong>
-                    <button type="button" className="btn btn-secondary btn-sm" onClick={() => void loadCustomerCommHistory(selectedProfile.customer.id)}>
-                      <RefreshCw size={12} /> Refresh
-                    </button>
-                  </div>
-                  {commHistoryLoading ? (
-                    <div style={{ fontSize: '0.78rem', color: '#94a3b8' }}>Loading communication history…</div>
-                  ) : commHistory.length === 0 ? (
-                    <div style={{ fontSize: '0.78rem', color: '#94a3b8' }}>No WhatsApp, SMS, or email communication events recorded for this customer yet.</div>
-                  ) : (
-                    commHistory.slice(0, 20).map((ev: any) => (
-                      <div key={ev.id} style={{ padding: '0.55rem 0.7rem', borderRadius: 6, background: '#070b14', border: '1px solid var(--border-subtle)', fontSize: '0.76rem' }}>
-                        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '0.35rem' }}>
-                          <strong style={{ color: '#fff' }}>{ev.title}</strong>
-                          <span style={{ fontSize: '0.68rem', fontWeight: 700, padding: '0.12rem 0.48rem', borderRadius: 999, background: 'rgba(56,189,248,0.14)', color: '#7dd3fc' }}>
-                            {String(ev.status).replace(/_/g, ' ')}
-                          </span>
-                        </div>
-                        <div style={{ color: '#94a3b8', marginTop: 2 }}>
-                          {String(ev.channel).replace(/_/g, ' ')} · {ev.deliveryMode === 'MANUAL_ASSISTED' ? 'Manual Assisted' : 'Automated Provider'} · {ev.recipientAddress || '—'} · {ev.timestamp ? new Date(ev.timestamp).toLocaleString() : ''}
-                        </div>
-                        {ev.errorMessage && <div style={{ color: '#fca5a5', marginTop: 2 }}>{ev.errorMessage}</div>}
-                      </div>
-                    ))
-                  )}
-                </div>
-              )}
-
-              {showSendUpdate && (
-                <form onSubmit={handleSendIndividualUpdate} style={{ display: 'flex', flexDirection: 'column', gap: '0.45rem', padding: '0.8rem', background: '#0f172a', borderRadius: 8, border: '1px solid rgba(56,189,248,0.35)' }}>
-                  <strong style={{ color: '#7dd3fc', fontSize: '0.82rem', display: 'inline-flex', alignItems: 'center', gap: '0.35rem' }}>
-                    <Bell size={13} /> Publish Update to {selectedProfile.customer.customer_name}&apos;s Personal Space
-                  </strong>
-                  <select value={updCategory} onChange={e => setUpdCategory(e.target.value as any)}>
-                    <option value="CUSTOMER_UPDATE">Personal Update</option>
-                    <option value="PROJECT_UPDATE">Project Update</option>
-                    <option value="BOOKING_UPDATE">Booking Update</option>
-                    <option value="APPOINTMENT_REMINDER">Appointment Reminder</option>
-                  </select>
-                  <input type="text" required value={updTitle} onChange={e => setUpdTitle(e.target.value)} placeholder="Update headline *" />
-                  <textarea rows={3} required value={updMessage} onChange={e => setUpdMessage(e.target.value)} placeholder="Write the update message for this customer…" style={{ padding: '0.5rem', borderRadius: 6, background: '#070b14', color: '#fff', border: '1px solid var(--border-medium)' }} />
-                  <button type="submit" className="btn btn-primary btn-sm" disabled={updSending}>
-                    <Send size={13} /> {updSending ? 'Publishing…' : 'Publish Update & Queue Notification'}
-                  </button>
-                </form>
-              )}
-
-              {showLogInteraction && (
-                <form onSubmit={handleLogQuickInteraction} style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(min(150px, 100%), 1fr))', gap: '0.45rem', padding: '0.75rem', background: '#0f172a', borderRadius: 8, border: '1px solid var(--border-subtle)' }}>
-                  <select value={interactionType} onChange={e => setInteractionType(e.target.value)}>
-                    <option value="FOLLOWUP_CALL">Phone Call</option>
-                    <option value="SITE_VISIT">Site Visit</option>
-                    <option value="MEETING">Meeting</option>
-                    <option value="NOTE">Relationship Note</option>
-                  </select>
-                  <input type="text" required value={interactionTitle} onChange={e => setInteractionTitle(e.target.value)} placeholder="Interaction summary *" style={{ gridColumn: '1 / -1' }} />
-                  <button type="submit" className="btn btn-primary btn-sm" style={{ gridColumn: '1 / -1' }}>Save Interaction</button>
-                </form>
-              )}
-
-              {showScheduleFollowup && (
-                <form onSubmit={handleScheduleQuickFollowup} style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(min(150px, 100%), 1fr))', gap: '0.45rem', padding: '0.75rem', background: '#0f172a', borderRadius: 8, border: '1px solid var(--border-subtle)' }}>
-                  <input type="text" required value={quickFupTitle} onChange={e => setQuickFupTitle(e.target.value)} placeholder="Follow-up purpose *" style={{ gridColumn: '1 / -1' }} />
-                  <input type="datetime-local" required value={quickFupDueAt} onChange={e => setQuickFupDueAt(e.target.value)} style={{ gridColumn: '1 / -1' }} />
-                  <input type="text" value={quickFupNotes} onChange={e => setQuickFupNotes(e.target.value)} placeholder="Notes (optional)" style={{ gridColumn: '1 / -1' }} />
-                  <button type="submit" className="btn btn-primary btn-sm" style={{ gridColumn: '1 / -1' }}>Save Follow-up</button>
-                </form>
-              )}
-
-              {isEditingCustomer && (
-                <form onSubmit={handleSaveCustomerEdit} style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(min(150px, 100%), 1fr))', gap: '0.45rem', padding: '0.75rem', background: '#0f172a', borderRadius: 8, border: '1px solid var(--border-subtle)' }}>
-                  <input type="text" value={editName} onChange={e => setEditName(e.target.value)} placeholder="Customer Name *" required />
-                  <input type="text" value={editCity} onChange={e => setEditCity(e.target.value)} placeholder="City" />
-                  <input type="text" value={editAddress} onChange={e => setEditAddress(e.target.value)} placeholder="Address" style={{ gridColumn: '1 / -1' }} />
-                  <input type="text" value={editNotes} onChange={e => setEditNotes(e.target.value)} placeholder="Notes" style={{ gridColumn: '1 / -1' }} />
-                  <button type="submit" className="btn btn-primary btn-sm" style={{ gridColumn: '1 / -1' }}>Save Changes</button>
-                </form>
-              )}
-
-              {/* Contacts */}
-              <div>
-                <div style={{ fontSize: '0.78rem', fontWeight: 700, color: '#cbd5e1', marginBottom: '0.45rem' }}>
-                  Contact Channels ({selectedProfile.contacts.length})
-                </div>
-                {selectedProfile.contacts.map((ct: any) => {
-                  const isPhone = !ct.contact_type.includes('EMAIL');
-                  const phoneNorm = isPhone ? normalizePhoneForWhatsApp(ct.normalized_value || ct.raw_value) : null;
-                  const waOptedOut = (selectedProfile.consents || []).some(
-                    (cs: any) =>
-                      String(cs.channel_type || '').toUpperCase().includes('WHATSAPP') &&
-                      String(cs.consent_status || '').toUpperCase() === 'OPTED_OUT'
-                  );
-                  return (
-                    <div key={ct.id} style={{ padding: '0.5rem 0.65rem', background: 'var(--bg-surface-raised)', borderRadius: 6, marginBottom: '0.4rem', fontSize: '0.8rem', display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '0.5rem' }}>
-                      <span style={{ display: 'inline-flex', alignItems: 'center', gap: '0.35rem', flexWrap: 'wrap' }}>
-                        {ct.contact_type.includes('EMAIL') ? <Mail size={13} /> : <Phone size={13} />}
-                        {isPhone && phoneNorm?.valid ? (
-                          <button
-                            type="button"
-                            onClick={() => {
-                              const persistedPublicUrl = personalSpace?.shareUrl || null;
-                              setWaComposer({
-                                customerId: selectedProfile.customer.id,
-                                customerName: selectedProfile.customer.customer_name,
-                                rawPhone: ct.normalized_value || ct.raw_value,
-                                displayE164: phoneNorm.displayE164!,
-                                message: buildRelationshipSpaceWhatsAppMessage({
-                                  customerName: selectedProfile.customer.customer_name,
-                                  relationshipUrl: persistedPublicUrl,
-                                }),
-                                shortUrl: persistedPublicUrl,
-                                optedOut: waOptedOut,
-                                loadingLink: false,
-                              });
-                            }}
-                            style={{ background: 'none', border: 'none', padding: 0, color: '#34d399', fontWeight: 700, cursor: 'pointer', textDecoration: 'underline' }}
-                            title={`Open WhatsApp chat with ${phoneNorm.displayE164}`}
-                          >
-                            {phoneNorm.displayE164} · WhatsApp
-                          </button>
-                        ) : (
-                          <strong>{ct.normalized_value || ct.raw_value}</strong>
-                        )}
-                        {isPhone && !phoneNorm?.valid && (
-                          <span style={{ color: '#fbbf24', fontSize: '0.72rem' }}>(Invalid phone format)</span>
-                        )}
-                      </span>
-                      <div style={{ display: 'flex', gap: '0.35rem', alignItems: 'center' }}>
-                        {isPhone && phoneNorm?.valid && (
-                          <a href={`tel:${phoneNorm.displayE164}`} className="btn btn-secondary btn-sm" style={{ textDecoration: 'none' }}>
-                            Call
-                          </a>
-                        )}
-                        <button
-                          type="button"
-                          className="btn btn-secondary btn-sm"
-                          onClick={() => {
-                            try { navigator.clipboard.writeText(String(ct.normalized_value || ct.raw_value)); setNoticeMsg('Phone number copied.'); } catch {}
-                          }}
-                        >
-                          Copy
-                        </button>
-                        <span className="badge badge-draft">{humanizeVerificationLabel(ct.verification_status)}</span>
-                      </div>
-                    </div>
-                  );
-                })}
-
-                {waComposer && (
-                  <div style={{ marginTop: '0.65rem', padding: '0.85rem', borderRadius: 8, background: 'rgba(16,185,129,0.08)', border: '1px solid rgba(52,211,153,0.35)', display: 'flex', flexDirection: 'column', gap: '0.55rem' }}>
-                    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '0.4rem' }}>
-                      <strong style={{ color: '#6ee7b7', fontSize: '0.85rem' }}>
-                        WhatsApp Message to {waComposer.customerName} ({waComposer.displayE164})
-                      </strong>
-                      <button type="button" className="btn btn-secondary btn-sm" onClick={() => setWaComposer(null)}>Close</button>
-                    </div>
-                    {waComposer.optedOut && (
-                      <div role="alert" style={{ padding: '0.55rem 0.7rem', borderRadius: 6, background: 'rgba(239,68,68,0.14)', color: '#fca5a5', fontSize: '0.78rem' }}>
-                        This customer has opted out of WhatsApp messages. Respect their consent preference before contacting them.
-                      </div>
-                    )}
-                    <textarea
-                      rows={3}
-                      value={waComposer.message}
-                      onChange={e => setWaComposer(prev => (prev ? { ...prev, message: e.target.value } : null))}
-                      style={{ width: '100%', padding: '0.55rem', borderRadius: 6, background: '#0f172a', color: '#fff', border: '1px solid rgba(148,163,184,0.28)', fontSize: '0.8rem' }}
-                    />
-                    <div style={{ display: 'flex', gap: '0.45rem', flexWrap: 'wrap', alignItems: 'center' }}>
-                      <button
-                        type="button"
-                        className="btn btn-secondary btn-sm"
-                        disabled={waComposer.loadingLink}
-                        onClick={async () => {
-                          setWaComposer(prev => (prev ? { ...prev, loadingLink: true } : null));
-                          try {
-                            const res = await api.issueShortRelationshipLink(waComposer.customerId);
-                            const fullUrl = res.shareUrl;
-                            if (!fullUrl) {
-                              throw new Error(res.shareWarning || 'A public customer domain must be configured before sharing this link.');
-                            }
-                            setWaComposer(prev =>
-                              prev
-                                ? {
-                                    ...prev,
-                                    shortUrl: fullUrl,
-                                    message: buildRelationshipSpaceWhatsAppMessage({ customerName: prev.customerName, relationshipUrl: fullUrl }),
-                                    loadingLink: false,
-                                  }
-                                : null
-                            );
-                          } catch (err: any) {
-                            setErrorMsg(err?.message || 'Unable to generate short link.');
-                            setWaComposer(prev => (prev ? { ...prev, loadingLink: false } : null));
-                          }
-                        }}
-                      >
-                        {waComposer.loadingLink ? 'Generating Link…' : 'Insert Short Customer Link'}
-                      </button>
-                      {!waComposer.optedOut && buildWhatsAppClickToChatUrl(waComposer.rawPhone, waComposer.message) && (
-                        <button
-                          type="button"
-                          className="btn btn-primary btn-sm"
-                          onClick={() =>
-                            void handleOpenTrackedWhatsApp(
-                              waComposer.customerId,
-                              waComposer.customerName,
-                              waComposer.rawPhone,
-                              waComposer.message,
-                              waComposer.shortUrl
-                            )
-                          }
-                        >
-                          Open in WhatsApp (Review &amp; Send)
-                        </button>
-                      )}
-                      {waManualItemId && (
-                        <button
-                          type="button"
-                          className="btn btn-outline-gold btn-sm"
-                          onClick={() => void handleConfirmManualWhatsAppSent()}
-                        >
-                          Confirm Manually Sent
-                        </button>
-                      )}
-                      <button
-                        type="button"
-                        className="btn btn-secondary btn-sm"
-                        onClick={() => {
-                          try { navigator.clipboard.writeText(waComposer.message); setNoticeMsg('WhatsApp message copied to clipboard.'); } catch {}
-                        }}
-                      >
-                        Copy Message
-                      </button>
-                    </div>
-                  </div>
-                )}
-                <form onSubmit={handleAddContact} style={{ display: 'flex', gap: '0.4rem', marginTop: '0.5rem' }}>
-                  <select value={contactType} onChange={e => setContactType(e.target.value as any)} style={{ padding: '0.35rem', background: 'var(--bg-surface-raised)', color: '#fff', border: '1px solid var(--border-medium)', borderRadius: 6 }}>
-                    <option value="PHONE">Phone</option>
-                    <option value="ALTERNATE_PHONE">Alt Phone</option>
-                    <option value="EMAIL">Email</option>
-                    <option value="ALTERNATE_EMAIL">Alt Email</option>
-                  </select>
-                  <input type="text" value={contactValue} onChange={e => setContactValue(e.target.value)} placeholder="Add phone or email" style={{ flex: 1 }} />
-                  <button type="submit" className="btn btn-secondary btn-sm">Add</button>
-                </form>
-              </div>
-
-              {/* Purchase History */}
-              <div>
-                <div style={{ fontSize: '0.78rem', fontWeight: 700, color: '#cbd5e1', marginBottom: '0.45rem' }}>
-                  Purchase History ({selectedProfile.purchases.length})
-                </div>
-                {selectedProfile.purchases.length === 0 ? (
-                  <div style={{ fontSize: '0.8rem', color: 'var(--text-muted)' }}>No purchases have been added yet.</div>
-                ) : (
-                  selectedProfile.purchases.map((p: any) => (
-                    <div key={p.id} style={{ padding: '0.55rem 0.65rem', background: 'var(--bg-surface-raised)', borderRadius: 6, marginBottom: '0.4rem', fontSize: '0.8rem' }}>
-                      <div style={{ fontWeight: 600, color: '#fff' }}>
-                        {p.project_name || p.project_name_raw || 'Unlinked Project'} {p.property_number || p.property_number_raw ? `• Unit ${p.property_number || p.property_number_raw}` : ''}
-                      </div>
-                      <div style={{ color: 'var(--text-muted)' }}>
-                        Amount: {p.amount !== null ? `${p.currency} ${Number(p.amount).toLocaleString()}` : '—'} • Date: {p.purchase_date || '—'} • {p.transaction_status} ({humanizeVerificationLabel(p.verification_status)})
-                      </div>
-                    </div>
-                  ))
-                )}
-
-                <form onSubmit={handleRecordPurchase} style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(min(150px, 100%), 1fr))', gap: '0.4rem', marginTop: '0.55rem' }}>
-                  <select value={purchProjectId} onChange={e => setPurchProjectId(e.target.value)} style={{ padding: '0.35rem', background: 'var(--bg-surface-raised)', color: '#fff', border: '1px solid var(--border-medium)', borderRadius: 6 }}>
-                    <option value="">Project (Optional)</option>
-                    {projects.map(p => <option key={p.id} value={p.id}>{p.name}</option>)}
-                  </select>
-                  <input type="number" step="0.01" value={purchAmount} onChange={e => setPurchAmount(e.target.value)} placeholder="Amount (INR)" />
-                  <input type="date" value={purchDate} onChange={e => setPurchDate(e.target.value)} />
-                  <input type="text" value={purchRef} onChange={e => setPurchRef(e.target.value)} placeholder="Reference #" />
-                  <button type="submit" className="btn btn-secondary btn-sm" style={{ gridColumn: '1 / -1' }}>+ Add Purchase</button>
-                </form>
-              </div>
-
-              {/* Human-Friendly Customer Information Summary */}
-              {selectedProfile.dataReliability && (
-                <div style={{ padding: '0.75rem 0.85rem', background: '#0f172a', borderRadius: 8, border: '1px solid var(--border-subtle)', fontSize: '0.78rem', display: 'flex', flexDirection: 'column', gap: '0.3rem' }}>
-                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '0.35rem' }}>
-                    <strong style={{ color: '#fff', display: 'inline-flex', alignItems: 'center', gap: '0.35rem' }}>
-                      <ShieldCheck size={14} color="#34d399" /> Customer Information
-                    </strong>
-                    <span style={{ color: '#38bdf8', fontWeight: 600, fontSize: '0.75rem' }}>
-                      {humanizeTrustStatus(selectedProfile.dataReliability.overallTrustStatus)}
-                    </span>
-                  </div>
-                  <div style={{ color: '#cbd5e1', fontSize: '0.76rem' }}>
-                    {humanizeCompleteness(Number(selectedProfile.dataReliability.completenessScore || 0))} · {humanizeActivityState(selectedProfile.inactivityState?.classification)}
-                  </div>
-                  {selectedProfile.purchaseCohort && (
-                    <div style={{ color: '#94a3b8', fontSize: '0.74rem' }}>
-                      <strong style={{ color: '#e2e8f0' }}>Purchase Summary:</strong> {humanizeCohortLabel(selectedProfile.purchaseCohort.cohortLabel)}
-                    </div>
-                  )}
-                  {selectedProfile.relationshipPriority?.recommendedNextAction && (
-                    <div style={{ color: '#7dd3fc', fontSize: '0.74rem' }}>
-                      Suggested Next Step: {selectedProfile.relationshipPriority.recommendedNextAction}
-                    </div>
-                  )}
-                </div>
-              )}
-
-              {/* Communication Preferences */}
-              <div>
-                <div style={{ fontSize: '0.78rem', fontWeight: 700, color: '#cbd5e1', marginBottom: '0.35rem' }}>
-                  Communication Preferences
-                </div>
-                {Array.isArray(selectedProfile.consents) && selectedProfile.consents.length > 0 ? (
-                  <div style={{ display: 'flex', gap: '0.4rem', flexWrap: 'wrap' }}>
-                    {selectedProfile.consents.map((c: any) => (
-                      <span key={c.id} style={{ fontSize: '0.72rem', padding: '0.22rem 0.5rem', borderRadius: 6, background: '#0f172a', border: '1px solid var(--border-subtle)', color: c.consent_status === 'OPTED_IN' ? '#6ee7b7' : '#fca5a5' }}>
-                        {String(c.channel_type).replace(/_/g, ' ')}: {c.consent_status === 'OPTED_IN' ? 'Opted in' : c.consent_status === 'OPTED_OUT' ? 'Opted out' : 'Not yet confirmed'}
-                      </span>
-                    ))}
-                  </div>
-                ) : (
-                  <div style={{ fontSize: '0.74rem', color: '#94a3b8' }}>Communication preferences have not been confirmed yet.</div>
-                )}
-              </div>
-
-              {/* Recorded Preferences */}
-              <div>
-                <div style={{ fontSize: '0.78rem', fontWeight: 700, color: '#cbd5e1', marginBottom: '0.35rem' }}>
-                  Recorded Preferences (Explicit Staff/Customer Input Only)
-                </div>
-                <form onSubmit={handleSavePreferences} style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '0.4rem' }}>
-                  <input type="text" value={prefCities} onChange={e => setPrefCities(e.target.value)} placeholder="Preferred Cities (comma separated)" />
-                  <input type="text" value={prefFacing} onChange={e => setPrefFacing(e.target.value)} placeholder="Preferred Facing (e.g., East)" />
-                  <input type="number" value={prefBudgetMax} onChange={e => setPrefBudgetMax(e.target.value)} placeholder="Max Budget (INR)" />
-                  <input type="number" value={prefAreaMin} onChange={e => setPrefAreaMin(e.target.value)} placeholder="Min Area (Sq.Ft)" />
-                  <input type="text" value={prefNotes} onChange={e => setPrefNotes(e.target.value)} placeholder="Preference notes" style={{ gridColumn: '1 / -1' }} />
-                  <button type="submit" className="btn btn-secondary btn-sm" style={{ gridColumn: '1 / -1' }}>Save Recorded Preferences</button>
-                </form>
-              </div>
-
-              {/* Evidence-Backed Relationship Insights */}
-              {Array.isArray(selectedProfile.relationshipInsights) && selectedProfile.relationshipInsights.length > 0 && (
-                <div>
-                  <div style={{ fontSize: '0.78rem', fontWeight: 700, color: '#cbd5e1', marginBottom: '0.4rem', display: 'flex', alignItems: 'center', gap: '0.3rem' }}>
-                    <Sparkles size={13} color="#38bdf8" /> Evidence-Backed Relationship Insights ({selectedProfile.relationshipInsights.length})
-                  </div>
-                  {selectedProfile.relationshipInsights.slice(0, 6).map((ins: any, idx: number) => (
-                    <div key={idx} style={{ padding: '0.45rem 0.65rem', background: 'rgba(56,189,248,0.08)', border: '1px solid rgba(56,189,248,0.2)', borderRadius: 6, marginBottom: '0.3rem', fontSize: '0.75rem', color: '#cbd5e1' }}>
-                      <strong style={{ color: '#7dd3fc' }}>{String(ins.insightType).replace(/_/g, ' ')}</strong>: {ins.explanation}
-                    </div>
-                  ))}
-                </div>
-              )}
-
-              {/* Collapsible Internal Diagnostics (Admin) — Keeps daily employee view clean */}
-              <details style={{ padding: '0.65rem 0.75rem', background: 'rgba(15,23,42,0.75)', borderRadius: 8, border: '1px solid var(--border-subtle)' }}>
-                <summary style={{ cursor: 'pointer', fontSize: '0.76rem', fontWeight: 700, color: '#94a3b8' }}>
-                  Internal Record Details &amp; Source History (Admin)
-                </summary>
-                <div style={{ display: 'flex', flexDirection: 'column', gap: '0.75rem', marginTop: '0.65rem' }}>
-                  {selectedProfile.dataReliability && (
-                    <div style={{ fontSize: '0.72rem', color: '#94a3b8' }}>
-                      Diagnostic completeness: {selectedProfile.dataReliability.completenessScore}% · Internal classification: {selectedProfile.dataReliability.overallTrustStatus}
-                    </div>
-                  )}
-                  <div>
-                    <div style={{ fontSize: '0.74rem', fontWeight: 700, color: '#cbd5e1', marginBottom: '0.35rem', display: 'flex', alignItems: 'center', gap: '0.35rem' }}>
-                      <FileText size={12} /> Record History ({selectedProfile.provenance.length})
-                    </div>
-                    {selectedProfile.provenance.map((pv: any) => (
-                      <div key={pv.id} style={{ padding: '0.45rem 0.6rem', background: '#070b14', borderRadius: 6, marginBottom: '0.3rem', fontSize: '0.72rem', color: '#94a3b8' }}>
-                        <div><strong>{pv.source_filename || 'Manual Entry'}</strong> {pv.source_row ? `(Row #${pv.source_row})` : ''} • {pv.entity_type} • {humanizeVerificationLabel(pv.verification_status)}</div>
-                      </div>
-                    ))}
-                  </div>
-
-                  <div>
-                    <div style={{ fontSize: '0.74rem', fontWeight: 700, color: '#cbd5e1', marginBottom: '0.35rem' }}>
-                      Source Identifiers &amp; Aliases ({selectedProfile.aliases?.length || 0})
-                    </div>
-                    {(selectedProfile.aliases || []).map((al: any) => (
-                      <div key={al.id} style={{ padding: '0.4rem 0.6rem', background: '#070b14', borderRadius: 6, marginBottom: '0.3rem', fontSize: '0.72rem', color: '#94a3b8' }}>
-                        <strong>{String(al.alias_type).replace(/_/g, ' ')}:</strong> {al.raw_value}
-                        {al.source_system ? ` · ${al.source_system}` : ''} ({humanizeVerificationLabel(al.verification_status)})
-                      </div>
-                    ))}
-                    <form onSubmit={handleAddIdentifier} style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '0.4rem', marginTop: '0.4rem' }}>
-                      <select value={idType} onChange={e => setIdType(e.target.value as any)}>
-                        <option value="EXTERNAL_CODE">External Code</option>
-                        <option value="ALTERNATE_NAME">Alternate Name</option>
-                      </select>
-                      <input type="text" value={idSystem} onChange={e => setIdSystem(e.target.value)} placeholder="Source System (e.g., Tally)" />
-                      <input type="text" value={idValue} onChange={e => setIdValue(e.target.value)} placeholder="Identifier value" style={{ gridColumn: '1 / -1' }} />
-                      <button type="submit" className="btn btn-secondary btn-sm" style={{ gridColumn: '1 / -1' }}>+ Add Source Identifier</button>
-                    </form>
-                  </div>
-                </div>
-              </details>
-
-              {/* Stage 5.7: Property Matching History */}
-              <div>
-                <div style={{ fontSize: '0.78rem', fontWeight: 700, color: '#cbd5e1', marginBottom: '0.4rem' }}>
-                  Property Matching History ({Array.isArray(selectedProfile.matchingHistory) ? selectedProfile.matchingHistory.length : 0})
-                </div>
-                {Array.isArray(selectedProfile.matchingHistory) && selectedProfile.matchingHistory.length > 0 ? (
-                  selectedProfile.matchingHistory.slice(0, 5).map((run: any) => (
-                    <div key={run.id} style={{ padding: '0.45rem 0.6rem', background: '#0f172a', borderRadius: 6, marginBottom: '0.3rem', fontSize: '0.75rem', color: '#94a3b8' }}>
-                      <strong style={{ color: '#e2e8f0' }}>{run.matchedCount} matched</strong> / {run.candidateCount} evaluated · {run.algorithmVersion} (v{run.configVersion}) · {run.createdAt ? new Date(run.createdAt).toLocaleDateString() : ''}
-                    </div>
-                  ))
-                ) : (
-                  <div style={{ fontSize: '0.74rem', color: '#64748b' }}>No property matching runs recorded for this customer yet.</div>
-                )}
-              </div>
-
-              {/* Stage 5.7: Campaign Participation */}
-              <div>
-                <div style={{ fontSize: '0.78rem', fontWeight: 700, color: '#cbd5e1', marginBottom: '0.4rem' }}>
-                  Campaign Participation ({Array.isArray(selectedProfile.campaignParticipation) ? selectedProfile.campaignParticipation.length : 0})
-                </div>
-                {Array.isArray(selectedProfile.campaignParticipation) && selectedProfile.campaignParticipation.length > 0 ? (
-                  selectedProfile.campaignParticipation.slice(0, 5).map((cp: any) => (
-                    <div key={`${cp.snapshotId}-${cp.campaignId}`} style={{ padding: '0.45rem 0.6rem', background: '#0f172a', borderRadius: 6, marginBottom: '0.3rem', fontSize: '0.75rem', color: '#94a3b8' }}>
-                      <strong style={{ color: '#e2e8f0' }}>{cp.campaignName}</strong> ({cp.channelType}) · {cp.eligibilityStatus}
-                      {cp.exclusionReason ? ` — ${cp.exclusionReason}` : ''}
-                    </div>
-                  ))
-                ) : (
-                  <div style={{ fontSize: '0.74rem', color: '#64748b' }}>No campaign audience participation recorded for this customer yet.</div>
-                )}
-              </div>
-
-              {/* Unified Chronological Relationship Timeline (Single Consolidated Feed) */}
-              <div>
-                <div style={{ fontSize: '0.78rem', fontWeight: 700, color: '#cbd5e1', marginBottom: '0.4rem' }}>
-                  Relationship Timeline ({selectedProfile.relationshipTimeline?.total ?? (selectedProfile.activities?.length || 0)})
-                </div>
-                {selectedProfile.relationshipTimeline?.events?.length > 0 ? (
-                  selectedProfile.relationshipTimeline.events.slice(0, 12).map((ev: any) => (
-                    <div key={ev.eventId} style={{ padding: '0.45rem 0.65rem', background: '#0f172a', borderRadius: 6, marginBottom: '0.3rem', fontSize: '0.75rem', color: '#94a3b8' }}>
-                      <strong style={{ color: '#e2e8f0' }}>{ev.title}</strong> · {ev.sourceModule} · {ev.occurredAt ? new Date(ev.occurredAt).toLocaleDateString() : 'Unknown Date'}
-                    </div>
-                  ))
-                ) : Array.isArray(selectedProfile.activities) && selectedProfile.activities.length > 0 ? (
-                  selectedProfile.activities.slice(0, 10).map((a: any) => (
-                    <div key={a.id} style={{ padding: '0.45rem 0.65rem', background: '#0f172a', borderRadius: 6, marginBottom: '0.3rem', fontSize: '0.75rem', color: '#94a3b8' }}>
-                      <strong style={{ color: '#e2e8f0' }}>{a.title}</strong> · {String(a.activity_type).replace(/_/g, ' ')} · {new Date(a.occurred_at).toLocaleDateString()}
-                    </div>
-                  ))
-                ) : (
-                  <div style={{ fontSize: '0.74rem', color: 'var(--text-muted)' }}>No persisted relationship events recorded yet.</div>
-                )}
-              </div>
-
-              {Array.isArray(selectedProfile.recommendations) && selectedProfile.recommendations.length > 0 && (
-                <div>
-                  <div style={{ fontSize: '0.78rem', fontWeight: 700, color: '#cbd5e1', marginBottom: '0.4rem' }}>
-                    Retention Insights ({selectedProfile.recommendations.length})
-                  </div>
-                  {selectedProfile.recommendations.map((rec: any) => (
-                    <div key={rec.id} style={{ padding: '0.5rem 0.65rem', background: 'rgba(56,189,248,0.08)', border: '1px solid rgba(56,189,248,0.22)', borderRadius: 6, marginBottom: '0.35rem', fontSize: '0.76rem', color: '#cbd5e1' }}>
-                      <strong style={{ color: '#7dd3fc' }}>{rec.title}</strong> — {rec.explanation}
-                    </div>
-                  ))}
-                </div>
-              )}
-
-              {Array.isArray(selectedProfile.followups) && selectedProfile.followups.length > 0 && (
-                <div>
-                  <div style={{ fontSize: '0.78rem', fontWeight: 700, color: '#cbd5e1', marginBottom: '0.4rem' }}>
-                    Scheduled Follow-ups ({selectedProfile.followups.length})
-                  </div>
-                  {selectedProfile.followups.map((f: any) => {
-                    const isOpen = ['OPEN', 'PENDING'].includes(String(f.status || '').toUpperCase());
-                    return (
-                      <div key={f.id} style={{ padding: '0.45rem 0.6rem', background: '#0f172a', borderRadius: 6, marginBottom: '0.3rem', fontSize: '0.75rem', color: '#94a3b8', display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '0.4rem', flexWrap: 'wrap' }}>
-                        <span>
-                          <strong style={{ color: '#f8fafc' }}>{f.title}</strong> · {f.status} · Due {new Date(f.due_at).toLocaleDateString()}
-                        </span>
-                        {isOpen && (
-                          <button type="button" className="btn btn-secondary btn-sm" style={{ fontSize: '0.68rem', padding: '0.18rem 0.45rem' }} onClick={() => void handleCompleteInlineFollowup(f.id)}>
-                            Mark Completed
-                          </button>
-                        )}
-                      </div>
-                    );
-                  })}
-                </div>
-              )}
-
-              {Array.isArray(selectedProfile.mergeHistory) && selectedProfile.mergeHistory.length > 0 && (
-                <div>
-                  <div style={{ fontSize: '0.78rem', fontWeight: 700, color: '#cbd5e1', marginBottom: '0.4rem' }}>
-                    Merge History ({selectedProfile.mergeHistory.length})
-                  </div>
-                  {selectedProfile.mergeHistory.map((mh: any) => (
-                    <div key={mh.id} style={{ padding: '0.45rem 0.6rem', background: '#0f172a', borderRadius: 6, marginBottom: '0.3rem', fontSize: '0.75rem', color: '#94a3b8' }}>
-                      Status: <strong style={{ color: mh.status === 'COMPLETED' ? '#34d399' : '#fbbf24' }}>{mh.status}</strong> · Preserved {mh.reassigned_contacts_count} contact(s) &amp; {mh.reassigned_purchases_count} purchase(s)
-                    </div>
-                  ))}
-                </div>
-              )}
-            </div>
+            <Customer360Panel
+              selectedProfile={selectedProfile}
+              projects={projects}
+              propertiesEnabled={propertiesEnabled}
+              noticeMsg={noticeMsg}
+              profileTab={profileTab}
+              setProfileTab={setProfileTab}
+              moreMenuOpen={moreMenuOpen}
+              setMoreMenuOpen={setMoreMenuOpen}
+              personalSpace={personalSpace}
+              commHistory={commHistory}
+              commHistoryLoading={commHistoryLoading}
+              waComposer={waComposer}
+              setWaComposer={setWaComposer}
+              waManualItemId={waManualItemId}
+              showSendUpdate={showSendUpdate}
+              setShowSendUpdate={setShowSendUpdate}
+              updCategory={updCategory}
+              setUpdCategory={setUpdCategory}
+              updTitle={updTitle}
+              setUpdTitle={setUpdTitle}
+              updMessage={updMessage}
+              setUpdMessage={setUpdMessage}
+              updSending={updSending}
+              showLogInteraction={showLogInteraction}
+              setShowLogInteraction={setShowLogInteraction}
+              interactionType={interactionType}
+              setInteractionType={setInteractionType}
+              interactionTitle={interactionTitle}
+              setInteractionTitle={setInteractionTitle}
+              showScheduleFollowup={showScheduleFollowup}
+              setShowScheduleFollowup={setShowScheduleFollowup}
+              quickFupTitle={quickFupTitle}
+              setQuickFupTitle={setQuickFupTitle}
+              quickFupDueAt={quickFupDueAt}
+              setQuickFupDueAt={setQuickFupDueAt}
+              quickFupNotes={quickFupNotes}
+              setQuickFupNotes={setQuickFupNotes}
+              isEditingCustomer={isEditingCustomer}
+              setIsEditingCustomer={setIsEditingCustomer}
+              editName={editName}
+              setEditName={setEditName}
+              editCity={editCity}
+              setEditCity={setEditCity}
+              editAddress={editAddress}
+              setEditAddress={setEditAddress}
+              editNotes={editNotes}
+              setEditNotes={setEditNotes}
+              showAddContactForm={showAddContactForm}
+              setShowAddContactForm={setShowAddContactForm}
+              contactType={contactType}
+              setContactType={setContactType}
+              contactValue={contactValue}
+              setContactValue={setContactValue}
+              editingContactId={editingContactId}
+              setEditingContactId={setEditingContactId}
+              editingContactValue={editingContactValue}
+              setEditingContactValue={setEditingContactValue}
+              editingContactVer={editingContactVer}
+              setEditingContactVer={setEditingContactVer}
+              showEditPrefsForm={showEditPrefsForm}
+              setShowEditPrefsForm={setShowEditPrefsForm}
+              prefCities={prefCities}
+              setPrefCities={setPrefCities}
+              prefBudgetMax={prefBudgetMax}
+              setPrefBudgetMax={setPrefBudgetMax}
+              prefAreaMin={prefAreaMin}
+              setPrefAreaMin={setPrefAreaMin}
+              prefFacing={prefFacing}
+              setPrefFacing={setPrefFacing}
+              prefNotes={prefNotes}
+              setPrefNotes={setPrefNotes}
+              showRecordPurchaseForm={showRecordPurchaseForm}
+              setShowRecordPurchaseForm={setShowRecordPurchaseForm}
+              purchProjectId={purchProjectId}
+              setPurchProjectId={setPurchProjectId}
+              purchAmount={purchAmount}
+              setPurchAmount={setPurchAmount}
+              purchDate={purchDate}
+              setPurchDate={setPurchDate}
+              purchRef={purchRef}
+              setPurchRef={setPurchRef}
+              idType={idType}
+              setIdType={setIdType}
+              idValue={idValue}
+              setIdValue={setIdValue}
+              idSystem={idSystem}
+              setIdSystem={setIdSystem}
+              deleteModal={deleteModal}
+              setDeleteModal={setDeleteModal}
+              onClose={() => setSelectedProfile(null)}
+              onNotice={msg => setNoticeMsg(msg)}
+              onError={msg => setErrorMsg(msg)}
+              onAskAi={onAskAi}
+              onFindMatchingProperties={onFindMatchingProperties}
+              onOpenCampaigns={onOpenCampaigns}
+              onOpenCommunicationCenter={onOpenCommunicationCenter}
+              onOpenPrimaryWhatsApp={handleOpenPrimaryWhatsApp}
+              onOpenTrackedWhatsApp={handleOpenTrackedWhatsApp}
+              onConfirmManualWhatsAppSent={handleConfirmManualWhatsAppSent}
+              onIssueShortLink={(cid, rotate) => api.issueShortRelationshipLink(cid, Boolean(rotate))}
+              onLoadPersonalSpace={loadPersonalSpaceForCustomer}
+              onRevokePersonalSpace={handleRevokePersonalSpace}
+              onLogUrlCopied={async cid => {
+                await api.logRelationshipUrlCopied(cid).catch(() => {});
+              }}
+              onRefreshCommHistory={loadCustomerCommHistory}
+              onSendIndividualUpdate={handleSendIndividualUpdate}
+              onLogQuickInteraction={handleLogQuickInteraction}
+              onScheduleQuickFollowup={handleScheduleQuickFollowup}
+              onCompleteInlineFollowup={handleCompleteInlineFollowup}
+              onSaveCustomerEdit={handleSaveCustomerEdit}
+              onToggleArchiveCustomer={handleToggleArchiveCustomer}
+              onOpenDeleteModal={handleOpenDeleteModal}
+              onConfirmDeleteCustomer={handleConfirmDeleteCustomer}
+              onRestoreDeletedCustomer={handleRestoreDeletedCustomer}
+              onAddContact={handleAddContact}
+              onSaveContactEdit={handleSaveContactEdit}
+              onRecordPurchase={handleRecordPurchase}
+              onSavePreferences={handleSavePreferences}
+              onAddIdentifier={handleAddIdentifier}
+            />
           )}
         </div>
       ) : (

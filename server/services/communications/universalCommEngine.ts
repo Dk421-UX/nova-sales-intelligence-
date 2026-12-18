@@ -239,6 +239,19 @@ function evaluateDeterministicSendPolicy(input: {
   }
   const db = getDb();
 
+  // 0. Block soft-deleted or merged customers from receiving any communication
+  try {
+    const cust = db
+      .prepare(`SELECT customer_status, deleted_at FROM customers WHERE organization_id = ? AND id = ? LIMIT 1`)
+      .get(input.organizationId, input.customerId) as { customer_status?: string; deleted_at?: string | null } | undefined;
+    if (cust && (String(cust.customer_status || '').toUpperCase() === 'DELETED' || Boolean(cust.deleted_at))) {
+      return { allowed: false, reasonCode: 'CUSTOMER_DELETED', reason: 'Customer has been deleted and cannot receive communications.' };
+    }
+    if (cust && String(cust.customer_status || '').toUpperCase() === 'MERGED') {
+      return { allowed: false, reasonCode: 'CUSTOMER_MERGED', reason: 'Customer record was merged into another profile.' };
+    }
+  } catch {}
+
   // 1. Check comm_suppressions (global org suppression list using canonical normalized_contact + customer_id)
   try {
     const sup = db

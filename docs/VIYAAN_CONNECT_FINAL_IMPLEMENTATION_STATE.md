@@ -2,74 +2,73 @@
 
 **Updated:** 2026-12-18  
 **Branch:** `viyaan-connect/phase-2-to-6-unified`  
-**Status:** Customer 360 Transformation + Permanent Relationship URL Distribution (Individual & Bulk) + Universal Communication Center Implemented & Automated-Test Verified
+**Status:** Redesigned Customer 360 + Safe Customer Deletion & Recovery + One-Click Bulk Relationship URL Distribution + Universal Communication Center Implemented & Automated-Test Verified
 
 ---
 
 ## 1. Unified Architecture Delivered
 ```
-CUSTOMER MASTER
-  → CUSTOMER 360 WORKSPACE (Tabbed 6-section relationship hub + Quick Actions)
-  → PERMANENT RELATIONSHIP URL SERVICE (Hash-only canonical code, zero token regeneration)
+CUSTOMER DIRECTORY (Single, Multi, Page, Filtered-All, Saved Segment Selection + "Send Relationship Links")
+  → REDESIGNED CUSTOMER 360 WORKSPACE (Customer360Panel.tsx: Identity Header, Grouped Primary/More Toolbar, 6 Clean Tabs, Delete Modal)
+  → SAFE CUSTOMER DELETION & RECOVERY (Soft delete + Relationship Space revocation + Campaign/Outbox exclusion + Admin Permanent Delete retention guard + Audit history)
+  → PERMANENT RELATIONSHIP URL SERVICE (Hash-only canonical code, zero token regeneration, strict 1:1 isolation)
   → UNIVERSAL COMMUNICATION ORCHESTRATOR (communicationOrchestrator.ts + /api/crm/comm-center)
   → CHANNEL DELIVERY MODES:
-       • Manual Assisted: WhatsApp Messenger (wa.me), Manual SMS (sms:), Manual Email (mailto:)
+       • Manual Assisted: Step-by-step WhatsApp Messenger (wa.me), Manual SMS (sms:), Manual Email (mailto:) with Open / Confirm Sent / Skip / Next / Pause / Resume
        • Automated Provider: Official WhatsApp Cloud API, SMS Gateway, Email SMTP/Relay (durable comm_outbox_messages + DurableCommunicationWorker)
-  → DELIVERY & ACTIVITY TRACKING (comm_distribution_batches + comm_distribution_items + webhook sync)
-  → CUSTOMER 360 TIMELINE & UNIFIED COMMUNICATION HISTORY
+  → NON-AMBIGUOUS DELIVERY & ACTIVITY TRACKING (comm_distribution_batches + comm_distribution_items + webhook sync)
+  → CUSTOMER 360 CHRONOLOGICAL TIMELINE & UNIFIED COMMUNICATION HISTORY
 ```
 
 ---
 
 ## 2. Additive Migrations Applied (Historical `001–041` / `0001–0036` Preserved Untouched)
-- **SQLite Migration `042_viyaan_connect_distribution_center`** (`server/db/migrations.ts`) & **PostgreSQL Migration `0037_viyaan_connect_distribution_center.sql`** (`server/db/postgres/migrations/0037_viyaan_connect_distribution_center.sql`, with `ENABLE` + `FORCE ROW LEVEL SECURITY` and `nova_app`/`nova_worker` grants):
-  - `comm_distribution_batches`: durable bulk & individual distribution records across channels and manual vs automated modes.
-  - `comm_distribution_items`: per-recipient status (`ELIGIBLE`, `EXCLUDED`, `QUEUED`, `PROCESSING`, `MANUAL_COMPOSER_OPENED`, `MANUALLY_CONFIRMED_SENT`, `PROVIDER_ACCEPTED`, `SENT`, `DELIVERED`, `READ`, `FAILED`, `SUPPRESSED`, `CANCELLED`), exclusion reasons, outbox/provider IDs, opened/confirmed/delivered timestamps, unique `(organization_id, batch_id, customer_id)`.
-  - `customer_relationship_spaces.last_shared_at`: tracks when a customer's permanent Relationship Space link was last shared.
+- **SQLite Migration `042_viyaan_connect_distribution_center`** & **PostgreSQL Migration `0037_viyaan_connect_distribution_center.sql`** (RLS + `nova_app`/`nova_worker` grants): `comm_distribution_batches`, `comm_distribution_items`, `customer_relationship_spaces.last_shared_at`.
+- **SQLite Migration `043_customer_soft_delete_and_comm_skip`** (`server/db/migrations.ts`) & **PostgreSQL Migration `0038_customer_soft_delete_and_comm_skip.sql`** (`server/db/postgres/migrations/0038_customer_soft_delete_and_comm_skip.sql`):
+  - `customers.deleted_at`, `customers.deleted_by`, `customers.delete_reason`, `customers.assigned_to_user_id`, plus widened PG `customers_customer_status_check` including `'DELETED'`.
+  - `comm_distribution_batches.paused_at` and `comm_distribution_items.skipped_at`, plus widened PG `comm_distribution_items_status_check` including `'SKIPPED'`.
 
 ---
 
 ## 3. Core Capabilities Implemented
-1. **Production-Grade Customer 360 (`src/components/CRM/CustomerMasterWorkspace.tsx`):**
-   - KPI summary strip + structured 6-tab workspace (`Overview`, `Relationship Space`, `Communications`, `Projects & Purchases`, `Follow-ups`, `Timeline & Details`).
-   - Quick actions: WhatsApp (tracked `MANUAL_COMPOSER_OPENED` + explicit `Confirm Manually Sent`), SMS, Email, Send Update, Record Interaction, Schedule Follow-up (with inline Mark Completed), Ask AI, Edit, Archive.
-   - Relationship Space panel: permanent URL, `Last shared` & `Last visited` timestamps, Copy Link (logs `RELATIONSHIP_URL_COPIED`), Preview Customer Space, Share Link, confirmed Rotate Link / Revoke Access.
-   - Unified per-customer Communication History (`GET /api/crm/comm-center/customers/:id/history`) distinguishing manual composer open, manual staff confirmation, provider acceptance, delivery receipt, suppression, and failure.
-2. **Customer Directory Multi-Select & Bulk Relationship URL Distribution (`CustomerMasterWorkspace.tsx`, `UniversalCommunicationCenter.tsx`):**
-   - Checkbox column + select-all header + bulk action bar (`Distribute Relationship Links (N)`, `SMS`, `Email`, `Clear Selection`).
-   - Pre-send recipient validator (`POST /api/crm/comm-center/preview`) checking tenant ownership, valid E.164 phone/email, active permanent URL (reuses existing, refuses revoked/localhost), consent, suppressions, approved templates, and strict 1:1 URL isolation.
-   - Bulk Assisted WhatsApp Messenger workspace (individualized `wa.me` links, `MANUAL_COMPOSER_OPENED` vs `MANUALLY_CONFIRMED_SENT`, copy fallback, resume unfinished recipients across restarts).
-   - Automated Bulk WhatsApp Cloud API, SMS (with GSM-7/Unicode segment calculator), and Email via durable `comm_outbox_messages` + `DurableCommunicationWorker` with explicit confirmation (`confirmed: true`), resume without duplicates, pending cancellation, and webhook `SENT -> DELIVERED` sync.
-3. **Universal Communication Center (`src/components/CRM/UniversalCommunicationCenter.tsx`):**
-   - Accessible from Customer Directory bulk selection, Customer 360 quick actions, Customers Hub (`Communication Center` tab), and Campaigns Hub (`Communication Center` tab).
+1. **Redesigned Customer 360 (`src/components/CRM/Customer360Panel.tsx` & `src/components/CRM/CustomerMasterWorkspace.tsx`):**
+   - Clean Identity Header: Avatar initials, Name, Customer ID, Phone, Email, Location, Lifecycle Stage, Customer Status, Assigned Employee, Last Interaction, and Relationship Space status badge.
+   - Grouped Action Toolbar: Primary actions (`Ask AI`, `Send Update`, `WhatsApp`, `Record Interaction`) + `More Actions` dropdown for Secondary (`Schedule Follow-up`, `SMS`, `Email`, `Share Relationship Link`, `Find Matching Properties`, `Edit Customer`) and Administrative (`Archive / Restore`, `Delete Customer`) actions.
+   - Single-row scrollable tabs (`Overview`, `Projects & Purchases`, `Follow-ups`, `Communications`, `Relationship Space`, `Timeline`) with strictly tab-scoped sections (zero cluttered wall of forms).
+   - Enhanced Contact Channels: Contact value, Verification status badge, Channel availability, Consent status badge, Copy, Call, inline Edit/Verify, and toggleable Add Contact.
+   - Relationship Space tab: Permanent URL, Active/Revoked/Expired status, Copy Link (logged), Preview, Share Link, confirmed Rotate Link / Revoke Access, Last shared & Last visited dates, and Sharing History.
+   - Chronological Timeline: Merges creation, profile updates, purchases, follow-ups, WhatsApp composer open, employee-confirmed manual send, provider acceptance, delivery/read receipts, Relationship Space events, archive, and delete events.
+2. **Safe Customer Deletion & Recovery (`server/repositories/customerRepository.ts`, `server/routes/customerApi.ts`):**
+   - `GET /api/crm/customers/:id/deletion-impact`, `DELETE /api/crm/customers/:id`, `POST /api/crm/customers/:id/restore`.
+   - Requires exact customer name confirmation in the Delete Customer modal.
+   - Default Soft Delete sets `customer_status = 'DELETED'` + `deleted_at`, removes customer from active directory & analytics, immediately revokes Relationship Space + active tokens, cancels pending outbox/distribution items, blocks future campaigns/communications (`CUSTOMER_DELETED`), and records immutable `DELETE_CUSTOMER_SOFT` audit + timeline events.
+   - Permanent deletion is restricted to Organization Owners/Admins, refuses silently deleting customers with recorded financial/purchase records (`409 LEGAL_RETENTION_BLOCKED`), and preserves immutable `DELETE_CUSTOMER_PERMANENT` audit records.
+3. **One-Click Bulk Relationship URL Distribution (`CustomerMasterWorkspace.tsx`, `UniversalCommunicationCenter.tsx`, `communicationOrchestrator.ts`):**
+   - Directory multi-select supporting single, multi, current page, **Select All Filtered (up to 500 via `GET /api/crm/customers/ids`)**, Saved Segments, deselect, and clear selection.
+   - One-click **Send Relationship Links** action auto-opens the Distribution Review screen showing total, eligible, excluded, categorized exclusion counts (missing/invalid phone, missing consent, revoked/unavailable space, suppressed, deleted), duplicate contact warnings, and 1:1 customer-specific URL previews.
+   - Focused step-by-step **Assisted WhatsApp Messenger Workspace** (`Open WhatsApp`, `Confirm Sent & Next`, `Skip`, `Next Recipient`, `Pause Batch`, `Resume Batch`, `Copy`) with explicit states (`ELIGIBLE`, `MANUAL_COMPOSER_OPENED`, `MANUALLY_CONFIRMED_SENT`, `SKIPPED`, `FAILED`, `CANCELLED`).
+   - Automated official WhatsApp Business Cloud API, SMS (GSM-7/Unicode counter), and Email delivery via durable outbox + webhook sync.
+   - Every batch displays non-ambiguous metrics: `Total`, `Eligible`, `Excluded`, `Processed`, `Composer Opened`, `Manually Confirmed`, `Provider Accepted`, `Delivered`, `Failed`, `Skipped`.
 
 ---
 
 ## 4. Verification Evidence
-- **`npm run build` (`tsc && vite build`):** **PASSED** (`0` errors, `1,863` modules transformed, built in `2.56s`).
-- **`npm test` (Groups `0–49`, including new Group 49 Tests A–H):** **`1,060 PASSED, 0 FAILED`** (exit code `0`, `28s`).
-- **Live HTTP Express Smoke Probe (isolated temp DB):** `/api/health` -> `200`, built SPA `/` -> `200` (`id="root"` present), invalid `/api/r/invalid-short-tok` -> `404`; authenticated `/api/crm/*` gated cleanly by Supabase hydration readiness when offline (`503`).
+- **`npm run build` (`tsc && vite build`):** **PASSED** (`0` errors, `1,864` modules transformed).
+- **`npm test` (Groups `0–50`, including Group 50 Journeys 1–6):** **`1,101 PASSED, 0 FAILED`** (exit code `0`, `31s`).
 
 ---
 
 ## 5. Unverified / Externally Blocked Items (Honest Classification)
-- **Live Interactive Browser Visual QA:** Not executed — Chrome remote debugging (`DevToolsActivePort`) is disabled on this host, and sandboxed local servers are unreachable from external browsers on Windows.
-- **Live PostgreSQL 16 + RLS (`0001–0037`) & Docker Compose:** Not executed — Docker Desktop daemon is offline on this host.
-- **Real External Provider / Device Delivery:** Live Meta WhatsApp Cloud API, live SMS gateway, live SMTP/Email relay, and real HTTPS browser/mobile VAPID push popups require production credentials and an HTTPS `PUBLIC_APP_URL` domain; all automated tests used clearly labelled mock providers.
+- **Live Interactive Browser Visual QA (Desktop / Tablet / Mobile):** Not executed — Chrome remote debugging (`DevToolsActivePort`) is disabled on this host, and sandboxed local servers are unreachable from external browsers on Windows.
+- **Live PostgreSQL 16 + RLS (`0001–0038`) & Docker Compose:** Not executed — Docker Desktop daemon is offline on this host.
+- **Real External Provider / Device Delivery:** Live Meta WhatsApp Cloud API, live SMS gateway, live SMTP/Email relay, and real HTTPS browser/mobile push popups require production credentials and an HTTPS `PUBLIC_APP_URL`; automated tests verified provider paths via mock providers without sending real customer messages.
 
 ---
 
 ## 6. Local Startup & Testing Commands
-```bash
-# Run full automated test suite (Groups 0-49)
+```powershell
 npm test
-
-# Production TypeScript check & Vite build
 npm run build
-
-# Start local development frontend (5173) + Express API server (3001)
 npm run dev
-
-# Run background durable communication worker separately
 npm run worker:comm
 ```

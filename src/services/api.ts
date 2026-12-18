@@ -1089,12 +1089,13 @@ export const api = {
     );
   },
 
-  async listCustomers(filters?: { q?: string; city?: string; status?: string; verificationStatus?: string; sortBy?: string; limit?: number; offset?: number }) {
+  async listCustomers(filters?: { q?: string; city?: string; status?: string; verificationStatus?: string; segmentId?: string; sortBy?: string; limit?: number; offset?: number }) {
     const params = new URLSearchParams();
     if (filters?.q) params.set('q', filters.q);
     if (filters?.city) params.set('city', filters.city);
     if (filters?.status) params.set('status', filters.status);
     if (filters?.verificationStatus) params.set('verificationStatus', filters.verificationStatus);
+    if (filters?.segmentId) params.set('segmentId', filters.segmentId);
     if (filters?.sortBy) params.set('sortBy', filters.sortBy);
     if (typeof filters?.limit === 'number') params.set('limit', String(filters.limit));
     if (typeof filters?.offset === 'number') params.set('offset', String(filters.offset));
@@ -1103,6 +1104,58 @@ export const api = {
       `/crm/customers${qs ? `?${qs}` : ''}`,
       { headers: getCrmHeaders() },
       'Failed to load customers'
+    );
+  },
+
+  async listCustomerIds(filters?: { q?: string; city?: string; status?: string; verificationStatus?: string; segmentId?: string; limit?: number }) {
+    const params = new URLSearchParams();
+    if (filters?.q) params.set('q', filters.q);
+    if (filters?.city) params.set('city', filters.city);
+    if (filters?.status) params.set('status', filters.status);
+    if (filters?.verificationStatus) params.set('verificationStatus', filters.verificationStatus);
+    if (filters?.segmentId) params.set('segmentId', filters.segmentId);
+    if (typeof filters?.limit === 'number') params.set('limit', String(filters.limit));
+    const qs = params.toString();
+    return request<{ success: boolean; ids: string[]; totalCount: number; truncated: boolean }>(
+      `/crm/customers/ids${qs ? `?${qs}` : ''}`,
+      { headers: getCrmHeaders() },
+      'Failed to load matching customer IDs'
+    );
+  },
+
+  async getCustomerDeletionImpact(customerId: string) {
+    return request<{ success: boolean; impact: any }>(
+      `/crm/customers/${encodeURIComponent(customerId)}/deletion-impact`,
+      { headers: getCrmHeaders() },
+      'Failed to check customer deletion impact'
+    );
+  },
+
+  async deleteCustomer(customerId: string, payload: { confirmName: string; reason?: string | null; permanent?: boolean }) {
+    return request<{ success: boolean; deleted: boolean; mode: 'SOFT_DELETE' | 'PERMANENT_DELETE'; customerId: string; customerName: string; deletedAt: string }>(
+      `/crm/customers/${encodeURIComponent(customerId)}`,
+      { method: 'DELETE', headers: getCrmHeaders({ 'Content-Type': 'application/json' }), body: JSON.stringify(payload) },
+      'Failed to delete customer'
+    );
+  },
+
+  async restoreCustomer(customerId: string) {
+    return request<{ success: boolean; customer: any }>(
+      `/crm/customers/${encodeURIComponent(customerId)}/restore`,
+      { method: 'POST', headers: getCrmHeaders({ 'Content-Type': 'application/json' }), body: '{}' },
+      'Failed to restore customer'
+    );
+  },
+
+  async updateCustomerContact(
+    customerId: string,
+    contactId: string,
+    payload: { value?: string; isPrimary?: boolean; verificationStatus?: 'UNVERIFIED' | 'PENDING_REVIEW' | 'VERIFIED' | 'DISPUTED' }
+  ) {
+    return request<{ success: boolean; contact: any }>(
+      `/crm/customers/${encodeURIComponent(customerId)}/contacts/${encodeURIComponent(contactId)}`,
+      { method: 'PATCH', headers: getCrmHeaders({ 'Content-Type': 'application/json' }), body: JSON.stringify(payload) },
+      'Failed to update customer contact'
     );
   },
 
@@ -3360,6 +3413,20 @@ export const api = {
       'Unable to start communication batch.'
     );
   },
+  async pauseCommunicationBatch(batchId: string) {
+    return request<{ success: boolean; batch: any }>(
+      `/crm/comm-center/batches/${encodeURIComponent(batchId)}/pause`,
+      { method: 'POST', headers: getCrmHeaders({ 'Content-Type': 'application/json' }), body: '{}' },
+      'Unable to pause communication batch.'
+    );
+  },
+  async resumeCommunicationBatch(batchId: string) {
+    return request<{ success: boolean; batch: any }>(
+      `/crm/comm-center/batches/${encodeURIComponent(batchId)}/resume`,
+      { method: 'POST', headers: getCrmHeaders({ 'Content-Type': 'application/json' }), body: '{}' },
+      'Unable to resume communication batch.'
+    );
+  },
   async cancelCommunicationBatch(batchId: string) {
     return request<{ success: boolean; cancelledCount: number }>(
       `/crm/comm-center/batches/${encodeURIComponent(batchId)}/cancel`,
@@ -3367,7 +3434,7 @@ export const api = {
       'Unable to cancel communication batch.'
     );
   },
-  async recordManualDistributionAction(itemId: string, action: 'OPEN_COMPOSER' | 'CONFIRM_SENT' | 'CANCEL') {
+  async recordManualDistributionAction(itemId: string, action: 'OPEN_COMPOSER' | 'CONFIRM_SENT' | 'SKIP' | 'CANCEL') {
     return request<{ success: boolean; item: any }>(
       `/crm/comm-center/items/${encodeURIComponent(itemId)}/manual-action`,
       { method: 'POST', headers: getCrmHeaders({ 'Content-Type': 'application/json' }), body: JSON.stringify({ action }) },

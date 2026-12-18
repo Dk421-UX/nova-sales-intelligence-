@@ -35,9 +35,43 @@ export type DistributionItemStatus =
   | 'SENT'
   | 'DELIVERED'
   | 'READ'
+  | 'SKIPPED'
   | 'FAILED'
   | 'SUPPRESSED'
   | 'CANCELLED';
+
+export interface DistributionBatchMetrics {
+  totalRecipients: number;
+  eligible: number;
+  excluded: number;
+  processed: number;
+  composerOpened: number;
+  manuallyConfirmed: number;
+  providerAccepted: number;
+  delivered: number;
+  read: number;
+  failed: number;
+  suppressed: number;
+  skipped: number;
+  cancelled: number;
+  remaining: number;
+}
+
+export interface PreviewExclusionSummary {
+  missingContact: number;
+  invalidContact: number;
+  missingConsent: number;
+  revokedOrUnavailableSpace: number;
+  deletedOrUnavailable: number;
+  suppressed: number;
+  other: number;
+}
+
+export interface DuplicateRecipientWarning {
+  recipientAddress: string;
+  customerIds: string[];
+  customerNames: string[];
+}
 
 export interface SmsSegmentMetrics {
   characterCount: number;
@@ -81,6 +115,8 @@ export interface DistributionBatchRecord {
   eligibleCount: number;
   excludedCount: number;
   statusBreakdown: Record<string, number>;
+  metrics: DistributionBatchMetrics;
+  pausedAt: string | null;
   createdBy: string;
   createdAt: string;
   updatedAt: string;
@@ -108,6 +144,7 @@ export interface DistributionItemRecord {
   openedAt: string | null;
   confirmedSentAt: string | null;
   deliveredAt: string | null;
+  skippedAt: string | null;
   confirmedBy: string | null;
   createdAt: string;
   updatedAt: string;
@@ -236,11 +273,11 @@ function resolveTargetCustomers(
     const rows = db
       .prepare(
         `SELECT id, customer_name, city FROM customers
-         WHERE organization_id = ? AND id IN (${placeholders}) AND COALESCE(customer_status, 'ACTIVE') <> 'MERGED'
+         WHERE organization_id = ? AND id IN (${placeholders}) AND COALESCE(customer_status, 'ACTIVE') NOT IN ('MERGED', 'DELETED') AND deleted_at IS NULL
          ORDER BY customer_name ASC`
       )
       .all(organizationId, ...dedupedIds) as Array<{ id: string; customer_name: string; city: string | null }>;
-    // Preserve missing/cross-tenant customerIds as explicit sentinel entries so validation never silently drops them
+    // Preserve missing/deleted/cross-tenant customerIds as explicit sentinel entries so validation never silently drops them
     const foundMap = new Map(rows.map(r => [r.id, r]));
     return dedupedIds.map(id => foundMap.get(id) || { id, customer_name: 'Unknown Customer', city: null });
   }
@@ -252,7 +289,7 @@ function resolveTargetCustomers(
           `SELECT DISTINCT c.id, c.customer_name, c.city
            FROM customer_segment_members m
            JOIN customers c ON c.id = m.customer_id AND c.organization_id = m.organization_id
-           WHERE m.organization_id = ? AND m.segment_id = ? AND COALESCE(c.customer_status, 'ACTIVE') <> 'MERGED'
+           WHERE m.organization_id = ? AND m.segment_id = ? AND COALESCE(c.customer_status, 'ACTIVE') NOT IN ('MERGED', 'DELETED') AND c.deleted_at IS NULL
            ORDER BY c.customer_name ASC`
         )
         .all(organizationId, input.segmentId) as any[];
@@ -271,7 +308,7 @@ function resolveTargetCustomers(
       .prepare(
         `SELECT DISTINCT c.id, c.customer_name, c.city
          FROM customers c
-         WHERE c.organization_id = ? AND COALESCE(c.customer_status, 'ACTIVE') <> 'MERGED'
+         WHERE c.organization_id = ? AND COALESCE(c.customer_status, 'ACTIVE') NOT IN ('MERGED', 'DELETED') AND c.deleted_at IS NULL
            AND (
              EXISTS (SELECT 1 FROM customer_purchases cp WHERE cp.organization_id = c.organization_id AND cp.customer_id = c.id AND (? = '' OR cp.project_id = ? OR LOWER(COALESCE(cp.project_name_raw,'')) LIKE LOWER(?)))
              OR EXISTS (SELECT 1 FROM matching_recommendation_feedback mf WHERE mf.organization_id = c.organization_id AND mf.customer_id = c.id AND mf.feedback_status IN ('INTERESTED', 'SHORTLISTED', 'SITE_VISIT_SCHEDULED'))
@@ -288,7 +325,7 @@ function resolveTargetCustomers(
         `SELECT DISTINCT c.id, c.customer_name, c.city
          FROM customers c
          JOIN customer_purchases p ON p.organization_id = c.organization_id AND p.customer_id = c.id
-         WHERE c.organization_id = ? AND COALESCE(c.customer_status, 'ACTIVE') <> 'MERGED'
+         WHERE c.organization_id = ? AND COALESCE(c.customer_status, 'ACTIVE') NOT IN ('MERGED', 'DELETED') AND c.deleted_at IS NULL
          ORDER BY c.customer_name ASC`
       )
       .all(organizationId) as any[];
@@ -300,7 +337,7 @@ function resolveTargetCustomers(
         `SELECT DISTINCT c.id, c.customer_name, c.city
          FROM customers c
          JOIN customer_followups f ON f.organization_id = c.organization_id AND f.customer_id = c.id
-         WHERE c.organization_id = ? AND COALESCE(c.customer_status, 'ACTIVE') <> 'MERGED'
+         WHERE c.organization_id = ? AND COALESCE(c.customer_status, 'ACTIVE') NOT IN ('MERGED', 'DELETED') AND c.deleted_at IS NULL
            AND UPPER(f.status) IN ('OPEN', 'PENDING') AND f.due_at < ?
          ORDER BY c.customer_name ASC`
       )
@@ -311,7 +348,7 @@ function resolveTargetCustomers(
     return db
       .prepare(
         `SELECT id, customer_name, city FROM customers
-         WHERE organization_id = ? AND COALESCE(customer_status, 'ACTIVE') <> 'MERGED'
+         WHERE organization_id = ? AND COALESCE(customer_status, 'ACTIVE') NOT IN ('MERGED', 'DELETED') AND deleted_at IS NULL
            AND LOWER(COALESCE(city, '')) LIKE LOWER(?)
          ORDER BY customer_name ASC`
       )
@@ -321,10 +358,42 @@ function resolveTargetCustomers(
   return db
     .prepare(
       `SELECT id, customer_name, city FROM customers
-       WHERE organization_id = ? AND COALESCE(customer_status, 'ACTIVE') <> 'MERGED'
+       WHERE organization_id = ? AND COALESCE(customer_status, 'ACTIVE') NOT IN ('MERGED', 'DELETED') AND deleted_at IS NULL
        ORDER BY customer_name ASC LIMIT 500`
     )
     .all(organizationId) as any[];
+}
+
+function computeBatchMetrics(r: any, b: Record<string, number>): DistributionBatchMetrics {
+  const composerOpened = Number(b.MANUAL_COMPOSER_OPENED || 0);
+  const manuallyConfirmed = Number(b.MANUALLY_CONFIRMED_SENT || 0);
+  const providerAccepted = Number(b.PROVIDER_ACCEPTED || 0) + Number(b.SENT || 0);
+  const delivered = Number(b.DELIVERED || 0);
+  const read = Number(b.READ || 0);
+  const failed = Number(b.FAILED || 0);
+  const suppressed = Number(b.SUPPRESSED || 0);
+  const skipped = Number(b.SKIPPED || 0);
+  const cancelled = Number(b.CANCELLED || 0);
+  const queued = Number(b.QUEUED || 0) + Number(b.PROCESSING || 0);
+  const ready = Number(b.ELIGIBLE || 0);
+  const processed = composerOpened + manuallyConfirmed + providerAccepted + delivered + read + failed + suppressed + skipped + cancelled + queued;
+  const remaining = ready + composerOpened;
+  return {
+    totalRecipients: Number(r.total_recipients || 0),
+    eligible: Number(r.eligible_count || 0),
+    excluded: Number(r.excluded_count || 0),
+    processed,
+    composerOpened,
+    manuallyConfirmed,
+    providerAccepted,
+    delivered,
+    read,
+    failed,
+    suppressed,
+    skipped,
+    cancelled,
+    remaining,
+  };
 }
 
 function mapBatchRow(r: any, statusBreakdown: Record<string, number> = {}): DistributionBatchRecord {
@@ -345,6 +414,8 @@ function mapBatchRow(r: any, statusBreakdown: Record<string, number> = {}): Dist
     eligibleCount: Number(r.eligible_count || 0),
     excludedCount: Number(r.excluded_count || 0),
     statusBreakdown,
+    metrics: computeBatchMetrics(r, statusBreakdown),
+    pausedAt: r.paused_at ?? null,
     createdBy: String(r.created_by || 'system'),
     createdAt: String(r.created_at),
     updatedAt: String(r.updated_at),
@@ -384,6 +455,7 @@ function mapItemRow(r: any): DistributionItemRecord {
     openedAt: r.opened_at ?? null,
     confirmedSentAt: r.confirmed_sent_at ?? null,
     deliveredAt: r.delivered_at ?? null,
+    skippedAt: r.skipped_at ?? null,
     confirmedBy: r.confirmed_by ?? null,
     createdAt: String(r.created_at),
     updatedAt: String(r.updated_at),
@@ -456,6 +528,8 @@ export const communicationOrchestrator = {
     totalRequested: number;
     eligibleCount: number;
     excludedCount: number;
+    exclusionSummary: PreviewExclusionSummary;
+    duplicateRecipientWarnings: DuplicateRecipientWarning[];
     recipients: ValidatedRecipientPreview[];
     urlIsolationVerified: boolean;
   }> {
@@ -507,21 +581,36 @@ export const communicationOrchestrator = {
     }
 
     const seenUrls = new Map<string, string>();
+    const addressToCustomers = new Map<string, Array<{ id: string; name: string }>>();
+    const exclusionSummary: PreviewExclusionSummary = {
+      missingContact: 0,
+      invalidContact: 0,
+      missingConsent: 0,
+      revokedOrUnavailableSpace: 0,
+      deletedOrUnavailable: 0,
+      suppressed: 0,
+      other: 0,
+    };
     const recipients: ValidatedRecipientPreview[] = [];
 
     for (const c of candidates) {
-      // Verify customer actually exists in THIS organization
+      // Verify customer actually exists in THIS organization and is not merged or soft-deleted
       const custCheck = db
-        .prepare(`SELECT id, customer_name, city FROM customers WHERE organization_id = ? AND id = ? AND COALESCE(customer_status, 'ACTIVE') <> 'MERGED'`)
-        .get(ctx.organizationId, c.id) as { id: string; customer_name: string; city: string | null } | undefined;
+        .prepare(`SELECT id, customer_name, city, customer_status, deleted_at FROM customers WHERE organization_id = ? AND id = ?`)
+        .get(ctx.organizationId, c.id) as { id: string; customer_name: string; city: string | null; customer_status?: string; deleted_at?: string | null } | undefined;
 
-      if (!custCheck) {
+      const isDeleted = Boolean(custCheck && (String(custCheck.customer_status || '').toUpperCase() === 'DELETED' || custCheck.deleted_at));
+      const isMerged = Boolean(custCheck && String(custCheck.customer_status || '').toUpperCase() === 'MERGED');
+      if (!custCheck || isDeleted || isMerged) {
+        exclusionSummary.deletedOrUnavailable += 1;
         recipients.push({
           customerId: c.id,
-          customerName: c.customer_name,
+          customerName: custCheck?.customer_name || c.customer_name,
           city: null,
           eligible: false,
-          exclusionReason: 'Customer not found in this organization or has been merged.',
+          exclusionReason: isDeleted
+            ? 'Customer has been deleted and cannot receive communications.'
+            : 'Customer not found in this organization or has been merged.',
           recipientAddress: null,
           displayAddress: null,
           relationshipSpaceId: null,
@@ -552,25 +641,42 @@ export const communicationOrchestrator = {
 
       if (isEmail) {
         const emailVal = String(ct?.val || '').trim();
-        if (!emailVal || !EMAIL_RE.test(emailVal)) {
-          exclusionReason = 'Missing or invalid email address.';
+        if (!emailVal) {
+          exclusionReason = 'Missing email address.';
+          exclusionSummary.missingContact += 1;
+        } else if (!EMAIL_RE.test(emailVal)) {
+          exclusionReason = 'Invalid email address format.';
+          exclusionSummary.invalidContact += 1;
         } else {
           recipientAddress = emailVal.toLowerCase();
           displayAddress = emailVal;
         }
       } else {
-        const norm = normalizeInternationalPhone(ct?.val);
-        if (!norm.valid || !norm.displayE164) {
-          exclusionReason = 'Missing or invalid international phone number.';
+        const rawPhoneStr = String(ct?.val || '').trim();
+        const norm = normalizeInternationalPhone(rawPhoneStr);
+        if (!rawPhoneStr) {
+          exclusionReason = 'Missing phone number.';
+          exclusionSummary.missingContact += 1;
+        } else if (!norm.valid || !norm.displayE164) {
+          exclusionReason = 'Invalid international phone number.';
+          exclusionSummary.invalidContact += 1;
         } else {
           recipientAddress = norm.displayE164;
           displayAddress = norm.displayE164;
         }
       }
 
+      if (recipientAddress) {
+        const key = recipientAddress.toLowerCase();
+        const arr = addressToCustomers.get(key) || [];
+        arr.push({ id: custCheck.id, name: custCheck.customer_name });
+        addressToCustomers.set(key, arr);
+      }
+
       // 2. Suppression & Consent checks
       if (!exclusionReason && (suppressedCustomerIds.has(custCheck.id) || (recipientAddress && suppressedContacts.has(recipientAddress.toLowerCase())))) {
         exclusionReason = 'Recipient is on the organization suppression list.';
+        exclusionSummary.suppressed += 1;
       }
 
       if (!exclusionReason) {
@@ -584,13 +690,16 @@ export const communicationOrchestrator = {
         const cs = String(consent?.consent_status || '').toUpperCase();
         if (cs === 'OPTED_OUT' || cs === 'SUPPRESSED') {
           exclusionReason = `Customer has opted out of ${isEmail ? 'email' : input.channel === 'SMS' ? 'SMS' : 'WhatsApp'} communications.`;
+          exclusionSummary.missingConsent += 1;
         } else if (deliveryMode === 'AUTOMATED_PROVIDER' && (purpose === 'CAMPAIGN' || input.channel === 'WHATSAPP_CLOUD_API') && cs !== 'OPTED_IN') {
           exclusionReason = 'Explicit customer opt-in consent is required for automated provider delivery.';
+          exclusionSummary.missingConsent += 1;
         }
       }
 
       if (!exclusionReason && templateUnapprovedReason) {
         exclusionReason = templateUnapprovedReason;
+        exclusionSummary.other += 1;
       }
 
       // 3. Resolve Permanent Relationship Space URL (retrieves existing, NEVER rotates on resend!)
@@ -610,11 +719,13 @@ export const communicationOrchestrator = {
             spaceUrl = `${origin}${spacePath}`;
           } else if (bodyNeedsUrl && requirePublicUrl) {
             exclusionReason = 'Public customer domain (PUBLIC_APP_URL) is not configured; localhost links cannot be sent to customers.';
+            exclusionSummary.revokedOrUnavailableSpace += 1;
           } else {
             spaceUrl = spacePath;
           }
         } catch (err: any) {
           exclusionReason = err?.message || 'Customer Relationship Space is revoked or unavailable.';
+          exclusionSummary.revokedOrUnavailableSpace += 1;
         }
       }
 
@@ -686,6 +797,17 @@ export const communicationOrchestrator = {
       });
     }
 
+    const duplicateRecipientWarnings: DuplicateRecipientWarning[] = [];
+    for (const [addr, list] of addressToCustomers.entries()) {
+      if (list.length > 1) {
+        duplicateRecipientWarnings.push({
+          recipientAddress: addr,
+          customerIds: list.map(x => x.id),
+          customerNames: list.map(x => x.name),
+        });
+      }
+    }
+
     const eligibleCount = recipients.filter(r => r.eligible).length;
     return {
       channel: input.channel,
@@ -695,6 +817,8 @@ export const communicationOrchestrator = {
       totalRequested: recipients.length,
       eligibleCount,
       excludedCount: recipients.length - eligibleCount,
+      exclusionSummary,
+      duplicateRecipientWarnings,
       recipients,
       urlIsolationVerified: true,
     };
@@ -940,7 +1064,7 @@ export const communicationOrchestrator = {
   async recordManualItemAction(
     ctx: ScopeContext,
     itemId: string,
-    action: 'OPEN_COMPOSER' | 'CONFIRM_SENT' | 'CANCEL'
+    action: 'OPEN_COMPOSER' | 'CONFIRM_SENT' | 'SKIP' | 'CANCEL'
   ): Promise<DistributionItemRecord> {
     assertStaffContext(ctx);
     const db = getDb();
@@ -1029,6 +1153,38 @@ export const communicationOrchestrator = {
         )
         .get(ctx.organizationId, row.batch_id) as { c: number };
       const nextBatchStatus = Number(remaining?.c || 0) === 0 ? 'COMPLETED' : 'IN_PROGRESS';
+      db.prepare(`UPDATE comm_distribution_batches SET status = ?, paused_at = NULL, updated_at = ? WHERE organization_id = ? AND id = ?`).run(
+        nextBatchStatus,
+        now,
+        ctx.organizationId,
+        row.batch_id
+      );
+    } else if (action === 'SKIP') {
+      db.prepare(
+        `UPDATE comm_distribution_items
+         SET status = 'SKIPPED', skipped_at = ?, updated_at = ?
+         WHERE organization_id = ? AND id = ?`
+      ).run(now, now, ctx.organizationId, itemId);
+
+      logCustomerActivitySafe({
+        organizationId: ctx.organizationId,
+        customerId: row.customer_id,
+        activityType: 'COMM_RECIPIENT_SKIPPED',
+        title: `Skipped recipient in ${String(row.channel).replace(/_/g, ' ')} distribution batch`,
+        details: { batchId: row.batch_id, itemId, channel: row.channel, status: 'SKIPPED' },
+        source: 'COMM_CENTER',
+        dedupeKey: `manual_skip:${itemId}`,
+        actor,
+        occurredAt: now,
+      });
+
+      const remaining = db
+        .prepare(
+          `SELECT COUNT(*) AS c FROM comm_distribution_items
+           WHERE organization_id = ? AND batch_id = ? AND status IN ('ELIGIBLE', 'MANUAL_COMPOSER_OPENED')`
+        )
+        .get(ctx.organizationId, row.batch_id) as { c: number };
+      const nextBatchStatus = Number(remaining?.c || 0) === 0 ? 'COMPLETED' : 'IN_PROGRESS';
       db.prepare(`UPDATE comm_distribution_batches SET status = ?, updated_at = ? WHERE organization_id = ? AND id = ?`).run(
         nextBatchStatus,
         now,
@@ -1045,6 +1201,51 @@ export const communicationOrchestrator = {
 
     const updated = db.prepare(`SELECT * FROM comm_distribution_items WHERE organization_id = ? AND id = ?`).get(ctx.organizationId, itemId);
     return mapItemRow(updated);
+  },
+
+  async pauseBatch(ctx: ScopeContext, batchId: string): Promise<DistributionBatchRecord> {
+    assertStaffContext(ctx);
+    const db = getDb();
+    const bRow = db.prepare(`SELECT * FROM comm_distribution_batches WHERE organization_id = ? AND id = ?`).get(ctx.organizationId, batchId) as any;
+    if (!bRow) throw new TenantDomainError(404, 'BATCH_NOT_FOUND', 'Distribution batch not found.');
+    if (bRow.status === 'COMPLETED' || bRow.status === 'CANCELLED') {
+      throw new TenantDomainError(409, 'BATCH_ALREADY_FINALIZED', `Cannot pause a ${bRow.status.toLowerCase()} batch.`);
+    }
+    const now = new Date().toISOString();
+    db.prepare(`UPDATE comm_distribution_batches SET status = 'PAUSED', paused_at = ?, updated_at = ? WHERE organization_id = ? AND id = ?`).run(
+      now,
+      now,
+      ctx.organizationId,
+      batchId
+    );
+    const detail = await this.getBatchDetail(ctx, batchId);
+    return detail!.batch;
+  },
+
+  async resumeBatch(ctx: ScopeContext, batchId: string): Promise<DistributionBatchRecord> {
+    assertStaffContext(ctx);
+    const db = getDb();
+    const bRow = db.prepare(`SELECT * FROM comm_distribution_batches WHERE organization_id = ? AND id = ?`).get(ctx.organizationId, batchId) as any;
+    if (!bRow) throw new TenantDomainError(404, 'BATCH_NOT_FOUND', 'Distribution batch not found.');
+    if (bRow.status === 'CANCELLED') {
+      throw new TenantDomainError(409, 'BATCH_CANCELLED', 'Cancelled batches cannot be resumed.');
+    }
+    const now = new Date().toISOString();
+    const remaining = db
+      .prepare(
+        `SELECT COUNT(*) AS c FROM comm_distribution_items
+         WHERE organization_id = ? AND batch_id = ? AND status IN ('ELIGIBLE', 'MANUAL_COMPOSER_OPENED')`
+      )
+      .get(ctx.organizationId, batchId) as { c: number };
+    const nextStatus = Number(remaining?.c || 0) === 0 ? 'COMPLETED' : 'IN_PROGRESS';
+    db.prepare(`UPDATE comm_distribution_batches SET status = ?, paused_at = NULL, updated_at = ? WHERE organization_id = ? AND id = ?`).run(
+      nextStatus,
+      now,
+      ctx.organizationId,
+      batchId
+    );
+    const detail = await this.getBatchDetail(ctx, batchId);
+    return detail!.batch;
   },
 
   async cancelBatch(ctx: ScopeContext, batchId: string): Promise<{ cancelledCount: number }> {

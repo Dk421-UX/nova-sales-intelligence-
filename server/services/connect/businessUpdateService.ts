@@ -230,7 +230,7 @@ function resolveAudienceCustomersSqlite(
     const row = db
       .prepare(
         `SELECT id, customer_name, city FROM customers
-         WHERE organization_id = ? AND id = ? AND COALESCE(customer_status, 'ACTIVE') <> 'MERGED'`
+         WHERE organization_id = ? AND id = ? AND COALESCE(customer_status, 'ACTIVE') NOT IN ('MERGED', 'DELETED') AND deleted_at IS NULL`
       )
       .get(organizationId, input.targetCustomerId) as any;
     return row ? [row] : [];
@@ -242,7 +242,7 @@ function resolveAudienceCustomersSqlite(
         `SELECT DISTINCT c.id, c.customer_name, c.city
          FROM customers c
          JOIN customer_web_push_subscriptions s ON s.organization_id = c.organization_id AND s.customer_id = c.id
-         WHERE c.organization_id = ? AND COALESCE(c.customer_status, 'ACTIVE') <> 'MERGED' AND s.status = 'ACTIVE'
+         WHERE c.organization_id = ? AND COALESCE(c.customer_status, 'ACTIVE') NOT IN ('MERGED', 'DELETED') AND c.deleted_at IS NULL AND s.status = 'ACTIVE'
          ORDER BY c.customer_name ASC`
       )
       .all(organizationId) as any[];
@@ -258,7 +258,7 @@ function resolveAudienceCustomersSqlite(
       .prepare(
         `SELECT DISTINCT c.id, c.customer_name, c.city
          FROM customers c
-         WHERE c.organization_id = ? AND COALESCE(c.customer_status, 'ACTIVE') <> 'MERGED'
+         WHERE c.organization_id = ? AND COALESCE(c.customer_status, 'ACTIVE') NOT IN ('MERGED', 'DELETED') AND c.deleted_at IS NULL
            AND (
              EXISTS (SELECT 1 FROM customer_purchases cp WHERE cp.organization_id = c.organization_id AND cp.customer_id = c.id AND (? = '' OR cp.project_id = ? OR LOWER(COALESCE(cp.project_name_raw,'')) LIKE LOWER(?)))
              OR EXISTS (SELECT 1 FROM matching_recommendation_feedback mf WHERE mf.organization_id = c.organization_id AND mf.customer_id = c.id AND mf.feedback_status IN ('INTERESTED', 'SHORTLISTED', 'SITE_VISIT_SCHEDULED'))
@@ -275,7 +275,7 @@ function resolveAudienceCustomersSqlite(
       .prepare(
         `SELECT DISTINCT c.id, c.customer_name, c.city
          FROM customers c
-         WHERE c.organization_id = ? AND COALESCE(c.customer_status, 'ACTIVE') <> 'MERGED'
+         WHERE c.organization_id = ? AND COALESCE(c.customer_status, 'ACTIVE') NOT IN ('MERGED', 'DELETED') AND c.deleted_at IS NULL
            AND (
              EXISTS (SELECT 1 FROM customer_purchases cp WHERE cp.organization_id = c.organization_id AND cp.customer_id = c.id AND UPPER(COALESCE(cp.transaction_status, 'RECORDED')) IN ('BOOKED', 'RESERVED', 'ACTIVE', 'CONFIRMED'))
              OR EXISTS (SELECT 1 FROM inventory_status_history h WHERE h.organization_id = c.organization_id AND h.new_owner_customer_id = c.id AND UPPER(h.new_status) = 'BOOKED')
@@ -291,7 +291,7 @@ function resolveAudienceCustomersSqlite(
         `SELECT DISTINCT c.id, c.customer_name, c.city
          FROM customers c
          JOIN customer_purchases p ON p.organization_id = c.organization_id AND p.customer_id = c.id
-         WHERE c.organization_id = ? AND COALESCE(c.customer_status, 'ACTIVE') <> 'MERGED'
+         WHERE c.organization_id = ? AND COALESCE(c.customer_status, 'ACTIVE') NOT IN ('MERGED', 'DELETED') AND c.deleted_at IS NULL
          ORDER BY c.customer_name ASC`
       )
       .all(organizationId) as any[];
@@ -303,7 +303,7 @@ function resolveAudienceCustomersSqlite(
         `SELECT c.id, c.customer_name, c.city
          FROM customers c
          JOIN customer_purchases p ON p.organization_id = c.organization_id AND p.customer_id = c.id
-         WHERE c.organization_id = ? AND COALESCE(c.customer_status, 'ACTIVE') <> 'MERGED'
+         WHERE c.organization_id = ? AND COALESCE(c.customer_status, 'ACTIVE') NOT IN ('MERGED', 'DELETED') AND c.deleted_at IS NULL
          GROUP BY c.id, c.customer_name, c.city HAVING COUNT(p.id) >= 2
          ORDER BY c.customer_name ASC`
       )
@@ -316,7 +316,7 @@ function resolveAudienceCustomersSqlite(
     return db
       .prepare(
         `SELECT id, customer_name, city FROM customers
-         WHERE organization_id = ? AND COALESCE(customer_status, 'ACTIVE') <> 'MERGED'
+         WHERE organization_id = ? AND COALESCE(customer_status, 'ACTIVE') NOT IN ('MERGED', 'DELETED') AND deleted_at IS NULL
            AND LOWER(COALESCE(city, '')) LIKE LOWER(?)
          ORDER BY customer_name ASC`
       )
@@ -329,7 +329,7 @@ function resolveAudienceCustomersSqlite(
         `SELECT DISTINCT c.id, c.customer_name, c.city
          FROM customers c
          JOIN customer_followups f ON f.organization_id = c.organization_id AND f.customer_id = c.id
-         WHERE c.organization_id = ? AND COALESCE(c.customer_status, 'ACTIVE') <> 'MERGED'
+         WHERE c.organization_id = ? AND COALESCE(c.customer_status, 'ACTIVE') NOT IN ('MERGED', 'DELETED') AND c.deleted_at IS NULL
            AND UPPER(f.status) IN ('OPEN', 'PENDING') AND f.due_at < ?
          ORDER BY c.customer_name ASC`
       )
@@ -342,7 +342,7 @@ function resolveAudienceCustomersSqlite(
         `SELECT DISTINCT c.id, c.customer_name, c.city
          FROM customers c
          JOIN customer_followups f ON f.organization_id = c.organization_id AND f.customer_id = c.id
-         WHERE c.organization_id = ? AND COALESCE(c.customer_status, 'ACTIVE') <> 'MERGED'
+         WHERE c.organization_id = ? AND COALESCE(c.customer_status, 'ACTIVE') NOT IN ('MERGED', 'DELETED') AND c.deleted_at IS NULL
            AND UPPER(f.status) IN ('OPEN', 'PENDING') AND f.due_at >= ?
          ORDER BY c.customer_name ASC`
       )
@@ -353,7 +353,7 @@ function resolveAudienceCustomersSqlite(
   return db
     .prepare(
       `SELECT id, customer_name, city FROM customers
-       WHERE organization_id = ? AND COALESCE(customer_status, 'ACTIVE') <> 'MERGED'
+       WHERE organization_id = ? AND COALESCE(customer_status, 'ACTIVE') NOT IN ('MERGED', 'DELETED') AND deleted_at IS NULL
        ORDER BY customer_name ASC`
     )
     .all(organizationId) as any[];

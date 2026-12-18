@@ -949,6 +949,10 @@ async function runSuite() {
   const { runUltimateCommCenterAcceptanceTests } = await import('./ultimateCommCenterAcceptanceTests.ts');
   await runUltimateCommCenterAcceptanceTests(assert);
 
+  // Test Group 50: Customer 360 Redesign, Safe Customer Deletion & One-Click Bulk URL Distribution (Journeys 1-6)
+  const { runCustomer360AndBulkUrlTests } = await import('./customer360AndBulkUrlTests.ts');
+  await runCustomer360AndBulkUrlTests(assert);
+
   // -------------------------------------------------------------
   // SUMMARY & CLEANUP
   // -------------------------------------------------------------

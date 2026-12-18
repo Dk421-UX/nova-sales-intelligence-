@@ -2756,4 +2756,45 @@ export function runMigrations(db: DatabaseType = getDb()) {
     applyM42();
     console.log('[Migration] Applied: 042_viyaan_connect_distribution_center');
   }
+
+  // Migration 43: Safe Customer Soft-Deletion + Assigned Employee + Distribution Batch Pause/Skip
+  const m43Exists = db.prepare('SELECT version FROM schema_migrations WHERE version = 43').get();
+  if (!m43Exists) {
+    const applyM43 = db.transaction(() => {
+      const safeAlter = (sql: string) => {
+        try {
+          db.exec(sql);
+        } catch (err: any) {
+          if (!String(err?.message || '').includes('duplicate column')) throw err;
+        }
+      };
+
+      const custExists = Boolean(db.prepare(`SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'customers'`).get());
+      if (custExists) {
+        safeAlter(`ALTER TABLE customers ADD COLUMN deleted_at TEXT;`);
+        safeAlter(`ALTER TABLE customers ADD COLUMN deleted_by TEXT;`);
+        safeAlter(`ALTER TABLE customers ADD COLUMN delete_reason TEXT;`);
+        safeAlter(`ALTER TABLE customers ADD COLUMN assigned_to_user_id TEXT;`);
+        db.exec(`CREATE INDEX IF NOT EXISTS idx_sq_customers_org_deleted ON customers (organization_id, deleted_at);`);
+      }
+
+      const batchesExists = Boolean(db.prepare(`SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'comm_distribution_batches'`).get());
+      if (batchesExists) {
+        safeAlter(`ALTER TABLE comm_distribution_batches ADD COLUMN paused_at TEXT;`);
+      }
+
+      const itemsExists = Boolean(db.prepare(`SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'comm_distribution_items'`).get());
+      if (itemsExists) {
+        safeAlter(`ALTER TABLE comm_distribution_items ADD COLUMN skipped_at TEXT;`);
+      }
+
+      db.prepare('INSERT INTO schema_migrations (version, name, applied_at) VALUES (?, ?, ?)').run(
+        43,
+        '043_customer_soft_delete_and_comm_skip',
+        new Date().toISOString()
+      );
+    });
+    applyM43();
+    console.log('[Migration] Applied: 043_customer_soft_delete_and_comm_skip');
+  }
 }

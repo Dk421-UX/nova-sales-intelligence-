@@ -32,7 +32,7 @@ function parseJsonSafe<T>(val: unknown, fallback: T): T {
 
 function buildCustomerWhereSql(
   ctx: ScopeContext,
-  filters: { q?: string; city?: string; status?: string; verificationStatus?: string },
+  filters: { q?: string; city?: string; status?: string; verificationStatus?: string; segmentId?: string },
   dialect: 'pg' | 'sqlite'
 ): { whereSql: string; params: unknown[] } {
   const clauses: string[] = [];
@@ -55,12 +55,22 @@ function buildCustomerWhereSql(
     if (filters.status) {
       params.push(filters.status);
       clauses.push(`c.customer_status = $${params.length}`);
+      if (filters.status !== 'DELETED') {
+        clauses.push(`c.deleted_at IS NULL`);
+      }
     } else {
-      clauses.push(`COALESCE(c.customer_status, 'ACTIVE') <> 'MERGED'`);
+      clauses.push(`COALESCE(c.customer_status, 'ACTIVE') NOT IN ('MERGED', 'DELETED')`);
+      clauses.push(`c.deleted_at IS NULL`);
     }
     if (filters.verificationStatus) {
       params.push(filters.verificationStatus);
       clauses.push(`c.verification_status = $${params.length}`);
+    }
+    if (filters.segmentId?.trim()) {
+      params.push(filters.segmentId.trim());
+      clauses.push(
+        `EXISTS (SELECT 1 FROM customer_segment_members csm WHERE csm.organization_id = c.organization_id AND csm.customer_id = c.id AND csm.segment_id = $${params.length})`
+      );
     }
   } else {
     params.push(ctx.organizationId);
@@ -79,22 +89,116 @@ function buildCustomerWhereSql(
     if (filters.status) {
       clauses.push(`c.customer_status = ?`);
       params.push(filters.status);
+      if (filters.status !== 'DELETED') {
+        clauses.push(`c.deleted_at IS NULL`);
+      }
     } else {
-      clauses.push(`COALESCE(c.customer_status, 'ACTIVE') <> 'MERGED'`);
+      clauses.push(`COALESCE(c.customer_status, 'ACTIVE') NOT IN ('MERGED', 'DELETED')`);
+      clauses.push(`c.deleted_at IS NULL`);
     }
     if (filters.verificationStatus) {
       clauses.push(`c.verification_status = ?`);
       params.push(filters.verificationStatus);
+    }
+    if (filters.segmentId?.trim()) {
+      clauses.push(
+        `EXISTS (SELECT 1 FROM customer_segment_members csm WHERE csm.organization_id = c.organization_id AND csm.customer_id = c.id AND csm.segment_id = ?)`
+      );
+      params.push(filters.segmentId.trim());
     }
   }
 
   return { whereSql: clauses.join(' AND '), params };
 }
 
+function recordSqliteCustomerAudit(
+  db: any,
+  ctx: ScopeContext,
+  input: {
+    entityId: string;
+    action: string;
+    oldValues?: unknown;
+    newValues?: unknown;
+  }
+) {
+  const now = new Date().toISOString();
+  const id = `aud_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`;
+  const performedBy = ctx.source === 'staff' ? ctx.userId : 'system';
+  const userRole = ctx.source === 'staff' ? (ctx.roleKeys[0] || 'STAFF') : 'SYSTEM';
+  try {
+    db.prepare(
+      `INSERT INTO audit_logs (
+         id, organization_id, entity_type, entity_id, project_id, action,
+         old_values, new_values, performed_by, user_role, ip_address, created_at
+       ) VALUES (?, ?, 'CONFIG', ?, NULL, ?, ?, ?, ?, ?, NULL, ?)`
+    ).run(
+      id,
+      ctx.organizationId,
+      input.entityId,
+      input.action,
+      input.oldValues !== undefined ? JSON.stringify(input.oldValues) : null,
+      input.newValues !== undefined ? JSON.stringify(input.newValues) : null,
+      performedBy,
+      userRole,
+      now
+    );
+  } catch {
+    try {
+      db.prepare(
+        `INSERT INTO audit_logs (
+           id, entity_type, entity_id, project_id, action,
+           old_values, new_values, performed_by, user_role, ip_address, created_at
+         ) VALUES (?, 'CONFIG', ?, NULL, ?, ?, ?, ?, ?, NULL, ?)`
+      ).run(
+        id,
+        input.entityId,
+        input.action,
+        input.oldValues !== undefined ? JSON.stringify(input.oldValues) : null,
+        input.newValues !== undefined ? JSON.stringify(input.newValues) : null,
+        performedBy,
+        userRole,
+        now
+      );
+    } catch {}
+  }
+}
+
+function logSqliteCustomerActivity(
+  db: any,
+  input: {
+    organizationId: string;
+    customerId: string;
+    activityType: string;
+    title: string;
+    details?: Record<string, unknown>;
+    performedBy: string;
+    occurredAt?: string;
+  }
+) {
+  const ts = input.occurredAt || new Date().toISOString();
+  try {
+    db.prepare(
+      `INSERT INTO customer_activities (
+         id, organization_id, customer_id, activity_type, title, details, source, performed_by, occurred_at, created_at
+       ) VALUES (?, ?, ?, ?, ?, ?, 'CRM_360', ?, ?, ?)`
+    ).run(
+      `act_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`,
+      input.organizationId,
+      input.customerId,
+      input.activityType,
+      input.title.slice(0, 200),
+      JSON.stringify(input.details || {}),
+      input.performedBy,
+      ts,
+      ts
+    );
+  } catch {}
+}
+
 export const customerRepository = {
   async countCustomers(
     ctx: ScopeContext,
-    filters: { q?: string; city?: string; status?: string; verificationStatus?: string } = {}
+    filters: { q?: string; city?: string; status?: string; verificationStatus?: string; segmentId?: string } = {}
   ): Promise<number> {
     assertStaffContext(ctx);
     if (isPostgresEnabled()) {
@@ -110,9 +214,39 @@ export const customerRepository = {
     return Number(row?.c || 0);
   },
 
+  async listCustomerIds(
+    ctx: ScopeContext,
+    filters: { q?: string; city?: string; status?: string; verificationStatus?: string; segmentId?: string; limit?: number } = {}
+  ): Promise<{ ids: string[]; totalCount: number; truncated: boolean }> {
+    assertStaffContext(ctx);
+    const maxLimit = Math.max(1, Math.min(500, filters.limit || 500));
+    if (isPostgresEnabled()) {
+      return runScopedRead(ctx, async db => {
+        const { whereSql, params } = buildCustomerWhereSql(ctx, filters, 'pg');
+        const countRes = await db.query<{ c: number }>(`SELECT COUNT(*)::int AS c FROM customers c WHERE ${whereSql}`, params);
+        const totalCount = Number(countRes.rows[0]?.c || 0);
+        const idRes = await db.query<{ id: string }>(
+          `SELECT c.id FROM customers c WHERE ${whereSql} ORDER BY c.created_at DESC LIMIT $${params.length + 1}`,
+          [...params, maxLimit]
+        );
+        const ids = idRes.rows.map(r => String(r.id));
+        return { ids, totalCount, truncated: totalCount > ids.length };
+      });
+    }
+    const db = getDb();
+    const { whereSql, params } = buildCustomerWhereSql(ctx, filters, 'sqlite');
+    const countRow = db.prepare(`SELECT COUNT(*) AS c FROM customers c WHERE ${whereSql}`).get(...params) as { c: number } | undefined;
+    const totalCount = Number(countRow?.c || 0);
+    const idRows = db
+      .prepare(`SELECT c.id FROM customers c WHERE ${whereSql} ORDER BY c.created_at DESC LIMIT ?`)
+      .all(...params, maxLimit) as Array<{ id: string }>;
+    const ids = idRows.map(r => String(r.id));
+    return { ids, totalCount, truncated: totalCount > ids.length };
+  },
+
   async listCustomers(
     ctx: ScopeContext,
-    filters: { q?: string; city?: string; status?: string; verificationStatus?: string; sortBy?: string; limit?: number; offset?: number } = {}
+    filters: { q?: string; city?: string; status?: string; verificationStatus?: string; segmentId?: string; sortBy?: string; limit?: number; offset?: number } = {}
   ) {
     assertStaffContext(ctx);
     const limit = Math.max(1, Math.min(200, filters.limit || 50));
@@ -699,7 +833,7 @@ export const customerRepository = {
     try {
       const rsRow = db
         .prepare(
-          `SELECT id, status, active_token_version, requires_verification, last_accessed_at, created_at, updated_at
+          `SELECT id, status, active_token_version, requires_verification, last_accessed_at, last_shared_at, created_at, updated_at
            FROM customer_relationship_spaces WHERE organization_id = ? AND customer_id = ? LIMIT 1`
         )
         .get(ctx.organizationId, customerId) as any;
@@ -707,18 +841,54 @@ export const customerRepository = {
         const evCountRow = db
           .prepare(`SELECT COUNT(*) AS c FROM relationship_space_events WHERE organization_id = ? AND relationship_space_id = ?`)
           .get(ctx.organizationId, rsRow.id) as { c?: number } | undefined;
+        let sharingHistory: any[] = [];
+        try {
+          const rsEvs = db
+            .prepare(
+              `SELECT id, event_type, actor_type, metadata_json, created_at
+               FROM relationship_space_events
+               WHERE organization_id = ? AND relationship_space_id = ?
+               ORDER BY created_at DESC LIMIT 20`
+            )
+            .all(ctx.organizationId, rsRow.id) as any[];
+          sharingHistory = rsEvs.map(e => ({
+            id: String(e.id),
+            eventType: String(e.event_type),
+            actorType: String(e.actor_type || 'SYSTEM'),
+            metadata: parseJsonSafe(e.metadata_json, {}),
+            createdAt: String(e.created_at),
+          }));
+        } catch {}
         relationshipSpace = {
           id: String(rsRow.id),
           status: String(rsRow.status),
           activeTokenVersion: Number(rsRow.active_token_version || 1),
           requiresVerification: Boolean(rsRow.requires_verification),
           lastAccessedAt: rsRow.last_accessed_at ?? null,
+          lastSharedAt: rsRow.last_shared_at ?? null,
           eventsCount: Number(evCountRow?.c || 0),
+          sharingHistory,
           createdAt: String(rsRow.created_at),
           updatedAt: String(rsRow.updated_at),
         };
       }
     } catch {}
+
+    let assignedEmployee: { userId: string; displayName: string; email: string | null } | null = null;
+    if (customer.assigned_to_user_id) {
+      try {
+        const uRow = db
+          .prepare(`SELECT id, display_name, email FROM saas_users WHERE id = ? LIMIT 1`)
+          .get(String(customer.assigned_to_user_id)) as any;
+        if (uRow) {
+          assignedEmployee = {
+            userId: String(uRow.id),
+            displayName: String(uRow.display_name || uRow.email || uRow.id),
+            email: uRow.email ?? null,
+          };
+        }
+      } catch {}
+    }
 
     const enquiries: any[] = [];
     const parsedProv = provRows.map(p => ({
@@ -814,6 +984,7 @@ export const customerRepository = {
 
     return {
       customer,
+      assignedEmployee,
       contacts,
       purchases,
       provenance: parsedProv,
@@ -1224,6 +1395,310 @@ export const customerRepository = {
     return { id, customer_id: customerId, contact_type: input.contactType, raw_value: input.value.trim(), normalized_value: norm.normalized, is_primary: Boolean(input.isPrimary), verification_status: 'UNVERIFIED', created_at: now };
   },
 
+  async updateContact(
+    ctx: ScopeContext,
+    customerId: string,
+    contactId: string,
+    updates: {
+      value?: string;
+      isPrimary?: boolean;
+      verificationStatus?: 'UNVERIFIED' | 'PENDING_REVIEW' | 'VERIFIED' | 'DISPUTED';
+    }
+  ) {
+    assertStaffContext(ctx);
+    const db = getDb();
+    const existing = db
+      .prepare(`SELECT * FROM customer_contacts WHERE organization_id = ? AND customer_id = ? AND id = ?`)
+      .get(ctx.organizationId, customerId, contactId) as any;
+    if (!existing) throw new TenantDomainError(404, 'CONTACT_NOT_FOUND', 'Customer contact not found.');
+    const isEmail = String(existing.contact_type || '').toUpperCase().includes('EMAIL');
+    const nextRaw = updates.value !== undefined ? updates.value.trim() : existing.raw_value;
+    const nextNorm = updates.value !== undefined
+      ? (isEmail ? normalizeEmailField(nextRaw).normalized : normalizePhoneField(nextRaw).normalized)
+      : existing.normalized_value;
+    const nextPrimary = updates.isPrimary !== undefined ? (updates.isPrimary ? 1 : 0) : existing.is_primary;
+    const nextVer = updates.verificationStatus ?? existing.verification_status;
+
+    db.prepare(
+      `UPDATE customer_contacts
+       SET raw_value = ?, normalized_value = ?, is_primary = ?, verification_status = ?
+       WHERE organization_id = ? AND customer_id = ? AND id = ?`
+    ).run(nextRaw, nextNorm, nextPrimary, nextVer, ctx.organizationId, customerId, contactId);
+
+    const actor = ctx.source === 'staff' ? ctx.userId : 'system';
+    logSqliteCustomerActivity(db, {
+      organizationId: ctx.organizationId,
+      customerId,
+      activityType: 'CUSTOMER_PROFILE_UPDATED',
+      title: `Updated ${String(existing.contact_type).replace(/_/g, ' ').toLowerCase()} channel`,
+      details: { contactId, verificationStatus: nextVer },
+      performedBy: actor,
+    });
+    return db
+      .prepare(`SELECT * FROM customer_contacts WHERE organization_id = ? AND customer_id = ? AND id = ?`)
+      .get(ctx.organizationId, customerId, contactId);
+  },
+
+  async getDeletionImpact(ctx: ScopeContext, customerId: string) {
+    assertStaffContext(ctx);
+    const db = getDb();
+    const customer = db
+      .prepare(`SELECT id, customer_name, external_customer_code, customer_status, deleted_at FROM customers WHERE organization_id = ? AND id = ?`)
+      .get(ctx.organizationId, customerId) as any;
+    if (!customer) throw new TenantDomainError(404, 'CUSTOMER_NOT_FOUND', 'Customer not found in organization.');
+
+    const q = (sql: string, ...args: unknown[]) => {
+      try {
+        return Number((db.prepare(sql).get(...args) as any)?.c || 0);
+      } catch {
+        return 0;
+      }
+    };
+    const purchasesCount = q(`SELECT COUNT(*) AS c FROM customer_purchases WHERE organization_id = ? AND customer_id = ?`, ctx.organizationId, customerId);
+    const communicationsCount =
+      q(`SELECT COUNT(*) AS c FROM comm_outbox_messages WHERE organization_id = ? AND customer_id = ?`, ctx.organizationId, customerId) +
+      q(`SELECT COUNT(*) AS c FROM comm_distribution_items WHERE organization_id = ? AND customer_id = ?`, ctx.organizationId, customerId);
+    const followupsCount = q(`SELECT COUNT(*) AS c FROM customer_followups WHERE organization_id = ? AND customer_id = ?`, ctx.organizationId, customerId);
+    const activeRelationshipSpaces = q(
+      `SELECT COUNT(*) AS c FROM customer_relationship_spaces WHERE organization_id = ? AND customer_id = ? AND status = 'ACTIVE'`,
+      ctx.organizationId,
+      customerId
+    );
+    const auditLogsCount = q(`SELECT COUNT(*) AS c FROM audit_logs WHERE organization_id = ? AND entity_id = ?`, ctx.organizationId, customerId);
+
+    const hasLegalRetentionRecords = purchasesCount > 0;
+    const isAdmin = ctx.source === 'staff' && (ctx.roleKeys.includes('OWNER') || ctx.roleKeys.includes('ADMIN'));
+    return {
+      customerId: String(customer.id),
+      customerName: String(customer.customer_name),
+      externalCustomerCode: customer.external_customer_code ?? null,
+      currentStatus: String(customer.customer_status || 'ACTIVE'),
+      isAlreadyDeleted: String(customer.customer_status || '').toUpperCase() === 'DELETED' || Boolean(customer.deleted_at),
+      dependencies: {
+        purchasesCount,
+        communicationsCount,
+        followupsCount,
+        activeRelationshipSpaces,
+        auditLogsCount,
+      },
+      softDeleteAllowed: true,
+      permanentDeleteAllowed: isAdmin && !hasLegalRetentionRecords,
+      permanentDeleteBlockedReason: !isAdmin
+        ? 'Permanent deletion is restricted to Organization Owners and Admins.'
+        : hasLegalRetentionRecords
+        ? `Customer has ${purchasesCount} recorded purchase/financial record(s) protected by retention policy. Use soft delete instead.`
+        : null,
+    };
+  },
+
+  async softDeleteCustomer(
+    ctx: ScopeContext,
+    customerId: string,
+    opts: { confirmName: string; reason?: string | null }
+  ) {
+    assertStaffContext(ctx);
+    const db = getDb();
+    const existing = db
+      .prepare(`SELECT * FROM customers WHERE organization_id = ? AND id = ?`)
+      .get(ctx.organizationId, customerId) as any;
+    if (!existing) throw new TenantDomainError(404, 'CUSTOMER_NOT_FOUND', 'Customer not found in organization.');
+
+    const expectedName = String(existing.customer_name || '').trim();
+    const providedName = String(opts.confirmName || '').trim();
+    if (!providedName || providedName.toLowerCase() !== expectedName.toLowerCase()) {
+      throw new TenantDomainError(400, 'CONFIRMATION_NAME_MISMATCH', 'Please type the exact customer name to confirm deletion.');
+    }
+
+    const now = new Date().toISOString();
+    const actor = ctx.source === 'staff' ? ctx.userId : 'system';
+    const reason = String(opts.reason || 'Deleted from Customer 360').trim().slice(0, 500);
+
+    db.transaction(() => {
+      db.prepare(
+        `UPDATE customers
+         SET customer_status = 'DELETED', deleted_at = ?, deleted_by = ?, delete_reason = ?, updated_at = ?
+         WHERE organization_id = ? AND id = ?`
+      ).run(now, actor, reason, now, ctx.organizationId, customerId);
+
+      // Revoke active Relationship Spaces AND their tokens immediately so deleted customers cannot access stale links
+      try {
+        const spaces = db
+          .prepare(`SELECT id FROM customer_relationship_spaces WHERE organization_id = ? AND customer_id = ? AND status <> 'REVOKED'`)
+          .all(ctx.organizationId, customerId) as Array<{ id: string }>;
+        for (const sp of spaces) {
+          db.prepare(
+            `UPDATE customer_relationship_spaces SET status = 'REVOKED', updated_at = ?
+             WHERE organization_id = ? AND id = ?`
+          ).run(now, ctx.organizationId, sp.id);
+          try {
+            db.prepare(
+              `UPDATE relationship_space_tokens SET status = 'REVOKED', revoked_at = ?
+               WHERE organization_id = ? AND relationship_space_id = ? AND status = 'ACTIVE'`
+            ).run(now, ctx.organizationId, sp.id);
+          } catch {}
+          try {
+            db.prepare(
+              `INSERT INTO relationship_space_events (id, organization_id, relationship_space_id, customer_id, event_type, actor_type, metadata_json, created_at)
+               VALUES (?, ?, ?, ?, 'SPACE_REVOKED', 'STAFF', ?, ?)`
+            ).run(
+              `rse_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`,
+              ctx.organizationId,
+              sp.id,
+              customerId,
+              JSON.stringify({ reason: 'Customer soft-deleted', deletedBy: actor }),
+              now
+            );
+          } catch {}
+        }
+      } catch {}
+
+      // Cancel any pending outbound messages and pending distribution items so deleted customers never receive campaigns
+      try {
+        db.prepare(
+          `UPDATE comm_outbox_messages SET status = 'CANCELLED', error_message = 'Customer deleted', updated_at = ?
+           WHERE organization_id = ? AND customer_id = ? AND status IN ('PENDING', 'RETRY_SCHEDULED')`
+        ).run(now, ctx.organizationId, customerId);
+      } catch {}
+      try {
+        db.prepare(
+          `UPDATE comm_distribution_items SET status = 'CANCELLED', error_message = 'Customer deleted', updated_at = ?
+           WHERE organization_id = ? AND customer_id = ? AND status IN ('ELIGIBLE', 'QUEUED', 'MANUAL_COMPOSER_OPENED')`
+        ).run(now, ctx.organizationId, customerId);
+      } catch {}
+
+      logSqliteCustomerActivity(db, {
+        organizationId: ctx.organizationId,
+        customerId,
+        activityType: 'CUSTOMER_DELETED',
+        title: `Customer soft-deleted (${reason})`,
+        details: { deletionType: 'SOFT_DELETE', reason, previousStatus: existing.customer_status, relationshipSpaceRevoked: true },
+        performedBy: actor,
+        occurredAt: now,
+      });
+
+      recordSqliteCustomerAudit(db, ctx, {
+        entityId: customerId,
+        action: 'DELETE_CUSTOMER_SOFT',
+        oldValues: { customerName: existing.customer_name, customerStatus: existing.customer_status },
+        newValues: { customerStatus: 'DELETED', deletedAt: now, reason, relationshipSpaceRevoked: true },
+      });
+    })();
+
+    return {
+      deleted: true,
+      mode: 'SOFT_DELETE' as const,
+      customerId,
+      customerName: expectedName,
+      deletedAt: now,
+      relationshipSpaceRevoked: true,
+    };
+  },
+
+  async restoreDeletedCustomer(ctx: ScopeContext, customerId: string) {
+    assertStaffContext(ctx);
+    const db = getDb();
+    const existing = db
+      .prepare(`SELECT * FROM customers WHERE organization_id = ? AND id = ?`)
+      .get(ctx.organizationId, customerId) as any;
+    if (!existing) throw new TenantDomainError(404, 'CUSTOMER_NOT_FOUND', 'Customer not found in organization.');
+    if (String(existing.customer_status || '').toUpperCase() !== 'DELETED' && !existing.deleted_at) {
+      throw new TenantDomainError(400, 'CUSTOMER_NOT_DELETED', 'Customer is not soft-deleted.');
+    }
+
+    const now = new Date().toISOString();
+    const actor = ctx.source === 'staff' ? ctx.userId : 'system';
+    db.transaction(() => {
+      db.prepare(
+        `UPDATE customers
+         SET customer_status = 'ACTIVE', deleted_at = NULL, deleted_by = NULL, delete_reason = NULL, updated_at = ?
+         WHERE organization_id = ? AND id = ?`
+      ).run(now, ctx.organizationId, customerId);
+
+      logSqliteCustomerActivity(db, {
+        organizationId: ctx.organizationId,
+        customerId,
+        activityType: 'CUSTOMER_RESTORED',
+        title: 'Soft-deleted customer restored to Active status',
+        details: { restoredBy: actor, note: 'Relationship Space remains revoked until explicitly re-issued.' },
+        performedBy: actor,
+        occurredAt: now,
+      });
+
+      recordSqliteCustomerAudit(db, ctx, {
+        entityId: customerId,
+        action: 'RESTORE_CUSTOMER',
+        oldValues: { customerStatus: 'DELETED', deletedAt: existing.deleted_at },
+        newValues: { customerStatus: 'ACTIVE', restoredAt: now },
+      });
+    })();
+
+    return db.prepare(`SELECT * FROM customers WHERE organization_id = ? AND id = ?`).get(ctx.organizationId, customerId);
+  },
+
+  async permanentlyDeleteCustomer(
+    ctx: ScopeContext,
+    customerId: string,
+    opts: { confirmName: string; reason?: string | null }
+  ) {
+    assertStaffContext(ctx);
+    const isAdmin = ctx.source === 'staff' && (ctx.roleKeys.includes('OWNER') || ctx.roleKeys.includes('ADMIN'));
+    if (!isAdmin) {
+      throw new TenantDomainError(403, 'ADMIN_REQUIRED', 'Permanent customer deletion is restricted to Organization Owners and Admins.');
+    }
+    const impact = await this.getDeletionImpact(ctx, customerId);
+    const providedName = String(opts.confirmName || '').trim();
+    if (!providedName || providedName.toLowerCase() !== impact.customerName.trim().toLowerCase()) {
+      throw new TenantDomainError(400, 'CONFIRMATION_NAME_MISMATCH', 'Please type the exact customer name to confirm permanent deletion.');
+    }
+    if (!impact.permanentDeleteAllowed) {
+      throw new TenantDomainError(
+        409,
+        'LEGAL_RETENTION_BLOCKED',
+        impact.permanentDeleteBlockedReason || 'Permanent deletion is blocked by retention policy.'
+      );
+    }
+
+    const db = getDb();
+    const now = new Date().toISOString();
+    const reason = String(opts.reason || 'Permanent admin deletion').trim().slice(0, 500);
+
+    db.transaction(() => {
+      // Preserve immutable audit_logs; remove non-financial personal profile/access records safely
+      const safeDelete = (sql: string, ...args: unknown[]) => {
+        try {
+          db.prepare(sql).run(...args);
+        } catch {}
+      };
+      safeDelete(`DELETE FROM relationship_space_events WHERE organization_id = ? AND customer_id = ?`, ctx.organizationId, customerId);
+      safeDelete(`DELETE FROM customer_relationship_spaces WHERE organization_id = ? AND customer_id = ?`, ctx.organizationId, customerId);
+      safeDelete(`DELETE FROM customer_web_push_subscriptions WHERE organization_id = ? AND customer_id = ?`, ctx.organizationId, customerId);
+      safeDelete(`DELETE FROM customer_notification_preferences WHERE organization_id = ? AND customer_id = ?`, ctx.organizationId, customerId);
+      safeDelete(`DELETE FROM customer_comm_consents WHERE organization_id = ? AND customer_id = ?`, ctx.organizationId, customerId);
+      safeDelete(`DELETE FROM customer_preferences WHERE organization_id = ? AND customer_id = ?`, ctx.organizationId, customerId);
+      safeDelete(`DELETE FROM customer_aliases WHERE organization_id = ? AND customer_id = ?`, ctx.organizationId, customerId);
+      safeDelete(`DELETE FROM customer_segment_members WHERE organization_id = ? AND customer_id = ?`, ctx.organizationId, customerId);
+      safeDelete(`DELETE FROM customer_followups WHERE organization_id = ? AND customer_id = ?`, ctx.organizationId, customerId);
+      safeDelete(`DELETE FROM customer_contacts WHERE organization_id = ? AND customer_id = ?`, ctx.organizationId, customerId);
+      safeDelete(`DELETE FROM comm_distribution_items WHERE organization_id = ? AND customer_id = ?`, ctx.organizationId, customerId);
+      safeDelete(`DELETE FROM customers WHERE organization_id = ? AND id = ?`, ctx.organizationId, customerId);
+
+      recordSqliteCustomerAudit(db, ctx, {
+        entityId: customerId,
+        action: 'DELETE_CUSTOMER_PERMANENT',
+        oldValues: { customerId, customerName: impact.customerName, dependencies: impact.dependencies },
+        newValues: { permanentlyDeletedAt: now, reason },
+      });
+    })();
+
+    return {
+      deleted: true,
+      mode: 'PERMANENT_DELETE' as const,
+      customerId,
+      customerName: impact.customerName,
+      deletedAt: now,
+    };
+  },
+
   async updateCustomer(
     ctx: ScopeContext,
     customerId: string,
@@ -1341,6 +1816,45 @@ export const customerRepository = {
       existing.verification_status || 'UNVERIFIED',
       now
     );
+
+    const actor = ctx.source === 'staff' ? ctx.userId : 'system';
+    if (updates.customerStatus === 'ARCHIVED' && existing.customer_status !== 'ARCHIVED') {
+      logSqliteCustomerActivity(db, {
+        organizationId: ctx.organizationId,
+        customerId,
+        activityType: 'CUSTOMER_ARCHIVED',
+        title: 'Customer archived (records preserved)',
+        details: { previousStatus: existing.customer_status, newStatus: 'ARCHIVED' },
+        performedBy: actor,
+        occurredAt: now,
+      });
+      recordSqliteCustomerAudit(db, ctx, {
+        entityId: customerId,
+        action: 'ARCHIVE_CUSTOMER',
+        oldValues: { customerStatus: existing.customer_status },
+        newValues: { customerStatus: 'ARCHIVED' },
+      });
+    } else if (updates.customerStatus === 'ACTIVE' && existing.customer_status === 'ARCHIVED') {
+      logSqliteCustomerActivity(db, {
+        organizationId: ctx.organizationId,
+        customerId,
+        activityType: 'CUSTOMER_RESTORED',
+        title: 'Customer restored from Archive to Active',
+        details: { previousStatus: 'ARCHIVED', newStatus: 'ACTIVE' },
+        performedBy: actor,
+        occurredAt: now,
+      });
+    } else {
+      logSqliteCustomerActivity(db, {
+        organizationId: ctx.organizationId,
+        customerId,
+        activityType: 'CUSTOMER_PROFILE_UPDATED',
+        title: `Customer profile updated (${Object.keys(updates).join(', ')})`,
+        details: { fields: Object.keys(updates).sort() },
+        performedBy: actor,
+        occurredAt: now,
+      });
+    }
     return db.prepare(`SELECT * FROM customers WHERE organization_id = ? AND id = ?`).get(ctx.organizationId, customerId) as any;
   },
 
@@ -1609,7 +2123,7 @@ export const customerRepository = {
     if (isPostgresEnabled()) {
       await runScopedRead(ctx, async db => {
         const [cR, pR, aR, fR, prefR, inbR] = await Promise.all([
-          db.query<any>(`SELECT id, customer_name, external_customer_code, city, customer_status, verification_status, created_at FROM customers WHERE organization_id = $1 AND customer_status <> 'MERGED' ORDER BY created_at DESC`, [ctx.organizationId]),
+          db.query<any>(`SELECT id, customer_name, external_customer_code, city, customer_status, verification_status, created_at FROM customers WHERE organization_id = $1 AND customer_status NOT IN ('MERGED', 'DELETED') AND deleted_at IS NULL ORDER BY created_at DESC`, [ctx.organizationId]),
           db.query<any>(`SELECT id, customer_id, project_id, project_name_raw, property_id, property_number_raw, purchase_date, purchase_date_raw, purchase_date_precision, purchase_year, purchase_month, amount, transaction_status FROM customer_purchases WHERE organization_id = $1`, [ctx.organizationId]),
           db.query<any>(`SELECT customer_id, MAX(occurred_at) AS last_at, COUNT(*)::int AS cnt FROM customer_activities WHERE organization_id = $1 GROUP BY customer_id`, [ctx.organizationId]),
           db.query<any>(`SELECT customer_id, COUNT(*)::int AS total_cnt, SUM(CASE WHEN status = 'PENDING' THEN 1 ELSE 0 END)::int AS open_cnt FROM customer_followups WHERE organization_id = $1 GROUP BY customer_id`, [ctx.organizationId]),
@@ -1625,7 +2139,7 @@ export const customerRepository = {
       });
     } else {
       const db = getDb();
-      customers = db.prepare(`SELECT id, customer_name, external_customer_code, city, customer_status, verification_status, created_at FROM customers WHERE organization_id = ? AND customer_status <> 'MERGED' ORDER BY created_at DESC`).all(ctx.organizationId) as any[];
+      customers = db.prepare(`SELECT id, customer_name, external_customer_code, city, customer_status, verification_status, created_at FROM customers WHERE organization_id = ? AND customer_status NOT IN ('MERGED', 'DELETED') AND deleted_at IS NULL ORDER BY created_at DESC`).all(ctx.organizationId) as any[];
       purchases = db.prepare(`SELECT id, customer_id, project_id, project_name_raw, property_id, property_number_raw, purchase_date, purchase_date_raw, purchase_date_precision, purchase_year, purchase_month, amount, transaction_status FROM customer_purchases WHERE organization_id = ?`).all(ctx.organizationId) as any[];
       activities = db.prepare(`SELECT customer_id, MAX(occurred_at) AS last_at, COUNT(*) AS cnt FROM customer_activities WHERE organization_id = ? GROUP BY customer_id`).all(ctx.organizationId) as any[];
       followups = db.prepare(`SELECT customer_id, COUNT(*) AS total_cnt, SUM(CASE WHEN status = 'PENDING' THEN 1 ELSE 0 END) AS open_cnt FROM customer_followups WHERE organization_id = ? GROUP BY customer_id`).all(ctx.organizationId) as any[];
@@ -1773,8 +2287,8 @@ export const customerRepository = {
       return runScopedRead(ctx, async db => {
         const res = await db.query<any>(
           `SELECT
-             (SELECT COUNT(*)::int FROM customers WHERE organization_id = $1 AND customer_status <> 'MERGED') AS total_customers,
-             (SELECT COUNT(*)::int FROM customers WHERE organization_id = $1 AND customer_status <> 'MERGED' AND verification_status = 'VERIFIED') AS verified_customers,
+             (SELECT COUNT(*)::int FROM customers WHERE organization_id = $1 AND customer_status NOT IN ('MERGED', 'DELETED') AND deleted_at IS NULL) AS total_customers,
+             (SELECT COUNT(*)::int FROM customers WHERE organization_id = $1 AND customer_status NOT IN ('MERGED', 'DELETED') AND deleted_at IS NULL AND verification_status = 'VERIFIED') AS verified_customers,
              (SELECT COUNT(*)::int FROM customer_contacts WHERE organization_id = $1) AS total_contacts,
              (SELECT COUNT(*)::int FROM customer_purchases WHERE organization_id = $1) AS total_purchases,
              (SELECT COALESCE(SUM(amount), 0)::float8 FROM customer_purchases WHERE organization_id = $1) AS total_purchase_value,
@@ -1793,8 +2307,8 @@ export const customerRepository = {
     const db = getDb();
     const qCount = (sql: string, ...args: unknown[]) => Number((db.prepare(sql).get(...args) as any)?.c || 0);
     return {
-      total_customers: qCount(`SELECT COUNT(*) AS c FROM customers WHERE organization_id = ? AND customer_status <> 'MERGED'`, ctx.organizationId),
-      verified_customers: qCount(`SELECT COUNT(*) AS c FROM customers WHERE organization_id = ? AND customer_status <> 'MERGED' AND verification_status = 'VERIFIED'`, ctx.organizationId),
+      total_customers: qCount(`SELECT COUNT(*) AS c FROM customers WHERE organization_id = ? AND customer_status NOT IN ('MERGED', 'DELETED') AND deleted_at IS NULL`, ctx.organizationId),
+      verified_customers: qCount(`SELECT COUNT(*) AS c FROM customers WHERE organization_id = ? AND customer_status NOT IN ('MERGED', 'DELETED') AND deleted_at IS NULL AND verification_status = 'VERIFIED'`, ctx.organizationId),
       total_contacts: qCount(`SELECT COUNT(*) AS c FROM customer_contacts WHERE organization_id = ?`, ctx.organizationId),
       total_purchases: qCount(`SELECT COUNT(*) AS c FROM customer_purchases WHERE organization_id = ?`, ctx.organizationId),
       total_purchase_value: Number((db.prepare(`SELECT COALESCE(SUM(amount), 0) AS s FROM customer_purchases WHERE organization_id = ?`).get(ctx.organizationId) as any)?.s || 0),

@@ -48,7 +48,7 @@ const dispatchSchema = z.object({
 }).strict();
 
 const manualActionSchema = z.object({
-  action: z.enum(['OPEN_COMPOSER', 'CONFIRM_SENT', 'CANCEL']),
+  action: z.enum(['OPEN_COMPOSER', 'CONFIRM_SENT', 'SKIP', 'CANCEL']),
 }).strict();
 
 export const communicationCenterRouter = express.Router();
@@ -131,6 +131,34 @@ communicationCenterRouter.post(
       res.json({ success: true, ...result });
     } catch (err) {
       handleCommCenterError(res, err, 'Failed to dispatch automated communication batch.');
+    }
+  }
+);
+
+communicationCenterRouter.post(
+  '/batches/:batchId/pause',
+  authenticateToken,
+  withSaasTenant('org:read'),
+  async (req: AuthRequest, res: Response) => {
+    try {
+      const batch = await communicationOrchestrator.pauseBatch(req.tenantContext!, String(req.params.batchId));
+      res.json({ success: true, batch });
+    } catch (err) {
+      handleCommCenterError(res, err, 'Failed to pause communication batch.');
+    }
+  }
+);
+
+communicationCenterRouter.post(
+  '/batches/:batchId/resume',
+  authenticateToken,
+  withSaasTenant('org:read'),
+  async (req: AuthRequest, res: Response) => {
+    try {
+      const batch = await communicationOrchestrator.resumeBatch(req.tenantContext!, String(req.params.batchId));
+      res.json({ success: true, batch });
+    } catch (err) {
+      handleCommCenterError(res, err, 'Failed to resume communication batch.');
     }
   }
 );

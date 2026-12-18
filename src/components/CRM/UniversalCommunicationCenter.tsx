@@ -1,15 +1,18 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
+  ArrowRight,
   CheckCircle2,
   Copy,
   ExternalLink,
   Eye,
   Mail,
   MessageSquare,
+  Pause,
   Play,
   RefreshCw,
   Send,
+  SkipForward,
   Smartphone,
   Users,
   XCircle,
@@ -34,15 +37,19 @@ const STATUS_STYLE: Record<string, { label: string; color: string; bg: string }>
   QUEUED: { label: 'Queued', color: '#fbbf24', bg: 'rgba(251,191,36,0.14)' },
   PROCESSING: { label: 'Processing', color: '#a78bfa', bg: 'rgba(167,139,250,0.14)' },
   MANUAL_COMPOSER_OPENED: { label: 'Composer Opened (Not Sent)', color: '#fbbf24', bg: 'rgba(251,191,36,0.16)' },
-  MANUALLY_CONFIRMED_SENT: { label: 'Manually Confirmed Sent', color: '#34d399', bg: 'rgba(16,185,129,0.16)' },
+  MANUALLY_CONFIRMED_SENT: { label: 'Employee Confirmed Sent', color: '#34d399', bg: 'rgba(16,185,129,0.16)' },
   PROVIDER_ACCEPTED: { label: 'Provider Accepted', color: '#38bdf8', bg: 'rgba(56,189,248,0.16)' },
-  SENT: { label: 'Sent', color: '#38bdf8', bg: 'rgba(56,189,248,0.16)' },
-  DELIVERED: { label: 'Delivered (Confirmed)', color: '#34d399', bg: 'rgba(16,185,129,0.2)' },
-  READ: { label: 'Read', color: '#22c55e', bg: 'rgba(34,197,94,0.2)' },
+  SENT: { label: 'Provider Accepted', color: '#38bdf8', bg: 'rgba(56,189,248,0.16)' },
+  DELIVERED: { label: 'Delivered (Confirmed)', color: '#34d399', bg: 'rgba(16,185,129,0.22)' },
+  READ: { label: 'Read', color: '#22c55e', bg: 'rgba(34,197,94,0.22)' },
+  SKIPPED: { label: 'Skipped', color: '#cbd5e1', bg: 'rgba(148,163,184,0.22)' },
   FAILED: { label: 'Failed', color: '#f87171', bg: 'rgba(248,113,113,0.16)' },
   SUPPRESSED: { label: 'Suppressed', color: '#f97316', bg: 'rgba(249,115,22,0.16)' },
   CANCELLED: { label: 'Cancelled', color: '#94a3b8', bg: 'rgba(148,163,184,0.16)' },
 };
+
+const DEFAULT_BODY_TEMPLATE =
+  'Hello {{customer_name}},\n\nYour personal space with {{company_name}} is ready.\n\nYou can use your private link to view your relationship updates and relevant information:\n\n{{relationship_space_url}}\n\nPlease save this link for future reference.';
 
 function computeClientSmsMetrics(text: string): { chars: number; segments: number; encoding: string } {
   const isGsm = /^[\r\n @£$¥èéùìòÇØøÅåΔ_ΦΓΛΩΠΨΣΘΞÆæßÉ!"#¤%&'()*+,\-./0-9:;<=>?¡A-ZÄÖÑÜ§¿a-zäöñüà^{}\\[~\]|€]*$/.test(text);
@@ -53,6 +60,32 @@ function computeClientSmsMetrics(text: string): { chars: number; segments: numbe
   return { chars: len, segments: len === 0 ? 0 : len <= 70 ? 1 : Math.ceil(len / 67), encoding: 'Unicode' };
 }
 
+function getBatchMetrics(batch: any) {
+  if (batch?.metrics) return batch.metrics;
+  const b = batch?.statusBreakdown || {};
+  const composerOpened = Number(b.MANUAL_COMPOSER_OPENED || 0);
+  const manuallyConfirmed = Number(b.MANUALLY_CONFIRMED_SENT || 0);
+  const providerAccepted = Number(b.PROVIDER_ACCEPTED || 0) + Number(b.SENT || 0);
+  const delivered = Number(b.DELIVERED || 0);
+  const failed = Number(b.FAILED || 0);
+  const skipped = Number(b.SKIPPED || 0);
+  const cancelled = Number(b.CANCELLED || 0);
+  const suppressed = Number(b.SUPPRESSED || 0);
+  const processed = composerOpened + manuallyConfirmed + providerAccepted + delivered + failed + skipped + cancelled + suppressed;
+  return {
+    totalRecipients: Number(batch?.totalRecipients || 0),
+    eligible: Number(batch?.eligibleCount || 0),
+    excluded: Number(batch?.excludedCount || 0),
+    processed,
+    composerOpened,
+    manuallyConfirmed,
+    providerAccepted,
+    delivered,
+    failed,
+    skipped,
+  };
+}
+
 export const UniversalCommunicationCenter: React.FC<UniversalCommunicationCenterProps> = ({
   organizationId,
   projects,
@@ -60,6 +93,7 @@ export const UniversalCommunicationCenter: React.FC<UniversalCommunicationCenter
   preselectedChannel = 'WHATSAPP_MESSENGER',
   onClearPreselection,
 }) => {
+  const autoPreviewKeyRef = useRef('');
   const [channel, setChannel] = useState<CommChannel>(preselectedChannel);
   const [deliveryMode, setDeliveryMode] = useState<DeliveryMode>(
     preselectedChannel === 'WHATSAPP_MESSENGER' ? 'MANUAL_ASSISTED' : 'AUTOMATED_PROVIDER'
@@ -67,17 +101,18 @@ export const UniversalCommunicationCenter: React.FC<UniversalCommunicationCenter
   const [batchName, setBatchName] = useState('Relationship Space URL Distribution');
   const [purpose, setPurpose] = useState<'RELATIONSHIP_URL_SHARE' | 'PROJECT_UPDATE' | 'FOLLOWUP' | 'GENERAL' | 'CAMPAIGN'>('RELATIONSHIP_URL_SHARE');
   const [audienceRule, setAudienceRule] = useState('ALL_ELIGIBLE');
+  const [segmentId, setSegmentId] = useState('');
+  const [segments, setSegments] = useState<any[]>([]);
   const [targetProjectId, setTargetProjectId] = useState('');
   const [targetLocation, setTargetLocation] = useState('');
   const [subjectTemplate, setSubjectTemplate] = useState('Your personal space with {{company_name}} is ready');
-  const [bodyTemplate, setBodyTemplate] = useState(
-    'Hello {{customer_name}}, your personal relationship space with {{company_name}} is ready. You can use the link below to view your relevant updates and information:\n\n{{relationship_space_url}}\n\nPlease keep this personal link private.'
-  );
+  const [bodyTemplate, setBodyTemplate] = useState(DEFAULT_BODY_TEMPLATE);
   const [allowLocalPreview, setAllowLocalPreview] = useState(false);
 
   const [preview, setPreview] = useState<any | null>(null);
   const [batches, setBatches] = useState<any[]>([]);
   const [activeBatchDetail, setActiveBatchDetail] = useState<{ batch: any; items: any[] } | null>(null);
+  const [focusedItemId, setFocusedItemId] = useState<string | null>(null);
   const [confirmAutomated, setConfirmAutomated] = useState(false);
   const [working, setWorking] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
@@ -98,7 +133,50 @@ export const UniversalCommunicationCenter: React.FC<UniversalCommunicationCenter
 
   useEffect(() => {
     void loadBatches();
+    api
+      .listCustomerSegments()
+      .then(res => setSegments(res.segments || []))
+      .catch(() => setSegments([]));
   }, [organizationId]);
+
+  const buildRequestPayload = (overrideChannel?: CommChannel) => {
+    const ch = overrideChannel || channel;
+    const mode: DeliveryMode =
+      ch === 'WHATSAPP_MESSENGER' ? 'MANUAL_ASSISTED' : ch === 'WHATSAPP_CLOUD_API' ? 'AUTOMATED_PROVIDER' : deliveryMode;
+    return {
+      name: batchName.trim() || 'Relationship Space Distribution',
+      channel: ch,
+      deliveryMode: mode,
+      purpose,
+      subjectTemplate: ch === 'EMAIL' ? subjectTemplate.trim() : null,
+      bodyTemplate: bodyTemplate.trim(),
+      customerIds: preselectedCustomerIds.length > 0 ? preselectedCustomerIds : undefined,
+      segmentId: preselectedCustomerIds.length === 0 && audienceRule === 'SAVED_SEGMENT' ? segmentId || null : null,
+      audienceRule: preselectedCustomerIds.length > 0 || audienceRule === 'SAVED_SEGMENT' ? undefined : audienceRule,
+      targetProjectId: audienceRule === 'PROJECT_INTEREST' ? targetProjectId || null : null,
+      targetLocation: audienceRule === 'LOCATION' ? targetLocation.trim() || null : null,
+      requirePublicUrl: !allowLocalPreview,
+    };
+  };
+
+  // Auto-open Distribution Review when staff clicks "Send Relationship Links" from Directory / Customer 360
+  useEffect(() => {
+    const key = `${organizationId}:${preselectedChannel}:${preselectedCustomerIds.join(',')}`;
+    if (preselectedCustomerIds.length > 0 && autoPreviewKeyRef.current !== key) {
+      autoPreviewKeyRef.current = key;
+      setWorking(true);
+      setError(null);
+      api
+        .previewCommunicationDistribution(buildRequestPayload(preselectedChannel))
+        .then(res => {
+          setPreview(res.preview);
+        })
+        .catch((err: any) => {
+          setError(err?.message || 'Failed to validate selected recipients.');
+        })
+        .finally(() => setWorking(false));
+    }
+  }, [organizationId, preselectedCustomerIds, preselectedChannel]);
 
   const smsMetrics = useMemo(() => (channel === 'SMS' ? computeClientSmsMetrics(bodyTemplate) : null), [channel, bodyTemplate]);
 
@@ -108,20 +186,6 @@ export const UniversalCommunicationCenter: React.FC<UniversalCommunicationCenter
     if (next === 'WHATSAPP_MESSENGER') setDeliveryMode('MANUAL_ASSISTED');
     else if (next === 'WHATSAPP_CLOUD_API') setDeliveryMode('AUTOMATED_PROVIDER');
   };
-
-  const buildRequestPayload = () => ({
-    name: batchName.trim() || 'Relationship Space Distribution',
-    channel,
-    deliveryMode: channel === 'WHATSAPP_MESSENGER' ? 'MANUAL_ASSISTED' : channel === 'WHATSAPP_CLOUD_API' ? 'AUTOMATED_PROVIDER' : deliveryMode,
-    purpose,
-    subjectTemplate: channel === 'EMAIL' ? subjectTemplate.trim() : null,
-    bodyTemplate: bodyTemplate.trim(),
-    customerIds: preselectedCustomerIds.length > 0 ? preselectedCustomerIds : undefined,
-    audienceRule: preselectedCustomerIds.length > 0 ? undefined : audienceRule,
-    targetProjectId: audienceRule === 'PROJECT_INTEREST' ? targetProjectId || null : null,
-    targetLocation: audienceRule === 'LOCATION' ? targetLocation.trim() || null : null,
-    requirePublicUrl: !allowLocalPreview,
-  });
 
   const handlePreview = async () => {
     setWorking(true);
@@ -137,6 +201,16 @@ export const UniversalCommunicationCenter: React.FC<UniversalCommunicationCenter
     }
   };
 
+  const selectNextPendingItem = (items: any[], currentId?: string | null) => {
+    const actionable = items.filter(i => i.status === 'ELIGIBLE' || i.status === 'MANUAL_COMPOSER_OPENED');
+    if (actionable.length === 0) return null;
+    if (currentId) {
+      const idx = actionable.findIndex(i => i.id === currentId);
+      if (idx >= 0 && idx + 1 < actionable.length) return actionable[idx + 1].id;
+    }
+    return actionable[0].id;
+  };
+
   const handleCreateBatch = async () => {
     setWorking(true);
     setError(null);
@@ -144,10 +218,11 @@ export const UniversalCommunicationCenter: React.FC<UniversalCommunicationCenter
     try {
       const res = await api.createCommunicationBatch(buildRequestPayload());
       setActiveBatchDetail({ batch: res.batch, items: res.items });
+      setFocusedItemId(selectNextPendingItem(res.items || []));
       setConfirmAutomated(false);
       setNotice(
         res.batch.deliveryMode === 'MANUAL_ASSISTED'
-          ? `Assisted sending workspace ready for ${res.batch.eligibleCount} eligible recipient(s). Open each conversation individually and confirm once sent.`
+          ? `Assisted sending workspace prepared for ${res.batch.eligibleCount} eligible recipient(s). Opening WhatsApp does not mark a message sent — confirm each send individually.`
           : `Automated batch prepared for ${res.batch.eligibleCount} eligible recipient(s). Review recipients and confirm to start background delivery.`
       );
       await loadBatches();
@@ -158,12 +233,19 @@ export const UniversalCommunicationCenter: React.FC<UniversalCommunicationCenter
     }
   };
 
-  const openBatch = async (batchId: string) => {
+  const openBatch = async (batchId: string, preferredItemId?: string | null) => {
     setWorking(true);
     setError(null);
     try {
       const res = await api.getCommunicationBatchDetail(batchId);
       setActiveBatchDetail({ batch: res.batch, items: res.items });
+      setFocusedItemId(prev => {
+        const candidate = preferredItemId !== undefined ? preferredItemId : prev;
+        if (candidate && (res.items || []).some((i: any) => i.id === candidate && (i.status === 'ELIGIBLE' || i.status === 'MANUAL_COMPOSER_OPENED'))) {
+          return candidate;
+        }
+        return selectNextPendingItem(res.items || []);
+      });
     } catch (err: any) {
       setError(err?.message || 'Unable to load batch details.');
     } finally {
@@ -171,7 +253,7 @@ export const UniversalCommunicationCenter: React.FC<UniversalCommunicationCenter
     }
   };
 
-  const handleManualAction = async (item: any, action: 'OPEN_COMPOSER' | 'CONFIRM_SENT' | 'CANCEL') => {
+  const handleManualAction = async (item: any, action: 'OPEN_COMPOSER' | 'CONFIRM_SENT' | 'SKIP' | 'CANCEL', advanceAfter = false) => {
     setError(null);
     try {
       if (action === 'OPEN_COMPOSER' && item.composerUrl) {
@@ -179,11 +261,37 @@ export const UniversalCommunicationCenter: React.FC<UniversalCommunicationCenter
       }
       await api.recordManualDistributionAction(item.id, action);
       if (activeBatchDetail?.batch?.id) {
-        await openBatch(activeBatchDetail.batch.id);
+        const detail = await api.getCommunicationBatchDetail(activeBatchDetail.batch.id);
+        setActiveBatchDetail({ batch: detail.batch, items: detail.items });
+        if (advanceAfter) {
+          setFocusedItemId(selectNextPendingItem(detail.items || [], item.id));
+        } else if (action === 'OPEN_COMPOSER') {
+          setFocusedItemId(item.id);
+        }
         await loadBatches();
       }
     } catch (err: any) {
       setError(err?.message || 'Failed to update recipient state.');
+    }
+  };
+
+  const handlePauseOrResumeBatch = async (batch: any) => {
+    setWorking(true);
+    setError(null);
+    try {
+      if (batch.status === 'PAUSED') {
+        await api.resumeCommunicationBatch(batch.id);
+        setNotice('Batch resumed. Continue from the next remaining recipient without duplicating processed customers.');
+      } else {
+        await api.pauseCommunicationBatch(batch.id);
+        setNotice('Batch paused safely. Already processed recipients are preserved; you can resume anytime.');
+      }
+      await openBatch(batch.id);
+      await loadBatches();
+    } catch (err: any) {
+      setError(err?.message || 'Unable to update batch pause/resume state.');
+    } finally {
+      setWorking(false);
     }
   };
 
@@ -214,7 +322,7 @@ export const UniversalCommunicationCenter: React.FC<UniversalCommunicationCenter
     setError(null);
     try {
       const res = await api.cancelCommunicationBatch(batchId);
-      setNotice(`Cancelled ${res.cancelledCount} pending recipient(s). Sent history preserved.`);
+      setNotice(`Cancelled ${res.cancelledCount} pending recipient(s). Processed history preserved.`);
       await openBatch(batchId);
       await loadBatches();
     } catch (err: any) {
@@ -228,21 +336,37 @@ export const UniversalCommunicationCenter: React.FC<UniversalCommunicationCenter
     setBodyTemplate(prev => `${prev}${prev.endsWith(' ') || prev.endsWith('\n') ? '' : ' '}${tokenStr}`);
   };
 
+  const activeItems = activeBatchDetail?.items || [];
+  const remainingAssistedItems = useMemo(
+    () => activeItems.filter(i => i.status === 'ELIGIBLE' || i.status === 'MANUAL_COMPOSER_OPENED'),
+    [activeItems]
+  );
+  const currentAssistedItem = useMemo(() => {
+    if (!activeBatchDetail || activeBatchDetail.batch.deliveryMode !== 'MANUAL_ASSISTED') return null;
+    if (focusedItemId) {
+      const found = remainingAssistedItems.find(i => i.id === focusedItemId);
+      if (found) return found;
+    }
+    return remainingAssistedItems[0] || null;
+  }, [activeBatchDetail, focusedItemId, remainingAssistedItems]);
+
+  const activeMetrics = activeBatchDetail ? getBatchMetrics(activeBatchDetail.batch) : null;
+
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: '1rem', minWidth: 0 }}>
-      {/* Composer & Pre-Send Validation Card */}
+      {/* Composer & Pre-Send Distribution Review Card */}
       <div className="card" style={{ padding: '1.15rem 1.25rem', display: 'flex', flexDirection: 'column', gap: '0.85rem' }}>
         <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', flexWrap: 'wrap', gap: '0.6rem' }}>
           <div>
             <h3 style={{ margin: 0, fontSize: '1.06rem', color: '#fff', display: 'inline-flex', alignItems: 'center', gap: '0.45rem' }}>
-              <Send size={16} color="#38bdf8" /> Universal Communication Center &amp; Relationship URL Distribution
+              <Send size={16} color="#38bdf8" /> Universal Communication Center &amp; Bulk Relationship URL Distribution
             </h3>
             <p style={{ margin: '0.2rem 0 0', fontSize: '0.8rem', color: 'var(--text-muted)' }}>
-              Send individualized messages and permanent customer Relationship Space URLs across WhatsApp Messenger, WhatsApp Cloud API, SMS, and Email.
+              Distribute each customer&apos;s own permanent Relationship Space URL across WhatsApp Messenger (assisted), WhatsApp Business Cloud API, SMS, and Email with strict 1:1 URL isolation.
             </p>
           </div>
           <button type="button" className="btn btn-secondary btn-sm" onClick={() => void loadBatches()}>
-            <RefreshCw size={13} /> Refresh History
+            <RefreshCw size={13} /> Refresh Batches
           </button>
         </div>
 
@@ -250,7 +374,7 @@ export const UniversalCommunicationCenter: React.FC<UniversalCommunicationCenter
           <div style={{ padding: '0.65rem 0.85rem', borderRadius: 8, background: 'rgba(56,189,248,0.10)', border: '1px solid rgba(56,189,248,0.35)', display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '0.5rem', fontSize: '0.82rem' }}>
             <span style={{ color: '#e2e8f0' }}>
               <Users size={14} style={{ verticalAlign: 'middle', marginRight: 6 }} />
-              <strong>{preselectedCustomerIds.length}</strong> selected customer(s) loaded from Customer Directory / Customer 360.
+              <strong>{preselectedCustomerIds.length}</strong> selected customer(s) loaded for personalized Relationship Link distribution.
             </span>
             {onClearPreselection && (
               <button type="button" className="btn btn-secondary btn-sm" onClick={onClearPreselection}>
@@ -274,10 +398,10 @@ export const UniversalCommunicationCenter: React.FC<UniversalCommunicationCenter
         {/* Channel Selector */}
         <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(180px, 1fr))', gap: '0.55rem' }}>
           {[
-            { id: 'WHATSAPP_MESSENGER' as CommChannel, title: 'WhatsApp Messenger', sub: 'Manual click-to-chat review', icon: MessageSquare },
-            { id: 'WHATSAPP_CLOUD_API' as CommChannel, title: 'WhatsApp Cloud API', sub: 'Automated official API', icon: Send },
-            { id: 'SMS' as CommChannel, title: 'SMS', sub: 'Manual or SMS provider', icon: Smartphone },
-            { id: 'EMAIL' as CommChannel, title: 'Email', sub: 'Manual or Email provider', icon: Mail },
+            { id: 'WHATSAPP_MESSENGER' as CommChannel, title: 'WhatsApp Messenger', sub: 'Assisted step-by-step send', icon: MessageSquare },
+            { id: 'WHATSAPP_CLOUD_API' as CommChannel, title: 'WhatsApp Cloud API', sub: 'Official automated API', icon: Send },
+            { id: 'SMS' as CommChannel, title: 'SMS', sub: 'Manual or SMS gateway', icon: Smartphone },
+            { id: 'EMAIL' as CommChannel, title: 'Email', sub: 'Manual or SMTP/Email provider', icon: Mail },
           ].map(ch => {
             const Icon = ch.icon;
             const active = channel === ch.id;
@@ -305,7 +429,7 @@ export const UniversalCommunicationCenter: React.FC<UniversalCommunicationCenter
           })}
         </div>
 
-        {/* Batch Settings & Delivery Mode */}
+        {/* Batch Settings, Audience & Delivery Mode */}
         <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(200px, 1fr))', gap: '0.6rem' }}>
           <input type="text" value={batchName} onChange={e => setBatchName(e.target.value)} placeholder="Batch / Distribution Name *" />
           <select value={purpose} onChange={e => setPurpose(e.target.value as any)}>
@@ -324,10 +448,17 @@ export const UniversalCommunicationCenter: React.FC<UniversalCommunicationCenter
           {preselectedCustomerIds.length === 0 && (
             <select value={audienceRule} onChange={e => setAudienceRule(e.target.value)}>
               <option value="ALL_ELIGIBLE">All Active Customers</option>
+              {segments.length > 0 && <option value="SAVED_SEGMENT">Saved Customer Segment</option>}
               <option value="PROJECT_INTEREST">Customers Interested in a Project</option>
               <option value="EXISTING_BUYERS">Existing Buyers</option>
               <option value="OVERDUE_FOLLOWUPS">Customers with Overdue Follow-ups</option>
               <option value="LOCATION">Customers in a City / Location</option>
+            </select>
+          )}
+          {preselectedCustomerIds.length === 0 && audienceRule === 'SAVED_SEGMENT' && (
+            <select value={segmentId} onChange={e => setSegmentId(e.target.value)}>
+              <option value="">Select Saved Segment…</option>
+              {segments.map((s: any) => <option key={s.id} value={s.id}>{s.name}</option>)}
             </select>
           )}
           {preselectedCustomerIds.length === 0 && audienceRule === 'PROJECT_INTEREST' && (
@@ -373,7 +504,7 @@ export const UniversalCommunicationCenter: React.FC<UniversalCommunicationCenter
             )}
           </div>
           <textarea
-            rows={4}
+            rows={5}
             value={bodyTemplate}
             onChange={e => setBodyTemplate(e.target.value)}
             style={{ width: '100%', padding: '0.65rem', borderRadius: 8, background: '#0f172a', color: '#fff', border: '1px solid var(--border-medium)', fontSize: '0.84rem' }}
@@ -394,22 +525,67 @@ export const UniversalCommunicationCenter: React.FC<UniversalCommunicationCenter
           </button>
         </div>
 
-        {/* Validation & Individualized Preview Summary */}
+        {/* Distribution Review & Validation Screen */}
         {preview && (
-          <div style={{ padding: '0.9rem', borderRadius: 10, background: '#0f172a', border: '1px solid rgba(56,189,248,0.3)', display: 'flex', flexDirection: 'column', gap: '0.6rem' }}>
-            <div style={{ display: 'flex', gap: '1rem', flexWrap: 'wrap', fontSize: '0.82rem', color: '#e2e8f0' }}>
-              <span>Total: <strong>{preview.totalRequested}</strong></span>
-              <span>Eligible: <strong style={{ color: '#34d399' }}>{preview.eligibleCount}</strong></span>
-              <span>Excluded: <strong style={{ color: '#fbbf24' }}>{preview.excludedCount}</strong></span>
-              <span>Delivery Mode: <strong style={{ color: '#38bdf8' }}>{preview.deliveryMode === 'MANUAL_ASSISTED' ? 'Manual Assisted (Staff Review)' : 'Automated Provider Queue'}</strong></span>
+          <div style={{ padding: '0.95rem', borderRadius: 10, background: '#0f172a', border: '1px solid rgba(56,189,248,0.34)', display: 'flex', flexDirection: 'column', gap: '0.65rem' }}>
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '0.5rem' }}>
+              <strong style={{ color: '#fff', fontSize: '0.9rem' }}>Distribution Review &amp; Recipient Validation</strong>
+              <span style={{ fontSize: '0.72rem', color: '#34d399', fontWeight: 700 }}>
+                1:1 Customer-to-URL Isolation Verified
+              </span>
             </div>
+
+            <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(125px, 1fr))', gap: '0.45rem', fontSize: '0.78rem' }}>
+              <div style={{ padding: '0.5rem 0.65rem', borderRadius: 8, background: '#070b14' }}>
+                <div style={{ color: '#94a3b8', fontSize: '0.68rem' }}>Total Selected</div>
+                <strong style={{ color: '#fff', fontSize: '1rem' }}>{preview.totalRequested}</strong>
+              </div>
+              <div style={{ padding: '0.5rem 0.65rem', borderRadius: 8, background: '#070b14' }}>
+                <div style={{ color: '#94a3b8', fontSize: '0.68rem' }}>Eligible Recipients</div>
+                <strong style={{ color: '#34d399', fontSize: '1rem' }}>{preview.eligibleCount}</strong>
+              </div>
+              <div style={{ padding: '0.5rem 0.65rem', borderRadius: 8, background: '#070b14' }}>
+                <div style={{ color: '#94a3b8', fontSize: '0.68rem' }}>Excluded Recipients</div>
+                <strong style={{ color: '#fbbf24', fontSize: '1rem' }}>{preview.excludedCount}</strong>
+              </div>
+              {preview.exclusionSummary && (
+                <>
+                  <div style={{ padding: '0.5rem 0.65rem', borderRadius: 8, background: '#070b14' }}>
+                    <div style={{ color: '#94a3b8', fontSize: '0.68rem' }}>Missing / Invalid Contact</div>
+                    <strong style={{ color: '#fca5a5', fontSize: '1rem' }}>
+                      {(preview.exclusionSummary.missingContact || 0) + (preview.exclusionSummary.invalidContact || 0)}
+                    </strong>
+                  </div>
+                  <div style={{ padding: '0.5rem 0.65rem', borderRadius: 8, background: '#070b14' }}>
+                    <div style={{ color: '#94a3b8', fontSize: '0.68rem' }}>Missing / Opt-Out Consent</div>
+                    <strong style={{ color: '#f97316', fontSize: '1rem' }}>{preview.exclusionSummary.missingConsent || 0}</strong>
+                  </div>
+                  <div style={{ padding: '0.5rem 0.65rem', borderRadius: 8, background: '#070b14' }}>
+                    <div style={{ color: '#94a3b8', fontSize: '0.68rem' }}>Revoked / Unavailable Link</div>
+                    <strong style={{ color: '#fbbf24', fontSize: '1rem' }}>{preview.exclusionSummary.revokedOrUnavailableSpace || 0}</strong>
+                  </div>
+                </>
+              )}
+            </div>
+
             {preview.publicUrlWarning && (
               <div style={{ fontSize: '0.78rem', color: '#fbbf24', display: 'flex', alignItems: 'center', gap: '0.4rem' }}>
                 <AlertTriangle size={14} /> {preview.publicUrlWarning}
               </div>
             )}
-            <div style={{ display: 'flex', flexDirection: 'column', gap: '0.4rem', maxHeight: 260, overflowY: 'auto' }}>
-              {(preview.recipients || []).slice(0, 12).map((r: any) => (
+
+            {Array.isArray(preview.duplicateRecipientWarnings) && preview.duplicateRecipientWarnings.length > 0 && (
+              <div style={{ padding: '0.6rem 0.75rem', borderRadius: 8, background: 'rgba(251,191,36,0.12)', border: '1px solid rgba(251,191,36,0.35)', fontSize: '0.76rem', color: '#fde68a' }}>
+                <strong>Duplicate Recipient Contact Warning:</strong>{' '}
+                {preview.duplicateRecipientWarnings
+                  .map((w: any) => `${w.recipientAddress} is shared by ${w.customerNames.join(' & ')}`)
+                  .join(' · ')}
+                . Verify carefully so each customer receives only their own private link.
+              </div>
+            )}
+
+            <div style={{ display: 'flex', flexDirection: 'column', gap: '0.4rem', maxHeight: 280, overflowY: 'auto' }}>
+              {(preview.recipients || []).slice(0, 20).map((r: any) => (
                 <div key={r.customerId} style={{ padding: '0.55rem 0.7rem', borderRadius: 8, background: '#070b14', border: '1px solid var(--border-subtle)', fontSize: '0.78rem' }}>
                   <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '0.4rem' }}>
                     <strong style={{ color: '#fff' }}>{r.customerName}</strong>
@@ -419,35 +595,45 @@ export const UniversalCommunicationCenter: React.FC<UniversalCommunicationCenter
                   </div>
                   {r.eligible && (
                     <>
-                      <div style={{ color: '#7dd3fc', fontSize: '0.72rem', marginTop: 2 }}>
-                        Personal URL: {r.relationshipSpaceUrl}
+                      <div style={{ color: '#7dd3fc', fontSize: '0.72rem', marginTop: 2, wordBreak: 'break-all' }}>
+                        Unique Personal URL: {r.relationshipSpaceUrl}
                       </div>
-                      <div style={{ color: '#94a3b8', fontSize: '0.74rem', marginTop: 2, whiteSpace: 'pre-wrap' }}>
+                      <div style={{ color: '#94a3b8', fontSize: '0.74rem', marginTop: 3, whiteSpace: 'pre-wrap' }}>
                         {r.renderedBody}
                       </div>
                     </>
                   )}
                 </div>
               ))}
+              {(preview.recipients || []).length > 20 && (
+                <div style={{ fontSize: '0.74rem', color: '#94a3b8', textAlign: 'center', padding: '0.25rem' }}>
+                  Showing first 20 of {preview.recipients.length} validated recipients. All recipients are persisted when you create the batch.
+                </div>
+              )}
             </div>
           </div>
         )}
       </div>
 
-      {/* Active Batch Workspace (Manual Assisted OR Automated Provider Monitor) */}
-      {activeBatchDetail && (
-        <div className="card" style={{ padding: '1.15rem 1.25rem', border: '1px solid rgba(56,189,248,0.45)', display: 'flex', flexDirection: 'column', gap: '0.8rem' }}>
-          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', flexWrap: 'wrap', gap: '0.5rem' }}>
+      {/* Active Batch Workspace (Step-by-Step Assisted Sender OR Automated Provider Monitor) */}
+      {activeBatchDetail && activeMetrics && (
+        <div className="card" style={{ padding: '1.15rem 1.25rem', border: '1px solid rgba(56,189,248,0.45)', display: 'flex', flexDirection: 'column', gap: '0.85rem' }}>
+          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', flexWrap: 'wrap', gap: '0.55rem' }}>
             <div>
               <span style={{ fontSize: '0.72rem', color: '#38bdf8', fontWeight: 700, textTransform: 'uppercase' }}>
                 {activeBatchDetail.batch.deliveryMode === 'MANUAL_ASSISTED' ? 'Bulk Assisted Sending Workspace' : 'Automated Provider Distribution Batch'}
               </span>
               <h4 style={{ margin: '0.2rem 0 0', color: '#fff', fontSize: '1.05rem' }}>{activeBatchDetail.batch.name}</h4>
               <div style={{ fontSize: '0.78rem', color: '#94a3b8', marginTop: 2 }}>
-                Channel: {activeBatchDetail.batch.channel.replace(/_/g, ' ')} · Status: <strong style={{ color: '#fff' }}>{activeBatchDetail.batch.status}</strong> · Eligible: {activeBatchDetail.batch.eligibleCount} · Excluded: {activeBatchDetail.batch.excludedCount}
+                Channel: {activeBatchDetail.batch.channel.replace(/_/g, ' ')} · Batch Status: <strong style={{ color: '#fff' }}>{activeBatchDetail.batch.status}</strong>
               </div>
             </div>
             <div style={{ display: 'flex', gap: '0.45rem', flexWrap: 'wrap' }}>
+              {activeBatchDetail.batch.status !== 'COMPLETED' && activeBatchDetail.batch.status !== 'CANCELLED' && (
+                <button type="button" className="btn btn-secondary btn-sm" disabled={working} onClick={() => void handlePauseOrResumeBatch(activeBatchDetail.batch)}>
+                  {activeBatchDetail.batch.status === 'PAUSED' ? <><Play size={12} /> Resume Batch</> : <><Pause size={12} /> Pause Batch</>}
+                </button>
+              )}
               <button type="button" className="btn btn-secondary btn-sm" onClick={() => void openBatch(activeBatchDetail.batch.id)}>
                 <RefreshCw size={12} /> Refresh
               </button>
@@ -457,11 +643,33 @@ export const UniversalCommunicationCenter: React.FC<UniversalCommunicationCenter
             </div>
           </div>
 
+          {/* Non-Ambiguous Batch Metrics Breakdown */}
+          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(105px, 1fr))', gap: '0.4rem', fontSize: '0.74rem' }}>
+            {[
+              { label: 'Total', val: activeMetrics.totalRecipients, color: '#fff' },
+              { label: 'Eligible', val: activeMetrics.eligible, color: '#38bdf8' },
+              { label: 'Excluded', val: activeMetrics.excluded, color: '#94a3b8' },
+              { label: 'Processed', val: activeMetrics.processed, color: '#e2e8f0' },
+              { label: 'Composer Opened', val: activeMetrics.composerOpened, color: '#fbbf24' },
+              { label: 'Manually Confirmed', val: activeMetrics.manuallyConfirmed, color: '#34d399' },
+              { label: 'Provider Accepted', val: activeMetrics.providerAccepted, color: '#38bdf8' },
+              { label: 'Delivered', val: activeMetrics.delivered, color: '#22c55e' },
+              { label: 'Failed', val: activeMetrics.failed, color: '#f87171' },
+              { label: 'Skipped', val: activeMetrics.skipped, color: '#cbd5e1' },
+            ].map(m => (
+              <div key={m.label} style={{ padding: '0.42rem 0.55rem', borderRadius: 7, background: '#0f172a', border: '1px solid var(--border-subtle)' }}>
+                <div style={{ fontSize: '0.65rem', color: '#94a3b8' }}>{m.label}</div>
+                <strong style={{ fontSize: '0.92rem', color: m.color }}>{m.val}</strong>
+              </div>
+            ))}
+          </div>
+
+          {/* Automated Provider Dispatch Confirmation Controls */}
           {activeBatchDetail.batch.deliveryMode === 'AUTOMATED_PROVIDER' && (
             <div style={{ padding: '0.75rem', borderRadius: 8, background: '#0f172a', border: '1px solid var(--border-subtle)', display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '0.6rem' }}>
               <label style={{ display: 'inline-flex', alignItems: 'center', gap: '0.45rem', fontSize: '0.8rem', color: '#e2e8f0', cursor: 'pointer' }}>
                 <input type="checkbox" checked={confirmAutomated} onChange={e => setConfirmAutomated(e.target.checked)} />
-                I confirm recipient eligibility, consent rules, and individualized links for automated sending.
+                I confirm recipient eligibility, consent rules, and individualized links for official automated sending.
               </label>
               <div style={{ display: 'flex', gap: '0.45rem', flexWrap: 'wrap' }}>
                 <button type="button" className="btn btn-primary btn-sm" disabled={working} onClick={() => void handleDispatchAutomated(false)}>
@@ -474,75 +682,169 @@ export const UniversalCommunicationCenter: React.FC<UniversalCommunicationCenter
             </div>
           )}
 
+          {/* Focused Step-by-Step Assisted Sender Card (WhatsApp Messenger / Manual SMS / Manual Email) */}
           {activeBatchDetail.batch.deliveryMode === 'MANUAL_ASSISTED' && (
-            <div style={{ padding: '0.65rem 0.8rem', borderRadius: 8, background: 'rgba(251,191,36,0.09)', border: '1px solid rgba(251,191,36,0.3)', fontSize: '0.78rem', color: '#fde68a' }}>
-              Manual sending mode: Opening a recipient&apos;s WhatsApp/SMS/Email composer marks them <strong>Composer Opened (Not Sent)</strong>. Click <strong>Confirm Sent</strong> only after you have actually sent the message.
-            </div>
+            <>
+              <div style={{ padding: '0.6rem 0.8rem', borderRadius: 8, background: 'rgba(251,191,36,0.09)', border: '1px solid rgba(251,191,36,0.3)', fontSize: '0.77rem', color: '#fde68a' }}>
+                Assisted sending mode: Opening WhatsApp marks the recipient <strong>Composer Opened (Not Sent)</strong>. Click <strong>Confirm Sent &amp; Next</strong> only after you send the message in WhatsApp.
+              </div>
+
+              {activeBatchDetail.batch.status === 'PAUSED' ? (
+                <div style={{ padding: '0.9rem', borderRadius: 10, background: 'rgba(148,163,184,0.1)', border: '1px solid rgba(148,163,184,0.3)', display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '0.6rem' }}>
+                  <div style={{ fontSize: '0.82rem', color: '#e2e8f0' }}>
+                    <strong>Batch is Paused.</strong> {remainingAssistedItems.length} eligible recipient(s) remaining. Click Resume Batch to continue without duplicating already processed customers.
+                  </div>
+                  <button type="button" className="btn btn-primary btn-sm" onClick={() => void handlePauseOrResumeBatch(activeBatchDetail.batch)}>
+                    <Play size={13} /> Resume Assisted Sending
+                  </button>
+                </div>
+              ) : currentAssistedItem ? (
+                <div style={{ padding: '0.95rem 1.05rem', borderRadius: 10, background: 'linear-gradient(135deg, rgba(16,185,129,0.10), rgba(56,189,248,0.08))', border: '1px solid rgba(52,211,153,0.4)', display: 'flex', flexDirection: 'column', gap: '0.6rem' }}>
+                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '0.4rem' }}>
+                    <div>
+                      <span style={{ fontSize: '0.7rem', fontWeight: 700, color: '#34d399', textTransform: 'uppercase' }}>
+                        Current Recipient ({remainingAssistedItems.length} remaining)
+                      </span>
+                      <h5 style={{ margin: '0.15rem 0 0', fontSize: '1.02rem', color: '#fff' }}>
+                        {currentAssistedItem.customerName}{' '}
+                        <span style={{ fontSize: '0.84rem', color: '#7dd3fc', fontWeight: 500 }}>
+                          ({currentAssistedItem.recipientAddress})
+                        </span>
+                      </h5>
+                    </div>
+                    <span style={{ fontSize: '0.7rem', fontWeight: 700, padding: '0.16rem 0.55rem', borderRadius: 999, color: (STATUS_STYLE[currentAssistedItem.status] || STATUS_STYLE.ELIGIBLE).color, background: (STATUS_STYLE[currentAssistedItem.status] || STATUS_STYLE.ELIGIBLE).bg }}>
+                      {(STATUS_STYLE[currentAssistedItem.status] || STATUS_STYLE.ELIGIBLE).label}
+                    </span>
+                  </div>
+
+                  {currentAssistedItem.relationshipSpaceUrl && (
+                    <div style={{ fontSize: '0.74rem', color: '#7dd3fc', wordBreak: 'break-all' }}>
+                      Unique Personal URL: <strong>{currentAssistedItem.relationshipSpaceUrl}</strong>
+                    </div>
+                  )}
+                  <div style={{ padding: '0.6rem 0.75rem', borderRadius: 8, background: '#070b14', border: '1px solid var(--border-subtle)', fontSize: '0.78rem', color: '#e2e8f0', whiteSpace: 'pre-wrap' }}>
+                    {currentAssistedItem.renderedBody}
+                  </div>
+
+                  <div style={{ display: 'flex', gap: '0.45rem', flexWrap: 'wrap' }}>
+                    {currentAssistedItem.composerUrl && (
+                      <button
+                        type="button"
+                        className="btn btn-primary btn-sm"
+                        onClick={() => void handleManualAction(currentAssistedItem, 'OPEN_COMPOSER', false)}
+                      >
+                        <ExternalLink size={13} /> {currentAssistedItem.status === 'MANUAL_COMPOSER_OPENED' ? 'Re-open WhatsApp / Composer' : 'Open WhatsApp / Composer'}
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      className="btn btn-outline-gold btn-sm"
+                      onClick={() => void handleManualAction(currentAssistedItem, 'CONFIRM_SENT', true)}
+                    >
+                      <CheckCircle2 size={13} /> Confirm Sent &amp; Next
+                    </button>
+                    <button
+                      type="button"
+                      className="btn btn-secondary btn-sm"
+                      onClick={() => void handleManualAction(currentAssistedItem, 'SKIP', true)}
+                    >
+                      <SkipForward size={13} /> Skip
+                    </button>
+                    {remainingAssistedItems.length > 1 && (
+                      <button
+                        type="button"
+                        className="btn btn-secondary btn-sm"
+                        onClick={() => setFocusedItemId(selectNextPendingItem(activeItems, currentAssistedItem.id))}
+                      >
+                        <ArrowRight size={13} /> Next Recipient
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      className="btn btn-secondary btn-sm"
+                      onClick={() => {
+                        try {
+                          navigator.clipboard.writeText(currentAssistedItem.renderedBody);
+                          setNotice(`Copied personalized message for ${currentAssistedItem.customerName}.`);
+                        } catch {}
+                      }}
+                    >
+                      <Copy size={12} /> Copy
+                    </button>
+                  </div>
+                </div>
+              ) : (
+                <div style={{ padding: '0.75rem 0.9rem', borderRadius: 8, background: 'rgba(16,185,129,0.12)', border: '1px solid rgba(16,185,129,0.32)', fontSize: '0.82rem', color: '#6ee7b7' }}>
+                  All eligible recipients in this batch have been processed ({activeMetrics.manuallyConfirmed} manually confirmed, {activeMetrics.skipped} skipped, {activeMetrics.excluded} excluded).
+                </div>
+              )}
+            </>
           )}
 
-          <div style={{ display: 'flex', flexDirection: 'column', gap: '0.45rem', maxHeight: 420, overflowY: 'auto' }}>
-            {activeBatchDetail.items.map(item => {
+          {/* Full Recipient-Level List */}
+          <div style={{ display: 'flex', flexDirection: 'column', gap: '0.45rem', maxHeight: 380, overflowY: 'auto' }}>
+            {activeItems.map(item => {
               const st = STATUS_STYLE[item.status] || { label: item.status, color: '#cbd5e1', bg: 'rgba(148,163,184,0.16)' };
+              const isFocused = currentAssistedItem?.id === item.id;
               return (
-                <div key={item.id} style={{ padding: '0.7rem 0.85rem', borderRadius: 8, background: '#0f172a', border: '1px solid var(--border-subtle)', display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', flexWrap: 'wrap', gap: '0.6rem' }}>
-                  <div style={{ flex: '1 1 320px', minWidth: 0 }}>
-                    <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem', flexWrap: 'wrap' }}>
-                      <strong style={{ color: '#fff', fontSize: '0.88rem' }}>{item.customerName}</strong>
-                      <span style={{ fontSize: '0.76rem', color: '#94a3b8' }}>{item.recipientAddress || 'No contact'}</span>
-                      <span style={{ fontSize: '0.7rem', fontWeight: 700, padding: '0.14rem 0.5rem', borderRadius: 999, color: st.color, background: st.bg }}>
+                <div
+                  key={item.id}
+                  style={{
+                    padding: '0.65rem 0.8rem',
+                    borderRadius: 8,
+                    background: isFocused ? 'rgba(56,189,248,0.09)' : '#0f172a',
+                    border: isFocused ? '1px solid rgba(56,189,248,0.45)' : '1px solid var(--border-subtle)',
+                    display: 'flex',
+                    justifyContent: 'space-between',
+                    alignItems: 'flex-start',
+                    flexWrap: 'wrap',
+                    gap: '0.6rem',
+                  }}
+                >
+                  <div style={{ flex: '1 1 300px', minWidth: 0 }}>
+                    <div style={{ display: 'flex', alignItems: 'center', gap: '0.45rem', flexWrap: 'wrap' }}>
+                      <strong style={{ color: '#fff', fontSize: '0.86rem' }}>{item.customerName}</strong>
+                      <span style={{ fontSize: '0.74rem', color: '#94a3b8' }}>{item.recipientAddress || 'No contact'}</span>
+                      <span style={{ fontSize: '0.69rem', fontWeight: 700, padding: '0.13rem 0.48rem', borderRadius: 999, color: st.color, background: st.bg }}>
                         {st.label}
                       </span>
                     </div>
                     {item.exclusionReason ? (
-                      <div style={{ fontSize: '0.76rem', color: '#fca5a5', marginTop: 4 }}>{item.exclusionReason}</div>
+                      <div style={{ fontSize: '0.74rem', color: '#fca5a5', marginTop: 3 }}>{item.exclusionReason}</div>
                     ) : (
                       <>
                         {item.relationshipSpaceUrl && (
-                          <div style={{ fontSize: '0.72rem', color: '#7dd3fc', marginTop: 3, wordBreak: 'break-all' }}>
+                          <div style={{ fontSize: '0.71rem', color: '#7dd3fc', marginTop: 2, wordBreak: 'break-all' }}>
                             Personal Link: {item.relationshipSpaceUrl}
                           </div>
                         )}
-                        <div style={{ fontSize: '0.75rem', color: '#cbd5e1', marginTop: 3, whiteSpace: 'pre-wrap' }}>
-                          {item.renderedBody}
-                        </div>
                         {item.errorMessage && (
-                          <div style={{ fontSize: '0.73rem', color: '#fca5a5', marginTop: 3 }}>Error: {item.errorMessage}</div>
+                          <div style={{ fontSize: '0.72rem', color: '#fca5a5', marginTop: 2 }}>Error: {item.errorMessage}</div>
                         )}
                       </>
                     )}
                   </div>
 
-                  {activeBatchDetail.batch.deliveryMode === 'MANUAL_ASSISTED' && item.status !== 'EXCLUDED' && item.status !== 'CANCELLED' && (
-                    <div style={{ display: 'flex', gap: '0.35rem', flexWrap: 'wrap' }}>
-                      {item.composerUrl && (
-                        <button
-                          type="button"
-                          className="btn btn-primary btn-sm"
-                          onClick={() => void handleManualAction(item, 'OPEN_COMPOSER')}
-                        >
-                          <ExternalLink size={12} /> {item.status === 'MANUAL_COMPOSER_OPENED' ? 'Re-open Composer' : 'Open Composer'}
-                        </button>
-                      )}
-                      {item.status !== 'MANUALLY_CONFIRMED_SENT' && (
-                        <button
-                          type="button"
-                          className="btn btn-secondary btn-sm"
-                          onClick={() => void handleManualAction(item, 'CONFIRM_SENT')}
-                        >
+                  {activeBatchDetail.batch.deliveryMode === 'MANUAL_ASSISTED' &&
+                    item.status !== 'EXCLUDED' &&
+                    item.status !== 'CANCELLED' &&
+                    item.status !== 'MANUALLY_CONFIRMED_SENT' &&
+                    item.status !== 'SKIPPED' &&
+                    activeBatchDetail.batch.status !== 'PAUSED' && (
+                      <div style={{ display: 'flex', gap: '0.35rem', flexWrap: 'wrap' }}>
+                        {item.composerUrl && (
+                          <button type="button" className="btn btn-primary btn-sm" onClick={() => void handleManualAction(item, 'OPEN_COMPOSER', false)}>
+                            <ExternalLink size={12} /> Open
+                          </button>
+                        )}
+                        <button type="button" className="btn btn-secondary btn-sm" onClick={() => void handleManualAction(item, 'CONFIRM_SENT', true)}>
                           <CheckCircle2 size={12} /> Confirm Sent
                         </button>
-                      )}
-                      <button
-                        type="button"
-                        className="btn btn-secondary btn-sm"
-                        onClick={() => {
-                          try { navigator.clipboard.writeText(item.renderedBody); setNotice(`Copied message for ${item.customerName}.`); } catch {}
-                        }}
-                      >
-                        <Copy size={12} /> Copy
-                      </button>
-                    </div>
-                  )}
+                        <button type="button" className="btn btn-secondary btn-sm" onClick={() => void handleManualAction(item, 'SKIP', true)}>
+                          <SkipForward size={12} /> Skip
+                        </button>
+                      </div>
+                    )}
                 </div>
               );
             })}
@@ -550,25 +852,33 @@ export const UniversalCommunicationCenter: React.FC<UniversalCommunicationCenter
         </div>
       )}
 
-      {/* Recent Distribution Batches (Resume Anytime) */}
+      {/* Recent Distribution Batches with Accurate Non-Ambiguous Metrics */}
       <div className="card" style={{ padding: '1rem 1.15rem', display: 'flex', flexDirection: 'column', gap: '0.6rem' }}>
         <h4 style={{ margin: 0, fontSize: '0.94rem', color: '#fff' }}>Recent Communication &amp; Link Distribution Batches ({batches.length})</h4>
         {batches.length === 0 ? (
           <div style={{ fontSize: '0.8rem', color: 'var(--text-muted)' }}>No distribution batches created yet.</div>
         ) : (
-          batches.map(b => (
-            <div key={b.id} style={{ padding: '0.65rem 0.85rem', borderRadius: 8, background: '#0f172a', border: '1px solid var(--border-subtle)', display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '0.5rem' }}>
-              <div>
-                <strong style={{ color: '#fff', fontSize: '0.86rem' }}>{b.name}</strong>
-                <div style={{ fontSize: '0.74rem', color: '#94a3b8', marginTop: 2 }}>
-                  {b.channel.replace(/_/g, ' ')} · {b.deliveryMode === 'MANUAL_ASSISTED' ? 'Manual Assisted' : 'Automated Provider'} · {b.eligibleCount}/{b.totalRecipients} eligible · {b.status}
+          batches.map(b => {
+            const m = getBatchMetrics(b);
+            return (
+              <div key={b.id} style={{ padding: '0.7rem 0.85rem', borderRadius: 8, background: '#0f172a', border: '1px solid var(--border-subtle)', display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '0.55rem' }}>
+                <div style={{ minWidth: 0 }}>
+                  <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem', flexWrap: 'wrap' }}>
+                    <strong style={{ color: '#fff', fontSize: '0.86rem' }}>{b.name}</strong>
+                    <span style={{ fontSize: '0.68rem', fontWeight: 700, padding: '0.12rem 0.45rem', borderRadius: 999, background: b.status === 'COMPLETED' ? 'rgba(16,185,129,0.16)' : b.status === 'PAUSED' ? 'rgba(251,191,36,0.16)' : 'rgba(56,189,248,0.16)', color: b.status === 'COMPLETED' ? '#34d399' : b.status === 'PAUSED' ? '#fbbf24' : '#7dd3fc' }}>
+                      {b.status}
+                    </span>
+                  </div>
+                  <div style={{ fontSize: '0.72rem', color: '#94a3b8', marginTop: 3 }}>
+                    {b.channel.replace(/_/g, ' ')} · Total: {m.totalRecipients} · Eligible: {m.eligible} · Excluded: {m.excluded} · Processed: {m.processed} · Opened: {m.composerOpened} · Confirmed: {m.manuallyConfirmed} · Accepted: {m.providerAccepted} · Delivered: {m.delivered} · Failed: {m.failed} · Skipped: {m.skipped}
+                  </div>
                 </div>
+                <button type="button" className="btn btn-secondary btn-sm" onClick={() => void openBatch(b.id)}>
+                  Open / Resume
+                </button>
               </div>
-              <button type="button" className="btn btn-secondary btn-sm" onClick={() => void openBatch(b.id)}>
-                Open / Resume
-              </button>
-            </div>
-          ))
+            );
+          })
         )}
       </div>
     </div>
