@@ -9,6 +9,7 @@ import { customerAiCompanionService } from '../services/ai/customerAiCompanionSe
 import { universalCommEngine } from '../services/communications/universalCommEngine.ts';
 import { getRuntimeVapidKeys, webPushService } from '../services/communications/webPushService.ts';
 import { notificationIntelligenceService } from '../services/notifications/notificationIntelligenceService.ts';
+import { buildRelationshipShareMetadata } from '../services/relationship/publicUrlPolicy.ts';
 import { hashRelationshipToken, relationshipSpaceService } from '../services/relationship/relationshipSpaceService.ts';
 import { TenantContext, TenantDomainError } from '../services/tenant/types.ts';
 import { withSaasTenant } from './saasApi.ts';
@@ -21,8 +22,17 @@ function handleRelationshipError(res: Response, err: unknown, fallback = 'Relati
   return res.status(500).json({ error: fallback });
 }
 
-function shareUrl(path: string | null) {
-  return path && config.publicAppUrl ? `${config.publicAppUrl}${path}` : null;
+function resolveRequestOrigin(req: Request): string | null {
+  const host = req.get('host');
+  if (!host) return null;
+  const proto = req.protocol || 'http';
+  return `${proto}://${host}`;
+}
+
+function shareMetadata(path: string | null, req: Request) {
+  return buildRelationshipShareMetadata(path, {
+    localOrigin: resolveRequestOrigin(req),
+  });
 }
 
 const reasonSchema = z.object({
@@ -532,15 +542,12 @@ crmRelationshipRouter.get(
     try {
       const detail = await relationshipSpaceService.getSpaceForCustomer(req.tenantContext!, String(req.params.customerId));
       const canonicalPath = detail?.canonicalSharePath || null;
+      const meta = shareMetadata(canonicalPath, req);
       res.json({
         success: true,
         relationshipSpace: detail,
         canonicalSharePath: canonicalPath,
-        shareUrl: shareUrl(canonicalPath),
-        shareWarning:
-          canonicalPath && !config.publicAppUrl
-            ? 'Your customer space is ready for local testing. Configure your public domain before sharing it with customers.'
-            : null,
+        ...meta,
       });
     } catch (err) {
       handleRelationshipError(res, err, 'Failed to load customer relationship space.');
@@ -593,7 +600,8 @@ crmRelationshipRouter.post(
         customerId: String(req.params.customerId),
         source: 'STAFF_PROVISION',
       });
-      res.status(result.created ? 201 : 200).json({ success: true, ...result, shareUrl: shareUrl(result.relationshipPath), shareWarning: result.relationshipPath && !config.publicAppUrl ? 'Your customer space is ready for local testing. Configure your public domain before sharing it with customers.' : null });
+      const meta = shareMetadata(result.relationshipPath, req);
+      res.status(result.created ? 201 : 200).json({ success: true, ...result, ...meta });
     } catch (err) {
       handleRelationshipError(res, err, 'Failed to provision customer relationship space.');
     }
@@ -612,7 +620,8 @@ crmRelationshipRouter.post(
         String(req.params.customerId),
         req.body?.reason
       );
-      res.json({ success: true, ...result, shareUrl: shareUrl(result.relationshipPath) });
+      const meta = shareMetadata(result.relationshipPath, req);
+      res.json({ success: true, ...result, ...meta });
     } catch (err) {
       handleRelationshipError(res, err, 'Failed to rotate relationship URL token.');
     }
@@ -648,7 +657,8 @@ crmRelationshipRouter.post(
         customerId: String(req.params.customerId),
         rotateIfExists: Boolean(req.body?.rotateIfExists),
       });
-      res.status(201).json({ success: true, ...result, shareUrl: shareUrl(result.shortRelationshipPath), shareWarning: !config.publicAppUrl ? 'Your customer space is ready for local testing. Configure your public domain before sharing it with customers.' : null });
+      const meta = shareMetadata(result.shortRelationshipPath, req);
+      res.status(201).json({ success: true, ...result, ...meta });
     } catch (err) {
       handleRelationshipError(res, err, 'Unable to generate short customer relationship link.');
     }

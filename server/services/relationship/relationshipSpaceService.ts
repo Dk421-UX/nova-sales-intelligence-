@@ -1435,19 +1435,24 @@ export const relationshipSpaceService = {
       ).run(`rst_${crypto.randomUUID().slice(0, 12)}`, ctx.organizationId, spaceRow.id, tokenHash, tokenPrefix, nextVersion, actor, now);
     }
 
-    db.prepare(
-      `INSERT INTO relationship_space_events (
-         id, organization_id, relationship_space_id, customer_id, event_type, actor_type, actor_id, metadata_json, created_at
-       ) VALUES (?, ?, ?, ?, 'SHORT_LINK_ISSUED', 'STAFF', ?, ?, ?)`
-    ).run(
-      `rse_${crypto.randomUUID().slice(0, 12)}`,
-      ctx.organizationId,
-      spaceRow.id,
-      input.customerId,
-      actor,
-      JSON.stringify({ tokenPrefix, tokenVersion: nextVersion, rotated: Boolean(input.rotateIfExists), reused: Boolean(canonicalAlreadyIssued) }),
-      now
-    );
+    // Only record a relationship_space_events row on meaningful lifecycle changes (initial creation or explicit rotation),
+    // NOT on repeated internal read/retrieval lookups when reusing an already-active permanent token.
+    if (input.rotateIfExists || !canonicalAlreadyIssued) {
+      db.prepare(
+        `INSERT INTO relationship_space_events (
+           id, organization_id, relationship_space_id, customer_id, event_type, actor_type, actor_id, metadata_json, created_at
+         ) VALUES (?, ?, ?, ?, ?, 'STAFF', ?, ?, ?)`
+      ).run(
+        `rse_${crypto.randomUUID().slice(0, 12)}`,
+        ctx.organizationId,
+        spaceRow.id,
+        input.customerId,
+        input.rotateIfExists ? 'TOKEN_ROTATED' : 'SHORT_LINK_ISSUED',
+        actor,
+        JSON.stringify({ tokenPrefix, tokenVersion: nextVersion, rotated: Boolean(input.rotateIfExists), reused: false }),
+        now
+      );
+    }
 
     const updatedSpace = db
       .prepare(`SELECT * FROM customer_relationship_spaces WHERE organization_id = ? AND id = ?`)

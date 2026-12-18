@@ -845,19 +845,31 @@ export const customerRepository = {
         try {
           const rsEvs = db
             .prepare(
-              `SELECT id, event_type, actor_type, metadata_json, created_at
+              `SELECT id, event_type, actor_type, actor_id, metadata_json, created_at
                FROM relationship_space_events
                WHERE organization_id = ? AND relationship_space_id = ?
-               ORDER BY created_at DESC LIMIT 20`
+               ORDER BY created_at DESC LIMIT 40`
             )
             .all(ctx.organizationId, rsRow.id) as any[];
-          sharingHistory = rsEvs.map(e => ({
-            id: String(e.id),
-            eventType: String(e.event_type),
-            actorType: String(e.actor_type || 'SYSTEM'),
-            metadata: parseJsonSafe(e.metadata_json, {}),
-            createdAt: String(e.created_at),
-          }));
+          sharingHistory = rsEvs
+            .map(e => {
+              const metadata = parseJsonSafe<Record<string, any>>(e.metadata_json, {});
+              return {
+                id: String(e.id),
+                eventType: String(e.event_type),
+                actorType: String(e.actor_type || 'SYSTEM'),
+                actorId: e.actor_id ? String(e.actor_id) : null,
+                metadata,
+                createdAt: String(e.created_at),
+              };
+            })
+            .filter(e => {
+              // Exclude repetitive internal token resolution lookups from business history (preserved in DB for security audit)
+              if (e.eventType === 'SHORT_LINK_ISSUED' && e.metadata?.reused === true) return false;
+              if (e.eventType === 'TOKEN_LOOKUP' || e.eventType === 'API_READ') return false;
+              return true;
+            })
+            .slice(0, 20);
         } catch {}
         relationshipSpace = {
           id: String(rsRow.id),
@@ -982,9 +994,32 @@ export const customerRepository = {
       intelCfg.priorityWeights
     );
 
+    // Resolve human-readable staff names for timeline attribution
+    const actorDisplayNames: Record<string, string> = {};
+    try {
+      const actorIdSet = new Set<string>();
+      for (const a of activities || []) {
+        if (a.performed_by && typeof a.performed_by === 'string') actorIdSet.add(a.performed_by);
+      }
+      for (const se of relationshipSpace?.sharingHistory || []) {
+        if (se.actorId) actorIdSet.add(String(se.actorId));
+      }
+      const ids = Array.from(actorIdSet).filter(id => id && id !== 'system' && id !== 'staff' && id !== 'customer');
+      if (ids.length > 0) {
+        const ph = ids.map(() => '?').join(',');
+        const uRows = db
+          .prepare(`SELECT id, display_name, email FROM saas_users WHERE id IN (${ph})`)
+          .all(...ids) as Array<{ id: string; display_name: string | null; email: string | null }>;
+        for (const u of uRows) {
+          actorDisplayNames[String(u.id)] = String(u.display_name || u.email || u.id);
+        }
+      }
+    } catch {}
+
     return {
       customer,
       assignedEmployee,
+      actorDisplayNames,
       contacts,
       purchases,
       provenance: parsedProv,

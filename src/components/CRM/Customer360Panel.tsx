@@ -1,6 +1,8 @@
-import React, { useMemo } from 'react';
+import React, { useMemo, useState } from 'react';
 import {
+  AlertTriangle,
   Archive,
+  ArrowLeft,
   Bell,
   Building2,
   CalendarClock,
@@ -33,8 +35,9 @@ import {
 } from 'lucide-react';
 import { Project } from '../../types/models.ts';
 import {
-  buildRelationshipSpaceWhatsAppMessage,
   buildWhatsAppClickToChatUrl,
+  hasRelationshipUrlInMessage,
+  insertRelationshipUrlIntoMessage,
   normalizePhoneForWhatsApp,
 } from '../../utils/whatsappHelper.ts';
 
@@ -99,16 +102,29 @@ const COMM_STATUS_STYLE: Record<string, { label: string; color: string; bg: stri
 };
 
 const SPACE_EVENT_LABELS: Record<string, string> = {
-  SPACE_CREATED: 'Relationship Space created',
-  TOKEN_ROTATED: 'Relationship link rotated',
+  SPACE_CREATED: 'Personal Relationship Space created',
+  TOKEN_ROTATED: 'Personal Relationship link rotated',
   SPACE_REVOKED: 'Relationship Space access revoked',
-  LINK_SHARED: 'Relationship link shared',
-  SPACE_ACCESSED: 'Customer visited Relationship Space',
-  SHORT_LINK_ISSUED: 'Permanent Relationship link resolved',
+  TOKEN_REVOKED: 'Relationship Space access revoked',
+  LINK_SHARED: 'Personal Relationship link shared',
+  SPACE_ACCESSED: 'Customer opened their personal space',
+  SHORT_LINK_ISSUED: "Customer's personal link was prepared for sharing",
 };
+
+function formatHumanDateTime(iso?: string | null): string {
+  if (!iso) return 'Unknown date';
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return String(iso);
+  return d.toLocaleDateString('en-GB', { day: '2-digit', month: 'short', year: 'numeric' }) +
+    ' · ' +
+    d.toLocaleTimeString('en-US', { hour: 'numeric', minute: '2-digit' });
+}
+
+type TimelineFilterKey = 'ALL' | 'UPDATES' | 'PURCHASES' | 'FOLLOWUPS' | 'COMMUNICATIONS' | 'SPACE';
 
 export interface Customer360PanelProps {
   selectedProfile: any;
+  profileLoading?: boolean;
   projects: Project[];
   propertiesEnabled: boolean;
   noticeMsg: string | null;
@@ -117,9 +133,14 @@ export interface Customer360PanelProps {
   moreMenuOpen: boolean;
   setMoreMenuOpen: React.Dispatch<React.SetStateAction<boolean>>;
   personalSpace: {
+    customerId?: string;
     status: string;
     shortRelationshipPath: string | null;
     shareUrl: string | null;
+    localPreviewUrl?: string | null;
+    publicOriginStatus?: string;
+    externalShareSafe?: boolean;
+    diagnosticCode?: string | null;
     shareWarning: string | null;
     lastAccessedAt: string | null;
     lastSharedAt: string | null;
@@ -381,9 +402,34 @@ export const Customer360Panel: React.FC<Customer360PanelProps> = props => {
     return { status: 'UNCONFIRMED', label: 'Marketing Consent Missing', color: '#fbbf24' };
   };
 
-  // Unified chronological timeline combining relationshipTimeline + commHistory + Relationship Space events
+  const [timelineFilter, setTimelineFilter] = useState<TimelineFilterKey>('ALL');
+  const [timelineLimit, setTimelineLimit] = useState<number>(15);
+
+  const actorNames: Record<string, string> = selectedProfile.actorDisplayNames || {};
+  const formatActorName = (actorId?: string | null, actorType?: string | null): string | null => {
+    if (actorId && actorNames[actorId]) return actorNames[actorId];
+    if (actorType && String(actorType).toUpperCase() === 'CUSTOMER') return customer.customer_name || 'Customer';
+    if (actorId && !/^[0-9a-f-]{32,}$/i.test(actorId) && actorId !== 'system' && actorId !== 'staff') return actorId;
+    return null;
+  };
+
+  // Clean business-focused chronological timeline:
+  // - Excludes repetitive technical lookup events (kept in internal audit logs)
+  // - Uses natural business descriptions & resolved employee attribution
+  // - Groups related distribution steps per batch while preserving delivery/failure distinctions
   const chronologicalTimeline = useMemo(() => {
-    const items: Array<{ id: string; title: string; subtitle: string; category: string; timestamp: string }> = [];
+    type TimelineEntry = {
+      id: string;
+      title: string;
+      subtitle: string;
+      category: TimelineFilterKey;
+      categoryLabel: string;
+      badge?: { label: string; color: string; bg: string };
+      steps?: Array<{ label: string; timestamp: string }>;
+      timestamp: string;
+    };
+
+    const items: TimelineEntry[] = [];
     const seen = new Set<string>();
 
     if (customer.created_at) {
@@ -391,54 +437,151 @@ export const Customer360Panel: React.FC<Customer360PanelProps> = props => {
         id: `created_${customer.id}`,
         title: 'Customer profile created',
         subtitle: `Status: ${customer.customer_status || 'ACTIVE'}`,
-        category: 'Customer',
+        category: 'UPDATES',
+        categoryLabel: 'Customer Updates',
         timestamp: String(customer.created_at),
       });
     }
 
+    const humanizeBusinessEvent = (ev: any): { title: string; category: TimelineFilterKey; categoryLabel: string } | null => {
+      const rawTitle = String(ev.title || '');
+      const mod = String(ev.sourceModule || '').toUpperCase();
+      const rawType = String(ev.eventType || ev.activityType || '').toUpperCase();
+
+      // Suppress internal technical/API noise from business timeline
+      if (
+        /permanent relationship link resolved|token lookup|api_read|short_link_issued/i.test(rawTitle) ||
+        ['TOKEN_LOOKUP', 'API_READ', 'COMM_QUEUED'].includes(rawType)
+      ) {
+        return null;
+      }
+      // Manual/batch communication states are represented cleanly from commHistory below to avoid duplicates
+      if (['MANUAL_COMPOSER_OPENED', 'MANUALLY_CONFIRMED_SENT', 'COMM_RECIPIENT_SKIPPED', 'COMM_SUPPRESSED'].includes(rawType)) {
+        return null;
+      }
+
+      if (rawType === 'PUSH_SUBSCRIBED' || /enabled browser notifications/i.test(rawTitle)) {
+        return { title: 'Customer enabled notifications for future updates', category: 'SPACE', categoryLabel: 'Relationship Space' };
+      }
+      if (rawType === 'RELATIONSHIP_URL_COPIED') {
+        return { title: "Customer's personal link copied for sharing", category: 'SPACE', categoryLabel: 'Relationship Space' };
+      }
+      if (mod.includes('PURCHASE') || rawType.includes('PURCHASE')) {
+        return { title: rawTitle || 'Purchase recorded', category: 'PURCHASES', categoryLabel: 'Purchases' };
+      }
+      if (mod.includes('FOLLOWUP') || rawType.includes('FOLLOWUP')) {
+        return { title: rawTitle || 'Follow-up activity', category: 'FOLLOWUPS', categoryLabel: 'Follow-ups' };
+      }
+      if (mod.includes('COMM') || mod.includes('CAMPAIGN') || mod.includes('CONNECT')) {
+        return { title: rawTitle || 'Customer communication', category: 'COMMUNICATIONS', categoryLabel: 'Communications' };
+      }
+      return { title: rawTitle || 'Customer profile updated', category: 'UPDATES', categoryLabel: 'Customer Updates' };
+    };
+
     for (const ev of selectedProfile.relationshipTimeline?.events || []) {
       const key = `rt_${ev.eventId}`;
       if (seen.has(key)) continue;
+      const mapped = humanizeBusinessEvent(ev);
+      if (!mapped) continue;
       seen.add(key);
+      const actor = formatActorName(ev.performedBy || ev.actorId, ev.actorType);
+      const summaryPart = ev.summary && ev.summary !== ev.sourceModule ? String(ev.summary) : '';
       items.push({
         id: key,
-        title: String(ev.title || 'Relationship event'),
-        subtitle: String(ev.summary || ev.sourceModule || ''),
-        category: String(ev.sourceModule || 'Activity'),
+        title: mapped.title,
+        subtitle: [summaryPart, actor ? `by ${actor}` : ''].filter(Boolean).join(' · '),
+        category: mapped.category,
+        categoryLabel: mapped.categoryLabel,
         timestamp: String(ev.occurredAt || ''),
       });
     }
 
+    // Group related communication distribution events by batchId when present, keeping failures/delivery distinct
+    const commByBatch = new Map<string, any[]>();
+    const standaloneComms: any[] = [];
     for (const ev of commHistory || []) {
-      const key = `cm_${ev.id}`;
-      if (seen.has(key)) continue;
-      seen.add(key);
-      const st = COMM_STATUS_STYLE[ev.status]?.label || String(ev.status).replace(/_/g, ' ');
+      if (ev.batchId) {
+        const list = commByBatch.get(String(ev.batchId)) || [];
+        list.push(ev);
+        commByBatch.set(String(ev.batchId), list);
+      } else {
+        standaloneComms.push(ev);
+      }
+    }
+
+    for (const [bId, group] of commByBatch.entries()) {
+      const latest = group[0];
+      const st = COMM_STATUS_STYLE[latest.status] || { label: String(latest.status).replace(/_/g, ' '), color: '#7dd3fc', bg: 'rgba(56,189,248,0.14)' };
+      const steps: Array<{ label: string; timestamp: string }> = [];
+      for (const item of [...group].reverse()) {
+        if (item.status === 'MANUAL_COMPOSER_OPENED') {
+          steps.push({ label: 'Personal link prepared & WhatsApp conversation opened', timestamp: item.timestamp });
+        } else if (item.status === 'MANUALLY_CONFIRMED_SENT') {
+          steps.push({ label: 'Personal link prepared & WhatsApp conversation opened', timestamp: item.timestamp });
+          steps.push({ label: 'Employee confirmed message sent', timestamp: item.timestamp });
+        } else if (item.status === 'PROVIDER_ACCEPTED' || item.status === 'SENT') {
+          steps.push({ label: 'Message accepted by communication provider', timestamp: item.timestamp });
+        } else if (item.status === 'DELIVERED') {
+          steps.push({ label: 'Message delivered (provider confirmed)', timestamp: item.timestamp });
+        } else if (item.status === 'READ') {
+          steps.push({ label: 'Message read by customer', timestamp: item.timestamp });
+        } else if (item.status === 'FAILED') {
+          steps.push({ label: `Delivery failed${item.errorMessage ? `: ${item.errorMessage}` : ''}`, timestamp: item.timestamp });
+        } else if (item.status === 'SKIPPED') {
+          steps.push({ label: 'Recipient skipped during assisted sending', timestamp: item.timestamp });
+        } else {
+          steps.push({ label: COMM_STATUS_STYLE[item.status]?.label || String(item.status).replace(/_/g, ' '), timestamp: item.timestamp });
+        }
+      }
       items.push({
-        id: key,
-        title: `${ev.title} — ${st}`,
-        subtitle: `${String(ev.channel).replace(/_/g, ' ')} · ${ev.deliveryMode === 'MANUAL_ASSISTED' ? 'Manual Assisted' : 'Automated Provider'}${ev.recipientAddress ? ` · ${ev.recipientAddress}` : ''}`,
-        category: 'Communication',
+        id: `batch_grp_${bId}_${latest.id}`,
+        title: /link|relationship|space/i.test(String(latest.title || '')) ? 'Relationship link distribution' : String(latest.title || 'Customer communication'),
+        subtitle: `${String(latest.channel).replace(/_/g, ' ')} · ${latest.deliveryMode === 'MANUAL_ASSISTED' ? 'Manual Assisted' : 'Automated Provider'}${latest.recipientAddress ? ` · ${latest.recipientAddress}` : ''}`,
+        category: 'COMMUNICATIONS',
+        categoryLabel: 'Communications',
+        badge: st,
+        steps,
+        timestamp: String(latest.timestamp || ''),
+      });
+    }
+
+    for (const ev of standaloneComms) {
+      const st = COMM_STATUS_STYLE[ev.status] || { label: String(ev.status).replace(/_/g, ' '), color: '#7dd3fc', bg: 'rgba(56,189,248,0.14)' };
+      items.push({
+        id: `cm_${ev.id}`,
+        title: String(ev.title || 'Customer communication'),
+        subtitle: `${String(ev.channel).replace(/_/g, ' ')}${ev.recipientAddress ? ` · ${ev.recipientAddress}` : ''}`,
+        category: 'COMMUNICATIONS',
+        categoryLabel: 'Communications',
+        badge: st,
         timestamp: String(ev.timestamp || ''),
       });
     }
 
     for (const se of selectedProfile.relationshipSpace?.sharingHistory || []) {
+      if (se.eventType === 'SHORT_LINK_ISSUED' && se.metadata?.reused === true) continue;
       const key = `rs_${se.id}`;
       if (seen.has(key)) continue;
       seen.add(key);
+      const actor = formatActorName(se.actorId, se.actorType);
       items.push({
         id: key,
         title: SPACE_EVENT_LABELS[se.eventType] || String(se.eventType).replace(/_/g, ' '),
-        subtitle: `Triggered by ${String(se.actorType || 'STAFF').toLowerCase()}`,
-        category: 'Relationship Space',
+        subtitle: actor ? `Prepared by ${actor}` : se.actorType === 'CUSTOMER' ? 'Customer activity' : 'Team action',
+        category: 'SPACE',
+        categoryLabel: 'Relationship Space',
         timestamp: String(se.createdAt || ''),
       });
     }
 
     items.sort((a, b) => (b.timestamp || '').localeCompare(a.timestamp || ''));
-    return items.slice(0, 40);
-  }, [customer, selectedProfile.relationshipTimeline, commHistory, selectedProfile.relationshipSpace]);
+    return items;
+  }, [customer, selectedProfile.relationshipTimeline, selectedProfile.actorDisplayNames, commHistory, selectedProfile.relationshipSpace]);
+
+  const filteredTimeline = useMemo(() => {
+    if (timelineFilter === 'ALL') return chronologicalTimeline;
+    return chronologicalTimeline.filter(ev => ev.category === timelineFilter);
+  }, [chronologicalTimeline, timelineFilter]);
 
   const spaceStatusColor =
     personalSpace?.status === 'ACTIVE'
@@ -458,6 +601,12 @@ export const Customer360Panel: React.FC<Customer360PanelProps> = props => {
     <div className="c360-shell" aria-label="Customer 360 Workspace">
       {/* A. CUSTOMER IDENTITY HEADER */}
       <div className="c360-header">
+        <div className="c360-mobile-back-row">
+          <button type="button" className="btn btn-secondary btn-sm" onClick={props.onClose}>
+            <ArrowLeft size={13} /> Back to Customers
+          </button>
+          {props.profileLoading && <span style={{ fontSize: '0.74rem', color: '#38bdf8' }}>Switching customer…</span>}
+        </div>
         <div className="c360-identity-row">
           <div style={{ display: 'flex', gap: '0.75rem', alignItems: 'flex-start', minWidth: 0 }}>
             <div className="c360-avatar" aria-hidden="true">{initialsOf(customer.customer_name)}</div>
@@ -843,57 +992,139 @@ export const Customer360Panel: React.FC<Customer360PanelProps> = props => {
           </form>
         )}
 
-        {/* Tracked WhatsApp Click-to-Chat Composer */}
-        {waComposer && (
-          <div className="c360-section" style={{ background: 'rgba(16,185,129,0.08)', borderColor: 'rgba(52,211,153,0.38)' }}>
+        {/* Tracked WhatsApp Click-to-Chat Composer (Strictly isolated to selected customer) */}
+        {waComposer && waComposer.customerId === customer.id && (
+          <div className="c360-section" style={{ background: 'rgba(16,185,129,0.08)', borderColor: 'rgba(52,211,153,0.4)' }}>
             <div className="c360-section-head">
-              <strong className="c360-section-title" style={{ color: '#6ee7b7' }}>
-                <MessageCircle size={14} /> WhatsApp Message to {waComposer.customerName} ({waComposer.displayE164})
-              </strong>
-              <button type="button" className="btn btn-secondary btn-sm" onClick={() => setWaComposer(null)}>Close</button>
+              <div>
+                <strong className="c360-section-title" style={{ color: '#6ee7b7' }}>
+                  <MessageCircle size={14} /> WhatsApp Message to {waComposer.customerName}
+                </strong>
+                <div style={{ fontSize: '0.73rem', color: '#94a3b8', marginTop: 2 }}>
+                  Recipient Phone: <strong style={{ color: '#e2e8f0' }}>{waComposer.displayE164}</strong> · {waComposer.message.length} characters
+                  {hasRelationshipUrlInMessage(waComposer.message, waComposer.shortUrl) && (
+                    <span style={{ color: '#34d399', marginLeft: 8, fontWeight: 600 }}>• Personal Link Inserted</span>
+                  )}
+                </div>
+              </div>
+              <button type="button" className="btn btn-secondary btn-sm" onClick={() => setWaComposer(null)}>
+                <X size={12} /> Close
+              </button>
             </div>
+
             {waComposer.optedOut && (
               <div role="alert" style={{ padding: '0.55rem 0.7rem', borderRadius: 6, background: 'rgba(239,68,68,0.14)', color: '#fca5a5', fontSize: '0.78rem' }}>
                 This customer has opted out of WhatsApp messages. Respect their consent preference before contacting them.
               </div>
             )}
+
+            {waComposer.inlineError && (
+              <div role="alert" style={{ padding: '0.6rem 0.75rem', borderRadius: 8, background: 'rgba(239,68,68,0.14)', border: '1px solid rgba(248,113,113,0.38)', color: '#fecaca', fontSize: '0.77rem', display: 'flex', flexDirection: 'column', gap: '0.4rem' }}>
+                <div style={{ display: 'flex', alignItems: 'center', gap: '0.4rem', fontWeight: 700 }}>
+                  <AlertTriangle size={14} /> {waComposer.inlineError}
+                </div>
+                {waComposer.localPreviewUrl && (
+                  <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: '0.45rem', paddingTop: '0.2rem' }}>
+                    <span style={{ fontSize: '0.73rem', color: '#fde68a' }}>
+                      Local development mode: You can test link insertion with your local URL before setting <code>PUBLIC_APP_URL</code>.
+                    </span>
+                    <button
+                      type="button"
+                      className="btn btn-secondary btn-sm"
+                      onClick={() => {
+                        const localUrl = waComposer.localPreviewUrl!;
+                        setWaComposer((prev: any) => {
+                          if (!prev || prev.customerId !== customer.id) return prev;
+                          const inserted = insertRelationshipUrlIntoMessage(prev.message, localUrl, prev.customerName);
+                          return {
+                            ...prev,
+                            shortUrl: localUrl,
+                            isLocalTestUrl: true,
+                            message: inserted.message,
+                            inlineError: null,
+                            inlineNotice: 'Local testing link inserted. External customers cannot open localhost — configure PUBLIC_APP_URL (HTTPS) for production sharing.',
+                          };
+                        });
+                      }}
+                    >
+                      <Link2 size={12} /> Insert Local Testing Link
+                    </button>
+                  </div>
+                )}
+              </div>
+            )}
+
+            {waComposer.inlineNotice && (
+              <div style={{ padding: '0.5rem 0.7rem', borderRadius: 6, background: waComposer.isLocalTestUrl ? 'rgba(251,191,36,0.12)' : 'rgba(16,185,129,0.14)', border: waComposer.isLocalTestUrl ? '1px solid rgba(251,191,36,0.35)' : '1px solid rgba(52,211,153,0.35)', color: waComposer.isLocalTestUrl ? '#fde68a' : '#6ee7b7', fontSize: '0.75rem' }}>
+                {waComposer.inlineNotice}
+              </div>
+            )}
+
             <textarea
-              rows={3}
+              rows={4}
+              aria-label="WhatsApp personalized message"
               value={waComposer.message}
               onChange={e => setWaComposer((prev: any) => (prev ? { ...prev, message: e.target.value } : null))}
-              style={{ width: '100%', padding: '0.55rem', borderRadius: 6, background: '#0f172a', color: '#fff', border: '1px solid rgba(148,163,184,0.28)', fontSize: '0.8rem' }}
+              style={{ width: '100%', padding: '0.6rem', borderRadius: 8, background: '#070b14', color: '#fff', border: '1px solid rgba(148,163,184,0.28)', fontSize: '0.81rem', lineHeight: 1.45 }}
             />
+
             <div style={{ display: 'flex', gap: '0.45rem', flexWrap: 'wrap', alignItems: 'center' }}>
               <button
                 type="button"
                 className="btn btn-secondary btn-sm"
                 disabled={waComposer.loadingLink}
                 onClick={async () => {
-                  setWaComposer((prev: any) => (prev ? { ...prev, loadingLink: true } : null));
+                  const targetCustomerId = customer.id;
+                  setWaComposer((prev: any) => (prev ? { ...prev, loadingLink: true, inlineError: null, inlineNotice: null } : null));
                   try {
-                    const res = await props.onIssueShortLink(waComposer.customerId, false);
-                    const fullUrl = res.shareUrl;
-                    if (!fullUrl) {
-                      throw new Error(res.shareWarning || 'A public customer domain must be configured before sharing this link.');
+                    const res = await props.onIssueShortLink(targetCustomerId, false);
+                    const publicUrl = res.shareUrl;
+                    const localUrl = res.localPreviewUrl || (res.shortRelationshipPath ? `${window.location.origin}${res.shortRelationshipPath}` : null);
+                    if (!publicUrl) {
+                      setWaComposer((prev: any) => {
+                        if (!prev || prev.customerId !== targetCustomerId) return prev;
+                        return {
+                          ...prev,
+                          loadingLink: false,
+                          diagnosticCode: res.diagnosticCode || 'PUBLIC_DOMAIN_MISSING',
+                          localPreviewUrl: localUrl,
+                          inlineError:
+                            res.shareWarning ||
+                            'Public domain (PUBLIC_APP_URL) is not configured. Configure an HTTPS public domain before sharing links externally.',
+                        };
+                      });
+                      return;
                     }
-                    setWaComposer((prev: any) =>
-                      prev
-                        ? {
-                            ...prev,
-                            shortUrl: fullUrl,
-                            message: buildRelationshipSpaceWhatsAppMessage({ customerName: prev.customerName, relationshipUrl: fullUrl }),
-                            loadingLink: false,
-                          }
-                        : null
-                    );
+                    setWaComposer((prev: any) => {
+                      if (!prev || prev.customerId !== targetCustomerId) return prev;
+                      const inserted = insertRelationshipUrlIntoMessage(prev.message, publicUrl, prev.customerName);
+                      return {
+                        ...prev,
+                        shortUrl: publicUrl,
+                        isLocalTestUrl: false,
+                        message: inserted.message,
+                        loadingLink: false,
+                        inlineError: null,
+                        inlineNotice: inserted.alreadyPresent
+                          ? 'Permanent Relationship Space URL is already present in this message.'
+                          : inserted.replacedExisting
+                          ? 'Updated the permanent Relationship Space URL in your message.'
+                          : 'Permanent Relationship Space URL inserted cleanly while preserving your message.',
+                      };
+                    });
                   } catch (err: any) {
-                    props.onError(err?.message || 'Unable to resolve customer link.');
-                    setWaComposer((prev: any) => (prev ? { ...prev, loadingLink: false } : null));
+                    const msg = err?.message || 'Unable to resolve customer Relationship Space URL.';
+                    setWaComposer((prev: any) =>
+                      prev && prev.customerId === targetCustomerId
+                        ? { ...prev, loadingLink: false, inlineError: msg, inlineNotice: null }
+                        : prev
+                    );
                   }
                 }}
               >
-                {waComposer.loadingLink ? 'Resolving Permanent Link…' : 'Insert Permanent Customer Link'}
+                <Link2 size={12} /> {waComposer.loadingLink ? 'Resolving Permanent Link…' : 'Insert Permanent Customer Link'}
               </button>
+
               {!waComposer.optedOut && buildWhatsAppClickToChatUrl(waComposer.rawPhone, waComposer.message) && (
                 <button
                   type="button"
@@ -904,29 +1135,35 @@ export const Customer360Panel: React.FC<Customer360PanelProps> = props => {
                       waComposer.customerName,
                       waComposer.rawPhone,
                       waComposer.message,
-                      waComposer.shortUrl
+                      waComposer.isLocalTestUrl ? null : waComposer.shortUrl
                     )
                   }
                 >
                   <ExternalLink size={12} /> Open in WhatsApp (Review &amp; Send)
                 </button>
               )}
+
               {waManualItemId && (
                 <button type="button" className="btn btn-outline-gold btn-sm" onClick={() => void props.onConfirmManualWhatsAppSent()}>
                   <CheckCircle2 size={12} /> Confirm Manually Sent
                 </button>
               )}
+
               <button
                 type="button"
                 className="btn btn-secondary btn-sm"
                 onClick={() => {
                   try {
                     navigator.clipboard.writeText(waComposer.message);
-                    props.onNotice('WhatsApp message copied to clipboard.');
+                    setWaComposer((prev: any) => (prev ? { ...prev, inlineNotice: 'WhatsApp message copied to clipboard.' } : null));
                   } catch {}
                 }}
               >
                 <Copy size={12} /> Copy Message
+              </button>
+
+              <button type="button" className="btn btn-secondary btn-sm" onClick={() => setWaComposer(null)}>
+                Cancel
               </button>
             </div>
           </div>
@@ -1467,25 +1704,78 @@ export const Customer360Panel: React.FC<Customer360PanelProps> = props => {
         {profileTab === 'TIMELINE' && (
           <>
             <section className="c360-section" aria-label="Relationship Timeline">
-              <h5 className="c360-section-title"><Clock size={14} color="#38bdf8" /> Chronological Relationship Timeline ({chronologicalTimeline.length})</h5>
-              {chronologicalTimeline.length === 0 ? (
-                <div style={{ fontSize: '0.78rem', color: '#94a3b8' }}>No persisted relationship events recorded yet.</div>
+              <div className="c360-section-head">
+                <h5 className="c360-section-title"><Clock size={14} color="#38bdf8" /> Relationship Timeline ({filteredTimeline.length})</h5>
+              </div>
+
+              {/* Timeline Activity Filters */}
+              <div style={{ display: 'flex', gap: '0.35rem', flexWrap: 'wrap' }} role="group" aria-label="Filter customer timeline">
+                {[
+                  { key: 'ALL' as TimelineFilterKey, label: 'All Activity' },
+                  { key: 'UPDATES' as TimelineFilterKey, label: 'Customer Updates' },
+                  { key: 'PURCHASES' as TimelineFilterKey, label: 'Purchases' },
+                  { key: 'FOLLOWUPS' as TimelineFilterKey, label: 'Follow-ups' },
+                  { key: 'COMMUNICATIONS' as TimelineFilterKey, label: 'Communications' },
+                  { key: 'SPACE' as TimelineFilterKey, label: 'Relationship Space' },
+                ].map(f => (
+                  <button
+                    key={f.key}
+                    type="button"
+                    className={`btn btn-sm ${timelineFilter === f.key ? 'btn-primary' : 'btn-secondary'}`}
+                    style={{ fontSize: '0.71rem', padding: '0.24rem 0.58rem' }}
+                    onClick={() => {
+                      setTimelineFilter(f.key);
+                      setTimelineLimit(15);
+                    }}
+                  >
+                    {f.label}
+                  </button>
+                ))}
+              </div>
+
+              {filteredTimeline.length === 0 ? (
+                <div style={{ fontSize: '0.78rem', color: '#94a3b8' }}>No business events match this timeline filter yet.</div>
               ) : (
-                <div style={{ display: 'flex', flexDirection: 'column', gap: '0.4rem' }}>
-                  {chronologicalTimeline.map(ev => (
-                    <div key={ev.id} style={{ padding: '0.55rem 0.75rem', background: '#070b14', border: '1px solid var(--border-subtle)', borderRadius: 8, fontSize: '0.76rem' }}>
+                <div style={{ display: 'flex', flexDirection: 'column', gap: '0.45rem' }}>
+                  {filteredTimeline.slice(0, timelineLimit).map(ev => (
+                    <div key={ev.id} style={{ padding: '0.62rem 0.78rem', background: '#070b14', border: '1px solid var(--border-subtle)', borderRadius: 8, fontSize: '0.77rem' }}>
                       <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '0.35rem' }}>
                         <strong style={{ color: '#f1f5f9' }}>{ev.title}</strong>
-                        <span style={{ fontSize: '0.68rem', color: '#7dd3fc', padding: '0.1rem 0.45rem', borderRadius: 999, background: 'rgba(56,189,248,0.12)' }}>
-                          {ev.category}
-                        </span>
+                        <div style={{ display: 'flex', gap: '0.35rem', alignItems: 'center', flexWrap: 'wrap' }}>
+                          {ev.badge && (
+                            <span style={{ fontSize: '0.67rem', fontWeight: 700, padding: '0.1rem 0.48rem', borderRadius: 999, color: ev.badge.color, background: ev.badge.bg }}>
+                              {ev.badge.label}
+                            </span>
+                          )}
+                          <span style={{ fontSize: '0.67rem', color: '#7dd3fc', padding: '0.1rem 0.45rem', borderRadius: 999, background: 'rgba(56,189,248,0.12)' }}>
+                            {ev.categoryLabel}
+                          </span>
+                        </div>
                       </div>
-                      <div style={{ color: '#94a3b8', marginTop: 2 }}>
+                      <div style={{ color: '#94a3b8', marginTop: 3 }}>
                         {ev.subtitle ? `${ev.subtitle} · ` : ''}
-                        {ev.timestamp ? new Date(ev.timestamp).toLocaleString() : 'Unknown Date'}
+                        {formatHumanDateTime(ev.timestamp)}
                       </div>
+                      {ev.steps && ev.steps.length > 0 && (
+                        <ul style={{ margin: '0.4rem 0 0', paddingLeft: '1.15rem', color: '#cbd5e1', fontSize: '0.73rem', display: 'flex', flexDirection: 'column', gap: '0.18rem' }}>
+                          {ev.steps.map((st, idx) => (
+                            <li key={idx}>
+                              {st.label} <span style={{ color: '#64748b' }}>({formatHumanDateTime(st.timestamp)})</span>
+                            </li>
+                          ))}
+                        </ul>
+                      )}
                     </div>
                   ))}
+                  {filteredTimeline.length > timelineLimit && (
+                    <button
+                      type="button"
+                      className="btn btn-secondary btn-sm"
+                      onClick={() => setTimelineLimit(prev => prev + 15)}
+                    >
+                      Show more activity ({filteredTimeline.length - timelineLimit} remaining)
+                    </button>
+                  )}
                 </div>
               )}
             </section>

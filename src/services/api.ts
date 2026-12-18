@@ -2338,7 +2338,17 @@ export const api = {
   },
 
   async getCustomerRelationshipSpace(customerId: string) {
-    return request<{ success: boolean; relationshipSpace: any; canonicalSharePath?: string | null; shareUrl?: string | null; shareWarning?: string | null }>(
+    return request<{
+      success: boolean;
+      relationshipSpace: any;
+      canonicalSharePath?: string | null;
+      shareUrl?: string | null;
+      localPreviewUrl?: string | null;
+      publicOriginStatus?: string;
+      externalShareSafe?: boolean;
+      diagnosticCode?: string | null;
+      shareWarning?: string | null;
+    }>(
       `/crm/relationships/customer/${encodeURIComponent(customerId)}`,
       { headers: getCrmHeaders() },
       'Failed to load customer relationship space'
@@ -3222,7 +3232,20 @@ export const api = {
     );
   },
   async issueShortRelationshipLink(customerId: string, rotateIfExists = false) {
-    return request<{ success: boolean; space: any; shortCode: string; shortRelationshipPath: string; shareUrl: string | null; shareWarning?: string | null; tokenVersion: number; entropyBits: number }>(
+    return request<{
+      success: boolean;
+      space: any;
+      shortCode: string;
+      shortRelationshipPath: string;
+      shareUrl: string | null;
+      localPreviewUrl?: string | null;
+      publicOriginStatus?: string;
+      externalShareSafe?: boolean;
+      diagnosticCode?: string | null;
+      shareWarning?: string | null;
+      tokenVersion: number;
+      entropyBits: number;
+    }>(
       `/crm/relationships/customer/${encodeURIComponent(customerId)}/short-link`,
       { method: 'POST', headers: getCrmHeaders({ 'Content-Type': 'application/json' }), body: JSON.stringify({ rotateIfExists }) },
       'Unable to create short customer link.'

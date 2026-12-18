@@ -63,6 +63,9 @@ export const CustomerMasterWorkspace: React.FC<CustomerMasterWorkspaceProps> = (
   onAskAi,
 }) => {
   const loadEpochRef = useRef(0);
+  const profileEpochRef = useRef(0);
+  const activeCustomerIdRef = useRef<string | null>(null);
+  const [profileLoading, setProfileLoading] = useState(false);
   const [subTab, setSubTab] = useState<'CUSTOMERS' | 'PURCHASES'>(initialSubTab);
   const [customers, setCustomers] = useState<any[]>([]);
   const [totalCount, setTotalCount] = useState<number>(0);
@@ -150,9 +153,14 @@ export const CustomerMasterWorkspace: React.FC<CustomerMasterWorkspaceProps> = (
 
   // Persisted Personal Customer Space state (retrieved from backend on every Customer 360 open)
   const [personalSpace, setPersonalSpace] = useState<{
+    customerId: string;
     status: string;
     shortRelationshipPath: string | null;
     shareUrl: string | null;
+    localPreviewUrl: string | null;
+    publicOriginStatus: string;
+    externalShareSafe: boolean;
+    diagnosticCode: string | null;
     shareWarning: string | null;
     lastAccessedAt: string | null;
     lastSharedAt: string | null;
@@ -174,8 +182,13 @@ export const CustomerMasterWorkspace: React.FC<CustomerMasterWorkspaceProps> = (
     displayE164: string;
     message: string;
     shortUrl: string | null;
+    isLocalTestUrl?: boolean;
     optedOut: boolean;
     loadingLink: boolean;
+    inlineError?: string | null;
+    inlineNotice?: string | null;
+    diagnosticCode?: string | null;
+    localPreviewUrl?: string | null;
   } | null>(null);
 
   const [purchAmount, setPurchAmount] = useState('');
@@ -228,7 +241,13 @@ export const CustomerMasterWorkspace: React.FC<CustomerMasterWorkspaceProps> = (
 
   useEffect(() => {
     loadEpochRef.current += 1;
+    profileEpochRef.current += 1;
+    activeCustomerIdRef.current = null;
     setSelectedProfile(null);
+    setPersonalSpace(null);
+    setCommHistory([]);
+    setWaComposer(null);
+    setWaManualItemId(null);
     setIsEditingCustomer(false);
     setNoticeMsg(null);
     setErrorMsg(null);
@@ -239,25 +258,40 @@ export const CustomerMasterWorkspace: React.FC<CustomerMasterWorkspaceProps> = (
     void loadData(loadEpochRef.current, { page: 0 });
   }, [organizationId, dataVersion]);
 
-  const loadPersonalSpaceForCustomer = async (customerId: string, rotateIfExists = false) => {
+  const loadPersonalSpaceForCustomer = async (
+    customerId: string,
+    rotateIfExists = false,
+    expectedEpoch = profileEpochRef.current
+  ) => {
     setPersonalSpace(prev => ({
-      status: prev?.status || 'LOADING',
-      shortRelationshipPath: prev?.shortRelationshipPath || null,
-      shareUrl: prev?.shareUrl || null,
-      shareWarning: prev?.shareWarning || null,
-      lastAccessedAt: prev?.lastAccessedAt || null,
-      lastSharedAt: prev?.lastSharedAt || null,
+      customerId,
+      status: prev?.customerId === customerId ? prev.status : 'LOADING',
+      shortRelationshipPath: prev?.customerId === customerId ? prev.shortRelationshipPath : null,
+      shareUrl: prev?.customerId === customerId ? prev.shareUrl : null,
+      localPreviewUrl: prev?.customerId === customerId ? prev.localPreviewUrl : null,
+      publicOriginStatus: prev?.customerId === customerId ? prev.publicOriginStatus : 'MISSING',
+      externalShareSafe: prev?.customerId === customerId ? prev.externalShareSafe : false,
+      diagnosticCode: prev?.customerId === customerId ? prev.diagnosticCode : null,
+      shareWarning: prev?.customerId === customerId ? prev.shareWarning : null,
+      lastAccessedAt: prev?.customerId === customerId ? prev.lastAccessedAt : null,
+      lastSharedAt: prev?.customerId === customerId ? prev.lastSharedAt : null,
       loading: true,
     }));
     try {
       if (!rotateIfExists) {
         const existing = await api.getCustomerRelationshipSpace(customerId).catch(() => null);
+        if (expectedEpoch !== profileEpochRef.current || activeCustomerIdRef.current !== customerId) return;
         if (existing?.relationshipSpace?.space?.status === 'REVOKED') {
           setPersonalSpace({
+            customerId,
             status: 'REVOKED',
             shortRelationshipPath: null,
             shareUrl: null,
-            shareWarning: null,
+            localPreviewUrl: null,
+            publicOriginStatus: existing.publicOriginStatus || 'MISSING',
+            externalShareSafe: false,
+            diagnosticCode: 'RELATIONSHIP_SPACE_REVOKED',
+            shareWarning: 'Access to this customer space has been revoked.',
             lastAccessedAt: existing.relationshipSpace.space.lastAccessedAt || null,
             lastSharedAt: existing.relationshipSpace.space.lastSharedAt || null,
             loading: false,
@@ -266,21 +300,33 @@ export const CustomerMasterWorkspace: React.FC<CustomerMasterWorkspaceProps> = (
         }
       }
       const res = await api.issueShortRelationshipLink(customerId, rotateIfExists);
+      if (expectedEpoch !== profileEpochRef.current || activeCustomerIdRef.current !== customerId) return;
       setPersonalSpace({
+        customerId,
         status: res.space?.status || 'ACTIVE',
         shortRelationshipPath: res.shortRelationshipPath || null,
         shareUrl: res.shareUrl || null,
+        localPreviewUrl: res.localPreviewUrl || (res.shortRelationshipPath ? `${window.location.origin}${res.shortRelationshipPath}` : null),
+        publicOriginStatus: res.publicOriginStatus || (res.shareUrl ? 'VALID_HTTPS' : 'MISSING'),
+        externalShareSafe: Boolean(res.externalShareSafe && res.shareUrl),
+        diagnosticCode: res.diagnosticCode || null,
         shareWarning: res.shareWarning || null,
         lastAccessedAt: res.space?.lastAccessedAt || null,
         lastSharedAt: res.space?.lastSharedAt || null,
         loading: false,
       });
     } catch (err: any) {
+      if (expectedEpoch !== profileEpochRef.current || activeCustomerIdRef.current !== customerId) return;
       setPersonalSpace({
+        customerId,
         status: 'UNAVAILABLE',
         shortRelationshipPath: null,
         shareUrl: null,
-        shareWarning: err?.message || null,
+        localPreviewUrl: null,
+        publicOriginStatus: 'MISSING',
+        externalShareSafe: false,
+        diagnosticCode: 'SPACE_FETCH_FAILED',
+        shareWarning: err?.message || 'Unable to load Relationship Space for this customer.',
         lastAccessedAt: null,
         lastSharedAt: null,
         loading: false,
@@ -288,20 +334,68 @@ export const CustomerMasterWorkspace: React.FC<CustomerMasterWorkspaceProps> = (
     }
   };
 
-  const loadCustomerCommHistory = async (customerId: string) => {
+  const loadCustomerCommHistory = async (customerId: string, expectedEpoch = profileEpochRef.current) => {
     setCommHistoryLoading(true);
     try {
       const res = await api.getCustomerCommunicationHistory(customerId);
+      if (expectedEpoch !== profileEpochRef.current || activeCustomerIdRef.current !== customerId) return;
       setCommHistory(res.history || []);
     } catch {
+      if (expectedEpoch !== profileEpochRef.current || activeCustomerIdRef.current !== customerId) return;
       setCommHistory([]);
     } finally {
-      setCommHistoryLoading(false);
+      if (expectedEpoch === profileEpochRef.current && activeCustomerIdRef.current === customerId) {
+        setCommHistoryLoading(false);
+      }
     }
   };
 
-  const handleOpenProfile = async (customerId: string) => {
+  const handleOpenProfile = async (
+    customerId: string,
+    opts?: {
+      initialWaComposer?: {
+        customerId: string;
+        customerName: string;
+        rawPhone: string;
+        displayE164: string;
+        message: string;
+        shortUrl: string | null;
+        optedOut: boolean;
+        loadingLink: boolean;
+      } | null;
+      keepCurrentTab?: boolean;
+    }
+  ) => {
+    const isSwitchingCustomer = activeCustomerIdRef.current !== customerId;
+    profileEpochRef.current += 1;
+    const reqEpoch = profileEpochRef.current;
+    activeCustomerIdRef.current = customerId;
+
+    setProfileLoading(true);
     setErrorMsg(null);
+    if (isSwitchingCustomer) {
+      setNoticeMsg(null);
+      setPersonalSpace(null);
+      setCommHistory([]);
+      setWaComposer(opts?.initialWaComposer ?? null);
+      setWaManualItemId(null);
+      setDeleteModal({
+        open: false,
+        loading: false,
+        impact: null,
+        confirmName: '',
+        reason: '',
+        permanent: false,
+        submitting: false,
+        error: null,
+      });
+      if (!opts?.keepCurrentTab) {
+        setProfileTab('OVERVIEW');
+      }
+    } else if (opts?.initialWaComposer) {
+      setWaComposer(opts.initialWaComposer);
+    }
+
     setIsEditingCustomer(false);
     setShowSendUpdate(false);
     setShowLogInteraction(false);
@@ -311,9 +405,10 @@ export const CustomerMasterWorkspace: React.FC<CustomerMasterWorkspaceProps> = (
     setShowEditPrefsForm(false);
     setShowRecordPurchaseForm(false);
     setEditingContactId(null);
-    setWaManualItemId(null);
+
     try {
       const profile = await api.getCustomer360(customerId);
+      if (reqEpoch !== profileEpochRef.current || activeCustomerIdRef.current !== customerId) return;
       setSelectedProfile(profile);
       setEditName(profile?.customer?.customer_name || '');
       setEditCity(profile?.customer?.city || '');
@@ -324,10 +419,15 @@ export const CustomerMasterWorkspace: React.FC<CustomerMasterWorkspaceProps> = (
       setPrefAreaMin(profile?.preferences?.preferred_area_min_sqft != null ? String(profile.preferences.preferred_area_min_sqft) : '');
       setPrefFacing(profile?.preferences?.preferred_facing || '');
       setPrefNotes(profile?.preferences?.notes || '');
-      void loadPersonalSpaceForCustomer(customerId, false);
-      void loadCustomerCommHistory(customerId);
+      void loadPersonalSpaceForCustomer(customerId, false, reqEpoch);
+      void loadCustomerCommHistory(customerId, reqEpoch);
     } catch (err: any) {
+      if (reqEpoch !== profileEpochRef.current || activeCustomerIdRef.current !== customerId) return;
       setErrorMsg(err?.message || 'Failed to load customer 360 profile.');
+    } finally {
+      if (reqEpoch === profileEpochRef.current && activeCustomerIdRef.current === customerId) {
+        setProfileLoading(false);
+      }
     }
   };
 
@@ -463,7 +563,8 @@ export const CustomerMasterWorkspace: React.FC<CustomerMasterWorkspaceProps> = (
         String(cs.channel_type || '').toUpperCase().includes('WHATSAPP') &&
         String(cs.consent_status || '').toUpperCase() === 'OPTED_OUT'
     );
-    const persistedPublicUrl = personalSpace?.shareUrl || null;
+    const persistedPublicUrl = personalSpace && personalSpace.customerId === selectedProfile.customer.id ? personalSpace.shareUrl : null;
+    const localPreviewUrl = personalSpace && personalSpace.customerId === selectedProfile.customer.id ? personalSpace.localPreviewUrl : null;
     setWaComposer({
       customerId: selectedProfile.customer.id,
       customerName: selectedProfile.customer.customer_name,
@@ -474,8 +575,13 @@ export const CustomerMasterWorkspace: React.FC<CustomerMasterWorkspaceProps> = (
         relationshipUrl: persistedPublicUrl,
       }),
       shortUrl: persistedPublicUrl,
+      isLocalTestUrl: false,
       optedOut: waOptedOut,
       loadingLink: false,
+      inlineError: null,
+      inlineNotice: persistedPublicUrl ? 'Permanent Relationship Space URL is included in this message.' : null,
+      diagnosticCode: personalSpace && personalSpace.customerId === selectedProfile.customer.id ? personalSpace.diagnosticCode : null,
+      localPreviewUrl,
     });
     setProfileTab('OVERVIEW');
   };
@@ -1059,17 +1165,18 @@ export const CustomerMasterWorkspace: React.FC<CustomerMasterWorkspaceProps> = (
                                       <button
                                         type="button"
                                         onClick={() => {
-                                          setWaComposer({
-                                            customerId: c.id,
-                                            customerName: c.customer_name,
-                                            rawPhone: ct.normalizedValue || ct.rawValue,
-                                            displayE164: phoneNorm.displayE164!,
-                                            message: buildRelationshipSpaceWhatsAppMessage({ customerName: c.customer_name }),
-                                            shortUrl: null,
-                                            optedOut: false,
-                                            loadingLink: false,
+                                          void handleOpenProfile(c.id, {
+                                            initialWaComposer: {
+                                              customerId: c.id,
+                                              customerName: c.customer_name,
+                                              rawPhone: ct.normalizedValue || ct.rawValue,
+                                              displayE164: phoneNorm.displayE164!,
+                                              message: buildRelationshipSpaceWhatsAppMessage({ customerName: c.customer_name }),
+                                              shortUrl: null,
+                                              optedOut: false,
+                                              loadingLink: false,
+                                            },
                                           });
-                                          void handleOpenProfile(c.id);
                                         }}
                                         title={`Open WhatsApp chat with ${phoneNorm.displayE164}`}
                                         style={{ background: 'none', border: 'none', padding: 0, color: '#34d399', fontWeight: 600, cursor: 'pointer', textDecoration: 'underline' }}
@@ -1148,7 +1255,9 @@ export const CustomerMasterWorkspace: React.FC<CustomerMasterWorkspaceProps> = (
 
           {selectedProfile && (
             <Customer360Panel
+              key={selectedProfile.customer.id}
               selectedProfile={selectedProfile}
+              profileLoading={profileLoading}
               projects={projects}
               propertiesEnabled={propertiesEnabled}
               noticeMsg={noticeMsg}
@@ -1156,10 +1265,10 @@ export const CustomerMasterWorkspace: React.FC<CustomerMasterWorkspaceProps> = (
               setProfileTab={setProfileTab}
               moreMenuOpen={moreMenuOpen}
               setMoreMenuOpen={setMoreMenuOpen}
-              personalSpace={personalSpace}
+              personalSpace={personalSpace?.customerId === selectedProfile.customer.id ? personalSpace : null}
               commHistory={commHistory}
               commHistoryLoading={commHistoryLoading}
-              waComposer={waComposer}
+              waComposer={waComposer?.customerId === selectedProfile.customer.id ? waComposer : null}
               setWaComposer={setWaComposer}
               waManualItemId={waManualItemId}
               showSendUpdate={showSendUpdate}
@@ -1237,7 +1346,15 @@ export const CustomerMasterWorkspace: React.FC<CustomerMasterWorkspaceProps> = (
               setIdSystem={setIdSystem}
               deleteModal={deleteModal}
               setDeleteModal={setDeleteModal}
-              onClose={() => setSelectedProfile(null)}
+              onClose={() => {
+                profileEpochRef.current += 1;
+                activeCustomerIdRef.current = null;
+                setSelectedProfile(null);
+                setPersonalSpace(null);
+                setCommHistory([]);
+                setWaComposer(null);
+                setWaManualItemId(null);
+              }}
               onNotice={msg => setNoticeMsg(msg)}
               onError={msg => setErrorMsg(msg)}
               onAskAi={onAskAi}

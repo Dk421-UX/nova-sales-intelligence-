@@ -2215,6 +2215,19 @@ img {
   gap: 0.85rem;
 }
 
+.c360-mobile-back-row {
+  display: none;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+}
+
+@media (max-width: 1180px) {
+  .c360-mobile-back-row {
+    display: flex;
+  }
+}
+
 @media (max-width: 640px) {
   .c360-header,
   .c360-body {

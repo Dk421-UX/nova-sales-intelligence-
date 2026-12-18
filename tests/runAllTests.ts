@@ -953,6 +953,10 @@ async function runSuite() {
   const { runCustomer360AndBulkUrlTests } = await import('./customer360AndBulkUrlTests.ts');
   await runCustomer360AndBulkUrlTests(assert);
 
+  // Test Group 51: VIYAAN CONNECT Functional & UI Stabilization (Tests A-E)
+  const { runViyaanConnectStabilizationTests } = await import('./viyaanConnectStabilizationTests.ts');
+  await runViyaanConnectStabilizationTests(assert);
+
   // -------------------------------------------------------------
   // SUMMARY & CLEANUP
   // -------------------------------------------------------------

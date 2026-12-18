@@ -111,6 +111,10 @@ export const UniversalCommunicationCenter: React.FC<UniversalCommunicationCenter
 
   const [preview, setPreview] = useState<any | null>(null);
   const [batches, setBatches] = useState<any[]>([]);
+  const [centerView, setCenterView] = useState<'DISTRIBUTE' | 'HISTORY'>('DISTRIBUTE');
+  const [historySearch, setHistorySearch] = useState('');
+  const [historyChannelFilter, setHistoryChannelFilter] = useState('');
+  const [historyStatusFilter, setHistoryStatusFilter] = useState('');
   const [activeBatchDetail, setActiveBatchDetail] = useState<{ batch: any; items: any[] } | null>(null);
   const [focusedItemId, setFocusedItemId] = useState<string | null>(null);
   const [confirmAutomated, setConfirmAutomated] = useState(false);
@@ -352,9 +356,50 @@ export const UniversalCommunicationCenter: React.FC<UniversalCommunicationCenter
 
   const activeMetrics = activeBatchDetail ? getBatchMetrics(activeBatchDetail.batch) : null;
 
+  const filteredBatches = useMemo(() => {
+    const q = historySearch.trim().toLowerCase();
+    return batches.filter(b => {
+      if (historyChannelFilter && b.channel !== historyChannelFilter) return false;
+      if (historyStatusFilter && b.status !== historyStatusFilter) return false;
+      if (q && !String(b.name || '').toLowerCase().includes(q) && !String(b.id || '').toLowerCase().includes(q)) return false;
+      return true;
+    });
+  }, [batches, historySearch, historyChannelFilter, historyStatusFilter]);
+
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: '1rem', minWidth: 0 }}>
+      {/* Communication Center Sub-Navigation (Separates Active Distribution from Dedicated Batch History) */}
+      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '0.55rem' }}>
+        <div role="tablist" aria-label="Communication Center views" style={{ display: 'flex', gap: '0.45rem', flexWrap: 'wrap' }}>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={centerView === 'DISTRIBUTE'}
+            className={`btn btn-sm ${centerView === 'DISTRIBUTE' ? 'btn-primary' : 'btn-secondary'}`}
+            onClick={() => setCenterView('DISTRIBUTE')}
+          >
+            <Send size={13} /> Compose &amp; Distribute
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={centerView === 'HISTORY'}
+            className={`btn btn-sm ${centerView === 'HISTORY' ? 'btn-primary' : 'btn-secondary'}`}
+            onClick={() => {
+              setCenterView('HISTORY');
+              void loadBatches();
+            }}
+          >
+            <Users size={13} /> Distribution History ({batches.length})
+          </button>
+        </div>
+        <button type="button" className="btn btn-secondary btn-sm" onClick={() => void loadBatches()}>
+          <RefreshCw size={13} /> Refresh
+        </button>
+      </div>
+
       {/* Composer & Pre-Send Distribution Review Card */}
+      {centerView === 'DISTRIBUTE' && (
       <div className="card" style={{ padding: '1.15rem 1.25rem', display: 'flex', flexDirection: 'column', gap: '0.85rem' }}>
         <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', flexWrap: 'wrap', gap: '0.6rem' }}>
           <div>
@@ -614,9 +659,10 @@ export const UniversalCommunicationCenter: React.FC<UniversalCommunicationCenter
           </div>
         )}
       </div>
+      )}
 
       {/* Active Batch Workspace (Step-by-Step Assisted Sender OR Automated Provider Monitor) */}
-      {activeBatchDetail && activeMetrics && (
+      {centerView === 'DISTRIBUTE' && activeBatchDetail && activeMetrics && (
         <div className="card" style={{ padding: '1.15rem 1.25rem', border: '1px solid rgba(56,189,248,0.45)', display: 'flex', flexDirection: 'column', gap: '0.85rem' }}>
           <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', flexWrap: 'wrap', gap: '0.55rem' }}>
             <div>
@@ -852,35 +898,87 @@ export const UniversalCommunicationCenter: React.FC<UniversalCommunicationCenter
         </div>
       )}
 
-      {/* Recent Distribution Batches with Accurate Non-Ambiguous Metrics */}
-      <div className="card" style={{ padding: '1rem 1.15rem', display: 'flex', flexDirection: 'column', gap: '0.6rem' }}>
-        <h4 style={{ margin: 0, fontSize: '0.94rem', color: '#fff' }}>Recent Communication &amp; Link Distribution Batches ({batches.length})</h4>
-        {batches.length === 0 ? (
-          <div style={{ fontSize: '0.8rem', color: 'var(--text-muted)' }}>No distribution batches created yet.</div>
+      {/* Dedicated Distribution History View (Searchable, Filterable, Resume & Cancel) */}
+      {centerView === 'HISTORY' && (
+      <div className="card" style={{ padding: '1.1rem 1.25rem', display: 'flex', flexDirection: 'column', gap: '0.75rem' }}>
+        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '0.5rem' }}>
+          <div>
+            <h4 style={{ margin: 0, fontSize: '0.98rem', color: '#fff' }}>Distribution History ({filteredBatches.length} of {batches.length})</h4>
+            <p style={{ margin: '0.18rem 0 0', fontSize: '0.76rem', color: 'var(--text-muted)' }}>
+              Search, filter, inspect recipient-level progress, resume unfinished batches, or cancel pending items.
+            </p>
+          </div>
+        </div>
+
+        <div style={{ display: 'flex', gap: '0.5rem', flexWrap: 'wrap' }}>
+          <input
+            type="text"
+            value={historySearch}
+            onChange={e => setHistorySearch(e.target.value)}
+            placeholder="Search batch name or ID..."
+            style={{ flex: '1 1 200px', minWidth: 0 }}
+          />
+          <select value={historyChannelFilter} onChange={e => setHistoryChannelFilter(e.target.value)}>
+            <option value="">All Channels</option>
+            <option value="WHATSAPP_MESSENGER">WhatsApp Messenger</option>
+            <option value="WHATSAPP_CLOUD_API">WhatsApp Cloud API</option>
+            <option value="SMS">SMS</option>
+            <option value="EMAIL">Email</option>
+          </select>
+          <select value={historyStatusFilter} onChange={e => setHistoryStatusFilter(e.target.value)}>
+            <option value="">All Statuses</option>
+            <option value="READY">Ready</option>
+            <option value="IN_PROGRESS">In Progress</option>
+            <option value="PAUSED">Paused</option>
+            <option value="COMPLETED">Completed</option>
+            <option value="CANCELLED">Cancelled</option>
+          </select>
+        </div>
+
+        {filteredBatches.length === 0 ? (
+          <div style={{ fontSize: '0.8rem', color: 'var(--text-muted)' }}>No distribution batches match the current filters.</div>
         ) : (
-          batches.map(b => {
+          filteredBatches.map(b => {
             const m = getBatchMetrics(b);
             return (
-              <div key={b.id} style={{ padding: '0.7rem 0.85rem', borderRadius: 8, background: '#0f172a', border: '1px solid var(--border-subtle)', display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '0.55rem' }}>
+              <div key={b.id} style={{ padding: '0.75rem 0.9rem', borderRadius: 8, background: '#0f172a', border: '1px solid var(--border-subtle)', display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '0.6rem' }}>
                 <div style={{ minWidth: 0 }}>
                   <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem', flexWrap: 'wrap' }}>
-                    <strong style={{ color: '#fff', fontSize: '0.86rem' }}>{b.name}</strong>
-                    <span style={{ fontSize: '0.68rem', fontWeight: 700, padding: '0.12rem 0.45rem', borderRadius: 999, background: b.status === 'COMPLETED' ? 'rgba(16,185,129,0.16)' : b.status === 'PAUSED' ? 'rgba(251,191,36,0.16)' : 'rgba(56,189,248,0.16)', color: b.status === 'COMPLETED' ? '#34d399' : b.status === 'PAUSED' ? '#fbbf24' : '#7dd3fc' }}>
+                    <strong style={{ color: '#fff', fontSize: '0.88rem' }}>{b.name}</strong>
+                    <span style={{ fontSize: '0.68rem', fontWeight: 700, padding: '0.12rem 0.45rem', borderRadius: 999, background: b.status === 'COMPLETED' ? 'rgba(16,185,129,0.16)' : b.status === 'PAUSED' ? 'rgba(251,191,36,0.16)' : b.status === 'CANCELLED' ? 'rgba(148,163,184,0.18)' : 'rgba(56,189,248,0.16)', color: b.status === 'COMPLETED' ? '#34d399' : b.status === 'PAUSED' ? '#fbbf24' : b.status === 'CANCELLED' ? '#94a3b8' : '#7dd3fc' }}>
                       {b.status}
                     </span>
+                    <span style={{ fontSize: '0.72rem', color: '#64748b' }}>
+                      {b.createdAt ? new Date(b.createdAt).toLocaleString() : ''}
+                    </span>
                   </div>
-                  <div style={{ fontSize: '0.72rem', color: '#94a3b8', marginTop: 3 }}>
+                  <div style={{ fontSize: '0.73rem', color: '#94a3b8', marginTop: 4 }}>
                     {b.channel.replace(/_/g, ' ')} · Total: {m.totalRecipients} · Eligible: {m.eligible} · Excluded: {m.excluded} · Processed: {m.processed} · Opened: {m.composerOpened} · Confirmed: {m.manuallyConfirmed} · Accepted: {m.providerAccepted} · Delivered: {m.delivered} · Failed: {m.failed} · Skipped: {m.skipped}
                   </div>
                 </div>
-                <button type="button" className="btn btn-secondary btn-sm" onClick={() => void openBatch(b.id)}>
-                  Open / Resume
-                </button>
+                <div style={{ display: 'flex', gap: '0.4rem', flexWrap: 'wrap' }}>
+                  <button
+                    type="button"
+                    className="btn btn-primary btn-sm"
+                    onClick={() => {
+                      setCenterView('DISTRIBUTE');
+                      void openBatch(b.id);
+                    }}
+                  >
+                    Open / Resume
+                  </button>
+                  {b.status !== 'COMPLETED' && b.status !== 'CANCELLED' && (
+                    <button type="button" className="btn btn-secondary btn-sm" onClick={() => void handleCancelBatch(b.id)}>
+                      Cancel Pending
+                    </button>
+                  )}
+                </div>
               </div>
             );
           })
         )}
       </div>
+      )}
     </div>
   );
 };

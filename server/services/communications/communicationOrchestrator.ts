@@ -16,6 +16,7 @@ import { config } from '../../config.ts';
 import { getDb } from '../../db/database.ts';
 import { assertStaffContext, ScopeContext } from '../../repositories/types.ts';
 import { renderPersonalizedUpdateText } from '../connect/businessUpdateService.ts';
+import { isLocalhostOrigin as isLocalhostOriginCanonical, validatePublicOrigin } from '../relationship/publicUrlPolicy.ts';
 import { relationshipSpaceService } from '../relationship/relationshipSpaceService.ts';
 import { TenantDomainError } from '../tenant/types.ts';
 import { UniversalCommChannel, universalCommEngine } from './universalCommEngine.ts';
@@ -154,8 +155,7 @@ const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/;
 const GSM_7_BASIC_RE = /^[\r\n @£$¥èéùìòÇØøÅåΔ_ΦΓΛΩΠΨΣΘΞÆæßÉ!"#¤%&'()*+,\-./0-9:;<=>?¡A-ZÄÖÑÜ§¿a-zäöñüà^{}\\[~\]|€]*$/;
 
 export function isLocalhostOrigin(url: string | null | undefined): boolean {
-  if (!url) return false;
-  return /^https?:\/\/(?:localhost|127\.0\.0\.1|0\.0\.0\.0|\[::1\])(?::\d+)?(?:\/|$)/i.test(url.trim());
+  return isLocalhostOriginCanonical(url);
 }
 
 export function normalizeInternationalPhone(rawPhone: string | null | undefined, defaultCountryCode = '91'): {
@@ -221,17 +221,18 @@ export function buildManualComposerUrl(input: {
   return null;
 }
 
-export function resolvePublicOrigin(override?: string | null): { origin: string | null; warning: string | null } {
-  const candidate = String(override ?? config.publicAppUrl ?? '').trim().replace(/\/+$/, '');
-  if (!candidate || isLocalhostOrigin(candidate)) {
-    return {
-      origin: null,
-      warning: 'Public customer domain (PUBLIC_APP_URL) is not configured. Configure an HTTPS public domain before sharing customer links externally.',
-    };
-  }
+export function resolvePublicOrigin(override?: string | null): {
+  origin: string | null;
+  warning: string | null;
+  status: string;
+  diagnosticCode: string | null;
+} {
+  const v = validatePublicOrigin(override);
   return {
-    origin: /^https?:\/\//i.test(candidate) ? candidate : `https://${candidate}`,
-    warning: null,
+    origin: v.origin,
+    warning: v.warning,
+    status: v.status,
+    diagnosticCode: v.diagnosticCode,
   };
 }
 

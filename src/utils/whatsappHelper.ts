@@ -79,6 +79,55 @@ export function isLocalhostUrl(url: string | null | undefined): boolean {
   return /^https?:\/\/(?:localhost|127\.0\.0\.1|0\.0\.0\.0|\[::1\])(?::\d+)?(?:\/|$)/i.test(url.trim());
 }
 
+export function hasRelationshipUrlInMessage(message: string | null | undefined, exactUrl?: string | null): boolean {
+  const msg = String(message || '');
+  if (!msg) return false;
+  if (exactUrl && msg.includes(exactUrl.trim())) return true;
+  return /(?:https?:\/\/[^\s]+)?\/r\/[A-Za-z0-9_-]{8,}/.test(msg);
+}
+
+/**
+ * Inserts or updates a customer's permanent Relationship Space URL inside an existing WhatsApp message:
+ * - Preserves the employee's edited message text.
+ * - Replaces any stale/previous `/r/<token>` link so clicking Insert multiple times never duplicates URLs.
+ * - Appends cleanly on its own paragraph when no link is present yet.
+ */
+export function insertRelationshipUrlIntoMessage(
+  existingMessage: string | null | undefined,
+  url: string,
+  customerName?: string | null
+): { message: string; replacedExisting: boolean; alreadyPresent: boolean } {
+  const cleanUrl = String(url || '').trim();
+  const current = String(existingMessage || '').trim();
+  if (!cleanUrl) {
+    return { message: current, replacedExisting: false, alreadyPresent: false };
+  }
+  if (!current) {
+    const firstName = String(customerName || 'there').trim().split(/\s+/)[0] || 'there';
+    return {
+      message: `Hello ${firstName},\n\nYour personal space with us is ready.\n\nYou can access your updates here:\n\n${cleanUrl}\n\nPlease save this link for future reference.`,
+      replacedExisting: false,
+      alreadyPresent: false,
+    };
+  }
+  if (current.includes(cleanUrl)) {
+    return { message: current, replacedExisting: false, alreadyPresent: true };
+  }
+  const existingLinkRe = /(?:https?:\/\/[^\s]+)?\/r\/[A-Za-z0-9_-]{8,}/g;
+  if (existingLinkRe.test(current)) {
+    return {
+      message: current.replace(existingLinkRe, cleanUrl),
+      replacedExisting: true,
+      alreadyPresent: false,
+    };
+  }
+  return {
+    message: `${current}\n\nYour personal space link:\n${cleanUrl}\n\nPlease save this link for future reference.`,
+    replacedExisting: false,
+    alreadyPresent: false,
+  };
+}
+
 export function buildRelationshipSpaceWhatsAppMessage(input: {
   customerName: string;
   relationshipUrl?: string | null;
