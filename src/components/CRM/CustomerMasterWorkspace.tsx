@@ -42,6 +42,7 @@ interface CustomerMasterWorkspaceProps {
     customerIds: string[],
     channel?: 'WHATSAPP_MESSENGER' | 'WHATSAPP_CLOUD_API' | 'SMS' | 'EMAIL'
   ) => void;
+  onCustomersMutated?: () => void;
   onAskAi?: (
     prompt: string,
     context?: { customerId?: string | null; projectId?: string | null; contextLabel?: string | null }
@@ -60,6 +61,7 @@ export const CustomerMasterWorkspace: React.FC<CustomerMasterWorkspaceProps> = (
   onFindMatchingProperties,
   onOpenCampaigns,
   onOpenCommunicationCenter,
+  onCustomersMutated,
   onAskAi,
 }) => {
   const loadEpochRef = useRef(0);
@@ -116,6 +118,7 @@ export const CustomerMasterWorkspace: React.FC<CustomerMasterWorkspaceProps> = (
   const [commHistoryLoading, setCommHistoryLoading] = useState(false);
   const [waManualItemId, setWaManualItemId] = useState<string | null>(null);
   const [showNewCustomer, setShowNewCustomer] = useState(false);
+  const [creatingCustomer, setCreatingCustomer] = useState(false);
   const [newName, setNewName] = useState('');
   const [newPhone, setNewPhone] = useState('');
   const [newEmail, setNewEmail] = useState('');
@@ -158,6 +161,8 @@ export const CustomerMasterWorkspace: React.FC<CustomerMasterWorkspaceProps> = (
     shortRelationshipPath: string | null;
     shareUrl: string | null;
     localPreviewUrl: string | null;
+    effectiveUrl: string | null;
+    urlMode: 'PUBLIC_HTTPS' | 'LOCAL_DEVELOPMENT' | 'UNCONFIGURED';
     publicOriginStatus: string;
     externalShareSafe: boolean;
     diagnosticCode: string | null;
@@ -269,6 +274,8 @@ export const CustomerMasterWorkspace: React.FC<CustomerMasterWorkspaceProps> = (
       shortRelationshipPath: prev?.customerId === customerId ? prev.shortRelationshipPath : null,
       shareUrl: prev?.customerId === customerId ? prev.shareUrl : null,
       localPreviewUrl: prev?.customerId === customerId ? prev.localPreviewUrl : null,
+      effectiveUrl: prev?.customerId === customerId ? prev.effectiveUrl : null,
+      urlMode: prev?.customerId === customerId ? prev.urlMode : 'UNCONFIGURED',
       publicOriginStatus: prev?.customerId === customerId ? prev.publicOriginStatus : 'MISSING',
       externalShareSafe: prev?.customerId === customerId ? prev.externalShareSafe : false,
       diagnosticCode: prev?.customerId === customerId ? prev.diagnosticCode : null,
@@ -288,6 +295,8 @@ export const CustomerMasterWorkspace: React.FC<CustomerMasterWorkspaceProps> = (
             shortRelationshipPath: null,
             shareUrl: null,
             localPreviewUrl: null,
+            effectiveUrl: null,
+            urlMode: 'UNCONFIGURED',
             publicOriginStatus: existing.publicOriginStatus || 'MISSING',
             externalShareSafe: false,
             diagnosticCode: 'RELATIONSHIP_SPACE_REVOKED',
@@ -301,12 +310,16 @@ export const CustomerMasterWorkspace: React.FC<CustomerMasterWorkspaceProps> = (
       }
       const res = await api.issueShortRelationshipLink(customerId, rotateIfExists);
       if (expectedEpoch !== profileEpochRef.current || activeCustomerIdRef.current !== customerId) return;
+      const resolvedLocal = res.localPreviewUrl || (res.shortRelationshipPath ? `${window.location.origin}${res.shortRelationshipPath}` : null);
+      const resolvedEffective = res.effectiveUrl || res.shareUrl || resolvedLocal;
       setPersonalSpace({
         customerId,
         status: res.space?.status || 'ACTIVE',
         shortRelationshipPath: res.shortRelationshipPath || null,
         shareUrl: res.shareUrl || null,
-        localPreviewUrl: res.localPreviewUrl || (res.shortRelationshipPath ? `${window.location.origin}${res.shortRelationshipPath}` : null),
+        localPreviewUrl: resolvedLocal,
+        effectiveUrl: resolvedEffective,
+        urlMode: res.urlMode || (res.shareUrl ? 'PUBLIC_HTTPS' : resolvedLocal ? 'LOCAL_DEVELOPMENT' : 'UNCONFIGURED'),
         publicOriginStatus: res.publicOriginStatus || (res.shareUrl ? 'VALID_HTTPS' : 'MISSING'),
         externalShareSafe: Boolean(res.externalShareSafe && res.shareUrl),
         diagnosticCode: res.diagnosticCode || null,
@@ -323,6 +336,8 @@ export const CustomerMasterWorkspace: React.FC<CustomerMasterWorkspaceProps> = (
         shortRelationshipPath: null,
         shareUrl: null,
         localPreviewUrl: null,
+        effectiveUrl: null,
+        urlMode: 'UNCONFIGURED',
         publicOriginStatus: 'MISSING',
         externalShareSafe: false,
         diagnosticCode: 'SPACE_FETCH_FAILED',
@@ -507,6 +522,7 @@ export const CustomerMasterWorkspace: React.FC<CustomerMasterWorkspaceProps> = (
           : `Customer "${res.customerName}" was soft-deleted, removed from active CRM & campaigns, and their Relationship Space access was revoked.`
       );
       await loadData();
+      onCustomersMutated?.();
     } catch (err: any) {
       setDeleteModal(prev => ({
         ...prev,
@@ -524,6 +540,7 @@ export const CustomerMasterWorkspace: React.FC<CustomerMasterWorkspaceProps> = (
       setNoticeMsg('Soft-deleted customer restored to Active status. Re-issue their Relationship Space link if needed.');
       await handleOpenProfile(selectedProfile.customer.id);
       await loadData();
+      onCustomersMutated?.();
     } catch (err: any) {
       setErrorMsg(err?.message || 'Failed to restore customer.');
     }
@@ -705,8 +722,9 @@ export const CustomerMasterWorkspace: React.FC<CustomerMasterWorkspaceProps> = (
       });
       setIsEditingCustomer(false);
       setNoticeMsg('Customer profile updated.');
-      await handleOpenProfile(selectedProfile.customer.id);
+      await handleOpenProfile(selectedProfile.customer.id, { keepCurrentTab: true });
       await loadData();
+      onCustomersMutated?.();
     } catch (err: any) {
       setErrorMsg(err?.message || 'Failed to update customer.');
     }
@@ -721,8 +739,9 @@ export const CustomerMasterWorkspace: React.FC<CustomerMasterWorkspaceProps> = (
         customerStatus: isArchived ? 'ACTIVE' : 'ARCHIVED',
       });
       setNoticeMsg(isArchived ? 'Customer restored to ACTIVE.' : 'Customer archived cleanly (records preserved).');
-      await handleOpenProfile(selectedProfile.customer.id);
+      await handleOpenProfile(selectedProfile.customer.id, { keepCurrentTab: true });
       await loadData();
+      onCustomersMutated?.();
     } catch (err: any) {
       setErrorMsg(err?.message || 'Failed to update customer status.');
     }
@@ -771,13 +790,14 @@ export const CustomerMasterWorkspace: React.FC<CustomerMasterWorkspaceProps> = (
 
   const handleCreateCustomer = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!newName.trim()) return;
+    if (creatingCustomer || !newName.trim()) return;
+    setCreatingCustomer(true);
     setErrorMsg(null);
     try {
       const contacts: any[] = [];
       if (newPhone.trim()) contacts.push({ contactType: 'PHONE', value: newPhone.trim(), isPrimary: true });
       if (newEmail.trim()) contacts.push({ contactType: 'EMAIL', value: newEmail.trim(), isPrimary: !newPhone.trim() });
-      await api.createCustomer({
+      const created = await api.createCustomer({
         customerName: newName.trim(),
         city: newCity.trim() || null,
         contacts,
@@ -787,9 +807,24 @@ export const CustomerMasterWorkspace: React.FC<CustomerMasterWorkspaceProps> = (
       setNewEmail('');
       setNewCity('');
       setShowNewCustomer(false);
-      await loadData();
+      // Reset active filters/pagination to page 0 sorted by RECENT so the new customer appears immediately at the top
+      setSearchQ('');
+      setStatusFilter('');
+      setSegmentFilter('');
+      setSortBy('RECENT');
+      setPage(0);
+      await loadData(loadEpochRef.current, { page: 0, q: '', status: '', segmentId: '', sortBy: 'RECENT' });
+      onCustomersMutated?.();
+      if (created?.customer?.id) {
+        await handleOpenProfile(created.customer.id);
+        setNoticeMsg(`Customer "${created.customer.customer_name}" created and opened in Customer 360.`);
+      } else {
+        setNoticeMsg('New customer created and added to the directory.');
+      }
     } catch (err: any) {
       setErrorMsg(err?.message || 'Failed to create customer.');
+    } finally {
+      setCreatingCustomer(false);
     }
   };
 
@@ -965,7 +1000,9 @@ export const CustomerMasterWorkspace: React.FC<CustomerMasterWorkspaceProps> = (
           <input type="text" value={newPhone} onChange={e => setNewPhone(e.target.value)} placeholder="Primary Phone" />
           <input type="email" value={newEmail} onChange={e => setNewEmail(e.target.value)} placeholder="Primary Email" />
           <input type="text" value={newCity} onChange={e => setNewCity(e.target.value)} placeholder="City" />
-          <button type="submit" className="btn btn-primary btn-sm">Save Customer</button>
+          <button type="submit" className="btn btn-primary btn-sm" disabled={creatingCustomer}>
+            {creatingCustomer ? 'Saving…' : 'Save Customer'}
+          </button>
         </form>
       )}
 
@@ -1253,11 +1290,20 @@ export const CustomerMasterWorkspace: React.FC<CustomerMasterWorkspaceProps> = (
             )}
           </div>
 
-          {selectedProfile && (
+          {selectedProfile && (() => {
+            const currentIdx = sortedCustomers.findIndex(c => c.id === selectedProfile.customer.id);
+            const hasPrev = currentIdx > 0;
+            const hasNext = currentIdx >= 0 && currentIdx < sortedCustomers.length - 1;
+            return (
             <Customer360Panel
               key={selectedProfile.customer.id}
               selectedProfile={selectedProfile}
               profileLoading={profileLoading}
+              hasPrevCustomer={hasPrev}
+              hasNextCustomer={hasNext}
+              customerPositionLabel={currentIdx >= 0 ? `${currentIdx + 1} of ${sortedCustomers.length}` : undefined}
+              onNavigatePrevCustomer={hasPrev ? () => void handleOpenProfile(sortedCustomers[currentIdx - 1].id) : undefined}
+              onNavigateNextCustomer={hasNext ? () => void handleOpenProfile(sortedCustomers[currentIdx + 1].id) : undefined}
               projects={projects}
               propertiesEnabled={propertiesEnabled}
               noticeMsg={noticeMsg}
@@ -1386,7 +1432,8 @@ export const CustomerMasterWorkspace: React.FC<CustomerMasterWorkspaceProps> = (
               onSavePreferences={handleSavePreferences}
               onAddIdentifier={handleAddIdentifier}
             />
-          )}
+            );
+          })()}
         </div>
       ) : (
         <div style={{ background: 'var(--bg-surface)', border: '1px solid var(--border-medium)', borderRadius: 'var(--radius-md)', padding: '1.25rem' }}>

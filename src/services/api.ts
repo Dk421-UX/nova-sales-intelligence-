@@ -2344,6 +2344,8 @@ export const api = {
       canonicalSharePath?: string | null;
       shareUrl?: string | null;
       localPreviewUrl?: string | null;
+      effectiveUrl?: string | null;
+      urlMode?: 'PUBLIC_HTTPS' | 'LOCAL_DEVELOPMENT' | 'UNCONFIGURED';
       publicOriginStatus?: string;
       externalShareSafe?: boolean;
       diagnosticCode?: string | null;
@@ -3239,6 +3241,8 @@ export const api = {
       shortRelationshipPath: string;
       shareUrl: string | null;
       localPreviewUrl?: string | null;
+      effectiveUrl?: string | null;
+      urlMode?: 'PUBLIC_HTTPS' | 'LOCAL_DEVELOPMENT' | 'UNCONFIGURED';
       publicOriginStatus?: string;
       externalShareSafe?: boolean;
       diagnosticCode?: string | null;

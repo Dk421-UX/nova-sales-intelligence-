@@ -1,5 +1,6 @@
 import { config } from '../config.ts';
 import { isMasterEncryptionKeyConfigured } from '../services/communications/providers/credentialVault.ts';
+import { validatePublicOrigin } from '../services/relationship/publicUrlPolicy.ts';
 
 export interface EnvValidationResult {
   isValid: boolean;
@@ -14,6 +15,8 @@ export interface EnvValidationResult {
     groqApiKey: boolean;
     commMasterEncryptionKey: boolean;
     officialWebsiteUrl: boolean;
+    publicAppUrlValid: boolean;
+    publicAppUrlStatus: string;
   };
   warnings: string[];
   errors: string[];
@@ -29,6 +32,7 @@ export function validateEnvironment(): EnvValidationResult {
   const hasGroqKey = Boolean(config.aiApiKey);
   const hasCommMasterKey = isMasterEncryptionKeyConfigured();
   const hasOfficialUrl = Boolean(config.officialWebsiteUrl);
+  const publicOriginCheck = validatePublicOrigin(config.publicAppUrl || undefined);
 
   const isSupabaseFullyConfigured = hasSupabaseUrl && (hasSupabaseAnon || hasSupabaseService);
   const isProduction = config.nodeEnv === 'production';
@@ -73,6 +77,21 @@ export function validateEnvironment(): EnvValidationResult {
     errors.push('CORS_ALLOWED_ORIGINS must list one or more explicit HTTPS application origins in production.');
   }
 
+  // Validate PUBLIC_APP_URL cleanly for production vs local development
+  if (isProduction) {
+    if (publicOriginCheck.status === 'INVALID_LOCALHOST' || publicOriginCheck.status === 'INVALID_PROTOCOL' || publicOriginCheck.status === 'INVALID_FORMAT') {
+      errors.push(publicOriginCheck.warning || 'PUBLIC_APP_URL must be a valid HTTPS public domain in production.');
+    } else if (publicOriginCheck.status === 'MISSING') {
+      warnings.push('PUBLIC_APP_URL is not configured in production. Customer-facing Relationship Space links will be blocked until an HTTPS domain is set.');
+    }
+  } else if (publicOriginCheck.status !== 'VALID_HTTPS') {
+    warnings.push(
+      publicOriginCheck.status === 'INVALID_LOCALHOST'
+        ? 'PUBLIC_APP_URL points to localhost (local development testing mode). Configure an HTTPS domain for production.'
+        : 'PUBLIC_APP_URL is not set to an HTTPS public domain. Local development links will use the local frontend origin for testing.'
+    );
+  }
+
   const databaseProvider: 'postgresql' | 'supabase' | 'local-relational' = postgresEnabled
     ? 'postgresql'
     : isSupabaseFullyConfigured
@@ -91,7 +110,9 @@ export function validateEnvironment(): EnvValidationResult {
       supabaseServiceRoleKey: hasSupabaseService,
       groqApiKey: hasGroqKey,
       commMasterEncryptionKey: hasCommMasterKey,
-      officialWebsiteUrl: hasOfficialUrl
+      officialWebsiteUrl: hasOfficialUrl,
+      publicAppUrlValid: publicOriginCheck.externalShareSafe,
+      publicAppUrlStatus: publicOriginCheck.status
     },
     warnings,
     errors
@@ -112,6 +133,7 @@ export function printStartupStatus(validation: EnvValidationResult) {
   console.log(` Supabase Service Key:     ${validation.configuredItems.supabaseServiceRoleKey ? '✓ Configured' : '✗ Missing'}`);
   console.log(` Groq AI Runtime Engine:   ${validation.configuredItems.groqApiKey ? '✓ Configured (' + config.aiModel + ')' : '⚠ Fallback Deterministic'}`);
   console.log(` Credential Vault Key:     ${validation.configuredItems.commMasterEncryptionKey ? '✓ Configured (AES-256-GCM)' : '⚠ Ephemeral Dev Key'}`);
+  console.log(` Public App Origin:        ${validation.configuredItems.publicAppUrlValid ? `✓ Configured (${config.publicAppUrl})` : `⚠ ${validation.configuredItems.publicAppUrlStatus} (Local testing only)`}`);
   console.log(` Local Storage Fallback:   ${config.dbPath}`);
 
   if (validation.warnings.length > 0) {

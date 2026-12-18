@@ -8,12 +8,14 @@
  * - Test E: 20-customer bulk distribution isolation, pause/resume, and accurate batch metrics
  */
 import crypto from 'crypto';
+import { config } from '../server/config.ts';
 import { getDb } from '../server/db/database.ts';
 import { customerRepository } from '../server/repositories/customerRepository.ts';
 import { ScopeContext } from '../server/repositories/types.ts';
 import { communicationOrchestrator } from '../server/services/communications/communicationOrchestrator.ts';
 import { buildRelationshipShareMetadata, validatePublicOrigin } from '../server/services/relationship/publicUrlPolicy.ts';
 import { relationshipSpaceService } from '../server/services/relationship/relationshipSpaceService.ts';
+import { validateEnvironment } from '../server/utils/envValidator.ts';
 import {
   buildWhatsAppClickToChatUrl,
   hasRelationshipUrlInMessage,
@@ -101,8 +103,90 @@ export async function runViyaanConnectStabilizationTests(assert: (condition: boo
       devMissing.shareUrl === null &&
       devMissing.externalShareSafe === false &&
       devMissing.localPreviewUrl === `http://localhost:5173${pranavLink1.shortRelationshipPath}` &&
+      devMissing.effectiveUrl === `http://localhost:5173${pranavLink1.shortRelationshipPath}` &&
+      devMissing.urlMode === 'LOCAL_DEVELOPMENT' &&
       devMissing.diagnosticCode === 'PUBLIC_DOMAIN_MISSING',
-    'Test B: Local dev missing domain provides localPreviewUrl while refusing external shareUrl'
+    'Test B: Local dev missing domain provides working localPreviewUrl/effectiveUrl while refusing external shareUrl'
+  );
+
+  const devExplicitLocalhost = buildRelationshipShareMetadata(pranavLink1.shortRelationshipPath, {
+    publicOriginOverride: 'http://localhost:5173',
+    localOrigin: 'http://localhost:3001',
+    nodeEnv: 'development',
+  });
+  assert(
+    devExplicitLocalhost.urlMode === 'LOCAL_DEVELOPMENT' &&
+      devExplicitLocalhost.effectiveUrl === `http://localhost:5173${pranavLink1.shortRelationshipPath}` &&
+      devExplicitLocalhost.externalShareSafe === false,
+    'Test B: Local dev with PUBLIC_APP_URL=http://localhost:5173 uses Vite frontend origin 5173 cleanly'
+  );
+
+  const devExplicitLan = buildRelationshipShareMetadata(pranavLink1.shortRelationshipPath, {
+    publicOriginOverride: 'http://192.168.1.42:5173',
+    nodeEnv: 'development',
+  });
+  assert(
+    devExplicitLan.urlMode === 'LOCAL_DEVELOPMENT' &&
+      devExplicitLan.effectiveUrl === `http://192.168.1.42:5173${pranavLink1.shortRelationshipPath}` &&
+      devExplicitLan.externalShareSafe === false,
+    'Test B: Local dev supports explicitly configured LAN origin for local multi-device testing'
+  );
+
+  // Verify startup environment validator rejects localhost PUBLIC_APP_URL in production
+  const origNodeEnv = config.nodeEnv;
+  const origPublicAppUrl = config.publicAppUrl;
+  const origCors = [...config.corsOrigins];
+  const origJwt = config.jwtSecret;
+  const origPgEnabled = config.postgres.enabled;
+  const origPgApp = config.postgres.appDatabaseUrl;
+  const origPgSsl = config.postgres.ssl;
+  try {
+    config.nodeEnv = 'production';
+    config.publicAppUrl = 'http://localhost:5173';
+    config.corsOrigins = ['https://portal.veridian-realty.com'];
+    config.jwtSecret = 'a'.repeat(40);
+    config.postgres.enabled = true;
+    config.postgres.appDatabaseUrl = 'postgresql://nova_app:secret@postgres:5432/viyaan_prod';
+    config.postgres.ssl = true;
+    const prodLocalhostEnv = validateEnvironment();
+    assert(
+      !prodLocalhostEnv.isValid && prodLocalhostEnv.errors.some(e => e.toLowerCase().includes('localhost')),
+      'Test B: Production startup validation rejects localhost PUBLIC_APP_URL'
+    );
+  } finally {
+    config.nodeEnv = origNodeEnv;
+    config.publicAppUrl = origPublicAppUrl;
+    config.corsOrigins = origCors;
+    config.jwtSecret = origJwt;
+    config.postgres.enabled = origPgEnabled;
+    config.postgres.appDatabaseUrl = origPgApp;
+    config.postgres.ssl = origPgSsl;
+  }
+
+  // Verify public Relationship Space resolution returns ONLY public allowlist (no employee notes / token hashes)
+  await customerRepository.updateCustomer(ctx, pranav.customer.id, { notes: 'INTERNAL_STAFF_SECRET_NOTE_DO_NOT_LEAK' });
+  const publicOverview = await relationshipSpaceService.resolvePublicSpaceByToken(pranavLink1.shortCode);
+  const publicJson = JSON.stringify(publicOverview || {});
+  assert(
+    Boolean(publicOverview) &&
+      !publicJson.includes('INTERNAL_STAFF_SECRET_NOTE_DO_NOT_LEAK') &&
+      !publicJson.includes('token_hash'),
+    'Test B: Public Relationship Space resolves Pranav cleanly and never leaks internal employee notes or token hashes'
+  );
+
+  // Verify rotation invalidates old link and new link resolves cleanly
+  const rotatedPranav = await relationshipSpaceService.issueShortShareLink(ctx, { customerId: pranav.customer.id, rotateIfExists: true });
+  let oldLinkRejected = false;
+  try {
+    const oldRes = await relationshipSpaceService.resolvePublicSpaceByToken(pranavLink1.shortCode);
+    oldLinkRejected = oldRes === null;
+  } catch (err: any) {
+    oldLinkRejected = err?.statusCode === 404 || err?.statusCode === 410 || err?.statusCode === 403;
+  }
+  const newLinkOk = await relationshipSpaceService.resolvePublicSpaceByToken(rotatedPranav.shortCode);
+  assert(
+    oldLinkRejected && Boolean(newLinkOk) && rotatedPranav.shortCode !== pranavLink1.shortCode,
+    'Test B: Rotating permanent URL immediately invalidates old token while new token resolves cleanly'
   );
 
   const prodMissing = buildRelationshipShareMetadata(pranavLink1.shortRelationshipPath, {
@@ -267,5 +351,31 @@ export async function runViyaanConnectStabilizationTests(assert: (condition: boo
       resumed.metrics.skipped === 1 &&
       resumed.metrics.remaining === 18,
     'Test E: 20-customer assisted batch pause/resume preserves exact counts (1 confirmed, 1 skipped, 18 remaining)'
+  );
+
+  // =========================================================================
+  // TEST F: Scenario D — New Customer Creation -> Immediate Directory Visibility -> Edit Reflection
+  // =========================================================================
+  const freshLead = await customerRepository.createCustomer(ctx, {
+    customerName: 'Aarav Sundaram',
+    city: 'Coimbatore',
+    contacts: [{ contactType: 'PHONE', value: '+919843311223', isPrimary: true }],
+  });
+  const dirAfterCreate = await customerRepository.listCustomers(ctx, { sortBy: 'RECENT', limit: 10, offset: 0 });
+  assert(
+    dirAfterCreate.some((c: any) => c.id === freshLead.customer.id && c.customer_name === 'Aarav Sundaram'),
+    'Test F: Newly created customer appears immediately in RECENT directory query'
+  );
+  await customerRepository.updateCustomer(ctx, freshLead.customer.id, {
+    customerName: 'Aarav Sundaram Updated',
+    city: 'Madurai',
+  });
+  const dirAfterEdit = await customerRepository.listCustomers(ctx, { q: 'Aarav Sundaram Updated', limit: 10, offset: 0 });
+  const c360AfterEdit = await customerRepository.getCustomer360(ctx, freshLead.customer.id);
+  assert(
+    dirAfterEdit.some((c: any) => c.id === freshLead.customer.id && c.city === 'Madurai') &&
+      c360AfterEdit?.customer?.customer_name === 'Aarav Sundaram Updated' &&
+      c360AfterEdit?.customer?.city === 'Madurai',
+    'Test F: Edited customer updates reflect consistently across both Directory and Customer 360'
   );
 }

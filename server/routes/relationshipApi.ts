@@ -23,6 +23,21 @@ function handleRelationshipError(res: Response, err: unknown, fallback = 'Relati
 }
 
 function resolveRequestOrigin(req: Request): string | null {
+  // Prefer the browser's actual Origin/Referer (e.g. http://localhost:5173 in Vite dev proxy)
+  // over the backend proxy host (http://localhost:3001) so local SPA `/r/:token` links open directly.
+  const originHeader = req.get('origin');
+  if (originHeader && /^https?:\/\//i.test(originHeader.trim())) {
+    return originHeader.trim().replace(/\/+$/, '');
+  }
+  const refererHeader = req.get('referer');
+  if (refererHeader) {
+    try {
+      const refUrl = new URL(refererHeader);
+      if (refUrl.protocol === 'http:' || refUrl.protocol === 'https:') {
+        return `${refUrl.protocol}//${refUrl.host}`;
+      }
+    } catch {}
+  }
   const host = req.get('host');
   if (!host) return null;
   const proto = req.protocol || 'http';

@@ -1,4 +1,5 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
 import {
   AlertTriangle,
   Archive,
@@ -8,6 +9,8 @@ import {
   CalendarClock,
   CheckCircle2,
   ChevronDown,
+  ChevronLeft,
+  ChevronRight,
   Clock,
   Copy,
   Edit3,
@@ -125,6 +128,11 @@ type TimelineFilterKey = 'ALL' | 'UPDATES' | 'PURCHASES' | 'FOLLOWUPS' | 'COMMUN
 export interface Customer360PanelProps {
   selectedProfile: any;
   profileLoading?: boolean;
+  hasPrevCustomer?: boolean;
+  hasNextCustomer?: boolean;
+  customerPositionLabel?: string;
+  onNavigatePrevCustomer?: () => void;
+  onNavigateNextCustomer?: () => void;
   projects: Project[];
   propertiesEnabled: boolean;
   noticeMsg: string | null;
@@ -138,6 +146,8 @@ export interface Customer360PanelProps {
     shortRelationshipPath: string | null;
     shareUrl: string | null;
     localPreviewUrl?: string | null;
+    effectiveUrl?: string | null;
+    urlMode?: 'PUBLIC_HTTPS' | 'LOCAL_DEVELOPMENT' | 'UNCONFIGURED';
     publicOriginStatus?: string;
     externalShareSafe?: boolean;
     diagnosticCode?: string | null;
@@ -405,6 +415,65 @@ export const Customer360Panel: React.FC<Customer360PanelProps> = props => {
   const [timelineFilter, setTimelineFilter] = useState<TimelineFilterKey>('ALL');
   const [timelineLimit, setTimelineLimit] = useState<number>(15);
 
+  // Portal-based collision-aware More Actions dropdown (prevents clipping on all viewports)
+  const moreBtnRef = useRef<HTMLButtonElement | null>(null);
+  const moreMenuRef = useRef<HTMLDivElement | null>(null);
+  const [menuPos, setMenuPos] = useState<{ top: number; left: number; maxHeight: number }>({ top: 0, left: 0, maxHeight: 380 });
+
+  useEffect(() => {
+    if (!moreMenuOpen) return;
+    const updatePosition = () => {
+      const btn = moreBtnRef.current;
+      if (!btn) return;
+      const rect = btn.getBoundingClientRect();
+      const menuW = Math.min(248, window.innerWidth - 24);
+      const estimatedH = 340;
+      const spaceBelow = window.innerHeight - rect.bottom - 12;
+      const spaceAbove = rect.top - 12;
+      const openUpward = spaceBelow < 220 && spaceAbove > spaceBelow;
+      const top = openUpward
+        ? Math.max(12, rect.top - Math.min(estimatedH, spaceAbove) - 6)
+        : Math.min(window.innerHeight - 120, rect.bottom + 6);
+      const maxHeight = Math.max(180, openUpward ? spaceAbove - 8 : spaceBelow - 8);
+      const desiredLeft = rect.right - menuW;
+      const left = Math.max(12, Math.min(desiredLeft, window.innerWidth - menuW - 12));
+      setMenuPos({ top, left, maxHeight });
+    };
+    updatePosition();
+
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        setMoreMenuOpen(false);
+        moreBtnRef.current?.focus();
+      } else if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+        const items = Array.from(moreMenuRef.current?.querySelectorAll<HTMLButtonElement>('button[role="menuitem"]:not(:disabled)') || []);
+        if (items.length === 0) return;
+        e.preventDefault();
+        const curIdx = items.indexOf(document.activeElement as HTMLButtonElement);
+        const nextIdx = e.key === 'ArrowDown' ? (curIdx + 1) % items.length : (curIdx - 1 + items.length) % items.length;
+        items[nextIdx]?.focus();
+      }
+    };
+    const handlePointerDown = (e: MouseEvent) => {
+      const target = e.target as Node | null;
+      if (!target) return;
+      if (moreBtnRef.current?.contains(target) || moreMenuRef.current?.contains(target)) return;
+      setMoreMenuOpen(false);
+    };
+    const handleDismiss = () => setMoreMenuOpen(false);
+
+    window.addEventListener('keydown', handleKeyDown);
+    window.addEventListener('mousedown', handlePointerDown);
+    window.addEventListener('resize', updatePosition);
+    window.addEventListener('scroll', handleDismiss, true);
+    return () => {
+      window.removeEventListener('keydown', handleKeyDown);
+      window.removeEventListener('mousedown', handlePointerDown);
+      window.removeEventListener('resize', updatePosition);
+      window.removeEventListener('scroll', handleDismiss, true);
+    };
+  }, [moreMenuOpen, setMoreMenuOpen]);
+
   const actorNames: Record<string, string> = selectedProfile.actorDisplayNames || {};
   const formatActorName = (actorId?: string | null, actorType?: string | null): string | null => {
     if (actorId && actorNames[actorId]) return actorNames[actorId];
@@ -650,9 +719,40 @@ export const Customer360Panel: React.FC<Customer360PanelProps> = props => {
             </div>
           </div>
 
-          <button type="button" className="btn btn-secondary btn-sm" onClick={props.onClose} aria-label="Close Customer 360">
-            <X size={14} />
-          </button>
+          <div style={{ display: 'flex', alignItems: 'center', gap: '0.35rem', flexShrink: 0 }}>
+            {(props.onNavigatePrevCustomer || props.onNavigateNextCustomer || props.customerPositionLabel) && (
+              <div style={{ display: 'inline-flex', alignItems: 'center', gap: '0.25rem', marginRight: '0.2rem' }}>
+                {props.customerPositionLabel && (
+                  <span style={{ fontSize: '0.7rem', color: '#94a3b8', marginRight: 2 }}>{props.customerPositionLabel}</span>
+                )}
+                <button
+                  type="button"
+                  className="btn btn-secondary btn-sm"
+                  disabled={!props.hasPrevCustomer || props.profileLoading}
+                  onClick={props.onNavigatePrevCustomer}
+                  aria-label="Previous customer"
+                  title="Previous customer"
+                  style={{ padding: '0.28rem 0.4rem' }}
+                >
+                  <ChevronLeft size={14} />
+                </button>
+                <button
+                  type="button"
+                  className="btn btn-secondary btn-sm"
+                  disabled={!props.hasNextCustomer || props.profileLoading}
+                  onClick={props.onNavigateNextCustomer}
+                  aria-label="Next customer"
+                  title="Next customer"
+                  style={{ padding: '0.28rem 0.4rem' }}
+                >
+                  <ChevronRight size={14} />
+                </button>
+              </div>
+            )}
+            <button type="button" className="btn btn-secondary btn-sm" onClick={props.onClose} aria-label="Close Customer 360">
+              <X size={14} />
+            </button>
+          </div>
         </div>
 
         {/* Compact Identity Metadata Strip */}
@@ -755,9 +855,10 @@ export const Customer360Panel: React.FC<Customer360PanelProps> = props => {
             </button>
           </div>
 
-          {/* Secondary & Administrative Actions Menu */}
+          {/* Secondary & Administrative Actions Menu (Portal-rendered for zero viewport/container clipping) */}
           <div className="c360-menu-wrap">
             <button
+              ref={moreBtnRef}
               type="button"
               className="btn btn-secondary btn-sm"
               aria-expanded={moreMenuOpen}
@@ -767,125 +868,136 @@ export const Customer360Panel: React.FC<Customer360PanelProps> = props => {
               <MoreHorizontal size={14} /> More Actions <ChevronDown size={12} />
             </button>
 
-            {moreMenuOpen && (
-              <div className="c360-dropdown" role="menu" aria-label="Secondary and administrative customer actions">
-                <button
-                  type="button"
-                  role="menuitem"
-                  className="c360-dropdown-item"
-                  disabled={isDeleted}
-                  onClick={() => {
-                    setShowScheduleFollowup(true);
-                    setShowSendUpdate(false);
-                    setShowLogInteraction(false);
-                    setMoreMenuOpen(false);
-                  }}
+            {moreMenuOpen &&
+              typeof document !== 'undefined' &&
+              createPortal(
+                <div
+                  ref={moreMenuRef}
+                  className="c360-dropdown-portal"
+                  role="menu"
+                  aria-label="Secondary and administrative customer actions"
+                  style={{ top: menuPos.top, left: menuPos.left, maxHeight: menuPos.maxHeight }}
                 >
-                  <CalendarClock size={13} /> Schedule Follow-up
-                </button>
-                {props.onOpenCommunicationCenter && !isDeleted && (
-                  <>
-                    <button
-                      type="button"
-                      role="menuitem"
-                      className="c360-dropdown-item"
-                      onClick={() => {
-                        setMoreMenuOpen(false);
-                        props.onOpenCommunicationCenter!([customer.id], 'SMS');
-                      }}
-                    >
-                      <Phone size={13} /> Send SMS
-                    </button>
-                    <button
-                      type="button"
-                      role="menuitem"
-                      className="c360-dropdown-item"
-                      onClick={() => {
-                        setMoreMenuOpen(false);
-                        props.onOpenCommunicationCenter!([customer.id], 'EMAIL');
-                      }}
-                    >
-                      <Mail size={13} /> Send Email
-                    </button>
-                    <button
-                      type="button"
-                      role="menuitem"
-                      className="c360-dropdown-item"
-                      onClick={() => {
-                        setMoreMenuOpen(false);
-                        props.onOpenCommunicationCenter!([customer.id], 'WHATSAPP_MESSENGER');
-                      }}
-                    >
-                      <Link2 size={13} /> Share Relationship Link
-                    </button>
-                  </>
-                )}
-                {propertiesEnabled && props.onFindMatchingProperties && !isDeleted && (
+                  <div className="c360-dropdown-group-label">Communication</div>
                   <button
                     type="button"
                     role="menuitem"
                     className="c360-dropdown-item"
+                    disabled={isDeleted}
                     onClick={() => {
+                      setShowScheduleFollowup(true);
+                      setShowSendUpdate(false);
+                      setShowLogInteraction(false);
                       setMoreMenuOpen(false);
-                      props.onFindMatchingProperties!(customer.id);
                     }}
                   >
-                    <Building2 size={13} /> Find Matching Properties
+                    <CalendarClock size={13} /> Schedule Follow-up
                   </button>
-                )}
-                {props.onOpenCampaigns && (
-                  <button
-                    type="button"
-                    role="menuitem"
-                    className="c360-dropdown-item"
-                    onClick={() => {
-                      setMoreMenuOpen(false);
-                      props.onOpenCampaigns!();
-                    }}
-                  >
-                    <Megaphone size={13} /> Campaign Audience
-                  </button>
-                )}
-                <button
-                  type="button"
-                  role="menuitem"
-                  className="c360-dropdown-item"
-                  onClick={() => {
-                    setIsEditingCustomer(v => !v);
-                    setShowSendUpdate(false);
-                    setShowLogInteraction(false);
-                    setShowScheduleFollowup(false);
-                    setMoreMenuOpen(false);
-                  }}
-                >
-                  <Edit3 size={13} /> {isEditingCustomer ? 'Cancel Edit' : 'Edit Customer'}
-                </button>
+                  {props.onOpenCommunicationCenter && !isDeleted && (
+                    <>
+                      <button
+                        type="button"
+                        role="menuitem"
+                        className="c360-dropdown-item"
+                        onClick={() => {
+                          setMoreMenuOpen(false);
+                          props.onOpenCommunicationCenter!([customer.id], 'SMS');
+                        }}
+                      >
+                        <Phone size={13} /> Send SMS
+                      </button>
+                      <button
+                        type="button"
+                        role="menuitem"
+                        className="c360-dropdown-item"
+                        onClick={() => {
+                          setMoreMenuOpen(false);
+                          props.onOpenCommunicationCenter!([customer.id], 'EMAIL');
+                        }}
+                      >
+                        <Mail size={13} /> Send Email
+                      </button>
+                      <button
+                        type="button"
+                        role="menuitem"
+                        className="c360-dropdown-item"
+                        onClick={() => {
+                          setMoreMenuOpen(false);
+                          props.onOpenCommunicationCenter!([customer.id], 'WHATSAPP_MESSENGER');
+                        }}
+                      >
+                        <Link2 size={13} /> Share Relationship Link
+                      </button>
+                    </>
+                  )}
+                  {propertiesEnabled && props.onFindMatchingProperties && !isDeleted && (
+                    <button
+                      type="button"
+                      role="menuitem"
+                      className="c360-dropdown-item"
+                      onClick={() => {
+                        setMoreMenuOpen(false);
+                        props.onFindMatchingProperties!(customer.id);
+                      }}
+                    >
+                      <Building2 size={13} /> Find Matching Properties
+                    </button>
+                  )}
+                  {props.onOpenCampaigns && (
+                    <button
+                      type="button"
+                      role="menuitem"
+                      className="c360-dropdown-item"
+                      onClick={() => {
+                        setMoreMenuOpen(false);
+                        props.onOpenCampaigns!();
+                      }}
+                    >
+                      <Megaphone size={13} /> Campaign Audience
+                    </button>
+                  )}
 
-                <div className="c360-dropdown-sep" />
+                  <div className="c360-dropdown-sep" />
+                  <div className="c360-dropdown-group-label">Customer Management</div>
 
-                {!isDeleted && (
                   <button
                     type="button"
                     role="menuitem"
                     className="c360-dropdown-item"
                     onClick={() => {
+                      setIsEditingCustomer(v => !v);
+                      setShowSendUpdate(false);
+                      setShowLogInteraction(false);
+                      setShowScheduleFollowup(false);
                       setMoreMenuOpen(false);
-                      void props.onToggleArchiveCustomer();
                     }}
                   >
-                    {isArchived ? <><RotateCcw size={13} /> Restore from Archive</> : <><Archive size={13} /> Archive Customer</>}
+                    <Edit3 size={13} /> {isEditingCustomer ? 'Cancel Edit' : 'Edit Customer'}
                   </button>
-                )}
-                <button
-                  type="button"
-                  role="menuitem"
-                  className="c360-dropdown-item danger"
-                  onClick={() => void props.onOpenDeleteModal()}
-                >
-                  <Trash2 size={13} /> Delete Customer…
-                </button>
-              </div>
-            )}
+                  {!isDeleted && (
+                    <button
+                      type="button"
+                      role="menuitem"
+                      className="c360-dropdown-item"
+                      onClick={() => {
+                        setMoreMenuOpen(false);
+                        void props.onToggleArchiveCustomer();
+                      }}
+                    >
+                      {isArchived ? <><RotateCcw size={13} /> Restore from Archive</> : <><Archive size={13} /> Archive Customer</>}
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    role="menuitem"
+                    className="c360-dropdown-item danger"
+                    onClick={() => void props.onOpenDeleteModal()}
+                  >
+                    <Trash2 size={13} /> Delete Customer…
+                  </button>
+                </div>,
+                document.body
+              )}
           </div>
         </div>
       </div>
@@ -1078,16 +1190,17 @@ export const Customer360Panel: React.FC<Customer360PanelProps> = props => {
                   setWaComposer((prev: any) => (prev ? { ...prev, loadingLink: true, inlineError: null, inlineNotice: null } : null));
                   try {
                     const res = await props.onIssueShortLink(targetCustomerId, false);
-                    const publicUrl = res.shareUrl;
-                    const localUrl = res.localPreviewUrl || (res.shortRelationshipPath ? `${window.location.origin}${res.shortRelationshipPath}` : null);
-                    if (!publicUrl) {
+                    const publicUrl = res.shareUrl || null;
+                    const localUrl = res.localPreviewUrl || (res.urlMode === 'LOCAL_DEVELOPMENT' ? res.effectiveUrl : null) || null;
+                    const resolvedUrl = publicUrl || localUrl;
+                    if (!resolvedUrl) {
                       setWaComposer((prev: any) => {
                         if (!prev || prev.customerId !== targetCustomerId) return prev;
                         return {
                           ...prev,
                           loadingLink: false,
                           diagnosticCode: res.diagnosticCode || 'PUBLIC_DOMAIN_MISSING',
-                          localPreviewUrl: localUrl,
+                          localPreviewUrl: null,
                           inlineError:
                             res.shareWarning ||
                             'Public domain (PUBLIC_APP_URL) is not configured. Configure an HTTPS public domain before sharing links externally.',
@@ -1095,17 +1208,20 @@ export const Customer360Panel: React.FC<Customer360PanelProps> = props => {
                       });
                       return;
                     }
+                    const isLocalMode = !publicUrl && Boolean(localUrl);
                     setWaComposer((prev: any) => {
                       if (!prev || prev.customerId !== targetCustomerId) return prev;
-                      const inserted = insertRelationshipUrlIntoMessage(prev.message, publicUrl, prev.customerName);
+                      const inserted = insertRelationshipUrlIntoMessage(prev.message, resolvedUrl, prev.customerName);
                       return {
                         ...prev,
-                        shortUrl: publicUrl,
-                        isLocalTestUrl: false,
+                        shortUrl: resolvedUrl,
+                        isLocalTestUrl: isLocalMode,
                         message: inserted.message,
                         loadingLink: false,
                         inlineError: null,
-                        inlineNotice: inserted.alreadyPresent
+                        inlineNotice: isLocalMode
+                          ? `Local testing link inserted (${resolvedUrl}) — opens locally for testing. External customers cannot open localhost; configure HTTPS PUBLIC_APP_URL for production.`
+                          : inserted.alreadyPresent
                           ? 'Permanent Relationship Space URL is already present in this message.'
                           : inserted.replacedExisting
                           ? 'Updated the permanent Relationship Space URL in your message.'
@@ -1582,8 +1698,16 @@ export const Customer360Panel: React.FC<Customer360PanelProps> = props => {
 
             {personalSpace?.shortRelationshipPath ? (
               <>
-                <div style={{ fontSize: '0.8rem', color: '#e2e8f0', wordBreak: 'break-all', padding: '0.6rem 0.75rem', borderRadius: 8, background: '#070b14', border: '1px solid rgba(56,189,248,0.28)' }}>
-                  {personalSpace.shareUrl || personalSpace.shortRelationshipPath}
+                <div style={{ display: 'flex', flexDirection: 'column', gap: '0.3rem' }}>
+                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '0.35rem', fontSize: '0.72rem' }}>
+                    <span style={{ color: '#94a3b8' }}>Permanent Customer URL</span>
+                    <span style={{ fontWeight: 700, padding: '0.1rem 0.45rem', borderRadius: 999, background: personalSpace.externalShareSafe ? 'rgba(16,185,129,0.16)' : 'rgba(251,191,36,0.16)', color: personalSpace.externalShareSafe ? '#34d399' : '#fbbf24' }}>
+                      {personalSpace.externalShareSafe ? 'Production HTTPS' : 'Local Development Mode'}
+                    </span>
+                  </div>
+                  <div style={{ fontSize: '0.8rem', color: '#e2e8f0', wordBreak: 'break-all', padding: '0.6rem 0.75rem', borderRadius: 8, background: '#070b14', border: '1px solid rgba(56,189,248,0.28)' }}>
+                    {personalSpace.effectiveUrl || personalSpace.shareUrl || personalSpace.localPreviewUrl || personalSpace.shortRelationshipPath}
+                  </div>
                 </div>
                 {personalSpace.shareWarning && (
                   <div style={{ fontSize: '0.74rem', color: '#fbbf24' }}>{personalSpace.shareWarning}</div>
@@ -1597,10 +1721,18 @@ export const Customer360Panel: React.FC<Customer360PanelProps> = props => {
                     type="button"
                     className="btn btn-primary btn-sm"
                     onClick={() => {
-                      const toCopy = personalSpace.shareUrl || `${window.location.origin}${personalSpace.shortRelationshipPath}`;
+                      const toCopy =
+                        personalSpace.effectiveUrl ||
+                        personalSpace.shareUrl ||
+                        personalSpace.localPreviewUrl ||
+                        `${window.location.origin}${personalSpace.shortRelationshipPath}`;
                       try {
                         navigator.clipboard.writeText(toCopy);
-                        props.onNotice('Permanent Relationship Space link copied.');
+                        props.onNotice(
+                          personalSpace.externalShareSafe
+                            ? 'Permanent Relationship Space HTTPS link copied.'
+                            : 'Local testing Relationship Space link copied.'
+                        );
                       } catch {}
                       void props.onLogUrlCopied(customer.id);
                     }}
@@ -1608,7 +1740,7 @@ export const Customer360Panel: React.FC<Customer360PanelProps> = props => {
                     <Copy size={12} /> Copy Link
                   </button>
                   <a
-                    href={personalSpace.shortRelationshipPath}
+                    href={personalSpace.effectiveUrl || personalSpace.shortRelationshipPath}
                     target="_blank"
                     rel="noopener noreferrer"
                     className="btn btn-secondary btn-sm"

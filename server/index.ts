@@ -9,6 +9,7 @@ import { assertRestrictedApplicationRole, closePostgresPool, getPostgresHealth, 
 import { runMigrations } from './db/migrations.ts';
 import { seedDatabase } from './db/seed.ts';
 import { validateEnvironment, printStartupStatus } from './utils/envValidator.ts';
+import { validatePublicOrigin } from './services/relationship/publicUrlPolicy.ts';
 import { getSystemHealth } from './services/healthService.ts';
 import { isSupabaseConfigured } from './db/supabaseClient.ts';
 import { initAndSyncFromSupabase, waitForHydration, isDatabaseReady, getHydrationStats } from './db/supabaseSync.ts';
@@ -204,7 +205,17 @@ try {
 app.get(['/api/health', '/health', '/api/liveness', '/liveness'], async (req, res) => {
   try {
     const health = await getSystemHealth();
-    res.json({ ...health, connectRealtime: getConnectRealtimeStats(), requestId: (req as any).requestId || null });
+    const pubOrigin = validatePublicOrigin();
+    res.json({
+      ...health,
+      publicOrigin: {
+        status: pubOrigin.status,
+        externalShareSafe: pubOrigin.externalShareSafe,
+        mode: pubOrigin.externalShareSafe ? 'PUBLIC_HTTPS' : config.nodeEnv === 'production' ? 'UNCONFIGURED' : 'LOCAL_DEVELOPMENT',
+      },
+      connectRealtime: getConnectRealtimeStats(),
+      requestId: (req as any).requestId || null,
+    });
   } catch (err: any) {
     res.status(500).json({
       status: 'error',

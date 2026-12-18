@@ -38,6 +38,7 @@ export const CustomersHubWorkspace: React.FC<CustomersHubWorkspaceProps> = ({
   const [pendingCustomerId, setPendingCustomerId] = useState<string | null>(null);
   const [commCustomerIds, setCommCustomerIds] = useState<string[]>([]);
   const [commChannel, setCommChannel] = useState<'WHATSAPP_MESSENGER' | 'WHATSAPP_CLOUD_API' | 'SMS' | 'EMAIL'>('WHATSAPP_MESSENGER');
+  const [hubMutationVersion, setHubMutationVersion] = useState(0);
   const [intelMetrics, setIntelMetrics] = useState<any | null>(null);
 
   useEffect(() => {
@@ -46,7 +47,6 @@ export const CustomersHubWorkspace: React.FC<CustomersHubWorkspaceProps> = ({
 
   useEffect(() => {
     let active = true;
-    setIntelMetrics(null);
     api
       .getCustomerIntelligenceSummary()
       .then(res => {
@@ -58,7 +58,7 @@ export const CustomersHubWorkspace: React.FC<CustomersHubWorkspaceProps> = ({
     return () => {
       active = false;
     };
-  }, [organizationId, dataVersion]);
+  }, [organizationId, dataVersion, hubMutationVersion]);
 
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: '1rem', minWidth: 0, width: '100%' }}>
@@ -154,6 +154,7 @@ export const CustomersHubWorkspace: React.FC<CustomersHubWorkspaceProps> = ({
             if (ch) setCommChannel(ch);
             setTab('COMMUNICATION_CENTER');
           }}
+          onCustomersMutated={() => setHubMutationVersion(v => v + 1)}
           onAskAi={onAskAi}
         />
       )}
