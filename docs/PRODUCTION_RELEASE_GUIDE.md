@@ -147,3 +147,44 @@ docker compose -f docker-compose.production.yml --env-file .env.production up -d
 6. **WhatsApp Composer:** Click **Insert Permanent Customer Link**; verify the HTTPS URL inserts cleanly without duplicating or erasing custom text. *(Do NOT send test messages to real customers.)*
 7. **Bulk Distribution:** Run **Validate Recipients & Preview Links** in Communication Center; confirm each eligible recipient gets their own unique HTTPS URL.
 8. **Logs Check:** Run `docker compose -f docker-compose.production.yml logs --tail=100 viyaan-app viyaan-comm-worker` and confirm zero raw tokens, passwords, or API keys appear.
+
+---
+
+## 7. Reproducible Local PostgreSQL 16 Verification Environment
+
+An isolated local PostgreSQL 16 verification stack is defined in [`docker-compose.pg-verify.yml`](../docker-compose.pg-verify.yml) with least-privilege role bootstrap in [`deploy/pg-verify/init-roles.sh`](../deploy/pg-verify/init-roles.sh) and template [`.env.pg-verify.example`](../.env.pg-verify.example):
+
+```bash
+cp .env.pg-verify.example .env.pg-verify
+# Fill strong local-only passwords in .env.pg-verify (gitignored; NEVER use prod credentials)
+docker compose -f docker-compose.pg-verify.yml --env-file .env.pg-verify up -d --wait
+
+# Load .env.pg-verify into shell, then run:
+npm run postgres:status
+npm run postgres:migrate
+npm run postgres:verify
+npm run test:rls
+npm run test:postgres
+```
+
+- Binds strictly to `127.0.0.1:5442`, enforces SCRAM-SHA-256 auth, revokes `CREATE ON SCHEMA public FROM PUBLIC`, and isolates `viyaan_migrator` (migrations only) from `nova_app` and `nova_worker` (`NOSUPERUSER`, `NOBYPASSRLS`).
+
+---
+
+## 8. Supabase Connection Pooling & Render Upgrade / Rollback Guide
+
+### Supabase Connection Architecture (`https://nova-property-explorer.onrender.com/`)
+- **`DATABASE_URL` (Migrator role):** MUST use the **Direct / Session connection (port `5432`, `sslmode=require`)** because `migrationRunner.ts` acquires `pg_advisory_lock`.
+- **`DATABASE_APP_URL` (Restricted `nova_app` role, `NOSUPERUSER`, `NOBYPASSRLS`):**
+  - Transaction-scoped `set_config(..., true)` RLS is compatible with Supabase Transaction Pooler (`6543`), **except** VIYAAN CONNECT real-time `LISTEN/NOTIFY` requires a **Session Pooler / Direct (`5432`)** connection for persistent notification listeners. Recommended for Render: use Supabase Session Pooler (IPv4-compatible, port `5432`) with `DATABASE_SSL=true`.
+- **`POSTGRES_ENABLED=true`**, **`POSTGRES_ENFORCE_RESTRICTED_ROLE=true`**, **`DATABASE_SSL=true`**, **`TRUST_PROXY=true`**, **`PUBLIC_APP_URL=https://nova-property-explorer.onrender.com`**, **`CORS_ALLOWED_ORIGINS=https://nova-property-explorer.onrender.com`**.
+
+### Controlled Render Upgrade & Rollback
+1. **Backup first:** Take a Supabase snapshot/backup before running `0001–0039`.
+2. **Apply migrations before switching traffic:** Run `npm run postgres:status` → `npm run postgres:migrate` → `npm run postgres:verify` against Supabase using `DATABASE_URL` (never automatically inside app boot).
+3. **Provision `nova_app` & `nova_worker` in Supabase:** Create restricted `NOSUPERUSER NOBYPASSRLS` login roles and re-verify grants (or execute `0001–0039` after creating `nova_app` & `nova_worker` so all migration `DO $$ IF EXISTS ... GRANT` blocks apply automatically).
+4. **Migrate existing tenant data (if applicable):** Export/reconcile any live NOVA inventory/customer records before enabling `POSTGRES_ENABLED=true`.
+5. **Render Web Service (`nova-property-explorer`):** Build `npm run build`, Start `npm start`, Health Check `/api/health`.
+6. **Optional Render Background Worker:** Separate Render Background Worker service running `npm run worker:comm` for automated outbound queues (`WEB_PUSH`, `WHATSAPP_CLOUD_API`, `SMS`, `EMAIL`).
+7. **Rollback:** Because migrations `0001–0039` are strictly additive (zero destructive DDL), if an application regression occurs after cutover, roll back the Render deploy to the previous Git commit / release in Render Dashboard without dropping schema or losing committed customer rows.
+

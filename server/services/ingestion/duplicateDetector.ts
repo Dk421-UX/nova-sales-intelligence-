@@ -109,15 +109,21 @@ export class DeterministicDuplicateDetector {
     };
 
     const isCustomerIdentitySheet = category === 'CUSTOMERS' || category === 'CUSTOMER_CONTACTS';
+    const hasDistinctUnitInfo = Boolean(normalized.property_number || normalized.purchase_reference);
+    const checkBuyerContactDup =
+      isCustomerIdentitySheet ||
+      category === 'ENQUIRIES' ||
+      (category === 'PURCHASE_RECORDS' && !hasDistinctUnitInfo);
+
     if (isCustomerIdentitySheet && typeof normalized.customer_code === 'string' && normalized.customer_code) {
       recordSignal('customer_code', normalized.customer_code, 'EXACT_DUPLICATE', 'Customer code');
     }
 
-    if (isCustomerIdentitySheet && typeof normalized.phone === 'string' && normalized.phone) {
+    if (checkBuyerContactDup && typeof normalized.phone === 'string' && normalized.phone) {
       recordSignal('phone', normalized.phone, 'PROBABLE_DUPLICATE', 'Normalized phone');
     }
 
-    if (isCustomerIdentitySheet && typeof normalized.email === 'string' && normalized.email) {
+    if (checkBuyerContactDup && typeof normalized.email === 'string' && normalized.email) {
       recordSignal('email', normalized.email, 'PROBABLE_DUPLICATE', 'Normalized email');
     }
 

@@ -143,7 +143,7 @@ async function recordCustomerActivity(input: {
     try {
       const performedByUuid = isValidUuid(input.performedBy) ? input.performedBy : null;
       await withPostgresTransaction(
-        { tenantContext: { organizationId: input.organizationId, source: 'public' } },
+        { tenantContext: { organizationId: input.organizationId, source: 'system' } },
         async db => {
           await db.query(
             `INSERT INTO customer_activities (
@@ -586,7 +586,7 @@ publicRelationshipRouter.post(
       let recorded = false;
       if (isPostgresEnabled()) {
         recorded = await withPostgresTransaction(
-          { tenantContext: { organizationId: ident.organizationId, source: 'public' } },
+          { tenantContext: { organizationId: ident.organizationId, source: 'system' } },
           async db => {
             const upd = await db.query(
               `UPDATE business_update_deliveries

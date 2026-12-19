@@ -106,7 +106,7 @@ async function buildBearerDashboard(input: {
 
   if (isPostgresEnabled()) {
     await withPostgresTransaction(
-      { tenantContext: { organizationId: input.organizationId, source: 'public' } },
+      { readOnly: true, tenantContext: { organizationId: input.organizationId, source: 'system' } },
       async db => {
         try {
           const updRes = await db.query<any>(
@@ -1180,7 +1180,7 @@ export const relationshipSpaceService = {
     const deviceFp = hashDeviceFingerprint(deviceContext?.userAgent, deviceContext?.ip);
 
     if (isPostgresEnabled()) {
-      return withPostgresTransaction({}, async db => {
+      const resolved = await withPostgresTransaction({}, async db => {
         // Resolve token globally via narrow SECURITY DEFINER function so FORCE RLS stays intact;
         // tenant scope is derived strictly from the verified token row, NEVER from any client header.
         const tRes = await db.query<any>(
@@ -1196,43 +1196,57 @@ export const relationshipSpaceService = {
         }
         await db.query(`SELECT set_config('app.organization_id', $1, true)`, [row.organization_id]);
         await db.query(`SELECT set_config('app.current_organization_id', $1, true)`, [row.organization_id]);
-        await db.query(`SELECT set_config('app.tenant_mode', 'public', true)`);
+        await db.query(`SELECT set_config('app.tenant_mode', 'system', true)`);
         await db.query(`UPDATE relationship_space_tokens SET last_used_at = $2::timestamptz WHERE id = $1`, [row.token_id, now]);
         await db.query(`UPDATE customer_relationship_spaces SET last_accessed_at = $2::timestamptz WHERE id = $1`, [row.relationship_space_id, now]);
         await db.query(
           `INSERT INTO relationship_space_events (
              id, organization_id, relationship_space_id, customer_id, event_type, actor_type, device_fingerprint, metadata_json, created_at
-           ) VALUES ($1, $2, $3, $4, 'PUBLIC_ACCESSED', 'PUBLIC', $5, '{}'::jsonb, $6::timestamptz)`,
+           ) VALUES ($1, $2::uuid, $3, $4, 'PUBLIC_ACCESSED', 'PUBLIC', $5, '{}'::jsonb, $6::timestamptz)`,
           [`revt_${crypto.randomUUID().slice(0, 12)}`, row.organization_id, row.relationship_space_id, row.customer_id, deviceFp, now]
         );
-
-        const cRes = await db.query<any>(`SELECT customer_name, city FROM customers WHERE organization_id = $1 AND id = $2`, [row.organization_id, row.customer_id]);
-        const pCnt = await db.query<any>(`SELECT COUNT(*)::int AS c FROM customer_purchases WHERE organization_id = $1 AND customer_id = $2`, [row.organization_id, row.customer_id]);
-        const organization = {
-          slug: String(row.org_slug), displayName: String(row.org_name), logoUrl: null, tagline: null,
-          primaryColor: '#d4af37', supportEmail: null, supportPhone: null, websiteUrl: null,
-          attribution: 'Powered by VIYAAN AI',
-        };
-        const dashboard = await buildBearerDashboard({
-          organizationId: String(row.organization_id), customerId: String(row.customer_id),
-          customerName: String(cRes.rows[0]?.customer_name || 'Customer'), city: cRes.rows[0]?.city || null,
-          status: row.space_status, organization,
-        });
-        return {
-          spaceStatus: row.space_status,
-          organization,
-          greetingName: safeGreetingName(cRes.rows[0]?.customer_name),
-          requiresVerification: Boolean(row.requires_verification),
-          portalLoginPath: `/portal/${encodeURIComponent(String(row.org_slug))}`,
-          summaryCounts: {
-            hasPurchasesOrBookings: Number(pCnt.rows[0]?.c || 0) > 0,
-            hasAuthorizedUpdates: dashboard.updates.length > 0 || Number(pCnt.rows[0]?.c || 0) > 0,
-            hasAuthorizedDocuments: dashboard.authorizedDocuments.length > 0 || Number(pCnt.rows[0]?.c || 0) > 0,
-          },
-          securityNotice: 'This personal link securely opens your customer space. Keep it private.',
-          dashboard,
-        };
+        const pCnt = await db.query<any>(
+          `SELECT COUNT(*)::int AS c FROM customer_purchases WHERE organization_id = $1::uuid AND customer_id = $2`,
+          [row.organization_id, row.customer_id]
+        );
+        return { row, purchaseCount: Number(pCnt.rows[0]?.c || 0) };
       });
+
+      const { row, purchaseCount } = resolved;
+      const organization = {
+        slug: String(row.org_slug),
+        displayName: String(row.org_name),
+        logoUrl: null,
+        tagline: null,
+        primaryColor: '#d4af37',
+        supportEmail: null,
+        supportPhone: null,
+        websiteUrl: null,
+        attribution: 'Powered by VIYAAN AI',
+      };
+      const customerDisplayName = String(row.customer_name || 'Customer');
+      const dashboard = await buildBearerDashboard({
+        organizationId: String(row.organization_id),
+        customerId: String(row.customer_id),
+        customerName: customerDisplayName,
+        city: row.customer_city ? String(row.customer_city) : null,
+        status: row.space_status,
+        organization,
+      });
+      return {
+        spaceStatus: row.space_status,
+        organization,
+        greetingName: safeGreetingName(customerDisplayName),
+        requiresVerification: Boolean(row.requires_verification),
+        portalLoginPath: `/portal/${encodeURIComponent(String(row.org_slug))}`,
+        summaryCounts: {
+          hasPurchasesOrBookings: purchaseCount > 0,
+          hasAuthorizedUpdates: dashboard.updates.length > 0 || purchaseCount > 0,
+          hasAuthorizedDocuments: dashboard.authorizedDocuments.length > 0 || purchaseCount > 0,
+        },
+        securityNotice: 'This personal link securely opens your customer space. Keep it private.',
+        dashboard,
+      };
     }
 
     const db = getDb();
@@ -1343,6 +1357,120 @@ export const relationshipSpaceService = {
     const tokenHash = hashRelationshipToken(rawToken);
     const now = new Date().toISOString();
     const deviceFp = hashDeviceFingerprint(deviceContext?.userAgent, deviceContext?.ip);
+
+    if (isPostgresEnabled()) {
+      const resolved = await withPostgresTransaction({}, async db => {
+        const tRes = await db.query<any>(
+          `SELECT token_id, token_status, organization_id, relationship_space_id,
+                  customer_id, space_status, org_slug, org_name
+           FROM public.resolve_relationship_token($1)`,
+          [tokenHash]
+        );
+        const row = tRes.rows[0];
+        if (!row || row.token_status !== 'ACTIVE' || row.space_status !== 'ACTIVE') {
+          throw new TenantDomainError(404, 'RELATIONSHIP_URL_INVALID', 'This relationship link is invalid or no longer active.');
+        }
+        return row;
+      });
+
+      const portalPayload = await verifyPortalJwt(portalAccessToken, String(resolved.organization_id));
+      if (!portalPayload.customerId || String(portalPayload.customerId) !== String(resolved.customer_id)) {
+        await withPostgresTransaction(
+          { tenantContext: { organizationId: String(resolved.organization_id), source: 'public' } },
+          async db => {
+            await db.query(
+              `INSERT INTO relationship_space_events (
+                 id, organization_id, relationship_space_id, customer_id, event_type, actor_type, actor_id, device_fingerprint, metadata_json, created_at
+               ) VALUES ($1, $2::uuid, $3, $4, 'VERIFICATION_FAILED', 'CUSTOMER', $5, $6, $7::jsonb, $8::timestamptz)`,
+              [
+                `revt_${crypto.randomUUID().slice(0, 12)}`,
+                resolved.organization_id,
+                resolved.relationship_space_id,
+                resolved.customer_id,
+                portalPayload.portalAccountId || null,
+                deviceFp,
+                JSON.stringify({ reason: 'CUSTOMER_MISMATCH' }),
+                now,
+              ]
+            );
+          }
+        );
+        throw new TenantDomainError(403, 'RELATIONSHIP_ACCESS_DENIED', 'Authenticated customer does not match this relationship space.');
+      }
+
+      const pgSnap = await withPostgresTransaction(
+        { tenantContext: { organizationId: String(resolved.organization_id), source: 'system' } },
+        async db => {
+          await db.query(
+            `INSERT INTO relationship_space_events (
+               id, organization_id, relationship_space_id, customer_id, event_type, actor_type, actor_id, device_fingerprint, metadata_json, created_at
+             ) VALUES ($1, $2::uuid, $3, $4, 'VERIFIED_ACCESSED', 'CUSTOMER', $5, $6, '{}'::jsonb, $7::timestamptz)`,
+            [
+              `revt_${crypto.randomUUID().slice(0, 12)}`,
+              resolved.organization_id,
+              resolved.relationship_space_id,
+              resolved.customer_id,
+              portalPayload.portalAccountId || resolved.customer_id,
+              deviceFp,
+              now,
+            ]
+          );
+          const cRes = await db.query<any>(
+            `SELECT customer_name, city, created_at FROM customers WHERE organization_id = $1::uuid AND id = $2`,
+            [resolved.organization_id, resolved.customer_id]
+          );
+          const pRes = await db.query<any>(
+            `SELECT preferred_channel FROM customer_preferences WHERE organization_id = $1::uuid AND customer_id = $2`,
+            [resolved.organization_id, resolved.customer_id]
+          );
+          const sRes = await db.query<any>(
+            `SELECT branding FROM organization_settings WHERE organization_id = $1::uuid`,
+            [resolved.organization_id]
+          );
+          return {
+            cust: cRes.rows[0] || null,
+            pref: pRes.rows[0] || null,
+            branding: parseJsonSafe<Record<string, any>>(sRes.rows[0]?.branding, {}),
+          };
+        }
+      );
+
+      const adapter = adapterRegistry.get('real_estate') || realEstateRelationshipAdapter;
+      const domainData = await adapter.loadVerifiedDomainData({
+        organizationId: String(resolved.organization_id),
+        customerId: String(resolved.customer_id),
+      });
+      const portalPath = `/portal/${encodeURIComponent(String(resolved.org_slug))}`;
+      return {
+        relationshipStatus: resolved.space_status,
+        organization: {
+          slug: String(resolved.org_slug),
+          displayName: String(resolved.org_name),
+          tagline: pgSnap.branding?.tagline || null,
+          primaryColor: pgSnap.branding?.primaryColor || '#d4af37',
+          supportEmail: pgSnap.branding?.supportEmail || null,
+          supportPhone: pgSnap.branding?.supportPhone || null,
+          websiteUrl: pgSnap.branding?.websiteUrl || null,
+        },
+        profile: {
+          displayName: String(pgSnap.cust?.customer_name || 'Customer'),
+          city: pgSnap.cust?.city || null,
+          preferredChannel: pgSnap.pref?.preferred_channel || null,
+          memberSince: pgSnap.cust?.created_at ? String(pgSnap.cust.created_at) : null,
+        },
+        purchasesAndBookings: domainData.purchasesAndBookings,
+        relevantItems: domainData.relevantItems,
+        updates: domainData.updates,
+        authorizedDocuments: domainData.authorizedDocuments,
+        communicationHistory: domainData.communicationHistory,
+        supportOptions: {
+          portalPath,
+          supportEmail: pgSnap.branding?.supportEmail || null,
+          supportPhone: pgSnap.branding?.supportPhone || null,
+          canStartConversation: true,
+        },
+      };
+    }
 
     const db = getDb();
     const row = db
@@ -1463,9 +1591,94 @@ export const relationshipSpaceService = {
   }> {
     assertStaffContext(ctx);
     const ensured = await this.ensureRelationshipSpace(ctx, { customerId: input.customerId, source: 'SHORT_LINK_SHARE' });
-    const db = getDb();
     const now = new Date().toISOString();
     const actor = 'userId' in ctx && ctx.userId ? ctx.userId : 'system';
+
+    if (isPostgresEnabled()) {
+      return withPostgresTransaction({ tenantContext: ctx }, async db => {
+        const sRes = await db.query<any>(
+          `SELECT * FROM customer_relationship_spaces WHERE organization_id = $1::uuid AND id = $2`,
+          [ctx.organizationId, ensured.space.id]
+        );
+        const spaceRow = sRes.rows[0];
+        if (!spaceRow) {
+          throw new TenantDomainError(404, 'RELATIONSHIP_NOT_FOUND', 'Relationship space not found.');
+        }
+        if (String(spaceRow.status).toUpperCase() === 'REVOKED' && !input.rotateIfExists) {
+          throw new TenantDomainError(
+            409,
+            'RELATIONSHIP_SPACE_REVOKED',
+            'Access to this personal space was revoked. Rotate/reissue a new link to restore access.'
+          );
+        }
+
+        const nextVersion = Number(spaceRow.active_token_version || 1) + (input.rotateIfExists ? 1 : 0);
+        const shortCode = buildCanonicalShareCode(ctx.organizationId, String(spaceRow.id), nextVersion);
+        const tokenHash = hashRelationshipToken(shortCode);
+        const tokenPrefix = shortCode.slice(0, 6);
+
+        if (input.rotateIfExists) {
+          await db.query(
+            `UPDATE relationship_space_tokens
+             SET status = 'ROTATED', revoked_at = $1::timestamptz, revoked_reason = 'Rotated for new short share link'
+             WHERE organization_id = $2::uuid AND relationship_space_id = $3 AND status = 'ACTIVE'`,
+            [now, ctx.organizationId, spaceRow.id]
+          );
+          await db.query(
+            `UPDATE customer_relationship_spaces SET active_token_version = $1, status = 'ACTIVE', updated_at = $2::timestamptz
+             WHERE organization_id = $3::uuid AND id = $4`,
+            [nextVersion, now, ctx.organizationId, spaceRow.id]
+          );
+        }
+
+        const existingTokRes = await db.query<any>(
+          `SELECT id FROM relationship_space_tokens
+           WHERE organization_id = $1::uuid AND relationship_space_id = $2 AND token_hash = $3 AND status = 'ACTIVE'`,
+          [ctx.organizationId, spaceRow.id, tokenHash]
+        );
+        const canonicalAlreadyIssued = Boolean(existingTokRes.rows[0]);
+        if (!canonicalAlreadyIssued) {
+          await db.query(
+            `INSERT INTO relationship_space_tokens (
+               id, organization_id, relationship_space_id, token_hash, token_prefix, token_version, status, created_by, created_at
+             ) VALUES ($1, $2::uuid, $3, $4, $5, $6, 'ACTIVE', $7, $8::timestamptz)`,
+            [`rst_${crypto.randomUUID().slice(0, 12)}`, ctx.organizationId, spaceRow.id, tokenHash, tokenPrefix, nextVersion, actor, now]
+          );
+        }
+
+        if (input.rotateIfExists || !canonicalAlreadyIssued) {
+          await db.query(
+            `INSERT INTO relationship_space_events (
+               id, organization_id, relationship_space_id, customer_id, event_type, actor_type, actor_id, metadata_json, created_at
+             ) VALUES ($1, $2::uuid, $3, $4, $5, 'STAFF', $6, $7::jsonb, $8::timestamptz)`,
+            [
+              `rse_${crypto.randomUUID().slice(0, 12)}`,
+              ctx.organizationId,
+              spaceRow.id,
+              input.customerId,
+              input.rotateIfExists ? 'TOKEN_ROTATED' : 'SHORT_LINK_ISSUED',
+              actor,
+              JSON.stringify({ tokenPrefix, tokenVersion: nextVersion, rotated: Boolean(input.rotateIfExists), reused: false }),
+              now,
+            ]
+          );
+        }
+
+        const updatedRes = await db.query<any>(
+          `SELECT * FROM customer_relationship_spaces WHERE organization_id = $1::uuid AND id = $2`,
+          [ctx.organizationId, spaceRow.id]
+        );
+        return {
+          space: mapSpaceRow(updatedRes.rows[0]),
+          shortCode,
+          shortRelationshipPath: buildRelationshipUrlPath(shortCode),
+          tokenVersion: nextVersion,
+          entropyBits: 95,
+        };
+      });
+    }
+
+    const db = getDb();
 
     const spaceRow = db
       .prepare(`SELECT * FROM customer_relationship_spaces WHERE organization_id = ? AND id = ?`)

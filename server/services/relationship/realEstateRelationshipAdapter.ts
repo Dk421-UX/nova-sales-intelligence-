@@ -33,12 +33,13 @@ export const realEstateRelationshipAdapter: RelationshipSpaceDomainAdapter = {
     const propertyIds = new Set<string>();
 
     if (isPostgresEnabled()) {
-      await withPostgresTransaction({ readOnly: true }, async db => {
-        await db.query(`SELECT set_config('app.current_organization_id', $1, true)`, [ctx.organizationId]);
+      await withPostgresTransaction(
+        { readOnly: true, tenantContext: { organizationId: ctx.organizationId, source: 'system' } },
+        async db => {
         const pRes = await db.query<any>(
           `SELECT * FROM customer_purchases
-           WHERE organization_id = $1 AND customer_id = $2
-           ORDER BY COALESCE(purchase_date, created_at::text) DESC LIMIT 50`,
+           WHERE organization_id = $1::uuid AND customer_id = $2
+           ORDER BY COALESCE(purchase_date::timestamptz, created_at) DESC LIMIT 50`,
           [ctx.organizationId, ctx.customerId]
         );
         for (const r of pRes.rows) {

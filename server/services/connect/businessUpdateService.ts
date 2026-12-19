@@ -379,7 +379,7 @@ async function loadCustomerPersonalizationContextPg(
     `SELECT project_name_raw, property_number_raw, purchase_reference
      FROM customer_purchases
      WHERE organization_id = $1::uuid AND customer_id = $2
-     ORDER BY COALESCE(purchase_date, created_at) DESC LIMIT 1`,
+     ORDER BY COALESCE(purchase_date::timestamptz, created_at) DESC LIMIT 1`,
     [organizationId, customerId]
   );
   const pRow = purch.rows[0];

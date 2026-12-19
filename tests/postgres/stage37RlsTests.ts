@@ -87,6 +87,7 @@ export async function runStage37RlsTests() {
 
   let workerPool: Pool | null = null;
   const prevAppUrl = process.env.DATABASE_APP_URL;
+  const prevConfigAppUrl = config.postgres.appDatabaseUrl;
   const prevEnforce = process.env.POSTGRES_ENFORCE_RESTRICTED_ROLE;
 
   try {
@@ -124,6 +125,7 @@ export async function runStage37RlsTests() {
 
     // 2. Verify privileged role rejection when enforcement is enabled
     delete process.env.DATABASE_APP_URL;
+    config.postgres.appDatabaseUrl = '';
     process.env.POSTGRES_ENFORCE_RESTRICTED_ROLE = 'true';
     await resetPostgresPoolForTests();
     await assert.rejects(() => assertRestrictedApplicationRole(), /Refusing privileged PostgreSQL application role/);
@@ -572,6 +574,7 @@ export async function runStage37RlsTests() {
     if (workerPool) await workerPool.end().catch(() => {});
     if (prevAppUrl !== undefined) process.env.DATABASE_APP_URL = prevAppUrl;
     else delete process.env.DATABASE_APP_URL;
+    config.postgres.appDatabaseUrl = prevConfigAppUrl;
     if (prevEnforce !== undefined) process.env.POSTGRES_ENFORCE_RESTRICTED_ROLE = prevEnforce;
     else delete process.env.POSTGRES_ENFORCE_RESTRICTED_ROLE;
 

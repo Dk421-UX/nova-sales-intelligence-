@@ -805,7 +805,7 @@ export const communicationOrchestrator = {
           const pRes = await pg.query<any>(
             `SELECT project_name_raw, property_number_raw, purchase_reference FROM customer_purchases
              WHERE organization_id = $1::uuid AND customer_id = $2
-             ORDER BY COALESCE(purchase_date, created_at) DESC LIMIT 1`,
+             ORDER BY COALESCE(purchase_date::timestamptz, created_at) DESC LIMIT 1`,
             [ctx.organizationId, customer.id]
           );
           return { customer, ct: ctRes.rows[0]?.val, cs: csRes.rows[0]?.consent_status, p: pRes.rows[0] || null };
