@@ -1,10 +1,27 @@
-import { Project, Property, LayoutPlan, Building, User, AuditLog } from '../types/models.ts';
+import { Project, Property, LayoutPlan, Building, User, AuditLog, OrganizationSummary, TenantContextSummary } from '../types/models.ts';
 
 const API_BASE = '/api';
+const AUTH_TOKEN_KEY = 'nova_auth_token';
+const ACTIVE_ORG_KEY = 'nova_active_org_id';
+const PUBLIC_WORKSPACE_KEY = 'nova_public_workspace_slug';
 
 function getAuthHeader(): Record<string, string> {
-  const token = localStorage.getItem('nova_auth_token');
+  const token = localStorage.getItem(AUTH_TOKEN_KEY);
   return token ? { 'Authorization': `Bearer ${token}` } : {};
+}
+
+function getTenantHeader(): Record<string, string> {
+  const orgId = localStorage.getItem(ACTIVE_ORG_KEY);
+  return orgId ? { 'X-Organization-Id': orgId } : {};
+}
+
+function getCrmHeaders(extra: Record<string, string> = {}): Record<string, string> {
+  return { ...getAuthHeader(), ...getTenantHeader(), ...extra };
+}
+
+function getPublicWorkspaceHeaders(extra: Record<string, string> = {}): Record<string, string> {
+  const slug = localStorage.getItem(PUBLIC_WORKSPACE_KEY);
+  return slug ? { 'X-Organization-Slug': slug, ...extra } : extra;
 }
 
 // Safe central request handler that guarantees proper JSON parsing and graceful error messages
@@ -20,7 +37,10 @@ async function request<T = any>(
 
   let res: Response;
   try {
-    res = await fetch(url, options);
+    // Workspace data is private and mutable. In particular, an import cleanup
+    // must be reflected by the next directory/analytics request rather than a
+    // browser cache entry from before the cleanup transaction committed.
+    res = await fetch(url, { ...options, cache: options.cache ?? 'no-store' });
   } catch (netErr: any) {
     // Polite bounded single retry for GET requests during server cold-wake
     const method = (options.method || 'GET').toUpperCase();
@@ -47,8 +67,9 @@ async function request<T = any>(
         ? data.error 
         : (data?.error?.message || data?.message || `${fallbackMessage} (HTTP ${res.status})`);
       const err: any = new Error(errorMsg);
+      err.status = res.status;
       err.data = data;
-      err.code = data?.error?.code;
+      err.code = data?.code || data?.error?.code;
       err.requiresMapping = data?.requiresMapping;
       err.availableHeaders = data?.availableHeaders;
       err.identifierCandidates = data?.identifierCandidates;
@@ -78,12 +99,69 @@ async function request<T = any>(
 
 export const api = {
   // -------------------------------------------------------------
+  // WORKSPACE / ORGANIZATION SELECTION
+  // -------------------------------------------------------------
+  getActiveOrganizationId(): string | null {
+    return localStorage.getItem(ACTIVE_ORG_KEY);
+  },
+
+  setActiveOrganizationId(organizationId: string | null): void {
+    if (organizationId) {
+      localStorage.setItem(ACTIVE_ORG_KEY, organizationId);
+    } else {
+      localStorage.removeItem(ACTIVE_ORG_KEY);
+    }
+  },
+
+  setPublicWorkspaceSlug(slug: string | null): void {
+    if (slug) {
+      localStorage.setItem(PUBLIC_WORKSPACE_KEY, slug);
+    } else {
+      localStorage.removeItem(PUBLIC_WORKSPACE_KEY);
+    }
+  },
+
+  clearWorkspaceState(): void {
+    localStorage.removeItem(AUTH_TOKEN_KEY);
+    localStorage.removeItem(ACTIVE_ORG_KEY);
+  },
+
+  async getOrganizations(): Promise<OrganizationSummary[]> {
+    const data = await request<{ organizations: OrganizationSummary[] }>(
+      '/organizations',
+      { headers: getCrmHeaders() },
+      'Failed to load organizations'
+    );
+    return data.organizations || [];
+  },
+
+  async createOrganization(payload: { slug: string; displayName: string; publicCatalogEnabled?: boolean }) {
+    return request(
+      '/organizations',
+      {
+        method: 'POST',
+        headers: getCrmHeaders({ 'Content-Type': 'application/json' }),
+        body: JSON.stringify(payload),
+      },
+      'Failed to create organization'
+    );
+  },
+
+  async getOrganizationContext(organizationId: string): Promise<{ organization: any; settings: any; tenantContext: TenantContextSummary }> {
+    return request(
+      `/organizations/${organizationId}`,
+      { headers: getCrmHeaders() },
+      'Failed to load organization workspace'
+    );
+  },
+
+  // -------------------------------------------------------------
   // PUBLIC CUSTOMER APIS
   // -------------------------------------------------------------
   async getPublicProjects(): Promise<Project[]> {
     const data = await request<{ success: boolean; projects: Project[] }>(
       '/public/projects',
-      {},
+      { headers: getPublicWorkspaceHeaders() },
       'Failed to load projects'
     );
     return data.projects || [];
@@ -92,7 +170,7 @@ export const api = {
   async getPublicProject(slug: string): Promise<Project> {
     const data = await request<{ success: boolean; project: Project }>(
       `/public/projects/${slug}`,
-      {},
+      { headers: getPublicWorkspaceHeaders() },
       'Failed to load project'
     );
     return data.project;
@@ -101,7 +179,7 @@ export const api = {
   async getProjectLayout(slug: string): Promise<LayoutPlan | null> {
     const data = await request<{ success: boolean; layout: LayoutPlan | null }>(
       `/public/projects/${slug}/layout`,
-      {},
+      { headers: getPublicWorkspaceHeaders() },
       'Failed to load layout'
     );
     return data.layout ?? null;
@@ -110,7 +188,7 @@ export const api = {
   async getProjectBuildings(slug: string): Promise<Building[]> {
     const data = await request<{ success: boolean; buildings: Building[] }>(
       `/public/projects/${slug}/buildings`,
-      {},
+      { headers: getPublicWorkspaceHeaders() },
       'Failed to load buildings'
     );
     return data.buildings || [];
@@ -123,7 +201,7 @@ export const api = {
     });
     const data = await request<{ success: boolean; properties: Property[]; total: number }>(
       `/public/properties?${query.toString()}`,
-      {},
+      { headers: getPublicWorkspaceHeaders() },
       'Failed to search properties'
     );
     return { properties: data.properties || [], total: data.total || 0 };
@@ -132,7 +210,7 @@ export const api = {
   async getPropertyById(id: string): Promise<Property> {
     const data = await request<{ success: boolean; property: Property }>(
       `/public/properties/${id}`,
-      {},
+      { headers: getPublicWorkspaceHeaders() },
       'Failed to load property'
     );
     return data.property;
@@ -143,7 +221,7 @@ export const api = {
       '/public/properties/compare',
       {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: getPublicWorkspaceHeaders({ 'Content-Type': 'application/json' }),
         body: JSON.stringify({ propertyIds })
       },
       'Failed to compare properties'
@@ -154,7 +232,7 @@ export const api = {
   async getProjectLayoutAnalysis(slug: string) {
     const data = await request<{ success: boolean; analysis: any }>(
       `/public/projects/${slug}/layout-analysis`,
-      {},
+      { headers: getPublicWorkspaceHeaders() },
       'Failed to load layout analysis'
     );
     return data.analysis;
@@ -165,7 +243,7 @@ export const api = {
       '/public/enquiries',
       {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: getPublicWorkspaceHeaders({ 'Content-Type': 'application/json' }),
         body: JSON.stringify(payload)
       },
       'Failed to submit enquiry'
@@ -180,7 +258,7 @@ export const api = {
       '/ai/ask',
       {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: getPublicWorkspaceHeaders({ 'Content-Type': 'application/json' }),
         body: JSON.stringify({ messages, projectSlug })
       },
       'AI Assistant unavailable'
@@ -207,18 +285,18 @@ export const api = {
   },
 
   async getMe(): Promise<User> {
-    const data = await request<{ user: User }>(
+    const data = await request<{ user: User; organizations?: OrganizationSummary[] }>(
       '/crm/auth/me',
-      { headers: getAuthHeader() },
+      { headers: getCrmHeaders() },
       'Unauthorized'
     );
-    return data.user;
+    return { ...data.user, organizations: data.organizations };
   },
 
   async getCrmProjects(): Promise<Project[]> {
     const data = await request<{ projects: Project[] }>(
       '/crm/projects',
-      { headers: getAuthHeader() },
+      { headers: getCrmHeaders() },
       'Failed to load projects'
     );
     return data.projects || [];
@@ -242,7 +320,7 @@ export const api = {
       '/crm/projects',
       {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json', ...getAuthHeader() },
+        headers: getCrmHeaders({ 'Content-Type': 'application/json' }),
         body: JSON.stringify(payload)
       },
       'Failed to create project'
@@ -255,7 +333,7 @@ export const api = {
       `/crm/projects/${id}`,
       {
         method: 'DELETE',
-        headers: getAuthHeader()
+        headers: getCrmHeaders()
       },
       'Failed to delete project'
     );
@@ -266,7 +344,7 @@ export const api = {
       `/crm/projects/${id}`,
       {
         method: 'PUT',
-        headers: { 'Content-Type': 'application/json', ...getAuthHeader() },
+        headers: getCrmHeaders({ 'Content-Type': 'application/json' }),
         body: JSON.stringify(updates)
       },
       'Failed to update project'
@@ -277,7 +355,7 @@ export const api = {
   async getProjectHealth(id: string) {
     const data = await request<{ health: any }>(
       `/crm/projects/${id}/health`,
-      { headers: getAuthHeader() },
+      { headers: getCrmHeaders() },
       'Failed to load project health'
     );
     return data.health;
@@ -288,7 +366,7 @@ export const api = {
       `/crm/projects/${id}/layout-analysis/approve`,
       {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json', ...getAuthHeader() },
+        headers: getCrmHeaders({ 'Content-Type': 'application/json' }),
         body: JSON.stringify(updates)
       },
       'Failed to approve layout analysis'
@@ -301,7 +379,7 @@ export const api = {
       `/crm/projects/${id}/reconfigure`,
       {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json', ...getAuthHeader() },
+        headers: getCrmHeaders({ 'Content-Type': 'application/json' }),
         body: JSON.stringify({ newType, reason })
       },
       'Failed to reconfigure project'
@@ -315,7 +393,7 @@ export const api = {
     });
     const data = await request<{ properties: Property[]; total: number }>(
       `/crm/properties?${query.toString()}`,
-      { headers: getAuthHeader() },
+      { headers: getCrmHeaders() },
       'Failed to load inventory'
     );
     return { properties: data.properties || [], total: data.total || 0 };
@@ -326,7 +404,7 @@ export const api = {
       '/crm/properties',
       {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json', ...getAuthHeader() },
+        headers: getCrmHeaders({ 'Content-Type': 'application/json' }),
         body: JSON.stringify(propertyData)
       },
       'Failed to create property'
@@ -339,7 +417,7 @@ export const api = {
       `/crm/properties/${id}?draft=${isDraft}`,
       {
         method: 'PUT',
-        headers: { 'Content-Type': 'application/json', ...getAuthHeader() },
+        headers: getCrmHeaders({ 'Content-Type': 'application/json' }),
         body: JSON.stringify(propertyData)
       },
       'Failed to update property'
@@ -352,7 +430,7 @@ export const api = {
       `/crm/properties/${id}/stage-status`,
       {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json', ...getAuthHeader() },
+        headers: getCrmHeaders({ 'Content-Type': 'application/json' }),
         body: JSON.stringify({ status })
       },
       'Failed to stage status'
@@ -365,7 +443,7 @@ export const api = {
       `/crm/properties/${id}/archive`,
       {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json', ...getAuthHeader() },
+        headers: getCrmHeaders({ 'Content-Type': 'application/json' }),
         body: JSON.stringify({ reason })
       },
       'Failed to archive property'
@@ -377,7 +455,7 @@ export const api = {
       `/crm/properties/${propertyId}/geometry`,
       {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json', ...getAuthHeader() },
+        headers: getCrmHeaders({ 'Content-Type': 'application/json' }),
         body: JSON.stringify({ layoutId, geometryData })
       },
       'Failed to save geometry'
@@ -386,7 +464,7 @@ export const api = {
 
   async getPendingDrafts(projectId?: string) {
     const url = projectId ? `/crm/drafts?projectId=${projectId}` : '/crm/drafts';
-    return request(url, { headers: getAuthHeader() }, 'Failed to load drafts');
+    return request(url, { headers: getCrmHeaders() }, 'Failed to load drafts');
   },
 
   async publishDrafts(projectId: string) {
@@ -394,7 +472,7 @@ export const api = {
       '/crm/publish',
       {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json', ...getAuthHeader() },
+        headers: getCrmHeaders({ 'Content-Type': 'application/json' }),
         body: JSON.stringify({ projectId })
       },
       'Failed to publish'
@@ -406,7 +484,7 @@ export const api = {
       '/crm/discard-drafts',
       {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json', ...getAuthHeader() },
+        headers: getCrmHeaders({ 'Content-Type': 'application/json' }),
         body: JSON.stringify({ projectId })
       },
       'Failed to discard drafts'
@@ -420,7 +498,7 @@ export const api = {
       '/crm/excel/sheets',
       {
         method: 'POST',
-        headers: getAuthHeader(),
+        headers: getCrmHeaders(),
         body: formData
       },
       'Failed to parse Excel workbook'
@@ -431,7 +509,7 @@ export const api = {
     const url = projectId ? `/crm/audit-logs?projectId=${projectId}` : '/crm/audit-logs';
     const data = await request<{ logs: AuditLog[] }>(
       url,
-      { headers: getAuthHeader() },
+      { headers: getCrmHeaders() },
       'Failed to load audit logs'
     );
     return data.logs || [];
@@ -440,7 +518,7 @@ export const api = {
   async getProjectLayouts(projectId: string) {
     const data = await request<{ layouts: any[] }>(
       `/crm/projects/${projectId}/layouts`,
-      { headers: getAuthHeader() },
+      { headers: getCrmHeaders() },
       'Failed to fetch project layouts'
     );
     return data.layouts || [];
@@ -456,7 +534,7 @@ export const api = {
       `/crm/projects/${projectId}/layout`,
       {
         method: 'POST',
-        headers: getAuthHeader(),
+        headers: getCrmHeaders(),
         body: formData
       },
       'Failed to upload layout'
@@ -468,7 +546,7 @@ export const api = {
       `/crm/projects/${projectId}/layouts/${layoutId}/publish`,
       {
         method: 'POST',
-        headers: getAuthHeader()
+        headers: getCrmHeaders()
       },
       'Failed to publish layout'
     );
@@ -479,7 +557,7 @@ export const api = {
       `/crm/projects/${projectId}/layouts/${layoutId}`,
       {
         method: 'DELETE',
-        headers: getAuthHeader()
+        headers: getCrmHeaders()
       },
       'Failed to delete layout'
     );
@@ -490,7 +568,7 @@ export const api = {
       `/crm/projects/${projectId}/layout`,
       {
         method: 'DELETE',
-        headers: getAuthHeader()
+        headers: getCrmHeaders()
       },
       'Failed to deactivate layout'
     );
@@ -508,7 +586,7 @@ export const api = {
       '/crm/excel/preview',
       {
         method: 'POST',
-        headers: getAuthHeader(),
+        headers: getCrmHeaders(),
         body: formData
       },
       'Failed to generate preview'
@@ -524,7 +602,7 @@ export const api = {
       '/crm/excel/apply',
       {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json', ...getAuthHeader() },
+        headers: getCrmHeaders({ 'Content-Type': 'application/json' }),
         body: JSON.stringify({
           importId,
           skipInvalid: options?.skipInvalid,
@@ -540,10 +618,2868 @@ export const api = {
       `/crm/projects/${projectId}/clear-inventory`,
       {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json', ...getAuthHeader() },
+        headers: getCrmHeaders({ 'Content-Type': 'application/json' }),
         body: JSON.stringify({ confirmation })
       },
       'Failed to clear project inventory'
     );
-  }
+  },
+
+  // -------------------------------------------------------------
+  // STAGE 4.1 UNIVERSAL REAL ESTATE DATA INGESTION ENGINE
+  // -------------------------------------------------------------
+  async getIngestionSchema() {
+    return request<{ success: boolean; categories: any[]; canonicalFields: any[] }>(
+      '/crm/ingestion/schema',
+      { headers: getCrmHeaders() },
+      'Failed to load ingestion schema'
+    );
+  },
+
+  async listIngestionTemplates(category?: string) {
+    const query = category ? `?category=${encodeURIComponent(category)}` : '';
+    return request<{ success: boolean; templates: any[] }>(
+      `/crm/ingestion/templates${query}`,
+      { headers: getCrmHeaders() },
+      'Failed to load mapping templates'
+    );
+  },
+
+  async saveIngestionTemplate(input: {
+    name: string;
+    datasetCategory: string;
+    columnMappings: Record<string, string>;
+  }) {
+    return request<{ success: boolean; template: any }>(
+      '/crm/ingestion/templates',
+      {
+        method: 'POST',
+        headers: getCrmHeaders({ 'Content-Type': 'application/json' }),
+        body: JSON.stringify(input),
+      },
+      'Failed to save mapping template'
+    );
+  },
+
+  async uploadAndAnalyzeIngestion(
+    file: File,
+    options?: {
+      projectId?: string | null;
+      sheetName?: string;
+      datasetCategory?: string;
+      templateId?: string | null;
+      manualMappings?: Record<string, string>;
+    }
+  ) {
+    const formData = new FormData();
+    formData.append('file', file);
+    if (options?.projectId) formData.append('projectId', options.projectId);
+    if (options?.sheetName) formData.append('sheetName', options.sheetName);
+    if (options?.datasetCategory) formData.append('datasetCategory', options.datasetCategory);
+    if (options?.templateId) formData.append('templateId', options.templateId);
+    if (options?.manualMappings) formData.append('manualMappings', JSON.stringify(options.manualMappings));
+
+    return request<{ success: boolean; analysis: any }>(
+      '/crm/ingestion/upload-analyze',
+      {
+        method: 'POST',
+        headers: getCrmHeaders(),
+        body: formData,
+      },
+      'Failed to analyze uploaded dataset'
+    );
+  },
+
+  async reanalyzeIngestion(
+    importId: string,
+    options: {
+      projectId?: string | null;
+      sheetName?: string;
+      explicitCategory?: string;
+      manualMappings?: Record<string, string>;
+      templateId?: string | null;
+    }
+  ) {
+    return request<{ success: boolean; analysis: any }>(
+      `/crm/ingestion/${encodeURIComponent(importId)}/reanalyze`,
+      {
+        method: 'POST',
+        headers: getCrmHeaders({ 'Content-Type': 'application/json' }),
+        body: JSON.stringify(options),
+      },
+      'Failed to reanalyze stored import'
+    );
+  },
+
+  async approveIngestion(importId: string, options?: { skipInvalid?: boolean; allowWarnings?: boolean }) {
+    return request<any>(
+      `/crm/ingestion/${encodeURIComponent(importId)}/approve`,
+      {
+        method: 'POST',
+        headers: getCrmHeaders({ 'Content-Type': 'application/json' }),
+        body: JSON.stringify(options || { skipInvalid: true, allowWarnings: true }),
+      },
+      'Failed to execute approved import'
+    );
+  },
+
+  async retryIngestion(importId: string) {
+    return request<any>(
+      `/crm/ingestion/${encodeURIComponent(importId)}/retry`,
+      {
+        method: 'POST',
+        headers: getCrmHeaders({ 'Content-Type': 'application/json' }),
+      },
+      'Failed to retry import'
+    );
+  },
+
+  async cancelIngestion(importId: string) {
+    return request<any>(
+      `/crm/ingestion/${encodeURIComponent(importId)}/cancel`,
+      {
+        method: 'POST',
+        headers: getCrmHeaders({ 'Content-Type': 'application/json' }),
+      },
+      'Failed to cancel import'
+    );
+  },
+
+  async listIngestionHistory(limit = 30, offset = 0) {
+    return request<{ success: boolean; imports: any[] }>(
+      `/crm/ingestion/history?limit=${limit}&offset=${offset}`,
+      { headers: getCrmHeaders() },
+      'Failed to load import history'
+    );
+  },
+
+  async getIngestionDetail(
+    importId: string,
+    filters?: { validationTier?: string; duplicateStatus?: string; limit?: number; offset?: number }
+  ) {
+    const params = new URLSearchParams();
+    if (filters?.validationTier) params.set('validationTier', filters.validationTier);
+    if (filters?.duplicateStatus) params.set('duplicateStatus', filters.duplicateStatus);
+    if (filters?.limit) params.set('limit', String(filters.limit));
+    if (filters?.offset) params.set('offset', String(filters.offset));
+    const qs = params.toString();
+    return request<{ success: boolean; importRecord: any; rows: any[]; duplicateCandidates: any[] }>(
+      `/crm/ingestion/${encodeURIComponent(importId)}${qs ? `?${qs}` : ''}`,
+      { headers: getCrmHeaders() },
+      'Failed to fetch import details'
+    );
+  },
+
+  async downloadIngestionReportCsv(importId: string): Promise<string> {
+    const res = await fetch(`${API_BASE}/crm/ingestion/${encodeURIComponent(importId)}/report?format=csv`, {
+      headers: getCrmHeaders(),
+    });
+    if (!res.ok) {
+      throw new Error(`Failed to download validation report (HTTP ${res.status}).`);
+    }
+    return res.text();
+  },
+
+  // -------------------------------------------------------------
+  // STAGE 4.2 UNIVERSAL SAAS AUTH, ONBOARDING, INVITATIONS,
+  // CROSS-DATASET RELATIONSHIPS & CUSTOMER 360 APIS
+  // -------------------------------------------------------------
+  async getPlatformMeta() {
+    return request<{
+      success: boolean;
+      productName: string;
+      productTagline: string;
+      publicShowcases: Array<{ slug: string; displayName: string; businessCategory: string; tagline?: string }>;
+    }>('/saas/platform-meta', {}, 'Failed to load platform metadata');
+  },
+
+  async registerSaasUser(payload: { email: string; password: string; displayName: string; username?: string }) {
+    const data = await request<any>(
+      '/saas/auth/register',
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+      },
+      'Registration failed'
+    );
+    if (data.token) localStorage.setItem(AUTH_TOKEN_KEY, data.token);
+    return data;
+  },
+
+  async loginSaasUser(identifier: string, password: string) {
+    const data = await request<any>(
+      '/saas/auth/login',
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ identifier, password }),
+      },
+      'Sign in failed'
+    );
+    if (data.token) localStorage.setItem(AUTH_TOKEN_KEY, data.token);
+    return data;
+  },
+
+  async getSaasSession() {
+    return request<{ success: boolean; user: any; organizations: OrganizationSummary[] }>(
+      '/saas/auth/me',
+      { headers: getCrmHeaders() },
+      'Failed to load session'
+    );
+  },
+
+  async forgotPassword(email: string) {
+    return request<{ success: boolean; requested: boolean; resetToken?: string }>(
+      '/saas/auth/forgot-password',
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ email }),
+      },
+      'Failed to initiate password reset'
+    );
+  },
+
+  async resetPassword(token: string, newPassword: string) {
+    return request<{ success: boolean; reset: boolean }>(
+      '/saas/auth/reset-password',
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ token, newPassword }),
+      },
+      'Failed to reset password'
+    );
+  },
+
+  async changePassword(currentPassword: string, newPassword: string) {
+    const data = await request<{ success: boolean; changed: boolean; token: string }>(
+      '/saas/auth/change-password',
+      {
+        method: 'POST',
+        headers: getCrmHeaders({ 'Content-Type': 'application/json' }),
+        body: JSON.stringify({ currentPassword, newPassword }),
+      },
+      'Failed to update password'
+    );
+    if (data.token) localStorage.setItem(AUTH_TOKEN_KEY, data.token);
+    return data;
+  },
+
+  async onboardCompany(payload: {
+    companyName: string;
+    organizationSlug?: string;
+    businessCategory?: string;
+    businessEmail?: string;
+    contactPhone?: string;
+    country?: string;
+    publicCatalogEnabled?: boolean;
+    account?: { email: string; password: string; displayName: string; username?: string };
+  }) {
+    const data = await request<any>(
+      '/saas/onboarding',
+      {
+        method: 'POST',
+        headers: getCrmHeaders({ 'Content-Type': 'application/json' }),
+        body: JSON.stringify(payload),
+      },
+      'Company registration failed'
+    );
+    if (data.token) localStorage.setItem(AUTH_TOKEN_KEY, data.token);
+    if (data.organization?.id) localStorage.setItem(ACTIVE_ORG_KEY, data.organization.id);
+    return data;
+  },
+
+  async uploadWorkspaceLogo(organizationId: string, file: File) {
+    const fd = new FormData();
+    fd.append('logo', file);
+    return request<{ success: boolean; hasLogo: boolean; mimeType: string; sizeBytes: number }>(
+      `/saas/workspaces/${encodeURIComponent(organizationId)}/logo`,
+      {
+        method: 'POST',
+        headers: getCrmHeaders(),
+        body: fd,
+      },
+      'Failed to upload company logo'
+    );
+  },
+
+  async deleteWorkspaceLogo(organizationId: string) {
+    return request<{ success: boolean; hasLogo: boolean }>(
+      `/saas/workspaces/${encodeURIComponent(organizationId)}/logo`,
+      {
+        method: 'DELETE',
+        headers: getCrmHeaders(),
+      },
+      'Failed to remove company logo'
+    );
+  },
+
+  async fetchWorkspaceLogoBlobUrl(organizationId: string): Promise<string | null> {
+    try {
+      const res = await fetch(`${API_BASE}/saas/workspaces/${encodeURIComponent(organizationId)}/logo`, {
+        headers: getCrmHeaders(),
+      });
+      if (!res.ok) return null;
+      const blob = await res.blob();
+      return URL.createObjectURL(blob);
+    } catch {
+      return null;
+    }
+  },
+
+  async getSaasWorkspaces(): Promise<OrganizationSummary[]> {
+    const data = await request<{ success: boolean; organizations: OrganizationSummary[] }>(
+      '/saas/workspaces',
+      { headers: getCrmHeaders() },
+      'Failed to load workspaces'
+    );
+    return data.organizations || [];
+  },
+
+  async getWorkspaceConfig(organizationId: string) {
+    return request<{ success: boolean; organization: any; settings: any; applicationProfile?: any; tenantContext: any }>(
+      `/saas/workspaces/${encodeURIComponent(organizationId)}/config`,
+      { headers: getCrmHeaders() },
+      'Failed to load workspace settings'
+    );
+  },
+
+  async updateWorkspaceConfig(organizationId: string, payload: Record<string, unknown>) {
+    return request<{ success: boolean }>(
+      `/saas/workspaces/${encodeURIComponent(organizationId)}/config`,
+      {
+        method: 'PATCH',
+        headers: getCrmHeaders({ 'Content-Type': 'application/json' }),
+        body: JSON.stringify(payload),
+      },
+      'Failed to update workspace settings'
+    );
+  },
+
+  async submitPublicContact(payload: {
+    fullName: string;
+    workEmail: string;
+    companyName: string;
+    industry?: string;
+    message: string;
+    website?: string;
+  }) {
+    return request<{ success: boolean; referenceId: string; message: string }>(
+      '/saas/contact',
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+      },
+      'Failed to submit contact request'
+    );
+  },
+
+  async inspectInvitation(token: string) {
+    return request<{ success: boolean; invitation: any }>(
+      `/saas/invitations/inspect?token=${encodeURIComponent(token)}`,
+      {},
+      'Failed to inspect invitation'
+    );
+  },
+
+  async acceptInvitation(token: string) {
+    return request<{ success: boolean; organizationId: string; roleKeys: string[]; organizations: OrganizationSummary[] }>(
+      '/saas/invitations/accept',
+      {
+        method: 'POST',
+        headers: getCrmHeaders({ 'Content-Type': 'application/json' }),
+        body: JSON.stringify({ token }),
+      },
+      'Failed to accept invitation'
+    );
+  },
+
+  async listWorkspaceInvitations(organizationId: string) {
+    return request<{ success: boolean; invitations: any[] }>(
+      `/saas/workspaces/${encodeURIComponent(organizationId)}/invitations`,
+      { headers: getCrmHeaders() },
+      'Failed to load invitations'
+    );
+  },
+
+  async createWorkspaceInvitation(organizationId: string, payload: { email: string; roleKeys: string[]; expiresInHours?: number }) {
+    return request<{ success: boolean; invitation: any; inviteToken: string }>(
+      `/saas/workspaces/${encodeURIComponent(organizationId)}/invitations`,
+      {
+        method: 'POST',
+        headers: getCrmHeaders({ 'Content-Type': 'application/json' }),
+        body: JSON.stringify(payload),
+      },
+      'Failed to create invitation'
+    );
+  },
+
+  async revokeWorkspaceInvitation(organizationId: string, invitationId: string) {
+    return request<{ success: boolean }>(
+      `/saas/workspaces/${encodeURIComponent(organizationId)}/invitations/${encodeURIComponent(invitationId)}/revoke`,
+      { method: 'POST', headers: getCrmHeaders() },
+      'Failed to revoke invitation'
+    );
+  },
+
+  async listWorkspaceMembers(organizationId: string) {
+    return request<{ success: boolean; members: any[] }>(
+      `/saas/workspaces/${encodeURIComponent(organizationId)}/members`,
+      { headers: getCrmHeaders() },
+      'Failed to load workspace members'
+    );
+  },
+
+  async updateWorkspaceMemberStatus(organizationId: string, membershipId: string, status: 'ACTIVE' | 'SUSPENDED' | 'REVOKED') {
+    return request<{ success: boolean }>(
+      `/saas/workspaces/${encodeURIComponent(organizationId)}/members/${encodeURIComponent(membershipId)}`,
+      {
+        method: 'PATCH',
+        headers: getCrmHeaders({ 'Content-Type': 'application/json' }),
+        body: JSON.stringify({ status }),
+      },
+      'Failed to update membership status'
+    );
+  },
+
+  async updateWorkspaceMemberRole(organizationId: string, membershipId: string, roleKeys: string[]) {
+    return request<{ success: boolean; roleKeys?: string[] }>(
+      `/saas/workspaces/${encodeURIComponent(organizationId)}/members/${encodeURIComponent(membershipId)}`,
+      {
+        method: 'PATCH',
+        headers: getCrmHeaders({ 'Content-Type': 'application/json' }),
+        body: JSON.stringify({ roleKeys }),
+      },
+      'Failed to update member role'
+    );
+  },
+
+  async listDatasetRelationships() {
+    return request<{ success: boolean; relationships: any[] }>(
+      '/crm/ingestion/relationships',
+      { headers: getCrmHeaders() },
+      'Failed to load dataset relationships'
+    );
+  },
+
+  async discoverDatasetRelationships(importId?: string) {
+    return request<{ success: boolean; newlyDiscovered: number; relationships: any[] }>(
+      '/crm/ingestion/relationships/discover',
+      {
+        method: 'POST',
+        headers: getCrmHeaders({ 'Content-Type': 'application/json' }),
+        body: JSON.stringify(importId ? { importId } : {}),
+      },
+      'Failed to discover cross-dataset relationships'
+    );
+  },
+
+  async updateDatasetRelationshipStatus(relationshipId: string, status: 'CONFIRMED' | 'DISMISSED') {
+    return request<{ success: boolean }>(
+      `/crm/ingestion/relationships/${encodeURIComponent(relationshipId)}`,
+      {
+        method: 'PATCH',
+        headers: getCrmHeaders({ 'Content-Type': 'application/json' }),
+        body: JSON.stringify({ status }),
+      },
+      'Failed to update relationship status'
+    );
+  },
+
+  async listCustomers(filters?: { q?: string; city?: string; status?: string; verificationStatus?: string; segmentId?: string; sortBy?: string; limit?: number; offset?: number }) {
+    const params = new URLSearchParams();
+    if (filters?.q) params.set('q', filters.q);
+    if (filters?.city) params.set('city', filters.city);
+    if (filters?.status) params.set('status', filters.status);
+    if (filters?.verificationStatus) params.set('verificationStatus', filters.verificationStatus);
+    if (filters?.segmentId) params.set('segmentId', filters.segmentId);
+    if (filters?.sortBy) params.set('sortBy', filters.sortBy);
+    if (typeof filters?.limit === 'number') params.set('limit', String(filters.limit));
+    if (typeof filters?.offset === 'number') params.set('offset', String(filters.offset));
+    const qs = params.toString();
+    return request<{ success: boolean; customers: any[]; totalCount?: number; limit?: number; offset?: number }>(
+      `/crm/customers${qs ? `?${qs}` : ''}`,
+      { headers: getCrmHeaders() },
+      'Failed to load customers'
+    );
+  },
+
+  async listCustomerIds(filters?: { q?: string; city?: string; status?: string; verificationStatus?: string; segmentId?: string; limit?: number }) {
+    const params = new URLSearchParams();
+    if (filters?.q) params.set('q', filters.q);
+    if (filters?.city) params.set('city', filters.city);
+    if (filters?.status) params.set('status', filters.status);
+    if (filters?.verificationStatus) params.set('verificationStatus', filters.verificationStatus);
+    if (filters?.segmentId) params.set('segmentId', filters.segmentId);
+    if (typeof filters?.limit === 'number') params.set('limit', String(filters.limit));
+    const qs = params.toString();
+    return request<{ success: boolean; ids: string[]; totalCount: number; truncated: boolean }>(
+      `/crm/customers/ids${qs ? `?${qs}` : ''}`,
+      { headers: getCrmHeaders() },
+      'Failed to load matching customer IDs'
+    );
+  },
+
+  async getCustomerDeletionImpact(customerId: string) {
+    return request<{ success: boolean; impact: any }>(
+      `/crm/customers/${encodeURIComponent(customerId)}/deletion-impact`,
+      { headers: getCrmHeaders() },
+      'Failed to check customer deletion impact'
+    );
+  },
+
+  async deleteCustomer(customerId: string, payload: { confirmName: string; reason?: string | null; permanent?: boolean }) {
+    return request<{ success: boolean; deleted: boolean; mode: 'SOFT_DELETE' | 'PERMANENT_DELETE'; customerId: string; customerName: string; deletedAt: string }>(
+      `/crm/customers/${encodeURIComponent(customerId)}`,
+      { method: 'DELETE', headers: getCrmHeaders({ 'Content-Type': 'application/json' }), body: JSON.stringify(payload) },
+      'Failed to delete customer'
+    );
+  },
+
+  async restoreCustomer(customerId: string) {
+    return request<{ success: boolean; customer: any }>(
+      `/crm/customers/${encodeURIComponent(customerId)}/restore`,
+      { method: 'POST', headers: getCrmHeaders({ 'Content-Type': 'application/json' }), body: '{}' },
+      'Failed to restore customer'
+    );
+  },
+
+  async updateCustomerContact(
+    customerId: string,
+    contactId: string,
+    payload: { value?: string; isPrimary?: boolean; verificationStatus?: 'UNVERIFIED' | 'PENDING_REVIEW' | 'VERIFIED' | 'DISPUTED' }
+  ) {
+    return request<{ success: boolean; contact: any }>(
+      `/crm/customers/${encodeURIComponent(customerId)}/contacts/${encodeURIComponent(contactId)}`,
+      { method: 'PATCH', headers: getCrmHeaders({ 'Content-Type': 'application/json' }), body: JSON.stringify(payload) },
+      'Failed to update customer contact'
+    );
+  },
+
+  async getCustomer360(customerId: string) {
+    return request<{
+      success: boolean;
+      customer: any;
+      contacts: any[];
+      purchases: any[];
+      provenance: any[];
+      aliases?: any[];
+      mergeHistory?: any[];
+      qualityIssues?: any[];
+      lifecycleEvents?: any[];
+      activities?: any[];
+      followups?: any[];
+      recommendations?: any[];
+      preferences?: any;
+      consents?: any[];
+      communications?: any[];
+      enquiries?: any[];
+      dataReliability?: any;
+      relationshipTimeline?: any;
+      inactivityState?: any;
+      relationshipInsights?: any[];
+    }>(
+      `/crm/customers/${encodeURIComponent(customerId)}`,
+      { headers: getCrmHeaders() },
+      'Failed to load customer profile'
+    );
+  },
+
+  async createCustomer(payload: any) {
+    return request<{ success: boolean; customer: any }>(
+      '/crm/customers',
+      {
+        method: 'POST',
+        headers: getCrmHeaders({ 'Content-Type': 'application/json' }),
+        body: JSON.stringify(payload),
+      },
+      'Failed to create customer'
+    );
+  },
+
+  async addCustomerContact(customerId: string, payload: { contactType: string; value: string; isPrimary?: boolean }) {
+    return request<{ success: boolean; contact: any }>(
+      `/crm/customers/${encodeURIComponent(customerId)}/contacts`,
+      {
+        method: 'POST',
+        headers: getCrmHeaders({ 'Content-Type': 'application/json' }),
+        body: JSON.stringify(payload),
+      },
+      'Failed to add customer contact'
+    );
+  },
+
+  async listPurchases(filters?: { customerId?: string; projectId?: string }) {
+    const params = new URLSearchParams();
+    if (filters?.customerId) params.set('customerId', filters.customerId);
+    if (filters?.projectId) params.set('projectId', filters.projectId);
+    const qs = params.toString();
+    return request<{ success: boolean; purchases: any[] }>(
+      `/crm/customers/purchases/ledger${qs ? `?${qs}` : ''}`,
+      { headers: getCrmHeaders() },
+      'Failed to load purchase ledger'
+    );
+  },
+
+  async createPurchase(payload: any) {
+    return request<{ success: boolean; purchase: any }>(
+      '/crm/customers/purchases',
+      {
+        method: 'POST',
+        headers: getCrmHeaders({ 'Content-Type': 'application/json' }),
+        body: JSON.stringify(payload),
+      },
+      'Failed to record purchase'
+    );
+  },
+
+  async getWorkspaceAnalytics() {
+    return request<{ success: boolean; analytics: any }>(
+      '/crm/customers/analytics/summary',
+      { headers: getCrmHeaders() },
+      'Failed to load workspace analytics'
+    );
+  },
+
+  async logoutSaasSession() {
+    try {
+      await request<{ success: boolean }>(
+        '/saas/auth/logout',
+        { method: 'POST', headers: getCrmHeaders() },
+        'Failed to sign out'
+      );
+    } catch {
+      // Always clear local state even if token already expired
+    } finally {
+      this.clearWorkspaceState();
+    }
+  },
+
+  // --- Stage 4.3: Record Quality, Duplicate Review, Conflicts & Merge Management ---
+  async getQualityOverview() {
+    return request<{ success: boolean; overview: any }>(
+      '/crm/quality/overview',
+      { headers: getCrmHeaders() },
+      'Failed to load record quality overview'
+    );
+  },
+
+  async updateQualityRules(payload: Record<string, unknown>) {
+    return request<{ success: boolean; rules: any }>(
+      '/crm/quality/rules',
+      {
+        method: 'PATCH',
+        headers: getCrmHeaders({ 'Content-Type': 'application/json' }),
+        body: JSON.stringify(payload),
+      },
+      'Failed to update standardization rules'
+    );
+  },
+
+  async runQualityAssessment() {
+    return request<{ success: boolean; summary: any }>(
+      '/crm/quality/assess',
+      { method: 'POST', headers: getCrmHeaders() },
+      'Failed to run record quality scan'
+    );
+  },
+
+  async listQualityIssues(filters?: { status?: string; severity?: string }) {
+    const params = new URLSearchParams();
+    if (filters?.status) params.set('status', filters.status);
+    if (filters?.severity) params.set('severity', filters.severity);
+    const qs = params.toString();
+    return request<{ success: boolean; issues: any[] }>(
+      `/crm/quality/issues${qs ? `?${qs}` : ''}`,
+      { headers: getCrmHeaders() },
+      'Failed to load record quality issues'
+    );
+  },
+
+  async updateQualityIssueStatus(issueId: string, status: 'OPEN' | 'RESOLVED' | 'DISMISSED') {
+    return request<{ success: boolean; issue: any }>(
+      `/crm/quality/issues/${encodeURIComponent(issueId)}`,
+      {
+        method: 'PATCH',
+        headers: getCrmHeaders({ 'Content-Type': 'application/json' }),
+        body: JSON.stringify({ status }),
+      },
+      'Failed to update issue status'
+    );
+  },
+
+  async listDuplicateCandidates(status?: string) {
+    const qs = status ? `?status=${encodeURIComponent(status)}` : '';
+    return request<{ success: boolean; candidates: any[] }>(
+      `/crm/quality/candidates${qs}`,
+      { headers: getCrmHeaders() },
+      'Failed to load duplicate customer candidates'
+    );
+  },
+
+  async updateCandidateDecision(
+    candidateId: string,
+    decision: 'PENDING_REVIEW' | 'APPROVED' | 'REJECTED' | 'DEFERRED' | 'CLOSED',
+    reviewNotes?: string
+  ) {
+    return request<{ success: boolean; candidate: any }>(
+      `/crm/quality/candidates/${encodeURIComponent(candidateId)}/decision`,
+      {
+        method: 'PATCH',
+        headers: getCrmHeaders({ 'Content-Type': 'application/json' }),
+        body: JSON.stringify({ decision, reviewNotes }),
+      },
+      'Failed to record review decision'
+    );
+  },
+
+  async listFieldConflicts(status?: string) {
+    const qs = status ? `?status=${encodeURIComponent(status)}` : '';
+    return request<{ success: boolean; conflicts: any[] }>(
+      `/crm/quality/conflicts${qs}`,
+      { headers: getCrmHeaders() },
+      'Failed to load information conflicts'
+    );
+  },
+
+  async resolveFieldConflict(
+    conflictId: string,
+    payload: { resolution: 'RESOLVED_LEFT' | 'RESOLVED_RIGHT' | 'RESOLVED_CUSTOM' | 'DISMISSED'; customValue?: string; resolutionNotes?: string }
+  ) {
+    return request<{ success: boolean; conflict: any }>(
+      `/crm/quality/conflicts/${encodeURIComponent(conflictId)}/resolve`,
+      {
+        method: 'PATCH',
+        headers: getCrmHeaders({ 'Content-Type': 'application/json' }),
+        body: JSON.stringify(payload),
+      },
+      'Failed to resolve information conflict'
+    );
+  },
+
+  async listMergeHistory() {
+    return request<{ success: boolean; merges: any[] }>(
+      '/crm/quality/merges',
+      { headers: getCrmHeaders() },
+      'Failed to load merge history'
+    );
+  },
+
+  async executeCustomerMerge(payload: {
+    survivingCustomerId: string;
+    mergedCustomerId: string;
+    candidateId?: string | null;
+    idempotencyKey?: string;
+    preferredFields?: { customerName?: string; city?: string; address?: string };
+    notes?: string;
+  }) {
+    return request<{ success: boolean; merge: any; idempotentReplay: boolean }>(
+      '/crm/quality/merges',
+      {
+        method: 'POST',
+        headers: getCrmHeaders({ 'Content-Type': 'application/json' }),
+        body: JSON.stringify(payload),
+      },
+      'Failed to merge customer profiles'
+    );
+  },
+
+  async remediateCustomerMerge(mergeId: string, notes?: string) {
+    return request<{ success: boolean; merge: any }>(
+      `/crm/quality/merges/${encodeURIComponent(mergeId)}/remediate`,
+      {
+        method: 'POST',
+        headers: getCrmHeaders({ 'Content-Type': 'application/json' }),
+        body: JSON.stringify({ notes }),
+      },
+      'Failed to restore merged customer profile'
+    );
+  },
+
+  // --- Stage 4.4: Customer Relationship & Retention Intelligence ---
+  async getRetentionDashboard() {
+    return request<{ success: boolean; dashboard: any }>(
+      '/crm/retention/dashboard',
+      { headers: getCrmHeaders() },
+      'Failed to load customer retention overview'
+    );
+  },
+
+  async getPhase2RetentionSummary() {
+    return request<{ success: boolean; summary: any }>(
+      '/crm/retention/phase2/summary',
+      { headers: getCrmHeaders() },
+      'Failed to load Phase 2 retention summary'
+    );
+  },
+
+  async getPhase2AttentionQueue(params: { limit?: number; offset?: number; lifecycle?: string; cohort?: string; onlyNeedsAttention?: boolean } = {}) {
+    const qs = new URLSearchParams();
+    if (params.limit) qs.set('limit', String(params.limit));
+    if (params.offset) qs.set('offset', String(params.offset));
+    if (params.lifecycle && params.lifecycle !== 'ALL') qs.set('lifecycle', params.lifecycle);
+    if (params.cohort && params.cohort !== 'ALL') qs.set('cohort', params.cohort);
+    if (params.onlyNeedsAttention) qs.set('onlyNeedsAttention', 'true');
+    const q = qs.toString();
+    return request<{ success: boolean; items: any[]; total: number; limit: number; offset: number }>(
+      `/crm/retention/phase2/attention-queue${q ? `?${q}` : ''}`,
+      { headers: getCrmHeaders() },
+      'Failed to load customer attention queue'
+    );
+  },
+
+  async updateRetentionConfig(payload: Record<string, unknown>) {
+    return request<{ success: boolean; config: any }>(
+      '/crm/retention/config',
+      {
+        method: 'PATCH',
+        headers: getCrmHeaders({ 'Content-Type': 'application/json' }),
+        body: JSON.stringify(payload),
+      },
+      'Failed to update lifecycle preferences'
+    );
+  },
+
+  async refreshRetentionInsights() {
+    return request<{ success: boolean; summary: any }>(
+      '/crm/retention/refresh',
+      { method: 'POST', headers: getCrmHeaders() },
+      'Failed to refresh customer insights'
+    );
+  },
+
+  async listRetentionRecommendations(status?: string) {
+    const qs = status ? `?status=${encodeURIComponent(status)}` : '';
+    return request<{ success: boolean; recommendations: any[] }>(
+      `/crm/retention/recommendations${qs}`,
+      { headers: getCrmHeaders() },
+      'Failed to load retention opportunities'
+    );
+  },
+
+  async updateRetentionRecommendation(recId: string, status: 'OPEN' | 'ACTIONED' | 'DISMISSED') {
+    return request<{ success: boolean; recommendation: any }>(
+      `/crm/retention/recommendations/${encodeURIComponent(recId)}`,
+      {
+        method: 'PATCH',
+        headers: getCrmHeaders({ 'Content-Type': 'application/json' }),
+        body: JSON.stringify({ status }),
+      },
+      'Failed to update recommendation'
+    );
+  },
+
+  async listCustomerSegments() {
+    return request<{ success: boolean; segments: any[] }>(
+      '/crm/retention/segments',
+      { headers: getCrmHeaders() },
+      'Failed to load customer segments'
+    );
+  },
+
+  async previewCustomerSegment(payload: { logicOperator: 'AND' | 'OR'; conditions: any[] }) {
+    return request<{ success: boolean; preview: any }>(
+      '/crm/retention/segments/preview',
+      {
+        method: 'POST',
+        headers: getCrmHeaders({ 'Content-Type': 'application/json' }),
+        body: JSON.stringify(payload),
+      },
+      'Failed to preview customer segment'
+    );
+  },
+
+  async createCustomerSegment(payload: { name: string; description?: string; logicOperator: 'AND' | 'OR'; conditions: any[] }) {
+    return request<{ success: boolean; segment: any }>(
+      '/crm/retention/segments',
+      {
+        method: 'POST',
+        headers: getCrmHeaders({ 'Content-Type': 'application/json' }),
+        body: JSON.stringify(payload),
+      },
+      'Failed to save customer segment'
+    );
+  },
+
+  async deleteCustomerSegment(segmentId: string) {
+    return request<{ success: boolean }>(
+      `/crm/retention/segments/${encodeURIComponent(segmentId)}`,
+      { method: 'DELETE', headers: getCrmHeaders() },
+      'Failed to delete customer segment'
+    );
+  },
+
+  async getSegmentMembers(segmentId: string) {
+    return request<{ success: boolean; segment: any; memberCount: number; members: any[] }>(
+      `/crm/retention/segments/${encodeURIComponent(segmentId)}/members`,
+      { headers: getCrmHeaders() },
+      'Failed to load segment members'
+    );
+  },
+
+  async listCustomerFollowups(status?: string) {
+    const qs = status ? `?status=${encodeURIComponent(status)}` : '';
+    return request<{ success: boolean; followups: any[] }>(
+      `/crm/retention/followups${qs}`,
+      { headers: getCrmHeaders() },
+      'Failed to load follow-ups'
+    );
+  },
+
+  async createCustomerFollowup(payload: {
+    customerId: string;
+    assignedToUserId?: string | null;
+    category?: string;
+    title: string;
+    notes?: string;
+    dueAt: string;
+  }) {
+    return request<{ success: boolean; followup: any }>(
+      '/crm/retention/followups',
+      {
+        method: 'POST',
+        headers: getCrmHeaders({ 'Content-Type': 'application/json' }),
+        body: JSON.stringify(payload),
+      },
+      'Failed to create follow-up'
+    );
+  },
+
+  async updateCustomerFollowup(
+    followupId: string,
+    payload: { status?: 'PENDING' | 'COMPLETED' | 'CANCELLED'; dueAt?: string; notes?: string; title?: string }
+  ) {
+    return request<{ success: boolean; followup: any }>(
+      `/crm/retention/followups/${encodeURIComponent(followupId)}`,
+      {
+        method: 'PATCH',
+        headers: getCrmHeaders({ 'Content-Type': 'application/json' }),
+        body: JSON.stringify(payload),
+      },
+      'Failed to update follow-up'
+    );
+  },
+
+  async listCustomerActivities(customerId?: string) {
+    const qs = customerId ? `?customerId=${encodeURIComponent(customerId)}` : '';
+    return request<{ success: boolean; activities: any[] }>(
+      `/crm/retention/activities${qs}`,
+      { headers: getCrmHeaders() },
+      'Failed to load activity history'
+    );
+  },
+
+  async logCustomerActivity(payload: { customerId: string; activityType: string; title: string; details?: Record<string, unknown> }) {
+    return request<{ success: boolean; activity: any }>(
+      '/crm/retention/activities',
+      {
+        method: 'POST',
+        headers: getCrmHeaders({ 'Content-Type': 'application/json' }),
+        body: JSON.stringify(payload),
+      },
+      'Failed to log activity'
+    );
+  },
+
+  // --- Stages 4.5 + 4.6: Universal Inventory Intelligence & Business Opportunity Engine ---
+  async getIntelligenceOverview() {
+    return request<{ success: boolean; overview: any }>(
+      '/crm/intelligence/overview',
+      { headers: getCrmHeaders() },
+      'Failed to load business intelligence overview'
+    );
+  },
+
+  async updateIntelligenceLabels(payload: { industryType?: string; projectLabel?: string; inventoryLabel?: string; unitLabel?: string }) {
+    return request<{ success: boolean; labels: any }>(
+      '/crm/intelligence/labels',
+      {
+        method: 'PATCH',
+        headers: getCrmHeaders({ 'Content-Type': 'application/json' }),
+        body: JSON.stringify(payload),
+      },
+      'Failed to update terminology labels'
+    );
+  },
+
+  async searchIntelligenceInventory(filters?: { projectId?: string; status?: string; completeness?: string; q?: string; limit?: number; offset?: number }) {
+    const params = new URLSearchParams();
+    if (filters?.projectId) params.set('projectId', filters.projectId);
+    if (filters?.status) params.set('status', filters.status);
+    if (filters?.completeness) params.set('completeness', filters.completeness);
+    if (filters?.q) params.set('q', filters.q);
+    if (filters?.limit) params.set('limit', String(filters.limit));
+    if (filters?.offset) params.set('offset', String(filters.offset));
+    const qs = params.toString();
+    return request<{ success: boolean; total: number; items: any[] }>(
+      `/crm/intelligence/inventory${qs ? `?${qs}` : ''}`,
+      { headers: getCrmHeaders() },
+      'Failed to search inventory'
+    );
+  },
+
+  async getIntelligenceInventoryDetail(propertyId: string) {
+    return request<{ success: boolean; item: any; history: any[]; linkedCustomers: any[] }>(
+      `/crm/intelligence/inventory/${encodeURIComponent(propertyId)}`,
+      { headers: getCrmHeaders() },
+      'Failed to load inventory details'
+    );
+  },
+
+  async updateIntelligenceInventoryStatus(
+    propertyId: string,
+    payload: { newStatus: string; newPrice?: number | null; reason?: string }
+  ) {
+    return request<{ success: boolean; historyEntry: any }>(
+      `/crm/intelligence/inventory/${encodeURIComponent(propertyId)}/status`,
+      {
+        method: 'POST',
+        headers: getCrmHeaders({ 'Content-Type': 'application/json' }),
+        body: JSON.stringify(payload),
+      },
+      'Failed to update inventory status'
+    );
+  },
+
+  async discoverBusinessOpportunities() {
+    return request<{ success: boolean; summary: any }>(
+      '/crm/intelligence/opportunities/discover',
+      { method: 'POST', headers: getCrmHeaders() },
+      'Failed to discover business opportunities'
+    );
+  },
+
+  async listBusinessOpportunities(filters?: { status?: string; priority?: string }) {
+    const params = new URLSearchParams();
+    if (filters?.status) params.set('status', filters.status);
+    if (filters?.priority) params.set('priority', filters.priority);
+    const qs = params.toString();
+    return request<{ success: boolean; opportunities: any[] }>(
+      `/crm/intelligence/opportunities${qs ? `?${qs}` : ''}`,
+      { headers: getCrmHeaders() },
+      'Failed to load business opportunities'
+    );
+  },
+
+  async reviewBusinessOpportunity(
+    opportunityId: string,
+    payload: { status: 'NEW' | 'REVIEWED' | 'ACTIONED' | 'DISMISSED'; reviewNotes?: string }
+  ) {
+    return request<{ success: boolean; opportunity: any }>(
+      `/crm/intelligence/opportunities/${encodeURIComponent(opportunityId)}`,
+      {
+        method: 'PATCH',
+        headers: getCrmHeaders({ 'Content-Type': 'application/json' }),
+        body: JSON.stringify(payload),
+      },
+      'Failed to save opportunity review'
+    );
+  },
+
+  // --- Stage 4.7: Evidence-Grounded Universal AI Business Intelligence Engine ---
+  async getAiBiConfig() {
+    return request<{ success: boolean; config: any }>(
+      '/crm/ai-bi/config',
+      { headers: getCrmHeaders() },
+      'Failed to load AI assistant settings'
+    );
+  },
+
+  async updateAiBiConfig(payload: {
+    providerType?: 'deterministic_only' | 'openai_compatible' | 'ollama' | 'lm_studio' | 'groq';
+    modelName?: string | null;
+    endpointUrl?: string | null;
+    externalAiEnabled?: boolean;
+    maxContextChars?: number;
+    timeoutMs?: number;
+    piiPolicy?: 'MASK_BEFORE_EXTERNAL_AI' | 'BLOCK_EXTERNAL_IF_PII' | 'ALLOW_STANDARD_REDACTION';
+    enabledModules?: Record<string, boolean>;
+    aiDataPolicy?: Record<string, boolean>;
+    aiFeaturePermissions?: Record<string, string>;
+    recommendationPolicy?: Record<string, any>;
+    defaultDashboardConfig?: Record<string, any>;
+  }) {
+    return request<{ success: boolean; config: any }>(
+      '/crm/ai-bi/config',
+      {
+        method: 'PATCH',
+        headers: getCrmHeaders({ 'Content-Type': 'application/json' }),
+        body: JSON.stringify(payload),
+      },
+      'Failed to update AI assistant settings'
+    );
+  },
+
+  async askAiBi(payload: {
+    question: string;
+    conversationId?: string;
+    context?: { customerId?: string | null; projectId?: string | null; propertyIds?: string[] };
+  }) {
+    return request<{
+      success: boolean;
+      conversationId: string;
+      answer: string;
+      answerType: string;
+      evidenceReferences: any[];
+      calculationExplanation: string;
+      evidenceStrength: string;
+      limitations: string[];
+      suggestedNextAction: string | null;
+      executedOperations: string[];
+      providerUsed: string;
+    }>(
+      '/crm/ai-bi/ask',
+      {
+        method: 'POST',
+        headers: getCrmHeaders({ 'Content-Type': 'application/json' }),
+        body: JSON.stringify(payload),
+      },
+      'Failed to answer business question'
+    );
+  },
+
+  async getAiBiInsights() {
+    return request<{ success: boolean; insights: any[]; labels?: any }>(
+      '/crm/ai-bi/insights',
+      { headers: getCrmHeaders() },
+      'Failed to load business insights'
+    );
+  },
+
+  async getUnifiedBusinessAnalytics() {
+    return request<{ success: boolean; analytics: any }>(
+      '/crm/ai-bi/analytics',
+      { headers: getCrmHeaders() },
+      'Failed to load unified business analytics'
+    );
+  },
+
+  async getNextBestActions() {
+    return request<{
+      success: boolean;
+      generatedAt: string;
+      policyEnabled: boolean;
+      totalRecommendations: number;
+      recommendations: any[];
+      humanApprovalNotice: string;
+    }>(
+      '/crm/ai-bi/recommendations',
+      { headers: getCrmHeaders() },
+      'Failed to load next best action recommendations'
+    );
+  },
+
+  async listAiBiConversations() {
+    return request<{ success: boolean; conversations: any[] }>(
+      '/crm/ai-bi/conversations',
+      { headers: getCrmHeaders() },
+      'Failed to load conversation history'
+    );
+  },
+
+  async getAiBiConversation(conversationId: string) {
+    return request<{ success: boolean; conversation: any; messages: any[] }>(
+      `/crm/ai-bi/conversations/${encodeURIComponent(conversationId)}`,
+      { headers: getCrmHeaders() },
+      'Failed to load conversation'
+    );
+  },
+
+  async deleteAiBiConversation(conversationId: string) {
+    return request<{ success: boolean }>(
+      `/crm/ai-bi/conversations/${encodeURIComponent(conversationId)}`,
+      { method: 'DELETE', headers: getCrmHeaders() },
+      'Failed to delete conversation'
+    );
+  },
+
+  async listAiBiDocuments() {
+    return request<{ success: boolean; documents: any[] }>(
+      '/crm/ai-bi/documents',
+      { headers: getCrmHeaders() },
+      'Failed to load company knowledge documents'
+    );
+  },
+
+  async createAiBiDocument(payload: { title: string; sourceType?: 'COMPANY_DOC' | 'PROJECT_NOTE' | 'POLICY' | 'FAQ'; contentText: string }) {
+    return request<{ success: boolean; document: any }>(
+      '/crm/ai-bi/documents',
+      {
+        method: 'POST',
+        headers: getCrmHeaders({ 'Content-Type': 'application/json' }),
+        body: JSON.stringify(payload),
+      },
+      'Failed to save knowledge document'
+    );
+  },
+
+  async deleteAiBiDocument(docId: string) {
+    return request<{ success: boolean }>(
+      `/crm/ai-bi/documents/${encodeURIComponent(docId)}`,
+      { method: 'DELETE', headers: getCrmHeaders() },
+      'Failed to delete knowledge document'
+    );
+  },
+
+  // --- Stage 5: Customer Edit/Archive + Personalized Communications & Consent ---
+  async updateCustomer(customerId: string, payload: Record<string, unknown>) {
+    return request<{ success: boolean; customer: any }>(
+      `/crm/customers/${encodeURIComponent(customerId)}`,
+      {
+        method: 'PATCH',
+        headers: getCrmHeaders({ 'Content-Type': 'application/json' }),
+        body: JSON.stringify(payload),
+      },
+      'Failed to update customer'
+    );
+  },
+
+  async getCommunicationsOverview() {
+    return request<{ success: boolean; overview: any }>(
+      '/crm/communications/overview',
+      { headers: getCrmHeaders() },
+      'Failed to load communications overview'
+    );
+  },
+
+  async updateCommunicationChannel(payload: {
+    channelType: 'WHATSAPP_OFFICIAL' | 'EMAIL_SMTP';
+    displayLabel?: string;
+    senderIdentifier?: string | null;
+    businessAccountId?: string | null;
+    isEnabled?: boolean;
+  }) {
+    return request<{ success: boolean; channel: any }>(
+      '/crm/communications/channels',
+      {
+        method: 'PATCH',
+        headers: getCrmHeaders({ 'Content-Type': 'application/json' }),
+        body: JSON.stringify(payload),
+      },
+      'Failed to save channel settings'
+    );
+  },
+
+  async listCommunicationConsents(channelType?: 'WHATSAPP_OFFICIAL' | 'EMAIL_SMTP') {
+    const qs = channelType ? `?channelType=${encodeURIComponent(channelType)}` : '';
+    return request<{ success: boolean; consents: any[] }>(
+      `/crm/communications/consents${qs}`,
+      { headers: getCrmHeaders() },
+      'Failed to load customer consents'
+    );
+  },
+
+  async setCustomerConsent(
+    customerId: string,
+    payload: { channelType: 'WHATSAPP_OFFICIAL' | 'EMAIL_SMTP'; consentStatus: 'OPTED_IN' | 'OPTED_OUT' | 'UNSPECIFIED'; consentNotes?: string }
+  ) {
+    return request<{ success: boolean; consent: any }>(
+      `/crm/communications/consents/${encodeURIComponent(customerId)}`,
+      {
+        method: 'PUT',
+        headers: getCrmHeaders({ 'Content-Type': 'application/json' }),
+        body: JSON.stringify(payload),
+      },
+      'Failed to update customer consent'
+    );
+  },
+
+  async listCommunicationTemplates() {
+    return request<{ success: boolean; templates: any[] }>(
+      '/crm/communications/templates',
+      { headers: getCrmHeaders() },
+      'Failed to load message templates'
+    );
+  },
+
+  async createCommunicationTemplate(payload: any) {
+    return request<{ success: boolean; template: any }>(
+      '/crm/communications/templates',
+      {
+        method: 'POST',
+        headers: getCrmHeaders({ 'Content-Type': 'application/json' }),
+        body: JSON.stringify(payload),
+      },
+      'Failed to create template'
+    );
+  },
+
+  async updateCommunicationTemplateStatus(templateId: string, approvalStatus: 'DRAFT' | 'APPROVED' | 'REJECTED') {
+    return request<{ success: boolean; template: any }>(
+      `/crm/communications/templates/${encodeURIComponent(templateId)}`,
+      {
+        method: 'PATCH',
+        headers: getCrmHeaders({ 'Content-Type': 'application/json' }),
+        body: JSON.stringify({ approvalStatus }),
+      },
+      'Failed to update template status'
+    );
+  },
+
+  async listCommunicationCampaigns() {
+    return request<{ success: boolean; campaigns: any[] }>(
+      '/crm/communications/campaigns',
+      { headers: getCrmHeaders() },
+      'Failed to load campaigns'
+    );
+  },
+
+  async createCommunicationCampaign(payload: any) {
+    return request<{ success: boolean; campaign: any; messages: any[] }>(
+      '/crm/communications/campaigns',
+      {
+        method: 'POST',
+        headers: getCrmHeaders({ 'Content-Type': 'application/json' }),
+        body: JSON.stringify(payload),
+      },
+      'Failed to create campaign'
+    );
+  },
+
+  async getCommunicationCampaignDetail(campaignId: string) {
+    return request<{ success: boolean; campaign: any; messages: any[] }>(
+      `/crm/communications/campaigns/${encodeURIComponent(campaignId)}`,
+      { headers: getCrmHeaders() },
+      'Failed to load campaign details'
+    );
+  },
+
+  async updateCommunicationMessageDraft(messageId: string, payload: { subjectText?: string; personalizedBody: string }) {
+    return request<{ success: boolean; message: any }>(
+      `/crm/communications/messages/${encodeURIComponent(messageId)}`,
+      {
+        method: 'PATCH',
+        headers: getCrmHeaders({ 'Content-Type': 'application/json' }),
+        body: JSON.stringify(payload),
+      },
+      'Failed to update message draft'
+    );
+  },
+
+  async approveCommunicationCampaign(campaignId: string) {
+    return request<{ success: boolean; campaign: any }>(
+      `/crm/communications/campaigns/${encodeURIComponent(campaignId)}/approve`,
+      { method: 'POST', headers: getCrmHeaders() },
+      'Failed to approve campaign'
+    );
+  },
+
+  async executeCommunicationCampaign(campaignId: string, confirmed: boolean) {
+    return request<{ success: boolean; campaign: any; sentCount: number; failedCount: number; blockedCount: number }>(
+      `/crm/communications/campaigns/${encodeURIComponent(campaignId)}/execute`,
+      {
+        method: 'POST',
+        headers: getCrmHeaders({ 'Content-Type': 'application/json' }),
+        body: JSON.stringify({ confirmed }),
+      },
+      'Failed to execute campaign'
+    );
+  },
+
+  async cancelCommunicationCampaign(campaignId: string) {
+    return request<{ success: boolean; campaign: any }>(
+      `/crm/communications/campaigns/${encodeURIComponent(campaignId)}/cancel`,
+      { method: 'POST', headers: getCrmHeaders() },
+      'Failed to cancel campaign'
+    );
+  },
+
+  // ==========================================
+  // STAGE 5.2 UNIVERSAL DATA INTELLIGENCE HUB
+  // ==========================================
+
+  async getDataObservability() {
+    return request<{ success: boolean; summary: any }>(
+      '/crm/data-intelligence/observability',
+      { headers: getCrmHeaders() },
+      'Failed to load data observability summary'
+    );
+  },
+
+  async listDataSources() {
+    return request<{ success: boolean; sources: any[] }>(
+      '/crm/data-intelligence/sources',
+      { headers: getCrmHeaders() },
+      'Failed to load data sources'
+    );
+  },
+
+  async createDataSource(payload: { name: string; sourceType?: string; description?: string | null; retentionDays?: number; dataClassification?: string }) {
+    return request<{ success: boolean; source: any }>(
+      '/crm/data-intelligence/sources',
+      {
+        method: 'POST',
+        headers: getCrmHeaders({ 'Content-Type': 'application/json' }),
+        body: JSON.stringify(payload),
+      },
+      'Failed to register data source'
+    );
+  },
+
+  async listSemanticSchemas() {
+    return request<{ success: boolean; builtInProfiles: any[]; canonicalFields: any[]; categorySchemas: any[]; customSchemas: any[] }>(
+      '/crm/data-intelligence/schemas',
+      { headers: getCrmHeaders() },
+      'Failed to load semantic schemas'
+    );
+  },
+
+  async createCustomSchemaVersion(payload: { entityKey: string; displayName: string; industryProfile?: string; fields: Array<{ key: string; label: string; dataType: string; required?: boolean }> }) {
+    return request<{ success: boolean; schema: any }>(
+      '/crm/data-intelligence/schemas',
+      {
+        method: 'POST',
+        headers: getCrmHeaders({ 'Content-Type': 'application/json' }),
+        body: JSON.stringify(payload),
+      },
+      'Failed to save custom schema version'
+    );
+  },
+
+  async listDataCatalog(params?: { q?: string; assetType?: string }) {
+    const qs = new URLSearchParams();
+    if (params?.q) qs.set('q', params.q);
+    if (params?.assetType) qs.set('assetType', params.assetType);
+    const suffix = qs.toString() ? `?${qs.toString()}` : '';
+    return request<{ success: boolean; assets: any[] }>(
+      `/crm/data-intelligence/catalog${suffix}`,
+      { headers: getCrmHeaders() },
+      'Failed to load data catalog'
+    );
+  },
+
+  async listSchemaDriftEvents(reviewStatus?: string) {
+    const qs = reviewStatus ? `?reviewStatus=${encodeURIComponent(reviewStatus)}` : '';
+    return request<{ success: boolean; events: any[] }>(
+      `/crm/data-intelligence/drift-events${qs}`,
+      { headers: getCrmHeaders() },
+      'Failed to load schema drift events'
+    );
+  },
+
+  async reviewSchemaDriftEvent(eventId: string, reviewStatus: 'ACKNOWLEDGED' | 'ACCEPTED' | 'REJECTED') {
+    return request<{ success: boolean; event: any }>(
+      `/crm/data-intelligence/drift-events/${encodeURIComponent(eventId)}`,
+      {
+        method: 'PATCH',
+        headers: getCrmHeaders({ 'Content-Type': 'application/json' }),
+        body: JSON.stringify({ reviewStatus }),
+      },
+      'Failed to review schema drift event'
+    );
+  },
+
+  async analyzeWorkbookIntelligence(file: File, options?: { sourceId?: string | null; dataClassification?: string }) {
+    const formData = new FormData();
+    formData.append('file', file);
+    if (options?.sourceId) formData.append('sourceId', options.sourceId);
+    if (options?.dataClassification) formData.append('dataClassification', options.dataClassification);
+    return request<{ success: boolean; assetId: string; driftEventId: string | null; duplicateSourceStatus: string; report: any; quality: any; drift: any; reconciliation: any }>(
+      '/crm/data-intelligence/analyze-workbook',
+      {
+        method: 'POST',
+        headers: getCrmHeaders(),
+        body: formData,
+      },
+      'Workbook intelligence analysis failed'
+    );
+  },
+
+  // ==========================================
+  // STAGE 5.3 CUSTOMER 360 IDENTIFIERS & PREFERENCES
+  // ==========================================
+
+  async addCustomerSourceIdentifier(
+    customerId: string,
+    payload: { aliasType: 'EXTERNAL_CODE' | 'ALTERNATE_NAME'; rawValue: string; sourceSystem?: string | null; verificationStatus?: 'UNVERIFIED' | 'SOURCE_BACKED' | 'VERIFIED' | 'CONFLICTING' }
+  ) {
+    return request<{ success: boolean; identifier: any }>(
+      `/crm/customers/${encodeURIComponent(customerId)}/identifiers`,
+      {
+        method: 'POST',
+        headers: getCrmHeaders({ 'Content-Type': 'application/json' }),
+        body: JSON.stringify(payload),
+      },
+      'Failed to add source identifier'
+    );
+  },
+
+  async upsertCustomerPreferences(
+    customerId: string,
+    payload: {
+      preferredCities?: string[];
+      preferredCategories?: string[];
+      budgetMin?: number | null;
+      budgetMax?: number | null;
+      preferredAreaMinSqft?: number | null;
+      preferredAreaMaxSqft?: number | null;
+      preferredFacing?: string | null;
+      preferredChannel?: 'WHATSAPP_OFFICIAL' | 'EMAIL_SMTP' | 'PHONE' | 'IN_PERSON' | null;
+      preferenceSource?: string;
+      notes?: string | null;
+    }
+  ) {
+    return request<{ success: boolean; preferences: any }>(
+      `/crm/customers/${encodeURIComponent(customerId)}/preferences`,
+      {
+        method: 'PUT',
+        headers: getCrmHeaders({ 'Content-Type': 'application/json' }),
+        body: JSON.stringify(payload),
+      },
+      'Failed to save customer preferences'
+    );
+  },
+
+  // ==========================================
+  // STAGE 5.4 REAL-ESTATE MATCHING & COMPARISON
+  // ==========================================
+
+  async getMatchingConfig() {
+    return request<{ success: boolean; config: any }>(
+      '/crm/intelligence/matching/config',
+      { headers: getCrmHeaders() },
+      'Failed to load property matching configuration'
+    );
+  },
+
+  async updateMatchingConfig(payload: {
+    weights?: {
+      budget?: number;
+      area?: number;
+      location?: number;
+      facing?: number;
+      propertyType?: number;
+      otherPreferences?: number;
+    };
+    freshHours?: number;
+    agingHours?: number;
+    excludeStaleInventory?: boolean;
+  }) {
+    return request<{ success: boolean; config: any }>(
+      '/crm/intelligence/matching/config',
+      {
+        method: 'PATCH',
+        headers: getCrmHeaders({ 'Content-Type': 'application/json' }),
+        body: JSON.stringify(payload),
+      },
+      'Failed to update matching configuration'
+    );
+  },
+
+  async runPropertyMatching(payload: {
+    customerId: string;
+    projectScopeId?: string | null;
+    saveHistory?: boolean;
+    overrides?: {
+      maxBudgetHard?: number | null;
+      minAreaSqftHard?: number | null;
+      requiredProjectId?: string | null;
+      mandatoryPropertyType?: string | null;
+      preferredFacing?: string | null;
+      preferredCities?: string[];
+      excludeStaleInventory?: boolean;
+    };
+  }) {
+    return request<{ success: boolean; runId: string | null; savedAt: string; customerName: string; result: any }>(
+      '/crm/intelligence/matching/run',
+      {
+        method: 'POST',
+        headers: getCrmHeaders({ 'Content-Type': 'application/json' }),
+        body: JSON.stringify(payload),
+      },
+      'Failed to run customer-to-property matching'
+    );
+  },
+
+  async listMatchingHistory(params?: { customerId?: string; limit?: number }) {
+    const qs = new URLSearchParams();
+    if (params?.customerId) qs.set('customerId', params.customerId);
+    if (params?.limit) qs.set('limit', String(params.limit));
+    const suffix = qs.toString() ? `?${qs.toString()}` : '';
+    return request<{ success: boolean; runs: any[] }>(
+      `/crm/intelligence/matching/history${suffix}`,
+      { headers: getCrmHeaders() },
+      'Failed to load matching history'
+    );
+  },
+
+  async compareIntelligenceProperties(payload: { propertyIds: string[]; customerId?: string | null }) {
+    return request<{ success: boolean; comparison: any }>(
+      '/crm/intelligence/properties/compare',
+      {
+        method: 'POST',
+        headers: getCrmHeaders({ 'Content-Type': 'application/json' }),
+        body: JSON.stringify(payload),
+      },
+      'Failed to compare selected properties'
+    );
+  },
+
+  // ==========================================
+  // PHASE 3 UNIVERSAL MATCHING & FEEDBACK
+  // ==========================================
+
+  async listMatchingAdapters() {
+    return request<{ success: boolean; adapters: Array<{ industry: string; adapterId: string; adapterVersion: string; displayName: string }> }>(
+      '/crm/intelligence/matching/adapters',
+      { headers: getCrmHeaders() },
+      'Failed to load matching adapters'
+    );
+  },
+
+  async runUniversalMatching(payload: {
+    customerId: string;
+    industry?: string;
+    parentGroupId?: string | null;
+    overrides?: {
+      maxBudgetHard?: number | null;
+      minUnitSizeHard?: number | null;
+      requiredParentGroupId?: string | null;
+      requiredCategory?: string | null;
+      preferredLocations?: string[];
+      preferredAttributes?: Record<string, unknown>;
+      excludeStaleInventory?: boolean;
+      limit?: number;
+    };
+  }) {
+    return request<{ success: boolean; result: any }>(
+      '/crm/intelligence/matching/universal/run',
+      {
+        method: 'POST',
+        headers: getCrmHeaders({ 'Content-Type': 'application/json' }),
+        body: JSON.stringify(payload),
+      },
+      'Failed to run universal catalog matching'
+    );
+  },
+
+  async getCustomerRecommendations(customerId: string, params?: { industry?: string; projectId?: string; limit?: number }) {
+    const qs = new URLSearchParams();
+    if (params?.industry) qs.set('industry', params.industry);
+    if (params?.projectId) qs.set('projectId', params.projectId);
+    if (params?.limit) qs.set('limit', String(params.limit));
+    const suffix = qs.toString() ? `?${qs.toString()}` : '';
+    return request<{ success: boolean; result: any }>(
+      `/crm/intelligence/matching/recommendations/${encodeURIComponent(customerId)}${suffix}`,
+      { headers: getCrmHeaders() },
+      'Failed to load customer recommendations'
+    );
+  },
+
+  async recordMatchingFeedback(payload: {
+    customerId: string;
+    catalogItemId: string;
+    industry?: string;
+    runId?: string | null;
+    feedbackStatus:
+      | 'PENDING'
+      | 'INTERESTED'
+      | 'SHORTLISTED'
+      | 'SITE_VISIT_SCHEDULED'
+      | 'NOT_INTERESTED'
+      | 'REJECTED_PRICE'
+      | 'REJECTED_LOCATION'
+      | 'REJECTED_SIZE'
+      | 'CONVERTED';
+    outcomeStatus?: 'OPEN' | 'FOLLOW_UP_NEEDED' | 'WON' | 'LOST' | 'DEFERRED';
+    notes?: string | null;
+    mismatchReason?: string | null;
+    matchScoreSnapshot?: number | null;
+    confidenceSnapshot?: number | null;
+  }) {
+    return request<{ success: boolean; feedback: any }>(
+      '/crm/intelligence/matching/feedback',
+      {
+        method: 'POST',
+        headers: getCrmHeaders({ 'Content-Type': 'application/json' }),
+        body: JSON.stringify(payload),
+      },
+      'Failed to record recommendation feedback'
+    );
+  },
+
+  async listMatchingFeedback(params?: { customerId?: string; catalogItemId?: string; outcomeStatus?: string; limit?: number }) {
+    const qs = new URLSearchParams();
+    if (params?.customerId) qs.set('customerId', params.customerId);
+    if (params?.catalogItemId) qs.set('catalogItemId', params.catalogItemId);
+    if (params?.outcomeStatus) qs.set('outcomeStatus', params.outcomeStatus);
+    if (params?.limit) qs.set('limit', String(params.limit));
+    const suffix = qs.toString() ? `?${qs.toString()}` : '';
+    return request<{ success: boolean; feedback: any[] }>(
+      `/crm/intelligence/matching/feedback${suffix}`,
+      { headers: getCrmHeaders() },
+      'Failed to load recommendation feedback'
+    );
+  },
+
+  // ==========================================
+  // PHASE 4 PERMANENT CUSTOMER RELATIONSHIP URLs
+  // ==========================================
+
+  async getPublicRelationshipSpace(token: string) {
+    return request<{ success: boolean; overview: any }>(
+      `/r/${encodeURIComponent(token)}`,
+      {},
+      'Unable to load relationship space'
+    );
+  },
+
+  async getVerifiedRelationshipSpace(token: string, portalAccessToken: string) {
+    return request<{ success: boolean; workspace: any }>(
+      `/r/${encodeURIComponent(token)}/workspace`,
+      {
+        headers: { Authorization: `Bearer ${portalAccessToken}` },
+      },
+      'Unable to load verified relationship space'
+    );
+  },
+
+  async getCustomerRelationshipSpace(customerId: string) {
+    return request<{
+      success: boolean;
+      relationshipSpace: any;
+      canonicalSharePath?: string | null;
+      shareUrl?: string | null;
+      localPreviewUrl?: string | null;
+      effectiveUrl?: string | null;
+      urlMode?: 'PUBLIC_HTTPS' | 'LOCAL_DEVELOPMENT' | 'UNCONFIGURED';
+      publicOriginStatus?: string;
+      externalShareSafe?: boolean;
+      diagnosticCode?: string | null;
+      shareWarning?: string | null;
+    }>(
+      `/crm/relationships/customer/${encodeURIComponent(customerId)}`,
+      { headers: getCrmHeaders() },
+      'Failed to load customer relationship space'
+    );
+  },
+
+  async provisionCustomerRelationshipSpace(customerId: string) {
+    return request<{ success: boolean; space: any; created: boolean; opaqueToken: string | null; relationshipPath: string | null }>(
+      `/crm/relationships/customer/${encodeURIComponent(customerId)}/provision`,
+      { method: 'POST', headers: getCrmHeaders() },
+      'Failed to provision customer relationship space'
+    );
+  },
+
+  async rotateCustomerRelationshipToken(customerId: string, reason?: string) {
+    return request<{ success: boolean; space: any; opaqueToken: string; relationshipPath: string }>(
+      `/crm/relationships/customer/${encodeURIComponent(customerId)}/rotate`,
+      {
+        method: 'POST',
+        headers: getCrmHeaders({ 'Content-Type': 'application/json' }),
+        body: JSON.stringify(reason ? { reason } : {}),
+      },
+      'Failed to rotate relationship URL token'
+    );
+  },
+
+  async revokeCustomerRelationshipToken(customerId: string, reason?: string) {
+    return request<{ success: boolean; space: any }>(
+      `/crm/relationships/customer/${encodeURIComponent(customerId)}/revoke`,
+      {
+        method: 'POST',
+        headers: getCrmHeaders({ 'Content-Type': 'application/json' }),
+        body: JSON.stringify(reason ? { reason } : {}),
+      },
+      'Failed to revoke relationship URL token'
+    );
+  },
+
+  async onboardHistoricalCustomerRelationship(customerId: string) {
+    return request<{ success: boolean; space: any; spaceCreated: boolean; opaqueToken: string | null; relationshipPath: string | null; notification: any }>(
+      `/crm/relationships/customer/${encodeURIComponent(customerId)}/onboard`,
+      { method: 'POST', headers: getCrmHeaders() },
+      'Failed to onboard historical customer into relationship space'
+    );
+  },
+
+  // ==========================================
+  // PHASE 5 UNIVERSAL COMMUNICATION API (/api/v1/communications)
+  // ==========================================
+
+  async v1SendCommunication(payload: {
+    customerId?: string | null;
+    channel: 'WHATSAPP' | 'SMS' | 'TELEGRAM' | 'EMAIL' | 'WEB_PUSH';
+    recipientAddress: string;
+    subject?: string | null;
+    bodyText: string;
+    messageCategory?: string;
+    templateId?: string | null;
+    idempotencyKey?: string;
+  }) {
+    return request<{ success: boolean; message: any; deduplicated: boolean; suppressed: boolean }>(
+      '/v1/communications/send',
+      {
+        method: 'POST',
+        headers: getCrmHeaders({ 'Content-Type': 'application/json' }),
+        body: JSON.stringify(payload),
+      },
+      'Failed to enqueue communication message'
+    );
+  },
+
+  async v1ListCommMessages(params?: { customerId?: string; channel?: string; status?: string; limit?: number }) {
+    const qs = new URLSearchParams();
+    if (params?.customerId) qs.set('customerId', params.customerId);
+    if (params?.channel) qs.set('channel', params.channel);
+    if (params?.status) qs.set('status', params.status);
+    if (params?.limit) qs.set('limit', String(params.limit));
+    const suffix = qs.toString() ? `?${qs.toString()}` : '';
+    return request<{ success: boolean; messages: any[] }>(
+      `/v1/communications/messages${suffix}`,
+      { headers: getCrmHeaders() },
+      'Failed to load communication messages'
+    );
+  },
+
+  async v1CancelCommMessage(messageId: string) {
+    return request<{ success: boolean; message: any }>(
+      `/v1/communications/messages/${encodeURIComponent(messageId)}/cancel`,
+      { method: 'POST', headers: getCrmHeaders() },
+      'Failed to cancel message'
+    );
+  },
+
+  async v1ListCommProviders() {
+    return request<{ success: boolean; providers: any[]; webPush: any; emailDnsGuidance: any }>(
+      '/v1/communications/providers',
+      { headers: getCrmHeaders() },
+      'Failed to load communication providers'
+    );
+  },
+
+  async v1TestCommProvider(providerId: string) {
+    return request<{ success: boolean; testResult: { ok: boolean; detail: string } }>(
+      `/v1/communications/providers/${encodeURIComponent(providerId)}/test`,
+      { method: 'POST', headers: getCrmHeaders() },
+      'Failed to test provider connection'
+    );
+  },
+
+  async v1GetCommAnalytics() {
+    return request<{ success: boolean; analytics: any }>(
+      '/v1/communications/analytics',
+      { headers: getCrmHeaders() },
+      'Failed to load communication analytics'
+    );
+  },
+
+  async v1GetWorkerHealth() {
+    return request<{ success: boolean; workerHealth: any }>(
+      '/v1/communications/worker/health',
+      { headers: getCrmHeaders() },
+      'Failed to load worker health'
+    );
+  },
+
+  async v1ListCommApiKeys() {
+    return request<{ success: boolean; apiKeys: any[] }>(
+      '/v1/communications/api-keys',
+      { headers: getCrmHeaders() },
+      'Failed to load communication API keys'
+    );
+  },
+
+  async v1CreateCommApiKey(payload: { name: string; scopes?: string[]; rateLimitPerMin?: number }) {
+    return request<{ success: boolean; metadata: any; plaintextKey: string }>(
+      '/v1/communications/api-keys',
+      {
+        method: 'POST',
+        headers: getCrmHeaders({ 'Content-Type': 'application/json' }),
+        body: JSON.stringify(payload),
+      },
+      'Failed to create API key'
+    );
+  },
+
+  async v1RevokeCommApiKey(keyId: string) {
+    return request<{ success: boolean }>(
+      `/v1/communications/api-keys/${encodeURIComponent(keyId)}/revoke`,
+      { method: 'POST', headers: getCrmHeaders() },
+      'Failed to revoke API key'
+    );
+  },
+
+  // ==========================================
+  // PHASE 6 UNIVERSAL INTELLIGENCE & NOTIFICATIONS
+  // ==========================================
+
+  async getAiUsageSummary() {
+    return request<{ success: boolean; usage: any }>(
+      '/crm/ai-bi/usage',
+      { headers: getCrmHeaders() },
+      'Failed to load AI usage summary'
+    );
+  },
+
+  async v1ListStaffNotifications(params?: { unreadOnly?: boolean; priority?: string; limit?: number }) {
+    const qs = new URLSearchParams();
+    if (params?.unreadOnly) qs.set('unreadOnly', 'true');
+    if (params?.priority) qs.set('priority', params.priority);
+    if (params?.limit) qs.set('limit', String(params.limit));
+    const suffix = qs.toString() ? `?${qs.toString()}` : '';
+    return request<{ success: boolean; notifications: any[]; unreadCount: number }>(
+      `/v1/notifications${suffix}`,
+      { headers: getCrmHeaders() },
+      'Failed to load staff notifications'
+    );
+  },
+
+  async v1MarkStaffNotificationRead(id: string) {
+    return request<{ success: boolean; notification: any }>(
+      `/v1/notifications/${encodeURIComponent(id)}/read`,
+      { method: 'POST', headers: getCrmHeaders() },
+      'Failed to mark notification read'
+    );
+  },
+
+  async v1MarkAllStaffNotificationsRead() {
+    return request<{ success: boolean; updatedCount: number }>(
+      '/v1/notifications/read-all',
+      { method: 'POST', headers: getCrmHeaders() },
+      'Failed to mark all notifications read'
+    );
+  },
+
+  async getCustomerCompanionHistory(token: string, portalJwt: string) {
+    return request<{ success: boolean; conversationId: string | null; messages: any[] }>(
+      `/r/${encodeURIComponent(token)}/assistant/history`,
+      { headers: { Authorization: `Bearer ${portalJwt}` } },
+      'Failed to load assistant history'
+    );
+  },
+
+  async askCustomerCompanion(token: string, portalJwt: string, payload: { question: string; conversationId?: string | null }) {
+    return request<{ success: boolean; conversationId: string; messageId: string; reply: string; evidence: any[] }>(
+      `/r/${encodeURIComponent(token)}/assistant/ask`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${portalJwt}` },
+        body: JSON.stringify(payload),
+      },
+      'Failed to ask assistant'
+    );
+  },
+
+  async requestCustomerHumanHandoff(token: string, portalJwt: string, note?: string) {
+    return request<{ success: boolean; message: string }>(
+      `/r/${encodeURIComponent(token)}/assistant/handoff`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${portalJwt}` },
+        body: JSON.stringify({ note }),
+      },
+      'Failed to request human representative'
+    );
+  },
+
+  async getCustomerRelationshipNotifications(token: string, portalJwt: string) {
+    return request<{ success: boolean; notifications: any[]; unreadCount: number; preferences: any; vapidPublicKey: string }>(
+      `/r/${encodeURIComponent(token)}/notifications`,
+      { headers: { Authorization: `Bearer ${portalJwt}` } },
+      'Failed to load customer notifications'
+    );
+  },
+
+  async markCustomerNotificationRead(token: string, portalJwt: string, id: string) {
+    return request<{ success: boolean }>(
+      `/r/${encodeURIComponent(token)}/notifications/${encodeURIComponent(id)}/read`,
+      { method: 'POST', headers: { Authorization: `Bearer ${portalJwt}` } },
+      'Failed to mark notification read'
+    );
+  },
+
+  async markAllCustomerNotificationsRead(token: string, portalJwt: string) {
+    return request<{ success: boolean }>(
+      `/r/${encodeURIComponent(token)}/notifications/read-all`,
+      { method: 'POST', headers: { Authorization: `Bearer ${portalJwt}` } },
+      'Failed to mark all notifications read'
+    );
+  },
+
+  async updateCustomerRelationshipPrefs(token: string, portalJwt: string, prefs: Record<string, unknown>) {
+    return request<{ success: boolean; preferences: any }>(
+      `/r/${encodeURIComponent(token)}/notifications/preferences`,
+      {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${portalJwt}` },
+        body: JSON.stringify(prefs),
+      },
+      'Failed to save notification preferences'
+    );
+  },
+
+  // ==========================================
+  // PHASE 7 BUSINESS PULSE & CAMPAIGN LIFECYCLE
+  // ==========================================
+
+  async getBusinessPulse(params?: { from?: string; to?: string; industry?: string }) {
+    const qs = new URLSearchParams();
+    if (params?.from) qs.set('from', params.from);
+    if (params?.to) qs.set('to', params.to);
+    if (params?.industry) qs.set('industry', params.industry);
+    const suffix = qs.toString() ? `?${qs.toString()}` : '';
+    return request<{ success: boolean; pulse: any }>(
+      `/crm/intelligence/business-pulse${suffix}`,
+      { headers: getCrmHeaders() },
+      'Unable to load your business overview right now'
+    );
+  },
+
+  async listManagedCampaigns(params?: {
+    search?: string;
+    status?: string;
+    fromDate?: string;
+    toDate?: string;
+    includeArchived?: boolean;
+    includeDeleted?: boolean;
+    limit?: number;
+  }) {
+    const qs = new URLSearchParams();
+    if (params?.search) qs.set('search', params.search);
+    if (params?.status) qs.set('status', params.status);
+    if (params?.fromDate) qs.set('fromDate', params.fromDate);
+    if (params?.toDate) qs.set('toDate', params.toDate);
+    if (params?.includeArchived) qs.set('includeArchived', 'true');
+    if (params?.includeDeleted) qs.set('includeDeleted', 'true');
+    if (params?.limit) qs.set('limit', String(params.limit));
+    const suffix = qs.toString() ? `?${qs.toString()}` : '';
+    return request<{ success: boolean; campaigns: any[] }>(
+      `/crm/campaign-studio/managed${suffix}`,
+      { headers: getCrmHeaders() },
+      'Unable to load your campaigns right now'
+    );
+  },
+
+  async getManagedCampaignPerformance(campaignId: string) {
+    return request<{ success: boolean; performance: any }>(
+      `/crm/campaign-studio/campaigns/${encodeURIComponent(campaignId)}/performance`,
+      { headers: getCrmHeaders() },
+      'Unable to load campaign performance'
+    );
+  },
+
+  async duplicateManagedCampaign(campaignId: string, name?: string) {
+    return request<{ success: boolean; campaign: any }>(
+      `/crm/campaign-studio/campaigns/${encodeURIComponent(campaignId)}/duplicate`,
+      {
+        method: 'POST',
+        headers: getCrmHeaders({ 'Content-Type': 'application/json' }),
+        body: JSON.stringify(name ? { name } : {}),
+      },
+      'Unable to duplicate this campaign'
+    );
+  },
+
+  async pauseManagedCampaign(campaignId: string) {
+    return request<{ success: boolean; campaign: any; cancelledScheduledMessages: number }>(
+      `/crm/campaign-studio/campaigns/${encodeURIComponent(campaignId)}/pause`,
+      { method: 'POST', headers: getCrmHeaders() },
+      'Unable to pause this campaign'
+    );
+  },
+
+  async resumeManagedCampaign(campaignId: string) {
+    return request<{ success: boolean; campaign: any }>(
+      `/crm/campaign-studio/campaigns/${encodeURIComponent(campaignId)}/resume`,
+      { method: 'POST', headers: getCrmHeaders() },
+      'Unable to resume this campaign'
+    );
+  },
+
+  async archiveManagedCampaign(campaignId: string) {
+    return request<{ success: boolean; campaign: any }>(
+      `/crm/campaign-studio/campaigns/${encodeURIComponent(campaignId)}/archive`,
+      { method: 'POST', headers: getCrmHeaders() },
+      'Unable to archive this campaign'
+    );
+  },
+
+  async restoreManagedCampaign(campaignId: string) {
+    return request<{ success: boolean; campaign: any }>(
+      `/crm/campaign-studio/campaigns/${encodeURIComponent(campaignId)}/restore`,
+      { method: 'POST', headers: getCrmHeaders() },
+      'Unable to restore this campaign'
+    );
+  },
+
+  async deleteManagedCampaign(campaignId: string, reason?: string) {
+    return request<{ success: boolean; deleted: boolean; cancelledScheduledMessages: number; preservedHistory: boolean }>(
+      `/crm/campaign-studio/campaigns/${encodeURIComponent(campaignId)}`,
+      {
+        method: 'DELETE',
+        headers: getCrmHeaders({ 'Content-Type': 'application/json' }),
+        body: JSON.stringify(reason ? { reason } : {}),
+      },
+      'Unable to delete this campaign'
+    );
+  },
+
+  // ==========================================
+  // STAGE 5.5 INTELLIGENT CAMPAIGN STUDIO
+  // ==========================================
+
+  async getCampaignStudioOverview() {
+    return request<{ success: boolean; planningMetrics: any; policy: any; catalogs: any }>(
+      '/crm/campaign-studio/overview',
+      { headers: getCrmHeaders() },
+      'Failed to load Campaign Studio overview'
+    );
+  },
+
+  async updateCampaignStudioPolicy(payload: {
+    customCampaignTypes?: string[];
+    customTonePresets?: string[];
+    allowSelfApproval?: boolean;
+    requireOptOutNotice?: boolean;
+    maxAudienceSize?: number;
+    allowedChannels?: Array<'WHATSAPP_OFFICIAL' | 'EMAIL_SMTP'>;
+  }) {
+    return request<{ success: boolean; policy: any }>(
+      '/crm/campaign-studio/policy',
+      {
+        method: 'PATCH',
+        headers: getCrmHeaders({ 'Content-Type': 'application/json' }),
+        body: JSON.stringify(payload),
+      },
+      'Failed to update campaign policy'
+    );
+  },
+
+  async listStudioCampaigns(params?: { status?: string; limit?: number }) {
+    const qs = new URLSearchParams();
+    if (params?.status) qs.set('status', params.status);
+    if (params?.limit) qs.set('limit', String(params.limit));
+    const suffix = qs.toString() ? `?${qs.toString()}` : '';
+    return request<{ success: boolean; campaigns: any[] }>(
+      `/crm/campaign-studio/campaigns${suffix}`,
+      { headers: getCrmHeaders() },
+      'Failed to load studio campaigns'
+    );
+  },
+
+  async createStudioCampaign(payload: any) {
+    return request<{ success: boolean; campaign: any }>(
+      '/crm/campaign-studio/campaigns',
+      {
+        method: 'POST',
+        headers: getCrmHeaders({ 'Content-Type': 'application/json' }),
+        body: JSON.stringify(payload),
+      },
+      'Failed to create campaign'
+    );
+  },
+
+  async getStudioCampaignDetail(campaignId: string) {
+    return request<{ success: boolean; campaign: any; latestSnapshot: any | null; snapshots: any[]; approvalHistory: any[] }>(
+      `/crm/campaign-studio/campaigns/${encodeURIComponent(campaignId)}`,
+      { headers: getCrmHeaders() },
+      'Failed to load campaign detail'
+    );
+  },
+
+  async updateStudioCampaign(campaignId: string, payload: any) {
+    return request<{ success: boolean; campaign: any }>(
+      `/crm/campaign-studio/campaigns/${encodeURIComponent(campaignId)}`,
+      {
+        method: 'PATCH',
+        headers: getCrmHeaders({ 'Content-Type': 'application/json' }),
+        body: JSON.stringify(payload),
+      },
+      'Failed to update campaign'
+    );
+  },
+
+  async previewStudioAudience(payload: { channelType: 'WHATSAPP_OFFICIAL' | 'EMAIL_SMTP'; criteria?: any }) {
+    return request<{ success: boolean; matchingConfigVersion: number; evaluation: any }>(
+      '/crm/campaign-studio/audience/preview',
+      {
+        method: 'POST',
+        headers: getCrmHeaders({ 'Content-Type': 'application/json' }),
+        body: JSON.stringify(payload),
+      },
+      'Failed to preview campaign audience'
+    );
+  },
+
+  async saveStudioAudienceSnapshot(campaignId: string, criteria?: any) {
+    return request<{ success: boolean; snapshot: any; campaign: any; evaluation: any }>(
+      `/crm/campaign-studio/campaigns/${encodeURIComponent(campaignId)}/audience-snapshot`,
+      {
+        method: 'POST',
+        headers: getCrmHeaders({ 'Content-Type': 'application/json' }),
+        body: JSON.stringify({ criteria }),
+      },
+      'Failed to save audience snapshot'
+    );
+  },
+
+  async previewStudioPersonalization(payload: {
+    campaignId?: string | null;
+    customerIds?: string[];
+    subjectTemplate?: string | null;
+    bodyTemplate?: string;
+    targetProjectId?: string | null;
+    primaryChannel?: 'WHATSAPP_OFFICIAL' | 'EMAIL_SMTP';
+  }) {
+    return request<{ success: boolean; organizationName: string; variableCatalog: any[]; previews: any[] }>(
+      '/crm/campaign-studio/personalization/preview',
+      {
+        method: 'POST',
+        headers: getCrmHeaders({ 'Content-Type': 'application/json' }),
+        body: JSON.stringify(payload),
+      },
+      'Failed to preview personalized messages'
+    );
+  },
+
+  async generateStudioContentWithGroq(payload: any) {
+    return request<{
+      success: boolean;
+      generated: boolean;
+      preserveExistingDraft: boolean;
+      providerUsed: string;
+      subjectSuggestion: string | null;
+      bodySuggestion: string | null;
+      personalizationExplanation: string | null;
+      requiresHumanReview: boolean;
+      languageReviewNotice: string | null;
+      validationWarnings: string[];
+      errorCode?: string;
+      errorMessage?: string;
+    }>(
+      '/crm/campaign-studio/content/generate',
+      {
+        method: 'POST',
+        headers: getCrmHeaders({ 'Content-Type': 'application/json' }),
+        body: JSON.stringify(payload),
+      },
+      'Failed to invoke Groq content studio'
+    );
+  },
+
+  async listStudioTemplates(includeArchived = false) {
+    return request<{ success: boolean; templates: any[] }>(
+      `/crm/campaign-studio/templates${includeArchived ? '?includeArchived=true' : ''}`,
+      { headers: getCrmHeaders() },
+      'Failed to load template library'
+    );
+  },
+
+  async createStudioTemplate(payload: any) {
+    return request<{ success: boolean; template: any }>(
+      '/crm/campaign-studio/templates',
+      {
+        method: 'POST',
+        headers: getCrmHeaders({ 'Content-Type': 'application/json' }),
+        body: JSON.stringify(payload),
+      },
+      'Failed to create template'
+    );
+  },
+
+  async updateStudioTemplate(templateId: string, payload: any) {
+    return request<{ success: boolean; template: any }>(
+      `/crm/campaign-studio/templates/${encodeURIComponent(templateId)}`,
+      {
+        method: 'PATCH',
+        headers: getCrmHeaders({ 'Content-Type': 'application/json' }),
+        body: JSON.stringify(payload),
+      },
+      'Failed to update template version'
+    );
+  },
+
+  async duplicateStudioTemplate(templateId: string, name?: string) {
+    return request<{ success: boolean; template: any }>(
+      `/crm/campaign-studio/templates/${encodeURIComponent(templateId)}/duplicate`,
+      {
+        method: 'POST',
+        headers: getCrmHeaders({ 'Content-Type': 'application/json' }),
+        body: JSON.stringify({ name }),
+      },
+      'Failed to duplicate template'
+    );
+  },
+
+  async validateStudioCampaign(campaignId: string) {
+    return request<{ success: boolean; report: any; status: string }>(
+      `/crm/campaign-studio/campaigns/${encodeURIComponent(campaignId)}/validate`,
+      { method: 'POST', headers: getCrmHeaders() },
+      'Failed to validate campaign'
+    );
+  },
+
+  async executeStudioApprovalAction(
+    campaignId: string,
+    payload: { action: 'SUBMIT' | 'APPROVE' | 'REJECT' | 'REQUEST_CHANGES' | 'WITHDRAW' | 'MARK_READY' | 'ARCHIVE'; reason?: string | null }
+  ) {
+    return request<{ success: boolean; campaign: any; latestSnapshot: any; snapshots: any[]; approvalHistory: any[] }>(
+      `/crm/campaign-studio/campaigns/${encodeURIComponent(campaignId)}/approval`,
+      {
+        method: 'POST',
+        headers: getCrmHeaders({ 'Content-Type': 'application/json' }),
+        body: JSON.stringify(payload),
+      },
+      'Failed to execute approval action'
+    );
+  },
+
+  // ==========================================
+  // STAGE 5.6 MULTI-CHANNEL EXECUTION ENGINE
+  // ==========================================
+
+  async listExecutionProviders() {
+    return request<{ success: boolean; masterKeyConfigured: boolean; supportedCatalog: any[]; configs: any[] }>(
+      '/crm/execution/providers',
+      { headers: getCrmHeaders() },
+      'Failed to load provider configurations'
+    );
+  },
+
+  async upsertExecutionProvider(payload: any) {
+    return request<{ success: boolean; config: any; validation: any }>(
+      '/crm/execution/providers',
+      {
+        method: 'PUT',
+        headers: getCrmHeaders({ 'Content-Type': 'application/json' }),
+        body: JSON.stringify(payload),
+      },
+      'Failed to save provider configuration'
+    );
+  },
+
+  async validateExecutionProvider(channelType: string) {
+    return request<{ success: boolean; configured: boolean; validation: any }>(
+      `/crm/execution/providers/${encodeURIComponent(channelType)}/validate`,
+      { method: 'POST', headers: getCrmHeaders() },
+      'Failed to validate provider configuration'
+    );
+  },
+
+  async preflightCampaignExecution(payload: { campaignId: string; providerTemplateName?: string | null; dltTemplateId?: string | null }) {
+    return request<{ success: boolean; preflight: any }>(
+      '/crm/execution/preflight',
+      {
+        method: 'POST',
+        headers: getCrmHeaders({ 'Content-Type': 'application/json' }),
+        body: JSON.stringify(payload),
+      },
+      'Failed to run execution preflight check'
+    );
+  },
+
+  async listExecutions(params?: { status?: string; limit?: number }) {
+    const qs = new URLSearchParams();
+    if (params?.status) qs.set('status', params.status);
+    if (params?.limit) qs.set('limit', String(params.limit));
+    const suffix = qs.toString() ? `?${qs.toString()}` : '';
+    return request<{ success: boolean; executions: any[] }>(
+      `/crm/execution/executions${suffix}`,
+      { headers: getCrmHeaders() },
+      'Failed to list communication executions'
+    );
+  },
+
+  async createCampaignExecution(payload: any) {
+    return request<{ success: boolean; deduplicated: boolean; execution: any; stateCounts: any; items: any[]; deliveryEvents: any[] }>(
+      '/crm/execution/executions',
+      {
+        method: 'POST',
+        headers: getCrmHeaders({ 'Content-Type': 'application/json' }),
+        body: JSON.stringify(payload),
+      },
+      'Failed to create campaign execution'
+    );
+  },
+
+  async getExecutionDetail(executionId: string) {
+    return request<{ success: boolean; execution: any; stateCounts: any; items: any[]; deliveryEvents: any[] }>(
+      `/crm/execution/executions/${encodeURIComponent(executionId)}`,
+      { headers: getCrmHeaders() },
+      'Failed to load execution detail'
+    );
+  },
+
+  async controlCampaignExecution(executionId: string, payload: { action: 'START' | 'PAUSE' | 'RESUME' | 'CANCEL'; reason?: string | null }) {
+    return request<{ success: boolean; execution: any; stateCounts: any; items: any[]; deliveryEvents: any[] }>(
+      `/crm/execution/executions/${encodeURIComponent(executionId)}/control`,
+      {
+        method: 'POST',
+        headers: getCrmHeaders({ 'Content-Type': 'application/json' }),
+        body: JSON.stringify(payload),
+      },
+      'Failed to control campaign execution'
+    );
+  },
+
+  async triggerExecutionWorkerTick(payload: { executionId?: string; batchSize?: number } = {}) {
+    return request<{ success: boolean; summary: any }>(
+      '/crm/execution/worker/tick',
+      {
+        method: 'POST',
+        headers: getCrmHeaders({ 'Content-Type': 'application/json' }),
+        body: JSON.stringify(payload),
+      },
+      'Failed to process worker batch'
+    );
+  },
+
+  async retryExecutionItem(itemId: string) {
+    return request<{ success: boolean; retried: boolean; itemId: string }>(
+      `/crm/execution/items/${encodeURIComponent(itemId)}/retry`,
+      { method: 'POST', headers: getCrmHeaders() },
+      'Failed to retry item'
+    );
+  },
+
+  async reconcileUnknownExecutionItem(itemId: string, payload: { resolution: 'MARK_DELIVERED' | 'MARK_FAILED' | 'ALLOW_RESEND' | 'CANCEL'; providerMessageId?: string | null; reason: string }) {
+    return request<{ success: boolean; reconciled: boolean; itemId: string; newState: string }>(
+      `/crm/execution/items/${encodeURIComponent(itemId)}/reconcile`,
+      {
+        method: 'POST',
+        headers: getCrmHeaders({ 'Content-Type': 'application/json' }),
+        body: JSON.stringify(payload),
+      },
+      'Failed to reconcile unknown item'
+    );
+  },
+
+  async listInboundCommunications(params?: { resolutionStatus?: string; limit?: number }) {
+    const qs = new URLSearchParams();
+    if (params?.resolutionStatus) qs.set('resolutionStatus', params.resolutionStatus);
+    if (params?.limit) qs.set('limit', String(params.limit));
+    const suffix = qs.toString() ? `?${qs.toString()}` : '';
+    return request<{ success: boolean; messages: any[] }>(
+      `/crm/execution/inbound${suffix}`,
+      { headers: getCrmHeaders() },
+      'Failed to load inbound messages'
+    );
+  },
+
+  async linkInboundCommunication(inboundId: string, customerId: string) {
+    return request<{ success: boolean; linked: boolean }>(
+      `/crm/execution/inbound/${encodeURIComponent(inboundId)}/link`,
+      {
+        method: 'POST',
+        headers: getCrmHeaders({ 'Content-Type': 'application/json' }),
+        body: JSON.stringify({ customerId }),
+      },
+      'Failed to link inbound message'
+    );
+  },
+
+  async listCommunicationSuppressions() {
+    return request<{ success: boolean; suppressions: any[] }>(
+      '/crm/execution/suppressions',
+      { headers: getCrmHeaders() },
+      'Failed to load suppression list'
+    );
+  },
+
+  async getExecutionAnalytics() {
+    return request<{ success: boolean; metrics: any; operationalHealth: any }>(
+      '/crm/execution/analytics',
+      { headers: getCrmHeaders() },
+      'Failed to load execution analytics'
+    );
+  },
+
+  // --- Stage 6.7: Customer Cohorts, Campaign Intelligence, Plot Management & Bulk Admin ---
+  async getCustomerIntelligenceSummary(params?: {
+    cohortKey?: string;
+    priorityLevel?: string;
+    onlyRepeat?: boolean;
+    onlyIncompletePurchases?: boolean;
+    onlyNoInteraction?: boolean;
+  }) {
+    const q = new URLSearchParams();
+    if (params?.cohortKey) q.set('cohortKey', params.cohortKey);
+    if (params?.priorityLevel) q.set('priorityLevel', params.priorityLevel);
+    if (params?.onlyRepeat) q.set('onlyRepeat', 'true');
+    if (params?.onlyIncompletePurchases) q.set('onlyIncompletePurchases', 'true');
+    if (params?.onlyNoInteraction) q.set('onlyNoInteraction', 'true');
+    const qs = q.toString() ? `?${q.toString()}` : '';
+    return request<{ success: boolean; config: any; metrics: any; customers: any[] }>(`/crm/customers/intelligence/summary${qs}`, { headers: getCrmHeaders() }, 'Failed to load customer summary');
+  },
+  async getCustomerIntelligenceConfig() {
+    return request<{ success: boolean; config: any }>('/crm/customers/intelligence/config', { headers: getCrmHeaders() }, 'Failed to load config');
+  },
+  async updateCustomerIntelligenceConfig(payload: Record<string, unknown>) {
+    return request<{ success: boolean; config: any }>('/crm/customers/intelligence/config', { method: 'PUT', headers: getCrmHeaders({ 'Content-Type': 'application/json' }), body: JSON.stringify(payload) }, 'Failed to save config');
+  },
+  async generateCampaignStrategy(campaignId: string) {
+    return request<{ success: boolean; strategy: any }>(`/crm/campaign-studio/campaigns/${encodeURIComponent(campaignId)}/strategy`, { method: 'POST', headers: getCrmHeaders({ 'Content-Type': 'application/json' }), body: '{}' }, 'Failed to generate strategy');
+  },
+  async generateCampaignCustomerStrategies(campaignId: string, limit = 50) {
+    return request<{ success: boolean; campaignId: string; generatedCount: number; strategies: any[] }>(`/crm/campaign-studio/campaigns/${encodeURIComponent(campaignId)}/personalize-customers`, { method: 'POST', headers: getCrmHeaders({ 'Content-Type': 'application/json' }), body: JSON.stringify({ limit }) }, 'Failed to personalize');
+  },
+  async listCampaignCustomerStrategies(campaignId: string) {
+    return request<{ success: boolean; strategies: any[] }>(`/crm/campaign-studio/campaigns/${encodeURIComponent(campaignId)}/customer-strategies`, { headers: getCrmHeaders() }, 'Failed to list strategies');
+  },
+  async updateCampaignCustomerDraft(campaignId: string, customerId: string, humanEditedBody: string) {
+    return request<{ success: boolean; strategy: any }>(`/crm/campaign-studio/campaigns/${encodeURIComponent(campaignId)}/customer-strategies/${encodeURIComponent(customerId)}`, { method: 'PATCH', headers: getCrmHeaders({ 'Content-Type': 'application/json' }), body: JSON.stringify({ humanEditedBody }) }, 'Failed to save draft');
+  },
+  async listCampaignJourneys() {
+    return request<{ success: boolean; journeys: any[] }>('/crm/campaign-studio/journeys', { headers: getCrmHeaders() }, 'Failed to load journeys');
+  },
+  async createCampaignJourney(payload: Record<string, unknown>) {
+    return request<{ success: boolean; journey: any }>('/crm/campaign-studio/journeys', { method: 'POST', headers: getCrmHeaders({ 'Content-Type': 'application/json' }), body: JSON.stringify(payload) }, 'Failed to create journey');
+  },
+  async restoreProperty(propertyId: string, reason?: string) {
+    return request<{ success: boolean; property: any }>(`/crm/properties/${encodeURIComponent(propertyId)}/restore`, { method: 'POST', headers: getCrmHeaders({ 'Content-Type': 'application/json' }), body: JSON.stringify({ reason }) }, 'Failed to restore');
+  },
+  async safeDeleteProperty(propertyId: string, confirmation: string, reason: string) {
+    return request<{ success: boolean; deleted: boolean; propertyId: string }>(`/crm/properties/${encodeURIComponent(propertyId)}`, { method: 'DELETE', headers: getCrmHeaders({ 'Content-Type': 'application/json' }), body: JSON.stringify({ confirmation, reason }) }, 'Failed to delete');
+  },
+  async saveLayoutCalibration(layoutId: string, calibration: Record<string, unknown>) {
+    return request<{ success: boolean; layoutId: string; calibration: any }>(`/crm/layouts/${encodeURIComponent(layoutId)}/calibration`, { method: 'PUT', headers: getCrmHeaders({ 'Content-Type': 'application/json' }), body: JSON.stringify(calibration) }, 'Failed to calibrate');
+  },
+  async rollbackLayoutVersion(projectId: string, layoutId: string, reason: string) {
+    return request<{ success: boolean; restoredLayoutId: string; version: number }>(`/crm/projects/${encodeURIComponent(projectId)}/layouts/${encodeURIComponent(layoutId)}/rollback`, { method: 'POST', headers: getCrmHeaders({ 'Content-Type': 'application/json' }), body: JSON.stringify({ reason }) }, 'Failed to rollback');
+  },
+  async previewAdminBulk(payload: { entityType: 'PROPERTIES' | 'CUSTOMERS'; operation: 'ARCHIVE' | 'RESTORE' | 'STATUS_UPDATE'; recordIds: string[]; targetStatus?: string | null }) {
+    return request<{ success: boolean; preview: any }>('/crm/admin/bulk/preview', { method: 'POST', headers: getCrmHeaders({ 'Content-Type': 'application/json' }), body: JSON.stringify(payload) }, 'Failed to preview');
+  },
+  async executeAdminBulk(payload: { entityType: 'PROPERTIES' | 'CUSTOMERS'; operation: 'ARCHIVE' | 'RESTORE' | 'STATUS_UPDATE'; recordIds: string[]; targetStatus?: string | null; reason: string; confirmed: boolean }) {
+    return request<{ success: boolean; checkpointId: string; appliedCount: number }>('/crm/admin/bulk/execute', { method: 'POST', headers: getCrmHeaders({ 'Content-Type': 'application/json' }), body: JSON.stringify(payload) }, 'Failed to execute');
+  },
+
+  // --- Phase 8: Persistent 10-Step Onboarding, Outbound Webhooks & Operational Health ---
+  async getCompanyOnboardingStatus() {
+    return request<{ apiVersion: string; onboarding: any }>('/v1/onboarding/status', { headers: getCrmHeaders() }, 'Unable to load setup progress.');
+  },
+  async updateOnboardingStep(stepKey: string, status: 'PENDING' | 'COMPLETED' | 'SKIPPED') {
+    return request<{ apiVersion: string; onboarding: any }>(
+      `/v1/onboarding/steps/${encodeURIComponent(stepKey)}`,
+      { method: 'PATCH', headers: getCrmHeaders({ 'Content-Type': 'application/json' }), body: JSON.stringify({ status }) },
+      'Unable to update setup progress.'
+    );
+  },
+  async listWebhooks() {
+    return request<{ apiVersion: string; endpoints: any[]; supportedEvents: string[] }>('/v1/webhooks', { headers: getCrmHeaders() }, 'Unable to load webhook endpoints.');
+  },
+  async createWebhook(payload: { name: string; targetUrl: string; eventTypes?: string[]; maxRetries?: number }) {
+    return request<{ apiVersion: string; endpoint: any; signingSecret: string }>(
+      '/v1/webhooks',
+      { method: 'POST', headers: getCrmHeaders({ 'Content-Type': 'application/json' }), body: JSON.stringify(payload) },
+      'Unable to create webhook endpoint.'
+    );
+  },
+  async updateWebhookStatus(endpointId: string, status: 'ACTIVE' | 'PAUSED' | 'DISABLED') {
+    return request<{ apiVersion: string; endpoint: any }>(
+      `/v1/webhooks/${encodeURIComponent(endpointId)}`,
+      { method: 'PATCH', headers: getCrmHeaders({ 'Content-Type': 'application/json' }), body: JSON.stringify({ status }) },
+      'Unable to update webhook status.'
+    );
+  },
+  async rotateWebhookSecret(endpointId: string) {
+    return request<{ apiVersion: string; endpoint: any; signingSecret: string }>(
+      `/v1/webhooks/${encodeURIComponent(endpointId)}/rotate-secret`,
+      { method: 'POST', headers: getCrmHeaders({ 'Content-Type': 'application/json' }), body: '{}' },
+      'Unable to rotate signing secret.'
+    );
+  },
+  async deleteWebhook(endpointId: string) {
+    return request<{ apiVersion: string; deleted: boolean }>(
+      `/v1/webhooks/${encodeURIComponent(endpointId)}`,
+      { method: 'DELETE', headers: getCrmHeaders() },
+      'Unable to delete webhook endpoint.'
+    );
+  },
+  async listWebhookDeliveries(endpointId: string) {
+    return request<{ apiVersion: string; deliveries: any[] }>(
+      `/v1/webhooks/${encodeURIComponent(endpointId)}/deliveries`,
+      { headers: getCrmHeaders() },
+      'Unable to load webhook delivery history.'
+    );
+  },
+  async testWebhook(endpointId: string) {
+    return request<{ apiVersion: string; deliveries: any[] }>(
+      `/v1/webhooks/${encodeURIComponent(endpointId)}/test`,
+      { method: 'POST', headers: getCrmHeaders({ 'Content-Type': 'application/json' }), body: '{}' },
+      'Unable to send test event.'
+    );
+  },
+  async getOperationalStatus() {
+    return request<{ apiVersion: string; operations: any }>('/v1/operations/status', { headers: getCrmHeaders() }, 'Unable to load workspace health.');
+  },
+  async importMultiSheetWorkbook(file: File, opts?: { skipInvalid?: boolean; allowWarnings?: boolean }) {
+    const form = new FormData();
+    form.append('file', file);
+    if (opts?.skipInvalid !== undefined) form.append('skipInvalid', String(opts.skipInvalid));
+    if (opts?.allowWarnings !== undefined) form.append('allowWarnings', String(opts.allowWarnings));
+    return request<{ success: boolean; sheetsProcessed: number; totalApplied: number; totalSkipped: number; totalFailed: number; sheetResults: any[] }>(
+      '/crm/ingestion/import-workbook',
+      { method: 'POST', headers: getCrmHeaders(), body: form },
+      'Unable to import all sheets from this workbook.'
+    );
+  },
+  async previewDataTransform(payload: { importId?: string; sheetName?: string; steps: any[]; table?: any }) {
+    return request<{ success: boolean; tableName: string; columns: string[]; totalRows: number; previewRows: any[]; profile: any; stepResults: any[]; availableAuxiliaryTables: string[] }>(
+      '/crm/ingestion/transform/preview',
+      { method: 'POST', headers: getCrmHeaders({ 'Content-Type': 'application/json' }), body: JSON.stringify(payload) },
+      'Unable to preview transformations.'
+    );
+  },
+  async discoverWorkbookRelationships(importId: string) {
+    return request<{ success: boolean; sheetCount: number; profiles: any[]; relationships: any[] }>(
+      '/crm/ingestion/transform/relationships',
+      { method: 'POST', headers: getCrmHeaders({ 'Content-Type': 'application/json' }), body: JSON.stringify({ importId }) },
+      'Unable to analyze workbook relationships.'
+    );
+  },
+  async issueShortRelationshipLink(customerId: string, rotateIfExists = false) {
+    return request<{
+      success: boolean;
+      space: any;
+      shortCode: string;
+      shortRelationshipPath: string;
+      shareUrl: string | null;
+      localPreviewUrl?: string | null;
+      effectiveUrl?: string | null;
+      urlMode?: 'PUBLIC_HTTPS' | 'LOCAL_DEVELOPMENT' | 'UNCONFIGURED';
+      publicOriginStatus?: string;
+      externalShareSafe?: boolean;
+      diagnosticCode?: string | null;
+      shareWarning?: string | null;
+      tokenVersion: number;
+      entropyBits: number;
+    }>(
+      `/crm/relationships/customer/${encodeURIComponent(customerId)}/short-link`,
+      { method: 'POST', headers: getCrmHeaders({ 'Content-Type': 'application/json' }), body: JSON.stringify({ rotateIfExists }) },
+      'Unable to create short customer link.'
+    );
+  },
+  async revokeCustomerRelationshipSpace(customerId: string, reason = 'Staff revoked personal space access') {
+    return request<{ success: boolean; space: any }>(
+      `/crm/relationships/customer/${encodeURIComponent(customerId)}/revoke`,
+      { method: 'POST', headers: getCrmHeaders({ 'Content-Type': 'application/json' }), body: JSON.stringify({ reason }) },
+      'Unable to revoke personal space access.'
+    );
+  },
+  async logWhatsAppReviewOpened(customerId: string, includedPersonalLink: boolean) {
+    return request<{ success: boolean }>(
+      `/crm/relationships/customer/${encodeURIComponent(customerId)}/whatsapp-review`,
+      { method: 'POST', headers: getCrmHeaders({ 'Content-Type': 'application/json' }), body: JSON.stringify({ includedPersonalLink }) },
+      'Unable to record WhatsApp action.'
+    );
+  },
+  // Passwordless Customer Personal Space Interactive APIs (/api/r/:token/*)
+  async getPublicSpaceNotifications(token: string) {
+    return request<{ success: boolean; notifications: any[]; unreadCount: number; preferences: any; activeDeviceCount: number; vapidPublicKey: string }>(
+      `/r/${encodeURIComponent(token)}/notifications`,
+      {},
+      'Unable to load notifications.'
+    );
+  },
+  async subscribePublicSpacePush(token: string, payload: { endpoint: string; p256dh: string; authSecret: string; deviceLabel?: string | null }) {
+    return request<{ success: boolean; subscription: any }>(
+      `/r/${encodeURIComponent(token)}/notifications/push-subscribe`,
+      { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload) },
+      'Unable to activate browser notifications.'
+    );
+  },
+  async unsubscribePublicSpacePush(token: string, endpoint?: string) {
+    return request<{ success: boolean; remainingActiveDevices: number }>(
+      `/r/${encodeURIComponent(token)}/notifications/push-subscribe`,
+      { method: 'DELETE', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(endpoint ? { endpoint } : {}) },
+      'Unable to disable browser notifications.'
+    );
+  },
+  async updatePublicSpaceNotificationPrefs(token: string, payload: any) {
+    return request<{ success: boolean; preferences: any }>(
+      `/r/${encodeURIComponent(token)}/notifications/preferences`,
+      { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload) },
+      'Unable to save notification preferences.'
+    );
+  },
+  async submitPublicSpaceRequest(token: string, payload: { subject?: string; message: string }) {
+    return request<{ success: boolean; requestId: string; message: string }>(
+      `/r/${encodeURIComponent(token)}/requests`,
+      { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload) },
+      'Unable to send your request right now.'
+    );
+  },
+  async markPublicSpaceUpdateViewed(token: string, updateId: string) {
+    return request<{ success: boolean; recorded: boolean }>(
+      `/r/${encodeURIComponent(token)}/updates/${encodeURIComponent(updateId)}/viewed`,
+      { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' },
+      'Unable to mark update viewed.'
+    );
+  },
+  // Universal Business Update Publishing APIs (/api/crm/updates/*)
+  async listBusinessUpdates(status?: string) {
+    const qs = status ? `?status=${encodeURIComponent(status)}` : '';
+    return request<{ success: boolean; updates: any[] }>(
+      `/crm/updates${qs}`,
+      { headers: getCrmHeaders() },
+      'Unable to load business updates.'
+    );
+  },
+  async previewBusinessUpdate(payload: any) {
+    return request<{ success: boolean; preview: any }>(
+      '/crm/updates/preview',
+      { method: 'POST', headers: getCrmHeaders({ 'Content-Type': 'application/json' }), body: JSON.stringify(payload) },
+      'Unable to preview update audience.'
+    );
+  },
+  async createBusinessUpdate(payload: any) {
+    return request<{ success: boolean; update: any }>(
+      '/crm/updates',
+      { method: 'POST', headers: getCrmHeaders({ 'Content-Type': 'application/json' }), body: JSON.stringify(payload) },
+      'Unable to create business update.'
+    );
+  },
+  async publishBusinessUpdate(updateId: string) {
+    return request<{ success: boolean; update: any; totalRecipients: number; personalSpaceDelivered: number; webPushQueued: number; whatsappQueued: number; suppressedCount: number }>(
+      `/crm/updates/${encodeURIComponent(updateId)}/publish`,
+      { method: 'POST', headers: getCrmHeaders({ 'Content-Type': 'application/json' }), body: '{}' },
+      'Unable to publish business update.'
+    );
+  },
+  async cancelPendingBusinessUpdate(updateId: string) {
+    return request<{ success: boolean; cancelledOutboxCount: number }>(
+      `/crm/updates/${encodeURIComponent(updateId)}/cancel-pending`,
+      { method: 'POST', headers: getCrmHeaders({ 'Content-Type': 'application/json' }), body: '{}' },
+      'Unable to cancel pending deliveries.'
+    );
+  },
+  async archiveBusinessUpdate(updateId: string) {
+    return request<{ success: boolean; update: any }>(
+      `/crm/updates/${encodeURIComponent(updateId)}/archive`,
+      { method: 'POST', headers: getCrmHeaders({ 'Content-Type': 'application/json' }), body: '{}' },
+      'Unable to archive update.'
+    );
+  },
+  async listTransformRecipes() {
+    return request<{ success: boolean; recipes: any[] }>(
+      '/crm/ingestion/transform/recipes',
+      { headers: getCrmHeaders() },
+      'Unable to load saved transformation recipes.'
+    );
+  },
+  async saveTransformRecipe(payload: { name: string; description?: string; targetEntity?: string; steps: any[]; dateLocalePreference?: 'DMY' | 'MDY' | 'AUTO' }) {
+    return request<{ success: boolean; recipe: any }>(
+      '/crm/ingestion/transform/recipes',
+      { method: 'POST', headers: getCrmHeaders({ 'Content-Type': 'application/json' }), body: JSON.stringify(payload) },
+      'Unable to save transformation recipe.'
+    );
+  },
+  async deleteTransformRecipe(recipeId: string) {
+    return request<{ success: boolean; deleted: boolean }>(
+      `/crm/ingestion/transform/recipes/${encodeURIComponent(recipeId)}`,
+      { method: 'DELETE', headers: getCrmHeaders() },
+      'Unable to delete transformation recipe.'
+    );
+  },
+  // Universal Communication Center & Bulk Relationship URL Distribution (/api/crm/comm-center/*)
+  async previewCommunicationDistribution(payload: {
+    channel: 'WHATSAPP_MESSENGER' | 'WHATSAPP_CLOUD_API' | 'SMS' | 'EMAIL';
+    deliveryMode?: 'MANUAL_ASSISTED' | 'AUTOMATED_PROVIDER';
+    purpose?: 'RELATIONSHIP_URL_SHARE' | 'PROJECT_UPDATE' | 'FOLLOWUP' | 'GENERAL' | 'CAMPAIGN';
+    subjectTemplate?: string | null;
+    bodyTemplate: string;
+    templateId?: string | null;
+    customerIds?: string[];
+    segmentId?: string | null;
+    audienceRule?: string | null;
+    targetProjectId?: string | null;
+    targetLocation?: string | null;
+    requirePublicUrl?: boolean;
+  }) {
+    return request<{ success: boolean; preview: any }>(
+      '/crm/comm-center/preview',
+      { method: 'POST', headers: getCrmHeaders({ 'Content-Type': 'application/json' }), body: JSON.stringify(payload) },
+      'Unable to validate recipients and preview messages.'
+    );
+  },
+  async listCommunicationBatches(limit = 30) {
+    return request<{ success: boolean; batches: any[] }>(
+      `/crm/comm-center/batches?limit=${limit}`,
+      { headers: getCrmHeaders() },
+      'Unable to load communication batches.'
+    );
+  },
+  async createCommunicationBatch(payload: {
+    name: string;
+    channel: 'WHATSAPP_MESSENGER' | 'WHATSAPP_CLOUD_API' | 'SMS' | 'EMAIL';
+    deliveryMode?: 'MANUAL_ASSISTED' | 'AUTOMATED_PROVIDER';
+    purpose?: 'RELATIONSHIP_URL_SHARE' | 'PROJECT_UPDATE' | 'FOLLOWUP' | 'GENERAL' | 'CAMPAIGN';
+    subjectTemplate?: string | null;
+    bodyTemplate: string;
+    templateId?: string | null;
+    customerIds?: string[];
+    segmentId?: string | null;
+    audienceRule?: string | null;
+    targetProjectId?: string | null;
+    targetLocation?: string | null;
+    requirePublicUrl?: boolean;
+  }) {
+    return request<{ success: boolean; batch: any; items: any[]; publicUrlWarning?: string | null }>(
+      '/crm/comm-center/batches',
+      { method: 'POST', headers: getCrmHeaders({ 'Content-Type': 'application/json' }), body: JSON.stringify(payload) },
+      'Unable to create communication batch.'
+    );
+  },
+  async getCommunicationBatchDetail(batchId: string) {
+    return request<{ success: boolean; batch: any; items: any[] }>(
+      `/crm/comm-center/batches/${encodeURIComponent(batchId)}`,
+      { headers: getCrmHeaders() },
+      'Unable to load communication batch details.'
+    );
+  },
+  async dispatchCommunicationBatch(batchId: string, confirmed: boolean, resumeOnly = false) {
+    return request<{ success: boolean; batch: any; queuedCount: number; suppressedCount: number; skippedAlreadyProcessed: number }>(
+      `/crm/comm-center/batches/${encodeURIComponent(batchId)}/dispatch`,
+      { method: 'POST', headers: getCrmHeaders({ 'Content-Type': 'application/json' }), body: JSON.stringify({ confirmed, resumeOnly }) },
+      'Unable to start communication batch.'
+    );
+  },
+  async pauseCommunicationBatch(batchId: string) {
+    return request<{ success: boolean; batch: any }>(
+      `/crm/comm-center/batches/${encodeURIComponent(batchId)}/pause`,
+      { method: 'POST', headers: getCrmHeaders({ 'Content-Type': 'application/json' }), body: '{}' },
+      'Unable to pause communication batch.'
+    );
+  },
+  async resumeCommunicationBatch(batchId: string) {
+    return request<{ success: boolean; batch: any }>(
+      `/crm/comm-center/batches/${encodeURIComponent(batchId)}/resume`,
+      { method: 'POST', headers: getCrmHeaders({ 'Content-Type': 'application/json' }), body: '{}' },
+      'Unable to resume communication batch.'
+    );
+  },
+  async cancelCommunicationBatch(batchId: string) {
+    return request<{ success: boolean; cancelledCount: number }>(
+      `/crm/comm-center/batches/${encodeURIComponent(batchId)}/cancel`,
+      { method: 'POST', headers: getCrmHeaders({ 'Content-Type': 'application/json' }), body: '{}' },
+      'Unable to cancel communication batch.'
+    );
+  },
+  async recordManualDistributionAction(itemId: string, action: 'OPEN_COMPOSER' | 'CONFIRM_SENT' | 'SKIP' | 'CANCEL') {
+    return request<{ success: boolean; item: any }>(
+      `/crm/comm-center/items/${encodeURIComponent(itemId)}/manual-action`,
+      { method: 'POST', headers: getCrmHeaders({ 'Content-Type': 'application/json' }), body: JSON.stringify({ action }) },
+      'Unable to record manual communication state.'
+    );
+  },
+  async getCustomerCommunicationHistory(customerId: string) {
+    return request<{ success: boolean; history: any[] }>(
+      `/crm/comm-center/customers/${encodeURIComponent(customerId)}/history`,
+      { headers: getCrmHeaders() },
+      'Unable to load customer communication history.'
+    );
+  },
+  async logRelationshipUrlCopied(customerId: string) {
+    return request<{ success: boolean; logged: boolean; timestamp: string }>(
+      `/crm/comm-center/customers/${encodeURIComponent(customerId)}/url-copied`,
+      { method: 'POST', headers: getCrmHeaders({ 'Content-Type': 'application/json' }), body: '{}' },
+      'Unable to record link copy.'
+    );
+  },
 };

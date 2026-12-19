@@ -1,10 +1,23 @@
 import fs from 'fs';
 import path from 'path';
+import crypto from 'crypto';
 import { config } from '../config.ts';
 import { getDb } from '../db/database.ts';
 import { recordAuditLog } from './auditService.ts';
 import { calculateFreshness, FreshnessInfo } from './freshnessService.ts';
 import { syncEntityToSupabase, deleteEntityFromSupabase, syncBatchToSupabase } from '../db/supabaseSync.ts';
+import { TenantDomainError } from './tenant/types.ts';
+
+export function assertSqliteProjectOwnership(projectId: string, organizationId?: string): void {
+  if (!organizationId) return;
+  const db = getDb();
+  const row = db
+    .prepare('SELECT id FROM projects WHERE (id = ? OR slug = ?) AND organization_id = ? LIMIT 1')
+    .get(projectId, projectId, organizationId) as any;
+  if (!row) {
+    throw new TenantDomainError(404, 'PROJECT_NOT_FOUND', 'Project not found.');
+  }
+}
 
 export interface ProjectDto {
   id: string;
@@ -39,19 +52,31 @@ export interface ProjectDto {
   };
 }
 
-export function getAllProjects(includeUnpublished = false): ProjectDto[] {
+export function getAllProjects(includeUnpublished = false, organizationId?: string): ProjectDto[] {
   const db = getDb();
-  const whereClause = includeUnpublished ? '' : 'WHERE p.is_published = 1';
+  const conditions: string[] = [];
+  const params: any[] = [];
+  if (!includeUnpublished) {
+    conditions.push('p.is_published = 1');
+  }
+  if (organizationId) {
+    conditions.push('p.organization_id = ?');
+    params.push(organizationId);
+  }
+  const whereClause = conditions.length > 0 ? `WHERE ${conditions.join(' AND ')}` : '';
   
   const projects = db.prepare(`
     SELECT p.* FROM projects p
     ${whereClause}
     ORDER BY p.name ASC
-  `).all() as any[];
+  `).all(...params) as any[];
 
   // Performance Optimization: Batch calculate inventory stats in a single grouped query
   const statsMap = new Map<string, any>();
   try {
+    const statsWhere = organizationId
+      ? 'WHERE is_archived = 0 AND is_superseded = 0 AND is_published = 1 AND organization_id = ?'
+      : 'WHERE is_archived = 0 AND is_superseded = 0 AND is_published = 1';
     const allStats = db.prepare(`
       SELECT
         project_id,
@@ -62,9 +87,9 @@ export function getAllProjects(includeUnpublished = false): ProjectDto[] {
         SUM(CASE WHEN status = 'SOLD' THEN 1 ELSE 0 END) as sold,
         SUM(CASE WHEN status = 'RESERVED' THEN 1 ELSE 0 END) as reserved
       FROM properties
-      WHERE is_archived = 0 AND is_superseded = 0 AND is_published = 1
+      ${statsWhere}
       GROUP BY project_id
-    `).all() as any[];
+    `).all(...(organizationId ? [organizationId] : [])) as any[];
     for (const row of allStats) {
       statsMap.set(row.project_id, row);
     }
@@ -73,18 +98,30 @@ export function getAllProjects(includeUnpublished = false): ProjectDto[] {
   return projects.map(p => enrichProjectWithStats(db, p, statsMap.get(p.id)));
 }
 
-export function getProjectBySlug(slug: string, includeUnpublished = false): ProjectDto | null {
+export function getProjectBySlug(slug: string, includeUnpublished = false, organizationId?: string): ProjectDto | null {
   const db = getDb();
-  const whereClause = includeUnpublished ? 'WHERE slug = ?' : 'WHERE slug = ? AND is_published = 1';
-  const project = db.prepare(`SELECT * FROM projects ${whereClause}`).get(slug) as any;
+  const conditions = ['slug = ?'];
+  const params: any[] = [slug];
+  if (!includeUnpublished) conditions.push('is_published = 1');
+  if (organizationId) {
+    conditions.push('organization_id = ?');
+    params.push(organizationId);
+  }
+  const project = db.prepare(`SELECT * FROM projects WHERE ${conditions.join(' AND ')}`).get(...params) as any;
   if (!project) return null;
   return enrichProjectWithStats(db, project);
 }
 
-export function getProjectById(id: string, includeUnpublished = false): ProjectDto | null {
+export function getProjectById(id: string, includeUnpublished = false, organizationId?: string): ProjectDto | null {
   const db = getDb();
-  const whereClause = includeUnpublished ? 'WHERE id = ?' : 'WHERE id = ? AND is_published = 1';
-  const project = db.prepare(`SELECT * FROM projects ${whereClause}`).get(id) as any;
+  const conditions = ['id = ?'];
+  const params: any[] = [id];
+  if (!includeUnpublished) conditions.push('is_published = 1');
+  if (organizationId) {
+    conditions.push('organization_id = ?');
+    params.push(organizationId);
+  }
+  const project = db.prepare(`SELECT * FROM projects WHERE ${conditions.join(' AND ')}`).get(...params) as any;
   if (!project) return null;
   return enrichProjectWithStats(db, project);
 }
@@ -190,7 +227,10 @@ export function uploadProjectLayout(
   const targetProjectId = project.id;
 
   const now = new Date().toISOString();
-  const layoutId = `lay_${targetProjectId.replace('proj_', '')}_${Date.now()}`;
+  // Timestamp-only IDs collide when an operator uploads two layouts inside the
+  // same millisecond. Preserve the readable prefix while making each insert
+  // collision-resistant.
+  const layoutId = `lay_${targetProjectId.replace('proj_', '')}_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`;
   const targetStatus = layoutData.status || 'PUBLISHED';
   const isActive = targetStatus === 'PUBLISHED' ? 1 : 0;
 
@@ -292,7 +332,8 @@ export function createProject(
     official_url?: string;
   },
   userId: string,
-  userRole: string
+  userRole: string,
+  organizationId?: string
 ) {
 
   const db = getDb();
@@ -309,8 +350,10 @@ export function createProject(
 
   const city = String(data.city || location || '').trim();
 
-  // Validate uniqueness by name
-  const existing = db.prepare('SELECT id FROM projects WHERE LOWER(TRIM(name)) = LOWER(TRIM(?))').get(name) as any;
+  // Validate uniqueness by name within the active organization
+  const existing = organizationId
+    ? (db.prepare('SELECT id FROM projects WHERE organization_id = ? AND LOWER(TRIM(name)) = LOWER(TRIM(?))').get(organizationId, name) as any)
+    : (db.prepare('SELECT id FROM projects WHERE LOWER(TRIM(name)) = LOWER(TRIM(?))').get(name) as any);
   if (existing) {
     throw new Error('A project with this name already exists.');
   }
@@ -327,17 +370,31 @@ export function createProject(
   const highlights = JSON.stringify(data.highlights || []);
   const amenities = JSON.stringify(data.amenities || []);
 
-  db.prepare(`
-    INSERT INTO projects (
-      id, slug, name, project_type, location, city, description,
-      highlights, amenities, total_area_reference, total_units_reference,
-      cover_image, status, current_version, is_published, last_verified_at, created_at, updated_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?)
-  `).run(
-    id, slug, data.name, data.project_type, data.location, data.city, data.description || null,
-    highlights, amenities, data.total_area_reference || null, data.total_units_reference || null,
-    data.cover_image || null, data.status || 'ACTIVE', data.is_published ? 1 : 0, now, now, now
-  );
+  if (organizationId) {
+    db.prepare(`
+      INSERT INTO projects (
+        id, organization_id, slug, name, project_type, location, city, description,
+        highlights, amenities, total_area_reference, total_units_reference,
+        cover_image, status, current_version, is_published, last_verified_at, created_at, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?)
+    `).run(
+      id, organizationId, slug, name, projectType, location, city, data.description || null,
+      highlights, amenities, data.total_area_reference || null, data.total_units_reference || null,
+      data.cover_image || null, data.status || 'ACTIVE', data.is_published ? 1 : 0, now, now, now
+    );
+  } else {
+    db.prepare(`
+      INSERT INTO projects (
+        id, slug, name, project_type, location, city, description,
+        highlights, amenities, total_area_reference, total_units_reference,
+        cover_image, status, current_version, is_published, last_verified_at, created_at, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?)
+    `).run(
+      id, slug, data.name, data.project_type, data.location, data.city, data.description || null,
+      highlights, amenities, data.total_area_reference || null, data.total_units_reference || null,
+      data.cover_image || null, data.status || 'ACTIVE', data.is_published ? 1 : 0, now, now, now
+    );
+  }
 
   const insertedProject = db.prepare('SELECT * FROM projects WHERE id = ?').get(id) as any;
   if (insertedProject) {

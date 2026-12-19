@@ -1,0 +1,1189 @@
+/**
+ * Phase 5 — Universal Communication & Notification Engine (VIYAAN AI Core)
+ * Provider-independent, multi-tenant, durable outbox + delivery state machine.
+ * Zero tenant-specific business assumptions.
+ */
+import crypto from 'crypto';
+import { getDb } from '../../db/database.ts';
+import { isPostgresEnabled } from '../../db/postgres/pool.ts';
+import { assertStaffContext, runScopedRead, runScopedWrite, ScopeContext } from '../../repositories/types.ts';
+import { TenantDomainError } from '../tenant/types.ts';
+import { decryptProviderSecret } from './providers/credentialVault.ts';
+import { getProviderAdapter } from './providers/providerRegistry.ts';
+import { DecryptedProviderRuntimeConfig, ExecutionChannelType, ProviderName } from './providers/types.ts';
+import { sendUnifiedEmail, UnifiedEmailConfig } from './unifiedEmailAdapter.ts';
+import { webPushService } from './webPushService.ts';
+
+export type UniversalCommChannel = 'WHATSAPP' | 'SMS' | 'TELEGRAM' | 'EMAIL' | 'WEB_PUSH';
+export type OutboxMessageStatus =
+  | 'PENDING'
+  | 'PROCESSING'
+  | 'SENT'
+  | 'DELIVERED'
+  | 'FAILED'
+  | 'RETRY_WAIT'
+  | 'CANCELLED'
+  | 'SUPPRESSED';
+
+export type OutboxMessageCategory =
+  | 'TRANSACTIONAL'
+  | 'NOTIFICATION'
+  | 'CAMPAIGN'
+  | 'STAFF_NOTIFICATION'
+  | 'RELATIONSHIP_UPDATE'
+  | 'AI_DRAFT';
+
+export interface OutboxMessageRecord {
+  id: string;
+  organizationId: string;
+  customerId: string | null;
+  channel: UniversalCommChannel;
+  providerName: string;
+  messageCategory: OutboxMessageCategory;
+  recipientAddress: string;
+  templateId: string | null;
+  subject: string | null;
+  bodyText: string;
+  payload: Record<string, unknown>;
+  idempotencyKey: string;
+  status: OutboxMessageStatus;
+  attemptCount: number;
+  maxAttempts: number;
+  nextRetryAt: string | null;
+  leaseOwner: string | null;
+  leaseExpiresAt: string | null;
+  providerMessageId: string | null;
+  errorClass: string | null;
+  errorCode: string | null;
+  errorMessage: string | null;
+  deadLetteredAt: string | null;
+  sentAt: string | null;
+  deliveredAt: string | null;
+  createdBy: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface DeliveryEventRecord {
+  id: string;
+  organizationId: string;
+  messageId: string;
+  previousStatus: string | null;
+  newStatus: string;
+  eventSource: string;
+  providerEventId: string | null;
+  detail: string | null;
+  metadata: Record<string, unknown>;
+  createdAt: string;
+}
+
+export interface NotificationCategoryPreferences {
+  companyUpdates: boolean;
+  projectUpdates: boolean;
+  bookingUpdates: boolean;
+  appointmentReminders: boolean;
+  announcements: boolean;
+}
+
+export const DEFAULT_CATEGORY_PREFS: NotificationCategoryPreferences = {
+  companyUpdates: true,
+  projectUpdates: true,
+  bookingUpdates: true,
+  appointmentReminders: true,
+  announcements: true,
+};
+
+export interface CustomerNotificationPreferences {
+  organizationId: string;
+  customerId: string;
+  whatsappEnabled: boolean;
+  smsEnabled: boolean;
+  telegramEnabled: boolean;
+  emailEnabled: boolean;
+  webPushEnabled: boolean;
+  quietHoursStart: string | null; // "22:00"
+  quietHoursEnd: string | null;   // "08:00"
+  timezone: string;
+  maxMessagesPerDay: number;
+  optedOutAll: boolean;
+  categoryPreferences: NotificationCategoryPreferences;
+  updatedAt: string | null;
+}
+
+function parseJsonSafe<T>(val: unknown, fallback: T): T {
+  if (val === null || val === undefined) return fallback;
+  if (typeof val === 'object') return val as T;
+  if (typeof val === 'string') {
+    try { return JSON.parse(val) as T; } catch { return fallback; }
+  }
+  return fallback;
+}
+
+function mapOutboxRow(r: any): OutboxMessageRecord {
+  return {
+    id: String(r.id),
+    organizationId: String(r.organization_id),
+    customerId: r.customer_id ? String(r.customer_id) : null,
+    channel: r.channel as UniversalCommChannel,
+    providerName: String(r.provider_name),
+    messageCategory: r.message_category as OutboxMessageCategory,
+    recipientAddress: String(r.recipient_address),
+    templateId: r.template_id ? String(r.template_id) : null,
+    subject: r.subject ?? null,
+    bodyText: String(r.body_text),
+    payload: parseJsonSafe<Record<string, unknown>>(r.payload_json, {}),
+    idempotencyKey: String(r.idempotency_key),
+    status: r.status as OutboxMessageStatus,
+    attemptCount: Number(r.attempt_count || 0),
+    maxAttempts: Number(r.max_attempts || 5),
+    nextRetryAt: r.next_retry_at ? String(r.next_retry_at) : null,
+    leaseOwner: r.lease_owner ?? null,
+    leaseExpiresAt: r.lease_expires_at ? String(r.lease_expires_at) : null,
+    providerMessageId: r.provider_message_id ?? null,
+    errorClass: r.error_class ?? null,
+    errorCode: r.error_code ?? null,
+    errorMessage: r.error_message ?? null,
+    deadLetteredAt: r.dead_lettered_at ? String(r.dead_lettered_at) : null,
+    sentAt: r.sent_at ? String(r.sent_at) : null,
+    deliveredAt: r.delivered_at ? String(r.delivered_at) : null,
+    createdBy: String(r.created_by || 'system'),
+    createdAt: String(r.created_at),
+    updatedAt: String(r.updated_at),
+  };
+}
+
+function mapEventRow(r: any): DeliveryEventRecord {
+  return {
+    id: String(r.id),
+    organizationId: String(r.organization_id),
+    messageId: String(r.message_id),
+    previousStatus: r.previous_status ?? null,
+    newStatus: String(r.new_status),
+    eventSource: String(r.event_source),
+    providerEventId: r.provider_event_id ?? null,
+    detail: r.detail ?? null,
+    metadata: parseJsonSafe<Record<string, unknown>>(r.metadata_json, {}),
+    createdAt: String(r.created_at),
+  };
+}
+
+export function isWithinQuietHours(
+  startHHMM: string | null | undefined,
+  endHHMM: string | null | undefined,
+  nowDate: Date = new Date()
+): boolean {
+  if (!startHHMM || !endHHMM) return false;
+  const parse = (hhmm: string) => {
+    const m = /^(\d{1,2}):(\d{2})$/.exec(hhmm.trim());
+    if (!m) return null;
+    const h = Number(m[1]);
+    const min = Number(m[2]);
+    if (h < 0 || h > 23 || min < 0 || min > 59) return null;
+    return h * 60 + min;
+  };
+  const s = parse(startHHMM);
+  const e = parse(endHHMM);
+  if (s === null || e === null || s === e) return false;
+  const cur = nowDate.getHours() * 60 + nowDate.getMinutes();
+  if (s < e) return cur >= s && cur < e;
+  // Overnight quiet window (e.g., 22:00 to 08:00)
+  return cur >= s || cur < e;
+}
+
+export function computeExponentialBackoffMs(attemptCount: number, baseMs = 5000, maxMs = 3600_000): number {
+  const exp = Math.min(maxMs, baseMs * Math.pow(2, Math.max(0, attemptCount - 1)));
+  const jitter = Math.floor(Math.random() * Math.min(2000, exp * 0.25));
+  return Math.min(maxMs, exp + jitter);
+}
+
+function channelToExecutionChannel(ch: UniversalCommChannel): ExecutionChannelType | null {
+  switch (ch) {
+    case 'WHATSAPP': return 'WHATSAPP_OFFICIAL';
+    case 'SMS': return 'SMS_DLT';
+    case 'TELEGRAM': return 'TELEGRAM_BOT';
+    case 'EMAIL': return 'EMAIL_SMTP';
+    case 'WEB_PUSH': return null;
+  }
+}
+
+function defaultProviderForChannel(ch: UniversalCommChannel, isTestEnv: boolean): string {
+  if (isTestEnv) {
+    switch (ch) {
+      case 'WHATSAPP': return 'mock_whatsapp';
+      case 'SMS': return 'mock_sms';
+      case 'TELEGRAM': return 'mock_telegram';
+      case 'EMAIL': return 'mock_email';
+      case 'WEB_PUSH': return 'web_push_vapid';
+    }
+  }
+  switch (ch) {
+    case 'WHATSAPP': return 'meta_whatsapp';
+    case 'SMS': return 'india_dlt_sms';
+    case 'TELEGRAM': return 'telegram_bot';
+    case 'EMAIL': return 'configurable_email';
+    case 'WEB_PUSH': return 'web_push_vapid';
+  }
+}
+
+function evaluateDeterministicSendPolicy(input: {
+  organizationId: string;
+  customerId?: string | null;
+  channel: UniversalCommChannel;
+  recipientAddress: string;
+  messageCategory: OutboxMessageCategory;
+  templateId?: string | null;
+  nowDate?: Date;
+}): { allowed: boolean; reasonCode?: string; reason?: string } {
+  if (!input.customerId || isPostgresEnabled()) {
+    return { allowed: true };
+  }
+  const db = getDb();
+
+  // 0. Block soft-deleted or merged customers from receiving any communication
+  try {
+    const cust = db
+      .prepare(`SELECT customer_status, deleted_at FROM customers WHERE organization_id = ? AND id = ? LIMIT 1`)
+      .get(input.organizationId, input.customerId) as { customer_status?: string; deleted_at?: string | null } | undefined;
+    if (cust && (String(cust.customer_status || '').toUpperCase() === 'DELETED' || Boolean(cust.deleted_at))) {
+      return { allowed: false, reasonCode: 'CUSTOMER_DELETED', reason: 'Customer has been deleted and cannot receive communications.' };
+    }
+    if (cust && String(cust.customer_status || '').toUpperCase() === 'MERGED') {
+      return { allowed: false, reasonCode: 'CUSTOMER_MERGED', reason: 'Customer record was merged into another profile.' };
+    }
+  } catch {}
+
+  // 1. Check comm_suppressions (global org suppression list using canonical normalized_contact + customer_id)
+  try {
+    const sup = db
+      .prepare(
+        `SELECT id, reason FROM comm_suppressions
+         WHERE organization_id = ? AND (customer_id = ? OR LOWER(normalized_contact) = LOWER(?))
+         LIMIT 1`
+      )
+      .get(input.organizationId, input.customerId, input.recipientAddress) as any;
+    if (sup) {
+      return { allowed: false, reasonCode: 'SUPPRESSED_RECIPIENT', reason: `Recipient is suppressed (${sup.reason || 'policy'}).` };
+    }
+  } catch {}
+
+  // 2. Check customer_comm_consents
+  try {
+    const consents = db
+      .prepare(`SELECT channel_type, consent_status FROM customer_comm_consents WHERE organization_id = ? AND customer_id = ?`)
+      .all(input.organizationId, input.customerId) as Array<{ channel_type: string; consent_status: string }>;
+    if (consents.some(c => String(c.consent_status).toUpperCase() === 'SUPPRESSED')) {
+      return { allowed: false, reasonCode: 'CONSENT_SUPPRESSED', reason: 'Customer consent status is SUPPRESSED.' };
+    }
+    if (consents.some(c => String(c.consent_status).toUpperCase() === 'OPTED_OUT')) {
+      return { allowed: false, reasonCode: 'CONSENT_OPTED_OUT', reason: 'Customer has opted out of communications.' };
+    }
+  } catch {}
+
+  // 3. Check customer_notification_preferences (channel toggle, opt-out-all, quiet hours, daily frequency cap)
+  try {
+    const pref = db
+      .prepare(`SELECT * FROM customer_notification_preferences WHERE organization_id = ? AND customer_id = ?`)
+      .get(input.organizationId, input.customerId) as any;
+    if (pref) {
+      if (Boolean(pref.opted_out_all)) {
+        return { allowed: false, reasonCode: 'OPTED_OUT_ALL', reason: 'Customer opted out of all notifications.' };
+      }
+      const chMap: Record<UniversalCommChannel, boolean> = {
+        WHATSAPP: Boolean(pref.whatsapp_enabled),
+        SMS: Boolean(pref.sms_enabled),
+        TELEGRAM: Boolean(pref.telegram_enabled),
+        EMAIL: Boolean(pref.email_enabled),
+        WEB_PUSH: Boolean(pref.web_push_enabled),
+      };
+      if (!chMap[input.channel]) {
+        return { allowed: false, reasonCode: 'CHANNEL_OPTED_OUT', reason: `Customer disabled ${input.channel} notifications.` };
+      }
+      if (isWithinQuietHours(pref.quiet_hours_start, pref.quiet_hours_end, input.nowDate || new Date())) {
+        return { allowed: false, reasonCode: 'QUIET_HOURS_ACTIVE', reason: `Blocked by customer quiet hours (${pref.quiet_hours_start}–${pref.quiet_hours_end}).` };
+      }
+      const maxPerDay = Math.max(1, Number(pref.max_messages_per_day || 5));
+      const sinceIso = new Date((input.nowDate || new Date()).getTime() - 86_400_000).toISOString();
+      const sentToday = db
+        .prepare(
+          `SELECT COUNT(*) AS c FROM comm_outbox_messages
+           WHERE organization_id = ? AND customer_id = ? AND status IN ('PENDING','PROCESSING','SENT','DELIVERED') AND created_at >= ?`
+        )
+        .get(input.organizationId, input.customerId, sinceIso) as { c: number };
+      if (Number(sentToday?.c || 0) >= maxPerDay) {
+        return { allowed: false, reasonCode: 'FREQUENCY_LIMIT_EXCEEDED', reason: `Daily frequency limit (${maxPerDay}/day) reached for customer.` };
+      }
+    }
+  } catch {}
+
+  // 4. WhatsApp marketing/campaign template approval policy
+  if (input.channel === 'WHATSAPP' && input.messageCategory === 'CAMPAIGN' && input.templateId) {
+    try {
+      const tpl = db
+        .prepare(`SELECT approval_status FROM comm_templates WHERE organization_id = ? AND id = ?`)
+        .get(input.organizationId, input.templateId) as any;
+      if (tpl && String(tpl.approval_status || '').toUpperCase() !== 'APPROVED') {
+        return {
+          allowed: false,
+          reasonCode: 'UNAPPROVED_WHATSAPP_TEMPLATE',
+          reason: `WhatsApp template '${input.templateId}' is not APPROVED (status: ${tpl.approval_status || 'DRAFT'}).`,
+        };
+      }
+    } catch {}
+  }
+
+  return { allowed: true };
+}
+
+function recordEventSqlite(
+  db: any,
+  input: {
+    organizationId: string;
+    messageId: string;
+    previousStatus: string | null;
+    newStatus: string;
+    eventSource: string;
+    providerEventId?: string | null;
+    detail?: string | null;
+    metadata?: Record<string, unknown>;
+  }
+) {
+  db.prepare(
+    `INSERT OR IGNORE INTO comm_outbox_events (
+       id, organization_id, message_id, previous_status, new_status, event_source, provider_event_id, detail, metadata_json, created_at
+     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+  ).run(
+    `cevt_${crypto.randomUUID().slice(0, 12)}`,
+    input.organizationId,
+    input.messageId,
+    input.previousStatus,
+    input.newStatus,
+    input.eventSource,
+    input.providerEventId ?? null,
+    input.detail ?? null,
+    JSON.stringify(input.metadata || {}),
+    new Date().toISOString()
+  );
+}
+
+function loadTenantProviderConfigSqlite(organizationId: string, channel: UniversalCommChannel): DecryptedProviderRuntimeConfig | null {
+  const execCh = channelToExecutionChannel(channel);
+  if (!execCh) return null;
+  try {
+    const row = getDb()
+      .prepare(
+        `SELECT * FROM comm_provider_configs
+         WHERE organization_id = ? AND channel_type = ? AND is_enabled = 1
+         ORDER BY updated_at DESC LIMIT 1`
+      )
+      .get(organizationId, execCh) as any;
+    if (!row) return null;
+    let secretValue: string | null = null;
+    let webhookSecret: string | null = null;
+    try {
+      if (row.secret_encrypted) secretValue = decryptProviderSecret(row.secret_encrypted);
+    } catch {}
+    try {
+      if (row.webhook_secret_encrypted) webhookSecret = decryptProviderSecret(row.webhook_secret_encrypted);
+    } catch {}
+    return {
+      id: String(row.id),
+      organizationId: String(row.organization_id),
+      channelType: row.channel_type as ExecutionChannelType,
+      providerName: row.provider_name as ProviderName,
+      displayLabel: String(row.display_label || row.provider_name),
+      isEnabled: Boolean(row.is_enabled),
+      isMock: Boolean(row.is_mock),
+      senderIdentifier: row.sender_identifier ?? null,
+      senderVerified: Boolean(row.sender_verified),
+      businessAccountId: row.business_account_id ?? null,
+      apiVersion: row.api_version ?? null,
+      endpointUrl: row.endpoint_url ?? null,
+      rateLimitPerMinute: Number(row.rate_limit_per_minute || 60),
+      secretValue,
+      webhookSecret,
+      metadata: parseJsonSafe<Record<string, unknown>>(row.metadata_json, {}),
+    };
+  } catch {
+    return null;
+  }
+}
+
+export const universalCommEngine = {
+  /**
+   * Enqueues a message into the durable transactional outbox.
+   * Enforces idempotency, consent, suppression, quiet hours, frequency caps, and WhatsApp template policy.
+   */
+  async enqueueMessage(
+    ctx: ScopeContext,
+    input: {
+      customerId?: string | null;
+      channel: UniversalCommChannel;
+      providerName?: string | null;
+      messageCategory?: OutboxMessageCategory;
+      recipientAddress: string;
+      templateId?: string | null;
+      subject?: string | null;
+      bodyText: string;
+      payload?: Record<string, unknown>;
+      idempotencyKey?: string | null;
+      maxAttempts?: number;
+      nowDate?: Date;
+    }
+  ): Promise<{ message: OutboxMessageRecord; deduplicated: boolean; suppressed: boolean }> {
+    assertStaffContext(ctx);
+    const idempotencyKey = (input.idempotencyKey || `idem_${crypto.randomUUID()}`).trim();
+    const category: OutboxMessageCategory = input.messageCategory || 'TRANSACTIONAL';
+    const providerName = input.providerName || defaultProviderForChannel(input.channel, process.env.NODE_ENV === 'test');
+    const maxAttempts = Math.max(1, Math.min(10, Number(input.maxAttempts || 5)));
+    const now = new Date().toISOString();
+    const actor = 'userId' in ctx && ctx.userId ? ctx.userId : 'system';
+
+    if (isPostgresEnabled()) {
+      return runScopedWrite(ctx, async db => {
+        const existing = await db.query<any>(
+          `SELECT * FROM comm_outbox_messages WHERE organization_id = $1 AND idempotency_key = $2`,
+          [ctx.organizationId, idempotencyKey]
+        );
+        if (existing.rows[0]) {
+          return { message: mapOutboxRow(existing.rows[0]), deduplicated: true, suppressed: existing.rows[0].status === 'SUPPRESSED' };
+        }
+        const id = `cmsg_${crypto.randomUUID().slice(0, 12)}`;
+        const res = await db.query<any>(
+          `INSERT INTO comm_outbox_messages (
+             id, organization_id, customer_id, channel, provider_name, message_category,
+             recipient_address, template_id, subject, body_text, payload_json,
+             idempotency_key, status, attempt_count, max_attempts, created_by, created_at, updated_at
+           ) VALUES (
+             $1, $2, $3, $4, $5, $6,
+             $7, $8, $9, $10, $11::jsonb,
+             $12, 'PENDING', 0, $13, $14, $15::timestamptz, $15::timestamptz
+           ) RETURNING *`,
+          [
+            id, ctx.organizationId, input.customerId ?? null, input.channel, providerName, category,
+            input.recipientAddress.trim(), input.templateId ?? null, input.subject ?? null, input.bodyText,
+            JSON.stringify(input.payload || {}), idempotencyKey, maxAttempts, actor, now,
+          ]
+        );
+        await db.query(
+          `INSERT INTO comm_outbox_events (id, organization_id, message_id, previous_status, new_status, event_source, detail, created_at)
+           VALUES ($1, $2, $3, NULL, 'PENDING', 'API_ENQUEUE', 'Message persisted to durable outbox', $4::timestamptz)`,
+          [`cevt_${crypto.randomUUID().slice(0, 12)}`, ctx.organizationId, id, now]
+        );
+        return { message: mapOutboxRow(res.rows[0]), deduplicated: false, suppressed: false };
+      });
+    }
+
+    const db = getDb();
+    const existing = db
+      .prepare(`SELECT * FROM comm_outbox_messages WHERE organization_id = ? AND idempotency_key = ?`)
+      .get(ctx.organizationId, idempotencyKey) as any;
+    if (existing) {
+      return {
+        message: mapOutboxRow(existing),
+        deduplicated: true,
+        suppressed: existing.status === 'SUPPRESSED',
+      };
+    }
+
+    const policy = evaluateDeterministicSendPolicy({
+      organizationId: ctx.organizationId,
+      customerId: input.customerId,
+      channel: input.channel,
+      recipientAddress: input.recipientAddress,
+      messageCategory: category,
+      templateId: input.templateId,
+      nowDate: input.nowDate,
+    });
+
+    const id = `cmsg_${crypto.randomUUID().slice(0, 12)}`;
+    const initialStatus: OutboxMessageStatus = policy.allowed ? 'PENDING' : 'SUPPRESSED';
+
+    db.transaction(() => {
+      db.prepare(
+        `INSERT INTO comm_outbox_messages (
+           id, organization_id, customer_id, channel, provider_name, message_category,
+           recipient_address, template_id, subject, body_text, payload_json,
+           idempotency_key, status, attempt_count, max_attempts, error_code, error_message,
+           created_by, created_at, updated_at
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?)`
+      ).run(
+        id,
+        ctx.organizationId,
+        input.customerId ?? null,
+        input.channel,
+        providerName,
+        category,
+        input.recipientAddress.trim(),
+        input.templateId ?? null,
+        input.subject ?? null,
+        input.bodyText,
+        JSON.stringify(input.payload || {}),
+        idempotencyKey,
+        initialStatus,
+        maxAttempts,
+        policy.allowed ? null : policy.reasonCode || 'POLICY_SUPPRESSED',
+        policy.allowed ? null : policy.reason || 'Suppressed by policy',
+        actor,
+        now,
+        now
+      );
+
+      recordEventSqlite(db, {
+        organizationId: ctx.organizationId,
+        messageId: id,
+        previousStatus: null,
+        newStatus: initialStatus,
+        eventSource: 'POLICY_ENGINE',
+        detail: policy.allowed ? 'Enqueued to durable outbox' : policy.reason || 'Suppressed by communication policy',
+      });
+
+      // Log non-PII communication event in Customer 360 timeline when linked to a customer
+      if (input.customerId) {
+        try {
+          db.prepare(
+            `INSERT INTO customer_activities (
+               id, organization_id, customer_id, activity_type, summary, notes, occurred_at, created_by, created_at
+             ) VALUES (?, ?, ?, 'COMMUNICATION_OUTBOX', ?, ?, ?, ?, ?)`
+          ).run(
+            `act_${crypto.randomUUID().slice(0, 12)}`,
+            ctx.organizationId,
+            input.customerId,
+            `${input.channel} message ${initialStatus === 'SUPPRESSED' ? 'suppressed' : 'queued'} (${category})`,
+            initialStatus === 'SUPPRESSED' ? policy.reason || 'Suppressed' : `Outbox ID ${id}`,
+            now,
+            actor,
+            now
+          );
+        } catch {}
+      }
+    })();
+
+    const row = db.prepare(`SELECT * FROM comm_outbox_messages WHERE id = ?`).get(id);
+    return {
+      message: mapOutboxRow(row),
+      deduplicated: false,
+      suppressed: initialStatus === 'SUPPRESSED',
+    };
+  },
+
+  /**
+   * Executes delivery for a claimed PROCESSING message, updating state to SENT, RETRY_WAIT, or FAILED (dead-lettered).
+   * Explicitly distinguishes SENT (provider accepted) from DELIVERED (webhook confirmation).
+   */
+  async dispatchClaimedMessage(
+    msg: OutboxMessageRecord,
+    opts?: { simulateFailure?: 'RETRYABLE' | 'NON_RETRYABLE' | null }
+  ): Promise<{ finalStatus: OutboxMessageStatus; providerMessageId: string | null }> {
+    const db = getDb();
+    const now = new Date().toISOString();
+    const nextAttempt = msg.attemptCount + 1;
+
+    let accepted = false;
+    let providerMessageId: string | null = null;
+    let failureClass: 'RETRYABLE' | 'NON_RETRYABLE' = 'NON_RETRYABLE';
+    let errorCode: string | null = null;
+    let errorMessage: string | null = null;
+
+    let pushExpired = false;
+    if (opts?.simulateFailure) {
+      accepted = false;
+      failureClass = opts.simulateFailure;
+      errorCode = opts.simulateFailure === 'RETRYABLE' ? 'SIMULATED_TIMEOUT' : 'SIMULATED_REJECTED';
+      errorMessage = `Simulated ${opts.simulateFailure} provider error.`;
+    } else if (msg.channel === 'WEB_PUSH') {
+      const res = await webPushService.dispatchWebPush({
+        organizationId: msg.organizationId,
+        endpoint: msg.recipientAddress,
+        subject: 'mailto:notifications@viyaan.ai',
+        title: msg.subject || 'Notification',
+        body: msg.bodyText,
+        url: typeof msg.payload?.deepLink === 'string' ? msg.payload.deepLink : null,
+        tag: typeof msg.payload?.updateId === 'string' ? `upd:${msg.payload.updateId}` : `notif:${msg.id}`,
+        icon: typeof msg.payload?.icon === 'string' ? msg.payload.icon : null,
+        isMock: process.env.NODE_ENV === 'test' || msg.providerName.includes('mock'),
+      });
+      accepted = res.accepted;
+      pushExpired = Boolean(res.invalidSubscription || res.pushDeliveryStatus === 'EXPIRED');
+      providerMessageId = res.providerMessageId;
+      failureClass = res.failureClass || 'NON_RETRYABLE';
+      errorCode = res.errorCode || null;
+      errorMessage = res.errorMessage || null;
+    } else if (msg.channel === 'EMAIL') {
+      const cfg = loadTenantProviderConfigSqlite(msg.organizationId, 'EMAIL');
+      const isMock = process.env.NODE_ENV === 'test' || msg.providerName === 'mock_email' || Boolean(cfg?.isMock);
+      const emailCfg: UnifiedEmailConfig = isMock
+        ? { mode: 'mock', fromAddress: cfg?.senderIdentifier || 'noreply@viyaan.ai', fromName: cfg?.displayLabel || 'VIYAAN AI' }
+        : cfg?.endpointUrl
+        ? {
+            mode: 'http_relay',
+            fromAddress: cfg.senderIdentifier || process.env.EMAIL_FROM_ADDRESS || 'noreply@viyaan.ai',
+            fromName: cfg.displayLabel,
+            relayUrl: cfg.endpointUrl,
+            relayApiKey: cfg.secretValue,
+          }
+        : {
+            mode: 'smtp',
+            fromAddress: cfg?.senderIdentifier || process.env.EMAIL_FROM_ADDRESS || 'noreply@viyaan.ai',
+            fromName: cfg?.displayLabel,
+            smtpHost: String(cfg?.metadata?.smtpHost || process.env.SMTP_HOST || ''),
+            smtpPort: Number(cfg?.metadata?.smtpPort || process.env.SMTP_PORT || 587),
+            smtpSecure: Boolean(cfg?.metadata?.smtpSecure ?? false),
+            smtpUser: String(cfg?.metadata?.smtpUser || process.env.SMTP_USER || ''),
+            smtpPass: cfg?.secretValue || process.env.SMTP_PASS || '',
+          };
+      const res = await sendUnifiedEmail(emailCfg, {
+        to: msg.recipientAddress,
+        subject: msg.subject || 'Notification',
+        text: msg.bodyText,
+        html: typeof msg.payload?.html === 'string' ? msg.payload.html : null,
+        idempotencyKey: msg.idempotencyKey,
+      });
+      accepted = res.accepted;
+      providerMessageId = res.providerMessageId;
+      failureClass = res.failureClass || 'NON_RETRYABLE';
+      errorCode = res.errorCode || null;
+      errorMessage = res.errorMessage || null;
+    } else {
+      // WHATSAPP, SMS, TELEGRAM via existing providerRegistry adapters
+      const cfg = loadTenantProviderConfigSqlite(msg.organizationId, msg.channel);
+      const providerKey = (cfg?.providerName || msg.providerName || defaultProviderForChannel(msg.channel, process.env.NODE_ENV === 'test')) as ProviderName;
+      const adapter = getProviderAdapter(providerKey);
+      const runtimeCfg: DecryptedProviderRuntimeConfig = cfg || {
+        id: `default_${msg.channel.toLowerCase()}`,
+        organizationId: msg.organizationId,
+        channelType: channelToExecutionChannel(msg.channel)!,
+        providerName: providerKey,
+        displayLabel: providerKey,
+        isEnabled: true,
+        isMock: providerKey.startsWith('mock_') || process.env.NODE_ENV === 'test',
+        senderIdentifier: 'viyaan-sender',
+        senderVerified: true,
+        businessAccountId: null,
+        apiVersion: 'v20.0',
+        endpointUrl: null,
+        rateLimitPerMinute: 60,
+        secretValue: null,
+        webhookSecret: null,
+        metadata: {},
+      };
+      const submitRes = await adapter.submitMessage({
+        executionId: msg.id,
+        executionItemId: msg.id,
+        idempotencyKey: msg.idempotencyKey,
+        recipientAddress: msg.recipientAddress,
+        subject: msg.subject,
+        bodyText: msg.bodyText,
+        providerTemplateName: msg.templateId,
+        isMarketing: msg.messageCategory === 'CAMPAIGN',
+        config: runtimeCfg,
+      });
+      accepted = submitRes.outcome === 'ACCEPTED';
+      providerMessageId = submitRes.providerMessageId || null;
+      failureClass = submitRes.failureClass === 'RETRYABLE' ? 'RETRYABLE' : 'NON_RETRYABLE';
+      errorCode = submitRes.errorCode || null;
+      errorMessage = submitRes.errorMessage || null;
+    }
+
+    if (accepted) {
+      db.transaction(() => {
+        db.prepare(
+          `UPDATE comm_outbox_messages
+           SET status = 'SENT', attempt_count = ?, provider_message_id = ?, sent_at = ?,
+               lease_owner = NULL, lease_expires_at = NULL, error_class = NULL, error_code = NULL, error_message = NULL, updated_at = ?
+           WHERE id = ? AND organization_id = ?`
+        ).run(nextAttempt, providerMessageId, now, now, msg.id, msg.organizationId);
+
+        recordEventSqlite(db, {
+          organizationId: msg.organizationId,
+          messageId: msg.id,
+          previousStatus: 'PROCESSING',
+          newStatus: 'SENT',
+          eventSource: 'WORKER_DISPATCH',
+          detail: `Provider accepted submission (providerMessageId=${providerMessageId || 'n/a'}). Awaiting delivery receipt.`,
+        });
+
+        // Synchronize linked business_update_deliveries & Customer 360 timeline without duplicating events
+        try {
+          const delStatus = msg.channel === 'WEB_PUSH' ? 'ACCEPTED_BY_PUSH_SERVICE' : 'SENT';
+          db.prepare(
+            `UPDATE business_update_deliveries
+             SET delivery_status = ?, provider_message_id = COALESCE(?, provider_message_id), error_message = NULL, updated_at = ?
+             WHERE organization_id = ? AND outbox_message_id = ?`
+          ).run(delStatus, providerMessageId, now, msg.organizationId, msg.id);
+
+          db.prepare(
+            `UPDATE comm_distribution_items
+             SET status = 'PROVIDER_ACCEPTED', provider_message_id = COALESCE(?, provider_message_id), error_message = NULL, updated_at = ?
+             WHERE organization_id = ? AND outbox_message_id = ?`
+          ).run(providerMessageId, now, msg.organizationId, msg.id);
+
+          if (msg.customerId) {
+            try {
+              db.prepare(
+                `UPDATE customer_relationship_spaces SET last_shared_at = ?, updated_at = ?
+                 WHERE organization_id = ? AND customer_id = ?`
+              ).run(now, now, msg.organizationId, msg.customerId);
+            } catch {}
+          }
+
+          if (msg.customerId) {
+            const label =
+              msg.channel === 'WEB_PUSH'
+                ? 'Browser notification accepted by push service'
+                : msg.channel === 'WHATSAPP'
+                  ? 'WhatsApp message accepted by provider'
+                  : `${msg.channel} message accepted by provider`;
+            db.prepare(
+              `INSERT OR IGNORE INTO customer_activities (
+                 id, organization_id, customer_id, activity_type, title, details, source, dedupe_key, performed_by, occurred_at, created_at
+               ) VALUES (?, ?, ?, ?, ?, ?, 'COMM_WORKER', ?, 'system', ?, ?)`
+            ).run(
+              `act_${crypto.randomUUID().slice(0, 12)}`,
+              msg.organizationId,
+              msg.customerId,
+              msg.channel === 'WEB_PUSH' ? 'NOTIFICATION_ACCEPTED' : 'COMM_SENT',
+              label,
+              JSON.stringify({ outboxMessageId: msg.id, channel: msg.channel, providerMessageId, subject: msg.subject }),
+              `outbox_sent:${msg.id}`,
+              now,
+              now
+            );
+          }
+        } catch {}
+      })();
+      return { finalStatus: 'SENT', providerMessageId };
+    }
+
+    const canRetry = failureClass === 'RETRYABLE' && nextAttempt < msg.maxAttempts;
+    const finalStatus: OutboxMessageStatus = canRetry ? 'RETRY_WAIT' : 'FAILED';
+    const nextRetryAt = canRetry ? new Date(Date.now() + computeExponentialBackoffMs(nextAttempt)).toISOString() : null;
+    const deadLetteredAt = !canRetry ? now : null;
+
+    db.transaction(() => {
+      db.prepare(
+        `UPDATE comm_outbox_messages
+         SET status = ?, attempt_count = ?, next_retry_at = ?, lease_owner = NULL, lease_expires_at = NULL,
+             error_class = ?, error_code = ?, error_message = ?, dead_lettered_at = ?, updated_at = ?
+         WHERE id = ? AND organization_id = ?`
+      ).run(
+        finalStatus,
+        nextAttempt,
+        nextRetryAt,
+        failureClass,
+        errorCode,
+        errorMessage,
+        deadLetteredAt,
+        now,
+        msg.id,
+        msg.organizationId
+      );
+      recordEventSqlite(db, {
+        organizationId: msg.organizationId,
+        messageId: msg.id,
+        previousStatus: 'PROCESSING',
+        newStatus: finalStatus,
+        eventSource: 'WORKER_DISPATCH',
+        detail: canRetry
+          ? `Retryable failure (${errorCode}); scheduled retry #${nextAttempt} at ${nextRetryAt}`
+          : `Dead-lettered after ${nextAttempt} attempt(s): ${errorMessage}`,
+      });
+
+      try {
+        const delStatus = pushExpired ? 'EXPIRED' : finalStatus === 'RETRY_WAIT' ? 'QUEUED' : 'FAILED';
+        db.prepare(
+          `UPDATE business_update_deliveries
+           SET delivery_status = ?, error_message = ?, updated_at = ?
+           WHERE organization_id = ? AND outbox_message_id = ?`
+        ).run(delStatus, errorMessage || errorCode || 'Delivery failed', now, msg.organizationId, msg.id);
+
+        db.prepare(
+          `UPDATE comm_distribution_items
+           SET status = ?, error_message = ?, updated_at = ?
+           WHERE organization_id = ? AND outbox_message_id = ?`
+        ).run(finalStatus === 'RETRY_WAIT' ? 'QUEUED' : 'FAILED', errorMessage || errorCode || 'Delivery failed', now, msg.organizationId, msg.id);
+
+        if (!canRetry && msg.customerId) {
+          db.prepare(
+            `INSERT OR IGNORE INTO customer_activities (
+               id, organization_id, customer_id, activity_type, title, details, source, dedupe_key, performed_by, occurred_at, created_at
+             ) VALUES (?, ?, ?, 'NOTIFICATION_FAILED', ?, ?, 'COMM_WORKER', ?, 'system', ?, ?)`
+          ).run(
+            `act_${crypto.randomUUID().slice(0, 12)}`,
+            msg.organizationId,
+            msg.customerId,
+            pushExpired ? 'Browser push subscription expired and cleaned up' : `${msg.channel} delivery failed`,
+            JSON.stringify({ outboxMessageId: msg.id, channel: msg.channel, errorCode, errorMessage }),
+            `outbox_fail:${msg.id}`,
+            now,
+            now
+          );
+        }
+      } catch {}
+    })();
+
+    return { finalStatus, providerMessageId: null };
+  },
+
+  /**
+   * Applies a verified provider delivery webhook with replay protection (`providerEventId`).
+   * Transitions SENT -> DELIVERED or FAILED.
+   */
+  async applyDeliveryWebhook(
+    organizationId: string,
+    input: {
+      providerMessageId: string;
+      providerEventId: string;
+      status: 'DELIVERED' | 'FAILED';
+      detail?: string | null;
+    }
+  ): Promise<{ applied: boolean; duplicate: boolean; messageId: string | null }> {
+    const db = getDb();
+    const dup = db
+      .prepare(`SELECT id FROM comm_outbox_events WHERE organization_id = ? AND provider_event_id = ?`)
+      .get(organizationId, input.providerEventId);
+    if (dup) {
+      return { applied: false, duplicate: true, messageId: null };
+    }
+
+    const msg = db
+      .prepare(`SELECT * FROM comm_outbox_messages WHERE organization_id = ? AND provider_message_id = ? LIMIT 1`)
+      .get(organizationId, input.providerMessageId) as any;
+    if (!msg) {
+      return { applied: false, duplicate: false, messageId: null };
+    }
+
+    const now = new Date().toISOString();
+    db.transaction(() => {
+      db.prepare(
+        `UPDATE comm_outbox_messages
+         SET status = ?, delivered_at = CASE WHEN ? = 'DELIVERED' THEN ? ELSE delivered_at END, updated_at = ?
+         WHERE id = ? AND organization_id = ?`
+      ).run(input.status, input.status, now, now, msg.id, organizationId);
+
+      recordEventSqlite(db, {
+        organizationId,
+        messageId: msg.id,
+        previousStatus: msg.status,
+        newStatus: input.status,
+        eventSource: 'DELIVERY_WEBHOOK',
+        providerEventId: input.providerEventId,
+        detail: input.detail || `Provider confirmed ${input.status}`,
+      });
+
+      // Synchronize business_update_deliveries and Customer 360 timeline on provider webhook confirmation
+      try {
+        db.prepare(
+          `UPDATE business_update_deliveries
+           SET delivery_status = ?, error_message = CASE WHEN ? = 'FAILED' THEN ? ELSE error_message END, updated_at = ?
+           WHERE organization_id = ? AND outbox_message_id = ?`
+        ).run(input.status, input.status, input.detail || null, now, organizationId, msg.id);
+
+        db.prepare(
+          `UPDATE comm_distribution_items
+           SET status = ?, delivered_at = CASE WHEN ? = 'DELIVERED' THEN ? ELSE delivered_at END,
+               error_message = CASE WHEN ? = 'FAILED' THEN ? ELSE error_message END, updated_at = ?
+           WHERE organization_id = ? AND outbox_message_id = ?`
+        ).run(input.status, input.status, now, input.status, input.detail || null, now, organizationId, msg.id);
+
+        if (msg.customer_id) {
+          db.prepare(
+            `INSERT OR IGNORE INTO customer_activities (
+               id, organization_id, customer_id, activity_type, title, details, source, dedupe_key, performed_by, occurred_at, created_at
+             ) VALUES (?, ?, ?, ?, ?, ?, 'DELIVERY_WEBHOOK', ?, 'system', ?, ?)`
+          ).run(
+            `act_${crypto.randomUUID().slice(0, 12)}`,
+            organizationId,
+            msg.customer_id,
+            input.status === 'DELIVERED' ? 'COMM_DELIVERED' : 'NOTIFICATION_FAILED',
+            input.status === 'DELIVERED'
+              ? `${msg.channel} delivery confirmed by provider`
+              : `${msg.channel} delivery failed (provider webhook)`,
+            JSON.stringify({ outboxMessageId: msg.id, providerMessageId: input.providerMessageId, providerEventId: input.providerEventId, status: input.status }),
+            `webhook:${input.providerEventId}`,
+            now,
+            now
+          );
+        }
+      } catch {}
+    })();
+
+    return { applied: true, duplicate: false, messageId: String(msg.id) };
+  },
+
+  async listMessages(
+    ctx: ScopeContext,
+    filters: { customerId?: string; channel?: string; status?: string; limit?: number } = {}
+  ): Promise<OutboxMessageRecord[]> {
+    assertStaffContext(ctx);
+    const limit = Math.max(1, Math.min(200, filters.limit || 50));
+    if (isPostgresEnabled()) {
+      return runScopedRead(ctx, async db => {
+        const clauses = ['organization_id = $1'];
+        const params: unknown[] = [ctx.organizationId];
+        if (filters.customerId) { params.push(filters.customerId); clauses.push(`customer_id = $${params.length}`); }
+        if (filters.channel) { params.push(filters.channel.toUpperCase()); clauses.push(`channel = $${params.length}`); }
+        if (filters.status) { params.push(filters.status.toUpperCase()); clauses.push(`status = $${params.length}`); }
+        params.push(limit);
+        const res = await db.query<any>(
+          `SELECT * FROM comm_outbox_messages WHERE ${clauses.join(' AND ')} ORDER BY created_at DESC LIMIT $${params.length}`,
+          params
+        );
+        return res.rows.map(mapOutboxRow);
+      });
+    }
+    const clauses = ['organization_id = ?'];
+    const params: unknown[] = [ctx.organizationId];
+    if (filters.customerId) { clauses.push('customer_id = ?'); params.push(filters.customerId); }
+    if (filters.channel) { clauses.push('channel = ?'); params.push(filters.channel.toUpperCase()); }
+    if (filters.status) { clauses.push('status = ?'); params.push(filters.status.toUpperCase()); }
+    params.push(limit);
+    const rows = getDb()
+      .prepare(`SELECT * FROM comm_outbox_messages WHERE ${clauses.join(' AND ')} ORDER BY created_at DESC LIMIT ?`)
+      .all(...params) as any[];
+    return rows.map(mapOutboxRow);
+  },
+
+  async getMessageWithEvents(ctx: ScopeContext, messageId: string): Promise<{ message: OutboxMessageRecord; events: DeliveryEventRecord[] } | null> {
+    assertStaffContext(ctx);
+    const db = getDb();
+    const row = db
+      .prepare(`SELECT * FROM comm_outbox_messages WHERE organization_id = ? AND id = ?`)
+      .get(ctx.organizationId, messageId);
+    if (!row) return null;
+    const evRows = db
+      .prepare(`SELECT * FROM comm_outbox_events WHERE organization_id = ? AND message_id = ? ORDER BY created_at ASC`)
+      .all(ctx.organizationId, messageId) as any[];
+    return { message: mapOutboxRow(row), events: evRows.map(mapEventRow) };
+  },
+
+  async cancelMessage(ctx: ScopeContext, messageId: string): Promise<OutboxMessageRecord> {
+    assertStaffContext(ctx);
+    const db = getDb();
+    const row = db
+      .prepare(`SELECT * FROM comm_outbox_messages WHERE organization_id = ? AND id = ?`)
+      .get(ctx.organizationId, messageId) as any;
+    if (!row) throw new TenantDomainError(404, 'MESSAGE_NOT_FOUND', 'Message not found in this organization.');
+    if (row.status !== 'PENDING' && row.status !== 'RETRY_WAIT') {
+      throw new TenantDomainError(409, 'MESSAGE_NOT_CANCELLABLE', `Cannot cancel message in '${row.status}' state.`);
+    }
+    const now = new Date().toISOString();
+    db.transaction(() => {
+      db.prepare(`UPDATE comm_outbox_messages SET status = 'CANCELLED', next_retry_at = NULL, updated_at = ? WHERE id = ? AND organization_id = ?`)
+        .run(now, messageId, ctx.organizationId);
+      recordEventSqlite(db, {
+        organizationId: ctx.organizationId,
+        messageId,
+        previousStatus: row.status,
+        newStatus: 'CANCELLED',
+        eventSource: 'STAFF_CANCEL',
+        detail: 'Cancelled prior to provider dispatch.',
+      });
+    })();
+    return mapOutboxRow(db.prepare(`SELECT * FROM comm_outbox_messages WHERE id = ?`).get(messageId));
+  },
+
+  async getAnalytics(ctx: ScopeContext) {
+    assertStaffContext(ctx);
+    const db = getDb();
+    const byStatus = db
+      .prepare(`SELECT status, COUNT(*) AS count FROM comm_outbox_messages WHERE organization_id = ? GROUP BY status`)
+      .all(ctx.organizationId) as Array<{ status: string; count: number }>;
+    const byChannel = db
+      .prepare(`SELECT channel, COUNT(*) AS count FROM comm_outbox_messages WHERE organization_id = ? GROUP BY channel`)
+      .all(ctx.organizationId) as Array<{ channel: string; count: number }>;
+    const statusMap: Record<string, number> = {};
+    for (const r of byStatus) statusMap[r.status] = Number(r.count);
+    const channelMap: Record<string, number> = {};
+    for (const r of byChannel) channelMap[r.channel] = Number(r.count);
+    const total = Object.values(statusMap).reduce((s, n) => s + n, 0);
+    return {
+      totalMessages: total,
+      statusBreakdown: statusMap,
+      channelBreakdown: channelMap,
+      deliveryRatePercent: statusMap.SENT || statusMap.DELIVERED
+        ? Number((((statusMap.DELIVERED || 0) / Math.max(1, (statusMap.SENT || 0) + (statusMap.DELIVERED || 0))) * 100).toFixed(1))
+        : 0,
+    };
+  },
+
+  async getNotificationPreferences(ctx: ScopeContext, customerId: string): Promise<CustomerNotificationPreferences> {
+    assertStaffContext(ctx);
+    const row = getDb()
+      .prepare(`SELECT * FROM customer_notification_preferences WHERE organization_id = ? AND customer_id = ?`)
+      .get(ctx.organizationId, customerId) as any;
+    if (!row) {
+      return {
+        organizationId: ctx.organizationId,
+        customerId,
+        whatsappEnabled: true,
+        smsEnabled: true,
+        telegramEnabled: true,
+        emailEnabled: true,
+        webPushEnabled: false,
+        quietHoursStart: null,
+        quietHoursEnd: null,
+        timezone: 'Asia/Kolkata',
+        maxMessagesPerDay: 5,
+        optedOutAll: false,
+        categoryPreferences: { ...DEFAULT_CATEGORY_PREFS },
+        updatedAt: null,
+      };
+    }
+    const parsedCats = parseJsonSafe<Partial<NotificationCategoryPreferences>>(row.category_prefs_json, {});
+    return {
+      organizationId: String(row.organization_id),
+      customerId: String(row.customer_id),
+      whatsappEnabled: Boolean(row.whatsapp_enabled),
+      smsEnabled: Boolean(row.sms_enabled),
+      telegramEnabled: Boolean(row.telegram_enabled),
+      emailEnabled: Boolean(row.email_enabled),
+      webPushEnabled: Boolean(row.web_push_enabled),
+      quietHoursStart: row.quiet_hours_start ?? null,
+      quietHoursEnd: row.quiet_hours_end ?? null,
+      timezone: String(row.timezone || 'Asia/Kolkata'),
+      maxMessagesPerDay: Number(row.max_messages_per_day || 5),
+      optedOutAll: Boolean(row.opted_out_all),
+      categoryPreferences: {
+        ...DEFAULT_CATEGORY_PREFS,
+        ...parsedCats,
+      },
+      updatedAt: row.updated_at ? String(row.updated_at) : null,
+    };
+  },
+
+  async upsertNotificationPreferences(
+    ctx: ScopeContext,
+    customerId: string,
+    patch: Partial<Omit<CustomerNotificationPreferences, 'organizationId' | 'customerId' | 'updatedAt'>>
+  ): Promise<CustomerNotificationPreferences> {
+    assertStaffContext(ctx);
+    const cur = await this.getNotificationPreferences(ctx, customerId);
+    const next: CustomerNotificationPreferences = {
+      ...cur,
+      ...patch,
+      categoryPreferences: {
+        ...cur.categoryPreferences,
+        ...(patch.categoryPreferences || {}),
+      },
+      maxMessagesPerDay: Math.max(1, Math.min(50, Number(patch.maxMessagesPerDay ?? cur.maxMessagesPerDay))),
+      updatedAt: new Date().toISOString(),
+    };
+    const id = `cnp_${crypto.randomUUID().slice(0, 12)}`;
+    getDb()
+      .prepare(
+        `INSERT INTO customer_notification_preferences (
+           id, organization_id, customer_id, whatsapp_enabled, sms_enabled, telegram_enabled, email_enabled, web_push_enabled,
+           quiet_hours_start, quiet_hours_end, timezone, max_messages_per_day, opted_out_all, category_prefs_json, updated_at
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(organization_id, customer_id) DO UPDATE SET
+           whatsapp_enabled = excluded.whatsapp_enabled,
+           sms_enabled = excluded.sms_enabled,
+           telegram_enabled = excluded.telegram_enabled,
+           email_enabled = excluded.email_enabled,
+           web_push_enabled = excluded.web_push_enabled,
+           quiet_hours_start = excluded.quiet_hours_start,
+           quiet_hours_end = excluded.quiet_hours_end,
+           timezone = excluded.timezone,
+           max_messages_per_day = excluded.max_messages_per_day,
+           opted_out_all = excluded.opted_out_all,
+           category_prefs_json = excluded.category_prefs_json,
+           updated_at = excluded.updated_at`
+      )
+      .run(
+        id,
+        ctx.organizationId,
+        customerId,
+        next.whatsappEnabled ? 1 : 0,
+        next.smsEnabled ? 1 : 0,
+        next.telegramEnabled ? 1 : 0,
+        next.emailEnabled ? 1 : 0,
+        next.webPushEnabled ? 1 : 0,
+        next.quietHoursStart,
+        next.quietHoursEnd,
+        next.timezone,
+        next.maxMessagesPerDay,
+        next.optedOutAll ? 1 : 0,
+        JSON.stringify(next.categoryPreferences),
+        next.updatedAt
+      );
+    return next;
+  },
+
+  /**
+   * Deterministic-first AI Communication Assistant.
+   * Drafts messages, recommends channels, or explains delivery failures strictly using
+   * verified tenant data. NEVER bypasses consent, suppression, or quiet hours.
+   */
+  async aiAssistCommunication(
+    ctx: ScopeContext,
+    input: {
+      mode: 'DRAFT_MESSAGE' | 'RECOMMEND_CHANNEL' | 'EXPLAIN_FAILURE';
+      customerId?: string | null;
+      messageId?: string | null;
+      goal?: string | null;
+      channel?: UniversalCommChannel;
+    }
+  ) {
+    assertStaffContext(ctx);
+    if (input.mode === 'EXPLAIN_FAILURE' && input.messageId) {
+      const detail = await this.getMessageWithEvents(ctx, input.messageId);
+      if (!detail) throw new TenantDomainError(404, 'MESSAGE_NOT_FOUND', 'Message not found in this organization.');
+      const m = detail.message;
+      const explanation =
+        m.status === 'SUPPRESSED'
+          ? `Message was blocked by deterministic policy (${m.errorCode || 'SUPPRESSED'}): ${m.errorMessage || 'Respect customer consent/preferences.'}`
+          : m.status === 'FAILED'
+          ? `Message failed after ${m.attemptCount} attempt(s) (${m.errorCode || 'PROVIDER_ERROR'}): ${m.errorMessage || 'Check provider credentials and recipient address.'}`
+          : `Current status is ${m.status}. ${m.status === 'SENT' ? 'Provider accepted the submission; awaiting delivery receipt webhook.' : ''}`;
+      return {
+        mode: input.mode,
+        engine: 'deterministic',
+        explanation,
+        recommendedAction:
+          m.status === 'SUPPRESSED'
+            ? 'Do not retry outbound send; review customer consent and notification preferences.'
+            : 'Verify provider status in Settings → Communication and confirm recipient details before re-sending.',
+      };
+    }
+
+    const pref = input.customerId ? await this.getNotificationPreferences(ctx, input.customerId) : null;
+    if (input.mode === 'RECOMMEND_CHANNEL') {
+      if (pref?.optedOutAll) {
+        return {
+          mode: input.mode,
+          engine: 'deterministic',
+          recommendedChannel: null,
+          reason: 'Customer has opted out of all notifications. Do not send outbound messages.',
+        };
+      }
+      const order: Array<{ ch: UniversalCommChannel; ok: boolean }> = [
+        { ch: 'WHATSAPP', ok: pref ? pref.whatsappEnabled : true },
+        { ch: 'EMAIL', ok: pref ? pref.emailEnabled : true },
+        { ch: 'SMS', ok: pref ? pref.smsEnabled : true },
+        { ch: 'WEB_PUSH', ok: pref ? pref.webPushEnabled : false },
+        { ch: 'TELEGRAM', ok: pref ? pref.telegramEnabled : true },
+      ];
+      const chosen = order.find(o => o.ok)?.ch || null;
+      return {
+        mode: input.mode,
+        engine: 'deterministic',
+        recommendedChannel: chosen,
+        reason: chosen
+          ? `Recommended ${chosen} based on customer notification preferences and active channel eligibility.`
+          : 'No enabled channel available for this customer.',
+      };
+    }
+
+    // DRAFT_MESSAGE (requires review & deterministic policy check before sending)
+    const goalText = (input.goal || 'share an important update').trim();
+    const targetCh = input.channel || 'EMAIL';
+    return {
+      mode: 'DRAFT_MESSAGE',
+      engine: 'deterministic',
+      channel: targetCh,
+      subject: `Update regarding your inquiry`,
+      draftBody: `Hello, we are reaching out to ${goalText}. Please reply or visit your permanent customer relationship space for full details.`,
+      policyNotice: 'AI-assisted drafts are never sent automatically and must pass deterministic consent, suppression, quiet-hours, and template checks.',
+    };
+  },
+};

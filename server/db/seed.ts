@@ -1,16 +1,20 @@
 import bcrypt from 'bcryptjs';
 import fs from 'fs';
 import path from 'path';
-import * as xlsx from 'xlsx';
+import { readXlsxWorkbookSync } from '../services/ingestion/spreadsheetAdapter.ts';
 import { getDb } from './database.ts';
 import { runMigrations } from './migrations.ts';
 import { fileURLToPath } from 'url';
+import { config } from '../config.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 const rootDir = path.resolve(__dirname, '../..');
 
 export function seedDatabase() {
+  if (config.nodeEnv === 'production') {
+    throw new Error('Demo seed data and fixed development accounts are disabled in production. Use the documented one-time administrator bootstrap procedure.');
+  }
   const db = getDb();
   runMigrations(db);
 
@@ -18,7 +22,7 @@ export function seedDatabase() {
   console.log('[Seed] Starting database seed with verified Nova project data...');
 
   const transaction = db.transaction(() => {
-    // 1. Seed Users (Hashed with admin67@ for admin and staff123 for staff)
+    // 1. Development/test-only demonstration users. Production is blocked above.
     const passwordHashAdmin = bcrypt.hashSync('admin67@', 10);
     const passwordHashStaff = bcrypt.hashSync('staff123', 10);
 
@@ -482,11 +486,10 @@ function seedPropertiesFromSources(db: any) {
   if (fs.existsSync(xlsxPath)) {
     console.log('[Seed] Reading Excel workbook:', xlsxPath);
     const buffer = fs.readFileSync(xlsxPath);
-    const workbook = xlsx.read(buffer, { type: 'buffer' });
-    for (const sheetName of workbook.SheetNames) {
-      const sheet = workbook.Sheets[sheetName];
-      const rows = xlsx.utils.sheet_to_json(sheet, { header: 1, defval: null }) as any[][];
-      allData[sheetName] = { all_rows: rows };
+    const workbook = readXlsxWorkbookSync(buffer);
+    for (const sheetName of workbook.sheetNames) {
+      const sheet = workbook.sheets[sheetName];
+      allData[sheetName] = { all_rows: (sheet?.rows || []) as any[][] };
     }
   } else {
     console.log('[Seed] Source Excel workbook not found:', xlsxPath);

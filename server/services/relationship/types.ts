@@ -1,0 +1,208 @@
+/**
+ * Phase 4 — Permanent Customer Relationship Spaces (Universal Core)
+ * Industry-agnostic identity, opaque token security, strict public/verified DTOs,
+ * and extensible domain adapter contract.
+ */
+
+export type RelationshipSpaceStatus = 'ACTIVE' | 'SUSPENDED' | 'REVOKED';
+export type RelationshipTokenStatus = 'ACTIVE' | 'ROTATED' | 'REVOKED';
+
+export interface RelationshipSpaceRecord {
+  id: string;
+  organizationId: string;
+  customerId: string;
+  status: RelationshipSpaceStatus;
+  activeTokenVersion: number;
+  requiresVerification: boolean;
+  lastAccessedAt: string | null;
+  lastSharedAt?: string | null;
+  createdBy: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface RelationshipTokenMetadata {
+  id: string;
+  relationshipSpaceId: string;
+  tokenPrefix: string;
+  tokenVersion: number;
+  status: RelationshipTokenStatus;
+  revokedAt: string | null;
+  revokedReason: string | null;
+  lastUsedAt: string | null;
+  createdAt: string;
+}
+
+export interface RelationshipEventRecord {
+  id: string;
+  relationshipSpaceId: string;
+  customerId: string;
+  idempotencyKey: string | null;
+  eventType: string;
+  actorType: 'STAFF' | 'SYSTEM' | 'CUSTOMER' | 'PUBLIC';
+  actorId: string | null;
+  deviceFingerprint: string | null;
+  metadata: Record<string, unknown>;
+  createdAt: string;
+}
+
+/**
+ * STRICT PUBLIC DTO — returned on unauthenticated GET /api/r/:token.
+ * Security invariant: NEVER exposes customer IDs, phone numbers, emails,
+ * purchase values, internal notes, staff emails, or confidential documents.
+ */
+export interface PublicRelationshipSpaceOverviewDto {
+  spaceStatus: RelationshipSpaceStatus;
+  organization: {
+    slug: string;
+    displayName: string;
+    logoUrl?: string | null;
+    tagline: string | null;
+    primaryColor: string;
+    supportEmail: string | null;
+    supportPhone: string | null;
+    websiteUrl: string | null;
+    attribution?: string;
+  };
+  greetingName: string; // First name only or generic "Valued Customer" — never full PII
+  requiresVerification: boolean;
+  portalLoginPath: string;
+  summaryCounts: {
+    hasPurchasesOrBookings: boolean;
+    hasAuthorizedUpdates: boolean;
+    hasAuthorizedDocuments: boolean;
+  };
+  securityNotice: string;
+  /** Explicitly allowlisted customer-facing data carried by the personal URL. */
+  dashboard?: Pick<VerifiedRelationshipSpaceDto,
+    'organization' | 'profile' | 'relevantItems' | 'updates' | 'authorizedDocuments' | 'communicationHistory' | 'supportOptions'
+  > & {
+    relationshipStatus: RelationshipSpaceStatus;
+    purchasesAndBookings: Array<Omit<RelationshipPurchaseDto, 'amount'>>;
+    vapidPublicKey?: string;
+    activePushDeviceCount?: number;
+    notificationPreferences?: {
+      webPushEnabled: boolean;
+      optedOutAll: boolean;
+      categoryPreferences: {
+        companyUpdates: boolean;
+        projectUpdates: boolean;
+        bookingUpdates: boolean;
+        appointmentReminders: boolean;
+        announcements: boolean;
+      };
+    };
+  };
+}
+
+export interface RelationshipPurchaseDto {
+  id: string;
+  referenceLabel: string;
+  projectOrGroupName: string;
+  itemLabel: string | null;
+  category: string | null;
+  status: string;
+  purchaseDate: string | null;
+  amount: number | null;
+}
+
+export interface RelationshipCatalogDetailDto {
+  id: string;
+  title: string;
+  groupName: string;
+  location: string | null;
+  city: string | null;
+  category: string | null;
+  status: string;
+  attributes: Record<string, string | number | null>;
+}
+
+export interface RelationshipDocumentDto {
+  id: string;
+  title: string;
+  documentType: string;
+  projectOrGroupName: string | null;
+  url: string;
+  publishedAt: string | null;
+}
+
+export interface RelationshipUpdateDto {
+  id: string;
+  title: string;
+  summary: string;
+  occurredAt: string;
+  category: string;
+  imageUrl?: string | null;
+  attachmentUrl?: string | null;
+  attachmentName?: string | null;
+  isPublishedUpdate?: boolean;
+  viewedAt?: string | null;
+}
+
+export interface RelationshipPublicMessageDto {
+  id: string;
+  conversationId: string;
+  subject: string;
+  senderRole: 'CUSTOMER' | 'TEAM';
+  bodyText: string;
+  createdAt: string;
+}
+
+/**
+ * STRICT VERIFIED DTO — returned ONLY after customer authentication/verification
+ * bound to the exact (organizationId, customerId) of the resolved relationship space.
+ * Explicit field allowlist: excludes internal staff notes, internal margins,
+ * staff credentials/emails, other customers' records, and confidential docs.
+ */
+export interface VerifiedRelationshipSpaceDto {
+  relationshipStatus: RelationshipSpaceStatus;
+  organization: PublicRelationshipSpaceOverviewDto['organization'];
+  profile: {
+    displayName: string;
+    city: string | null;
+    preferredChannel: string | null;
+    memberSince: string | null;
+  };
+  purchasesAndBookings: RelationshipPurchaseDto[];
+  relevantItems: RelationshipCatalogDetailDto[];
+  updates: RelationshipUpdateDto[];
+  authorizedDocuments: RelationshipDocumentDto[];
+  communicationHistory: RelationshipPublicMessageDto[];
+  supportOptions: {
+    portalPath: string;
+    supportEmail: string | null;
+    supportPhone: string | null;
+    canStartConversation: boolean;
+  };
+}
+
+export interface NotificationPreparationResult {
+  status: 'PREPARED_DRAFT' | 'BLOCKED_SUPPRESSED' | 'BLOCKED_OPTED_OUT' | 'BLOCKED_NO_CONSENT' | 'BLOCKED_NO_CHANNEL';
+  channel: string | null;
+  reason: string;
+  draftSubject: string | null;
+  draftPreview: string | null;
+}
+
+export interface RelationshipDomainContext {
+  organizationId: string;
+  customerId: string;
+}
+
+/**
+ * Universal domain adapter contract so real-estate (or any future industry)
+ * populates purchases, relevant items, updates, authorized documents, and
+ * public communication history without leaking industry rules into core.
+ */
+export interface RelationshipSpaceDomainAdapter {
+  readonly industry: string;
+  readonly adapterId: string;
+
+  loadVerifiedDomainData(ctx: RelationshipDomainContext): Promise<{
+    purchasesAndBookings: RelationshipPurchaseDto[];
+    relevantItems: RelationshipCatalogDetailDto[];
+    updates: RelationshipUpdateDto[];
+    authorizedDocuments: RelationshipDocumentDto[];
+    communicationHistory: RelationshipPublicMessageDto[];
+  }>;
+}

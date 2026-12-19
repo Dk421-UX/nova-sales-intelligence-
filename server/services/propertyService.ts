@@ -1,6 +1,25 @@
 import { getDb } from '../db/database.ts';
 import { recordAuditLog } from './auditService.ts';
 import { syncEntityToSupabase, deleteEntityFromSupabase, syncBatchToSupabase } from '../db/supabaseSync.ts';
+import { validatePlotPolygon } from './plotGeometryValidator.ts';
+import { TenantDomainError } from './tenant/types.ts';
+
+export function assertSqlitePropertyOwnership(propertyId: string, organizationId?: string): void {
+  if (!organizationId) return;
+  const db = getDb();
+  const row = db
+    .prepare(
+      `SELECT p.id
+       FROM properties p
+       JOIN projects pr ON pr.id = p.project_id
+       WHERE p.id = ? AND (p.organization_id = ? OR pr.organization_id = ?)
+       LIMIT 1`
+    )
+    .get(propertyId, organizationId, organizationId) as any;
+  if (!row) {
+    throw new TenantDomainError(404, 'PROPERTY_NOT_FOUND', 'Property not found.');
+  }
+}
 
 // In-Memory Safe Read-Only Cache for Published Properties
 interface CacheEntry {
@@ -15,6 +34,7 @@ export function invalidatePropertyCache(): void {
 }
 
 export interface PropertyFilter {
+  organizationId?: string;
   projectId?: string;
   projectSlug?: string;
   status?: string;
@@ -109,9 +129,16 @@ export function getProperties(filter: PropertyFilter): { properties: PropertyDto
     conditions.push('p.is_published = 1');
   }
 
+  if (filter.organizationId) {
+    conditions.push('(p.organization_id = ? OR pr.organization_id = ?)');
+    params.push(filter.organizationId, filter.organizationId);
+  }
+
   // Resolve project slug to project_id if provided
   if (filter.projectSlug && !filter.projectId) {
-    const projRow = db.prepare('SELECT id FROM projects WHERE slug = ?').get(filter.projectSlug) as any;
+    const projRow = filter.organizationId
+      ? (db.prepare('SELECT id FROM projects WHERE slug = ? AND organization_id = ?').get(filter.projectSlug, filter.organizationId) as any)
+      : (db.prepare('SELECT id FROM projects WHERE slug = ?').get(filter.projectSlug) as any);
     if (projRow) {
       conditions.push('p.project_id = ?');
       params.push(projRow.id);
@@ -176,6 +203,7 @@ export function getProperties(filter: PropertyFilter): { properties: PropertyDto
   const countRow = db.prepare(`
     SELECT COUNT(*) as count
     FROM properties p
+    JOIN projects pr ON p.project_id = pr.id
     ${whereSql}
   `).get(...params) as any;
   const total = countRow?.count || 0;
@@ -361,9 +389,16 @@ export function getPropertyById(id: string, includeDrafts = false): PropertyDto 
   };
 }
 
-export function createProperty(data: any, userId: string, userRole: string): PropertyDto {
+export function createProperty(data: any, userId: string, userRole: string, organizationId?: string): PropertyDto {
   const db = getDb();
   const now = new Date().toISOString();
+
+  if (organizationId) {
+    const projOwner = db.prepare('SELECT id FROM projects WHERE id = ? AND organization_id = ?').get(data.project_id, organizationId) as any;
+    if (!projOwner) {
+      throw new TenantDomainError(404, 'PROJECT_NOT_FOUND', 'Project not found.');
+    }
+  }
 
   // Validate uniqueness
   const duplicate = db.prepare(`
@@ -377,29 +412,55 @@ export function createProperty(data: any, userId: string, userRole: string): Pro
 
   const id = `prop_${data.project_id.replace('proj_', '')}_${data.property_number.replace(/[^a-zA-Z0-9]/g, '_')}_${Date.now()}`;
 
-  db.prepare(`
-    INSERT INTO properties (
-      id, project_id, property_type, property_number, status, draft_status, section_or_phase, facing,
-      area_sqft, price, price_display, building_id, floor_id, unit_type, plinth_area_sqft,
-      common_area_sqft, saleable_area_sqft, carpet_area_sqft, uds_sqft, share_type,
-      is_published, is_archived, is_superseded, has_pending_changes,
-      source_document, source_sheet, source_row, last_verified_at, created_at, updated_at, published_at
-    ) VALUES (
-      ?, ?, ?, ?, ?, ?, ?, ?,
-      ?, ?, ?, ?, ?, ?, ?,
-      ?, ?, ?, ?, ?,
-      1, 0, 0, 0,
-      ?, ?, ?, ?, ?, ?, ?
-    )
-  `).run(
-    id, data.project_id, data.property_type, data.property_number, data.status || 'AVAILABLE', null,
-    data.section_or_phase || null, data.facing || null, data.area_sqft || null, data.price || null,
-    data.price ? `Rs. ${Number(data.price).toLocaleString('en-IN')}` : null,
-    data.building_id || null, data.floor_id || null, data.unit_type || null, data.plinth_area_sqft || null,
-    data.common_area_sqft || null, data.saleable_area_sqft || null, data.carpet_area_sqft || null,
-    data.uds_sqft || null, data.share_type || null,
-    'Manual CRM Entry', 'CRM Staff Interface', null, now, now, now, now
-  );
+  if (organizationId) {
+    db.prepare(`
+      INSERT INTO properties (
+        id, organization_id, project_id, property_type, property_number, status, draft_status, section_or_phase, facing,
+        area_sqft, price, price_display, building_id, floor_id, unit_type, plinth_area_sqft,
+        common_area_sqft, saleable_area_sqft, carpet_area_sqft, uds_sqft, share_type,
+        is_published, is_archived, is_superseded, has_pending_changes,
+        source_document, source_sheet, source_row, last_verified_at, created_at, updated_at, published_at
+      ) VALUES (
+        ?, ?, ?, ?, ?, ?, ?, ?, ?,
+        ?, ?, ?, ?, ?, ?, ?,
+        ?, ?, ?, ?, ?,
+        1, 0, 0, 0,
+        ?, ?, ?, ?, ?, ?, ?
+      )
+    `).run(
+      id, organizationId, data.project_id, data.property_type, data.property_number, data.status || 'AVAILABLE', null,
+      data.section_or_phase || null, data.facing || null, data.area_sqft || null, data.price || null,
+      data.price ? `Rs. ${Number(data.price).toLocaleString('en-IN')}` : null,
+      data.building_id || null, data.floor_id || null, data.unit_type || null, data.plinth_area_sqft || null,
+      data.common_area_sqft || null, data.saleable_area_sqft || null, data.carpet_area_sqft || null,
+      data.uds_sqft || null, data.share_type || null,
+      'Manual CRM Entry', 'CRM Staff Interface', null, now, now, now, now
+    );
+  } else {
+    db.prepare(`
+      INSERT INTO properties (
+        id, project_id, property_type, property_number, status, draft_status, section_or_phase, facing,
+        area_sqft, price, price_display, building_id, floor_id, unit_type, plinth_area_sqft,
+        common_area_sqft, saleable_area_sqft, carpet_area_sqft, uds_sqft, share_type,
+        is_published, is_archived, is_superseded, has_pending_changes,
+        source_document, source_sheet, source_row, last_verified_at, created_at, updated_at, published_at
+      ) VALUES (
+        ?, ?, ?, ?, ?, ?, ?, ?,
+        ?, ?, ?, ?, ?, ?, ?,
+        ?, ?, ?, ?, ?,
+        1, 0, 0, 0,
+        ?, ?, ?, ?, ?, ?, ?
+      )
+    `).run(
+      id, data.project_id, data.property_type, data.property_number, data.status || 'AVAILABLE', null,
+      data.section_or_phase || null, data.facing || null, data.area_sqft || null, data.price || null,
+      data.price ? `Rs. ${Number(data.price).toLocaleString('en-IN')}` : null,
+      data.building_id || null, data.floor_id || null, data.unit_type || null, data.plinth_area_sqft || null,
+      data.common_area_sqft || null, data.saleable_area_sqft || null, data.carpet_area_sqft || null,
+      data.uds_sqft || null, data.share_type || null,
+      'Manual CRM Entry', 'CRM Staff Interface', null, now, now, now, now
+    );
+  }
 
   recordAuditLog({
     entity_type: 'PROPERTY',
@@ -587,9 +648,273 @@ export function compareProperties(propertyIds: string[]): PropertyDto[] {
   }));
 }
 
+export function restoreProperty(id: string, reason: string, userId: string, userRole: string): PropertyDto {
+  const db = getDb();
+  const existing = db.prepare('SELECT * FROM properties WHERE id = ?').get(id) as any;
+  if (!existing) throw new TenantDomainError(404, 'PROPERTY_NOT_FOUND', `Property ${id} not found.`);
+  if (existing.is_archived === 0) {
+    throw new TenantDomainError(409, 'ALREADY_ACTIVE', `Property ${existing.property_number} is already active.`);
+  }
+
+  // Prevent duplicate active property number within same project
+  const conflict = db
+    .prepare(
+      `SELECT id FROM properties
+       WHERE project_id = ? AND property_number = ? AND is_archived = 0 AND is_superseded = 0 AND id <> ?`
+    )
+    .get(existing.project_id, existing.property_number, id) as any;
+  if (conflict) {
+    throw new TenantDomainError(
+      409,
+      'DUPLICATE_PLOT_NUMBER',
+      `Cannot restore '${existing.property_number}': another active property with the same number already exists in this project.`
+    );
+  }
+
+  const now = new Date().toISOString();
+  db.prepare(`UPDATE properties SET is_archived = 0, superseded_reason = NULL, updated_at = ? WHERE id = ?`).run(now, id);
+
+  recordAuditLog({
+    entity_type: 'PROPERTY',
+    entity_id: id,
+    project_id: existing.project_id,
+    action: 'RESTORE',
+    old_values: { is_archived: 1 },
+    new_values: { is_archived: 0, reason },
+    performed_by: userId,
+    user_role: userRole,
+  });
+
+  invalidatePropertyCache();
+  return getPropertyById(id, true)!;
+}
+
+export function safeDeleteProperty(
+  id: string,
+  input: { confirmation: string; reason: string },
+  userId: string,
+  userRole: string
+): { deleted: boolean; propertyId: string; propertyNumber: string } {
+  const db = getDb();
+  const existing = db.prepare('SELECT * FROM properties WHERE id = ?').get(id) as any;
+  if (!existing) throw new TenantDomainError(404, 'PROPERTY_NOT_FOUND', `Property ${id} not found.`);
+
+  const expectedConf = `DELETE ${String(existing.property_number).trim().toUpperCase()}`;
+  if (String(input.confirmation || '').trim().toUpperCase() !== expectedConf) {
+    throw new TenantDomainError(
+      400,
+      'CONFIRMATION_MISMATCH',
+      `Explicit confirmation required. Provide confirmation: '${expectedConf}'.`
+    );
+  }
+
+  // Check ALL dependent business history tables — NEVER physically delete a plot with dependent history!
+  const dependents: string[] = [];
+  const safeCount = (sql: string, ...args: unknown[]) => {
+    try {
+      return Number((db.prepare(sql).get(...args) as any)?.c || 0);
+    } catch {
+      return 0;
+    }
+  };
+
+  const purchaseCnt = safeCount(`SELECT COUNT(*) AS c FROM customer_purchases WHERE property_id = ?`, id);
+  if (purchaseCnt > 0) dependents.push(`${purchaseCnt} customer purchase record(s)`);
+
+  const statusHistCnt = safeCount(`SELECT COUNT(*) AS c FROM inventory_status_history WHERE property_id = ?`, id);
+  if (statusHistCnt > 0) dependents.push(`${statusHistCnt} inventory status history entry/entries`);
+
+  const matchCnt = safeCount(
+    `SELECT COUNT(*) AS c FROM property_matching_runs WHERE results_snapshot LIKE ?`,
+    `%${id}%`
+  );
+  if (matchCnt > 0) dependents.push(`${matchCnt} property matching history run(s)`);
+
+  if (['BOOKED', 'REGISTERED', 'SOLD'].includes(String(existing.status || '').toUpperCase())) {
+    dependents.push(`current non-available business status '${existing.status}'`);
+  }
+
+  if (dependents.length > 0) {
+    throw new TenantDomainError(
+      409,
+      'DEPENDENT_RECORDS_EXIST',
+      `Cannot physically delete property '${existing.property_number}' because dependent business history exists (${dependents.join('; ')}). Archive this property instead to preserve audit & customer history.`
+    );
+  }
+
+  const tx = db.transaction(() => {
+    db.prepare(`DELETE FROM property_geometry WHERE property_id = ?`).run(id);
+    db.prepare(`DELETE FROM properties WHERE id = ?`).run(id);
+  });
+  tx();
+
+  recordAuditLog({
+    entity_type: 'PROPERTY',
+    entity_id: id,
+    project_id: existing.project_id,
+    action: 'SAFE_DELETE',
+    old_values: { property_number: existing.property_number, status: existing.status, is_archived: existing.is_archived },
+    new_values: { deleted: true, reason: input.reason || 'Confirmed permanent deletion of unreferenced property' },
+    performed_by: userId,
+    user_role: userRole,
+  });
+
+  invalidatePropertyCache();
+  return { deleted: true, propertyId: id, propertyNumber: existing.property_number };
+}
+
+export function saveLayoutCalibration(
+  layoutId: string,
+  calibration: {
+    calibrationStatus: 'UNCALIBRATED' | 'CALIBRATED' | 'APPROVED';
+    referenceDistanceValue?: number | null;
+    referenceDistanceUnit?: 'FEET' | 'METERS';
+    referencePointA?: [number, number] | null;
+    referencePointB?: [number, number] | null;
+    orientationDegrees?: number;
+    notes?: string | null;
+  },
+  userId: string,
+  userRole: string
+) {
+  const db = getDb();
+  const layout = db.prepare(`SELECT * FROM layouts WHERE id = ?`).get(layoutId) as any;
+  if (!layout) throw new TenantDomainError(404, 'LAYOUT_NOT_FOUND', 'Layout not found.');
+
+  let unitsPerPixel: number | null = null;
+  if (
+    calibration.referencePointA &&
+    calibration.referencePointB &&
+    calibration.referenceDistanceValue &&
+    calibration.referenceDistanceValue > 0
+  ) {
+    const pxDist = Math.hypot(
+      calibration.referencePointB[0] - calibration.referencePointA[0],
+      calibration.referencePointB[1] - calibration.referencePointA[1]
+    );
+    if (pxDist > 0) {
+      unitsPerPixel = Number((calibration.referenceDistanceValue / pxDist).toFixed(4));
+    }
+  }
+
+  const now = new Date().toISOString();
+  const payload = {
+    calibrationStatus: calibration.calibrationStatus,
+    referenceDistanceValue: calibration.referenceDistanceValue ?? null,
+    referenceDistanceUnit: calibration.referenceDistanceUnit || 'FEET',
+    referencePointA: calibration.referencePointA || null,
+    referencePointB: calibration.referencePointB || null,
+    unitsPerPixel,
+    orientationDegrees: Number(calibration.orientationDegrees || 0),
+    notes: calibration.notes?.trim() || null,
+    calibratedBy: userId,
+    calibratedAt: now,
+  };
+
+  db.prepare(`UPDATE layouts SET calibration_json = ?, updated_at = ? WHERE id = ?`).run(
+    JSON.stringify(payload),
+    now,
+    layoutId
+  );
+
+  recordAuditLog({
+    entity_type: 'LAYOUT',
+    entity_id: layoutId,
+    project_id: layout.project_id,
+    action: 'CALIBRATE_LAYOUT',
+    new_values: payload,
+    performed_by: userId,
+    user_role: userRole,
+  });
+
+  return { layoutId, calibration: payload };
+}
+
+export function rollbackLayoutVersion(
+  projectId: string,
+  targetLayoutId: string,
+  reason: string,
+  userId: string,
+  userRole: string
+) {
+  const db = getDb();
+  const target = db
+    .prepare(`SELECT * FROM layouts WHERE id = ? AND project_id = ?`)
+    .get(targetLayoutId, projectId) as any;
+  if (!target) {
+    throw new TenantDomainError(404, 'LAYOUT_NOT_FOUND', 'Target layout version not found for this project.');
+  }
+
+  const now = new Date().toISOString();
+  const tx = db.transaction(() => {
+    db.prepare(`UPDATE layouts SET is_active = 0, status = 'ARCHIVED', updated_at = ? WHERE project_id = ? AND id <> ?`).run(
+      now,
+      projectId,
+      targetLayoutId
+    );
+    db.prepare(`UPDATE layouts SET is_active = 1, status = 'PUBLISHED', updated_at = ? WHERE id = ?`).run(
+      now,
+      targetLayoutId
+    );
+  });
+  tx();
+
+  recordAuditLog({
+    entity_type: 'LAYOUT',
+    entity_id: targetLayoutId,
+    project_id: projectId,
+    action: 'ROLLBACK_LAYOUT_VERSION',
+    new_values: { restoredVersion: target.version, layoutName: target.name, reason },
+    performed_by: userId,
+    user_role: userRole,
+  });
+
+  invalidatePropertyCache();
+  return { restoredLayoutId: targetLayoutId, version: target.version, name: target.name, status: 'PUBLISHED' };
+}
+
 export function savePropertyGeometry(propertyId: string, layoutId: string, geometryData: any, userId: string, userRole: string) {
   const db = getDb();
   const now = new Date().toISOString();
+  const prop = db.prepare('SELECT id, project_id, property_number FROM properties WHERE id = ?').get(propertyId) as any;
+  if (!prop) throw new TenantDomainError(404, 'PROPERTY_NOT_FOUND', 'Property not found.');
+
+  const layout = db.prepare('SELECT id, project_id, viewbox FROM layouts WHERE id = ?').get(layoutId) as any;
+  if (!layout) throw new TenantDomainError(404, 'LAYOUT_NOT_FOUND', 'Layout not found.');
+  if (layout.project_id !== prop.project_id) {
+    throw new TenantDomainError(400, 'LAYOUT_PROJECT_MISMATCH', 'Target layout does not belong to the same project as this property.');
+  }
+
+  // Server-side polygon geometry validation (bounds, self-intersection, overlap against sibling plots)
+  if (geometryData.polygon_points) {
+    const siblingRows = db
+      .prepare(
+        `SELECT g.property_id, g.polygon_points, p.property_number
+         FROM property_geometry g
+         JOIN properties p ON p.id = g.property_id
+         WHERE g.layout_id = ? AND g.property_id <> ? AND p.is_archived = 0 AND p.is_superseded = 0`
+      )
+      .all(layoutId, propertyId) as any[];
+    const siblings = siblingRows
+      .map(r => {
+        try {
+          return { propertyId: r.property_id, propertyNumber: r.property_number, points: JSON.parse(r.polygon_points || '[]') };
+        } catch {
+          return null;
+        }
+      })
+      .filter((x): x is { propertyId: string; propertyNumber: string; points: number[][] } => Boolean(x));
+
+    const validation = validatePlotPolygon({
+      points: geometryData.polygon_points,
+      viewBox: layout.viewbox,
+      siblingPolygons: siblings,
+    });
+    if (!validation.valid) {
+      throw new TenantDomainError(400, 'INVALID_PLOT_GEOMETRY', validation.errors.join(' '));
+    }
+  }
+
   const existing = db.prepare('SELECT id FROM property_geometry WHERE property_id = ? AND layout_id = ?').get(propertyId, layoutId) as any;
 
   const id = existing?.id || `geom_${propertyId}_${Date.now()}`;
@@ -613,6 +938,7 @@ export function savePropertyGeometry(propertyId: string, layoutId: string, geome
   recordAuditLog({
     entity_type: 'LAYOUT',
     entity_id: id,
+    project_id: prop.project_id,
     action: 'MAP_GEOMETRY',
     new_values: { propertyId, layoutId, geometryData },
     performed_by: userId,

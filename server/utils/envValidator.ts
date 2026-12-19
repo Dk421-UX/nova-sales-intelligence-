@@ -1,14 +1,23 @@
 import { config } from '../config.ts';
+import { isMasterEncryptionKeyConfigured } from '../services/communications/providers/credentialVault.ts';
+import { validatePublicOrigin } from '../services/relationship/publicUrlPolicy.ts';
 
 export interface EnvValidationResult {
   isValid: boolean;
-  databaseProvider: 'supabase' | 'local-relational';
+  databaseProvider: 'postgresql' | 'supabase' | 'local-relational';
   configuredItems: {
+    postgresEnabled: boolean;
+    postgresAppConnection: boolean;
+    postgresRestrictedRoleEnforced: boolean;
     supabaseUrl: boolean;
     supabaseAnonKey: boolean;
     supabaseServiceRoleKey: boolean;
     groqApiKey: boolean;
+    commMasterEncryptionKey: boolean;
+    relationshipLinkSecret: boolean;
     officialWebsiteUrl: boolean;
+    publicAppUrlValid: boolean;
+    publicAppUrlStatus: string;
   };
   warnings: string[];
   errors: string[];
@@ -22,34 +31,99 @@ export function validateEnvironment(): EnvValidationResult {
   const hasSupabaseAnon = Boolean(config.supabaseAnonKey);
   const hasSupabaseService = Boolean(config.supabaseServiceRoleKey);
   const hasGroqKey = Boolean(config.aiApiKey);
+  const hasCommMasterKey = isMasterEncryptionKeyConfigured();
+  const hasRelationshipLinkSecret = Boolean(process.env.RELATIONSHIP_LINK_SECRET && process.env.RELATIONSHIP_LINK_SECRET.trim().length >= 32);
   const hasOfficialUrl = Boolean(config.officialWebsiteUrl);
+  const publicOriginCheck = validatePublicOrigin(config.publicAppUrl || undefined);
 
   const isSupabaseFullyConfigured = hasSupabaseUrl && (hasSupabaseAnon || hasSupabaseService);
   const isProduction = config.nodeEnv === 'production';
+  const postgresEnabled = config.postgres.enabled;
+  const hasPostgresAppConnection = Boolean(config.postgres.appDatabaseUrl || config.postgres.databaseUrl);
+  const restrictedRoleEnforced = Boolean(config.postgres.enforceRestrictedRole || config.postgres.appDatabaseUrl);
 
   if (!hasGroqKey) {
     warnings.push('GROQ_API_KEY is not configured. AI assistant will operate using verified deterministic rule-based tool execution.');
+  }
+
+  if (!hasCommMasterKey) {
+    if (isProduction) {
+      warnings.push('COMM_CREDENTIAL_MASTER_KEY (minimum 16 characters) is not configured. Saving or decrypting external communication channel credentials will be blocked in production until set.');
+    } else {
+      warnings.push('COMM_CREDENTIAL_MASTER_KEY is not set. Local development uses an ephemeral process key (saved channel secrets will not persist across restarts).');
+    }
+  }
+
+  if (!hasRelationshipLinkSecret) {
+    if (isProduction) {
+      warnings.push('RELATIONSHIP_LINK_SECRET (minimum 32 characters) is not explicitly configured. Set a permanent random secret and NEVER rotate it silently or issued customer short links will stop resolving.');
+    } else {
+      warnings.push('RELATIONSHIP_LINK_SECRET is not set to a 32+ character value. Configure a permanent secret before moving to production.');
+    }
   }
 
   if (!hasOfficialUrl) {
     warnings.push('NOVA_OFFICIAL_WEBSITE_URL is not set. Defaulting to https://novalifespace.in');
   }
 
-  if (isProduction && !isSupabaseFullyConfigured) {
-    errors.push('SUPABASE_URL and service/anon keys are required in production mode. Set SUPABASE_URL, SUPABASE_ANON_KEY / SUPABASE_PUBLISHABLE_KEY, and SUPABASE_SERVICE_ROLE_KEY / SUPABASE_SECRET_KEY in environment.');
+  if (postgresEnabled) {
+    if (!hasPostgresAppConnection) {
+      errors.push('DATABASE_APP_URL or DATABASE_URL is required when POSTGRES_ENABLED=true.');
+    }
+    if (isProduction && !config.postgres.ssl) {
+      errors.push('DATABASE_SSL=true is required in production when POSTGRES_ENABLED=true.');
+    }
+    if (isProduction && !restrictedRoleEnforced) {
+      errors.push('DATABASE_APP_URL or POSTGRES_ENFORCE_RESTRICTED_ROLE=true is required in production when POSTGRES_ENABLED=true.');
+    }
+  } else if (isProduction && !isSupabaseFullyConfigured) {
+    errors.push('SUPABASE_URL and service/anon keys are required in production mode when POSTGRES_ENABLED=false.');
   }
 
-  const databaseProvider: 'supabase' | 'local-relational' = isSupabaseFullyConfigured ? 'supabase' : 'local-relational';
+  if (isProduction && (!config.jwtSecret || config.jwtSecret.length < 32)) {
+    errors.push('JWT_SECRET must be set to a cryptographically random value of at least 32 characters in production.');
+  }
+  if (isProduction && config.corsOrigins.length === 0) {
+    errors.push('CORS_ALLOWED_ORIGINS must list one or more explicit HTTPS application origins in production.');
+  }
+
+  // Validate PUBLIC_APP_URL cleanly for production vs local development
+  if (isProduction) {
+    if (publicOriginCheck.status === 'INVALID_LOCALHOST' || publicOriginCheck.status === 'INVALID_PROTOCOL' || publicOriginCheck.status === 'INVALID_FORMAT') {
+      errors.push(publicOriginCheck.warning || 'PUBLIC_APP_URL must be a valid HTTPS public domain in production.');
+    } else if (publicOriginCheck.status === 'MISSING') {
+      warnings.push('PUBLIC_APP_URL is not configured in production. Customer-facing Relationship Space links will be blocked until an HTTPS domain is set.');
+    }
+  } else if (publicOriginCheck.status !== 'VALID_HTTPS') {
+    warnings.push(
+      publicOriginCheck.status === 'INVALID_LOCALHOST'
+        ? 'PUBLIC_APP_URL points to localhost (local development testing mode). Configure an HTTPS domain for production.'
+        : 'PUBLIC_APP_URL is not set to an HTTPS public domain. Local development links will use the local frontend origin for testing.'
+    );
+  }
+
+  const databaseProvider: 'postgresql' | 'supabase' | 'local-relational' = postgresEnabled
+    ? 'postgresql'
+    : isSupabaseFullyConfigured
+      ? 'supabase'
+      : 'local-relational';
 
   return {
     isValid: errors.length === 0,
     databaseProvider,
     configuredItems: {
+      postgresEnabled,
+      postgresAppConnection: hasPostgresAppConnection,
+      postgresRestrictedRoleEnforced: restrictedRoleEnforced,
       supabaseUrl: hasSupabaseUrl,
       supabaseAnonKey: hasSupabaseAnon,
       supabaseServiceRoleKey: hasSupabaseService,
       groqApiKey: hasGroqKey,
-      officialWebsiteUrl: hasOfficialUrl
+      commMasterEncryptionKey: hasCommMasterKey,
+      relationshipLinkSecret: hasRelationshipLinkSecret,
+      officialWebsiteUrl: hasOfficialUrl,
+      publicAppUrlValid: publicOriginCheck.externalShareSafe,
+      publicAppUrlStatus: publicOriginCheck.status
     },
     warnings,
     errors
@@ -58,18 +132,22 @@ export function validateEnvironment(): EnvValidationResult {
 
 export function printStartupStatus(validation: EnvValidationResult) {
   console.log(`====================================================`);
-  console.log(` NOVA PROPERTY EXPLORER — RUNTIME CONFIGURATION AUDIT`);
+  console.log(` VIYAAN AI — RUNTIME CONFIGURATION AUDIT`);
   console.log(`====================================================`);
   console.log(` Port:                     ${config.port}`);
   console.log(` Environment:              ${config.nodeEnv}`);
   console.log(` Primary Database Target:  ${validation.databaseProvider.toUpperCase()}`);
+  console.log(` Direct PostgreSQL Mode:   ${validation.configuredItems.postgresEnabled ? '✓ Enabled' : '✗ Disabled (Legacy SQLite/Supabase)'}`);
+  console.log(` Restricted App Role:      ${validation.configuredItems.postgresRestrictedRoleEnforced ? '✓ Enforced' : '⚠ Not enforced'}`);
   console.log(` Supabase URL:             ${validation.configuredItems.supabaseUrl ? '✓ Configured' : '✗ Missing'}`);
   console.log(` Supabase Anon/Public Key: ${validation.configuredItems.supabaseAnonKey ? '✓ Configured' : '✗ Missing'}`);
   console.log(` Supabase Service Key:     ${validation.configuredItems.supabaseServiceRoleKey ? '✓ Configured' : '✗ Missing'}`);
   console.log(` Groq AI Runtime Engine:   ${validation.configuredItems.groqApiKey ? '✓ Configured (' + config.aiModel + ')' : '⚠ Fallback Deterministic'}`);
-  console.log(` Official Nova Website:    ✓ ${config.officialWebsiteUrl}`);
+  console.log(` Credential Vault Key:     ${validation.configuredItems.commMasterEncryptionKey ? '✓ Configured (AES-256-GCM)' : '⚠ Ephemeral Dev Key'}`);
+  console.log(` Relationship Link Secret: ${validation.configuredItems.relationshipLinkSecret ? '✓ Configured (32+ chars)' : '⚠ Not set / <32 chars'}`);
+  console.log(` Public App Origin:        ${validation.configuredItems.publicAppUrlValid ? `✓ Configured (${config.publicAppUrl})` : config.nodeEnv === 'production' ? `⚠ ${validation.configuredItems.publicAppUrlStatus} (External Relationship Space links disabled)` : `⚠ ${validation.configuredItems.publicAppUrlStatus} (Local testing only)`}`);
   console.log(` Local Storage Fallback:   ${config.dbPath}`);
-  
+
   if (validation.warnings.length > 0) {
     console.log(`----------------------------------------------------`);
     validation.warnings.forEach(w => console.log(` ⚠ WARNING: ${w}`));

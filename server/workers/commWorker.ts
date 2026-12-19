@@ -1,0 +1,358 @@
+/**
+ * Phase 5 — Durable Production Communication Background Worker
+ *
+ * Capabilities:
+ * - Continuous queue polling separated from HTTP request handling.
+ * - PostgreSQL `FOR UPDATE SKIP LOCKED` safe job claiming (and SQLite transactional lease claiming in local/test).
+ * - Lease management & expired-lease crash recovery (a crashed worker never loses messages).
+ * - Exponential backoff with jitter, max attempts, and dead-letter handling.
+ * - Concurrency control, graceful SIGINT/SIGTERM shutdown, and heartbeat telemetry.
+ *
+ * Run standalone: `npm run worker:comm`
+ */
+import crypto from 'crypto';
+import { fileURLToPath } from 'url';
+import { getDb } from '../db/database.ts';
+import { runMigrations } from '../db/migrations.ts';
+import { isPostgresEnabled } from '../db/postgres/pool.ts';
+import { withPostgresTransaction } from '../db/postgres/transaction.ts';
+import { OutboxMessageRecord, universalCommEngine } from '../services/communications/universalCommEngine.ts';
+
+export interface CommWorkerOptions {
+  workerId?: string;
+  pollIntervalMs?: number;
+  leaseDurationMs?: number;
+  batchSize?: number;
+  concurrency?: number;
+}
+
+export class DurableCommunicationWorker {
+  readonly workerId: string;
+  private readonly pollIntervalMs: number;
+  private readonly leaseDurationMs: number;
+  private readonly batchSize: number;
+  private readonly concurrency: number;
+
+  private running = false;
+  private activeJobs = 0;
+  private processedCount = 0;
+  private failedCount = 0;
+  private retryCount = 0;
+  private totalLatencyMs = 0;
+  private startedAt = new Date().toISOString();
+  private timer: NodeJS.Timeout | null = null;
+
+  constructor(opts: CommWorkerOptions = {}) {
+    this.workerId = opts.workerId || `comm-worker-${crypto.randomUUID().slice(0, 8)}`;
+    this.pollIntervalMs = Math.max(250, opts.pollIntervalMs ?? Number(process.env.COMM_WORKER_POLL_MS || 2000));
+    this.leaseDurationMs = Math.max(5000, opts.leaseDurationMs ?? Number(process.env.COMM_WORKER_LEASE_MS || 30_000));
+    this.batchSize = Math.max(1, Math.min(50, opts.batchSize ?? Number(process.env.COMM_WORKER_BATCH_SIZE || 10)));
+    this.concurrency = Math.max(1, Math.min(20, opts.concurrency ?? Number(process.env.COMM_WORKER_CONCURRENCY || 4)));
+  }
+
+  /**
+   * Recovers stuck PROCESSING jobs whose lease has expired (crash recovery).
+   */
+  async recoverExpiredLeases(nowIso = new Date().toISOString()): Promise<number> {
+    if (isPostgresEnabled()) {
+      return withPostgresTransaction({}, async db => {
+        const res = await db.query(
+          `UPDATE comm_outbox_messages
+           SET status = 'RETRY_WAIT', lease_owner = NULL, lease_expires_at = NULL, next_retry_at = $1::timestamptz, updated_at = $1::timestamptz
+           WHERE status = 'PROCESSING' AND lease_expires_at IS NOT NULL AND lease_expires_at < $1::timestamptz`,
+          [nowIso]
+        );
+        return res.rowCount || 0;
+      });
+    }
+    const db = getDb();
+    const info = db
+      .prepare(
+        `UPDATE comm_outbox_messages
+         SET status = 'RETRY_WAIT', lease_owner = NULL, lease_expires_at = NULL, next_retry_at = ?, updated_at = ?
+         WHERE status = 'PROCESSING' AND lease_expires_at IS NOT NULL AND lease_expires_at < ?`
+      )
+      .run(nowIso, nowIso, nowIso);
+    return info.changes;
+  }
+
+  /**
+   * Atomically claims up to `limit` eligible PENDING / RETRY_WAIT jobs with a lease.
+   * Uses `FOR UPDATE SKIP LOCKED` on PostgreSQL so multiple workers scale safely without duplicate sends.
+   */
+  async claimNextBatch(limit = this.batchSize, nowIso = new Date().toISOString()): Promise<OutboxMessageRecord[]> {
+    const leaseUntil = new Date(Date.parse(nowIso) + this.leaseDurationMs).toISOString();
+
+    if (isPostgresEnabled()) {
+      return withPostgresTransaction({}, async db => {
+        const res = await db.query<any>(
+          `WITH due AS (
+             SELECT id FROM comm_outbox_messages
+             WHERE (status = 'PENDING' OR (status = 'RETRY_WAIT' AND (next_retry_at IS NULL OR next_retry_at <= $1::timestamptz)))
+             ORDER BY created_at ASC
+             LIMIT $2
+             FOR UPDATE SKIP LOCKED
+           )
+           UPDATE comm_outbox_messages m
+           SET status = 'PROCESSING', lease_owner = $3, lease_expires_at = $4::timestamptz, updated_at = $1::timestamptz
+           FROM due
+           WHERE m.id = due.id
+           RETURNING m.*`,
+          [nowIso, limit, this.workerId, leaseUntil]
+        );
+        return res.rows.map((r: any) => ({
+          id: String(r.id),
+          organizationId: String(r.organization_id),
+          customerId: r.customer_id ? String(r.customer_id) : null,
+          channel: r.channel,
+          providerName: String(r.provider_name),
+          messageCategory: r.message_category,
+          recipientAddress: String(r.recipient_address),
+          templateId: r.template_id ?? null,
+          subject: r.subject ?? null,
+          bodyText: String(r.body_text),
+          payload: typeof r.payload_json === 'object' && r.payload_json ? r.payload_json : {},
+          idempotencyKey: String(r.idempotency_key),
+          status: 'PROCESSING',
+          attemptCount: Number(r.attempt_count || 0),
+          maxAttempts: Number(r.max_attempts || 5),
+          nextRetryAt: r.next_retry_at ? String(r.next_retry_at) : null,
+          leaseOwner: this.workerId,
+          leaseExpiresAt: leaseUntil,
+          providerMessageId: r.provider_message_id ?? null,
+          errorClass: r.error_class ?? null,
+          errorCode: r.error_code ?? null,
+          errorMessage: r.error_message ?? null,
+          deadLetteredAt: r.dead_lettered_at ? String(r.dead_lettered_at) : null,
+          sentAt: r.sent_at ? String(r.sent_at) : null,
+          deliveredAt: r.delivered_at ? String(r.delivered_at) : null,
+          createdBy: String(r.created_by || 'system'),
+          createdAt: String(r.created_at),
+          updatedAt: nowIso,
+        }));
+      });
+    }
+
+    const db = getDb();
+    return db.transaction(() => {
+      const due = db
+        .prepare(
+          `SELECT * FROM comm_outbox_messages
+           WHERE status = 'PENDING' OR (status = 'RETRY_WAIT' AND (next_retry_at IS NULL OR next_retry_at <= ?))
+           ORDER BY created_at ASC LIMIT ?`
+        )
+        .all(nowIso, limit) as any[];
+      const claimed: OutboxMessageRecord[] = [];
+      const upd = db.prepare(
+        `UPDATE comm_outbox_messages
+         SET status = 'PROCESSING', lease_owner = ?, lease_expires_at = ?, updated_at = ?
+         WHERE id = ? AND status IN ('PENDING', 'RETRY_WAIT')`
+      );
+      for (const r of due) {
+        const info = upd.run(this.workerId, leaseUntil, nowIso, r.id);
+        if (info.changes === 1) {
+          claimed.push({
+            id: String(r.id),
+            organizationId: String(r.organization_id),
+            customerId: r.customer_id ? String(r.customer_id) : null,
+            channel: r.channel,
+            providerName: String(r.provider_name),
+            messageCategory: r.message_category,
+            recipientAddress: String(r.recipient_address),
+            templateId: r.template_id ?? null,
+            subject: r.subject ?? null,
+            bodyText: String(r.body_text),
+            payload: typeof r.payload_json === 'string' ? JSON.parse(r.payload_json || '{}') : {},
+            idempotencyKey: String(r.idempotency_key),
+            status: 'PROCESSING',
+            attemptCount: Number(r.attempt_count || 0),
+            maxAttempts: Number(r.max_attempts || 5),
+            nextRetryAt: r.next_retry_at ?? null,
+            leaseOwner: this.workerId,
+            leaseExpiresAt: leaseUntil,
+            providerMessageId: r.provider_message_id ?? null,
+            errorClass: r.error_class ?? null,
+            errorCode: r.error_code ?? null,
+            errorMessage: r.error_message ?? null,
+            deadLetteredAt: r.dead_lettered_at ?? null,
+            sentAt: r.sent_at ?? null,
+            deliveredAt: r.delivered_at ?? null,
+            createdBy: String(r.created_by || 'system'),
+            createdAt: String(r.created_at),
+            updatedAt: nowIso,
+          });
+        }
+      }
+      return claimed;
+    })();
+  }
+
+  async recordHeartbeat(status: 'RUNNING' | 'DRAINING' | 'STOPPED' = 'RUNNING'): Promise<void> {
+    const now = new Date().toISOString();
+    const avgLatency = this.processedCount > 0 ? Number((this.totalLatencyMs / this.processedCount).toFixed(2)) : 0;
+    if (isPostgresEnabled()) {
+      await withPostgresTransaction({}, async db => {
+        await db.query(
+          `INSERT INTO comm_worker_heartbeats (worker_id, status, active_jobs, processed_count, failed_count, retry_count, avg_latency_ms, last_heartbeat_at, started_at)
+           VALUES ($1, $2, $3, $4, $5, $6, $7, $8::timestamptz, $9::timestamptz)
+           ON CONFLICT (worker_id) DO UPDATE SET
+             status = EXCLUDED.status, active_jobs = EXCLUDED.active_jobs, processed_count = EXCLUDED.processed_count,
+             failed_count = EXCLUDED.failed_count, retry_count = EXCLUDED.retry_count, avg_latency_ms = EXCLUDED.avg_latency_ms,
+             last_heartbeat_at = EXCLUDED.last_heartbeat_at`,
+          [this.workerId, status, this.activeJobs, this.processedCount, this.failedCount, this.retryCount, avgLatency, now, this.startedAt]
+        );
+      });
+      return;
+    }
+    try {
+      getDb()
+        .prepare(
+          `INSERT INTO comm_worker_heartbeats (worker_id, status, active_jobs, processed_count, failed_count, retry_count, avg_latency_ms, last_heartbeat_at, started_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+           ON CONFLICT(worker_id) DO UPDATE SET
+             status = excluded.status, active_jobs = excluded.active_jobs, processed_count = excluded.processed_count,
+             failed_count = excluded.failed_count, retry_count = excluded.retry_count, avg_latency_ms = excluded.avg_latency_ms,
+             last_heartbeat_at = excluded.last_heartbeat_at`
+        )
+        .run(this.workerId, status, this.activeJobs, this.processedCount, this.failedCount, this.retryCount, avgLatency, now, this.startedAt);
+    } catch {}
+  }
+
+  /**
+   * Runs one complete poll cycle: recover expired leases, claim due jobs, dispatch concurrently.
+   */
+  async runOnce(opts?: { simulateFailure?: 'RETRYABLE' | 'NON_RETRYABLE' | null }): Promise<{
+    recovered: number;
+    claimed: number;
+    sent: number;
+    retried: number;
+    failed: number;
+  }> {
+    const recovered = await this.recoverExpiredLeases();
+    const availableSlots = Math.max(0, this.concurrency - this.activeJobs);
+    if (availableSlots === 0) {
+      await this.recordHeartbeat(this.running ? 'RUNNING' : 'DRAINING');
+      return { recovered, claimed: 0, sent: 0, retried: 0, failed: 0 };
+    }
+
+    const batch = await this.claimNextBatch(Math.min(this.batchSize, availableSlots));
+    let sent = 0;
+    let retried = 0;
+    let failed = 0;
+
+    await Promise.all(
+      batch.map(async msg => {
+        this.activeJobs++;
+        const t0 = Date.now();
+        try {
+          const res = await universalCommEngine.dispatchClaimedMessage(msg, opts);
+          this.processedCount++;
+          this.totalLatencyMs += Date.now() - t0;
+          if (res.finalStatus === 'SENT') sent++;
+          else if (res.finalStatus === 'RETRY_WAIT') {
+            retried++;
+            this.retryCount++;
+          } else {
+            failed++;
+            this.failedCount++;
+          }
+        } catch {
+          failed++;
+          this.failedCount++;
+        } finally {
+          this.activeJobs--;
+        }
+      })
+    );
+
+    await this.recordHeartbeat(this.running ? 'RUNNING' : 'STOPPED');
+    return { recovered, claimed: batch.length, sent, retried, failed };
+  }
+
+  start() {
+    if (this.running) return;
+    this.running = true;
+    const loop = async () => {
+      if (!this.running) return;
+      try {
+        await this.runOnce();
+      } catch (err: any) {
+        console.error(`[CommWorker ${this.workerId}] Cycle error:`, err?.message || err);
+      }
+      if (this.running) {
+        this.timer = setTimeout(loop, this.pollIntervalMs);
+      }
+    };
+    void loop();
+  }
+
+  async stopGracefully(timeoutMs = 15_000): Promise<void> {
+    this.running = false;
+    if (this.timer) {
+      clearTimeout(this.timer);
+      this.timer = null;
+    }
+    await this.recordHeartbeat('DRAINING');
+    const deadline = Date.now() + timeoutMs;
+    while (this.activeJobs > 0 && Date.now() < deadline) {
+      await new Promise(r => setTimeout(r, 100));
+    }
+    await this.recordHeartbeat('STOPPED');
+  }
+}
+
+export function getWorkerHealthMetrics() {
+  const db = getDb();
+  const workers = db
+    .prepare(`SELECT * FROM comm_worker_heartbeats ORDER BY last_heartbeat_at DESC LIMIT 20`)
+    .all() as any[];
+  const queueDepth = db
+    .prepare(
+      `SELECT
+         SUM(CASE WHEN status = 'PENDING' THEN 1 ELSE 0 END) AS pending,
+         SUM(CASE WHEN status = 'PROCESSING' THEN 1 ELSE 0 END) AS processing,
+         SUM(CASE WHEN status = 'RETRY_WAIT' THEN 1 ELSE 0 END) AS retry_wait,
+         SUM(CASE WHEN status = 'FAILED' THEN 1 ELSE 0 END) AS failed_dead_letter
+       FROM comm_outbox_messages`
+    )
+    .get() as any;
+
+  return {
+    queueDepth: {
+      pending: Number(queueDepth?.pending || 0),
+      processing: Number(queueDepth?.processing || 0),
+      retryWait: Number(queueDepth?.retry_wait || 0),
+      failedDeadLetter: Number(queueDepth?.failed_dead_letter || 0),
+    },
+    workers: workers.map(w => ({
+      workerId: String(w.worker_id),
+      status: String(w.status),
+      activeJobs: Number(w.active_jobs || 0),
+      processedCount: Number(w.processed_count || 0),
+      failedCount: Number(w.failed_count || 0),
+      retryCount: Number(w.retry_count || 0),
+      avgLatencyMs: Number(w.avg_latency_ms || 0),
+      lastHeartbeatAt: String(w.last_heartbeat_at),
+      startedAt: String(w.started_at),
+    })),
+  };
+}
+
+// Standalone entrypoint when executed via `npm run worker:comm`
+const isDirectMain = process.argv[1] && fileURLToPath(import.meta.url) === process.argv[1];
+if (isDirectMain) {
+  if (!isPostgresEnabled()) {
+    runMigrations(getDb());
+  }
+  const worker = new DurableCommunicationWorker();
+  console.log(`[CommWorker] Starting durable communication worker ${worker.workerId}...`);
+  worker.start();
+
+  const shutdown = async (sig: string) => {
+    console.log(`[CommWorker] Received ${sig}; draining active jobs...`);
+    await worker.stopGracefully();
+    process.exit(0);
+  };
+  process.on('SIGINT', () => void shutdown('SIGINT'));
+  process.on('SIGTERM', () => void shutdown('SIGTERM'));
+}

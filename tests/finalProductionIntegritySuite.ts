@@ -1,7 +1,7 @@
 import os from 'os';
 import path from 'path';
 import fs from 'fs';
-import * as xlsx from 'xlsx';
+import { buildXlsxBufferSync } from '../server/services/ingestion/spreadsheetAdapter.ts';
 import { getDb, closeDb } from '../server/db/database.ts';
 import { seedDatabase } from '../server/db/seed.ts';
 import { 
@@ -124,10 +124,7 @@ async function runFinalProductionIntegritySuite() {
     ['Flat 1A', 1345, 255, 1600, 743, 'Available'],
     ['Flat 1B', 1345, 255, 1600, 743, 'Available']
   ];
-  const ws = xlsx.utils.aoa_to_sheet(testWorkbookData);
-  const wb = xlsx.utils.book_new();
-  xlsx.utils.book_append_sheet(wb, ws, 'NOVA TEJAS');
-  const buffer = xlsx.write(wb, { type: 'buffer', bookType: 'xlsx' });
+  const buffer = buildXlsxBufferSync([{ name: 'NOVA TEJAS', rows: testWorkbookData }]);
 
   const preview = generateImportPreview(buffer, 'tejas.xlsx', 'proj_nova_tejas', 'NOVA TEJAS', 'usr_admin');
   assert(preview.rows.length === 2, 'Excel preview detects exactly 2 valid units');
@@ -140,10 +137,7 @@ async function runFinalProductionIntegritySuite() {
 
   // Test invalid excel does not destroy existing inventory
   const invalidWbData = [['Corrupted Header 1', 'Corrupted Header 2'], ['XYZ', 'ABC']];
-  const invalidWs = xlsx.utils.aoa_to_sheet(invalidWbData);
-  const invalidWb = xlsx.utils.book_new();
-  xlsx.utils.book_append_sheet(invalidWb, invalidWs, 'INVALID');
-  const invalidBuffer = xlsx.write(invalidWb, { type: 'buffer', bookType: 'xlsx' });
+  const invalidBuffer = buildXlsxBufferSync([{ name: 'INVALID', rows: invalidWbData }]);
 
   let invalidImportFailed = false;
   try {

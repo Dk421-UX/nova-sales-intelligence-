@@ -1,0 +1,875 @@
+import crypto from 'crypto';
+import { NextFunction, Request, Response, Router } from 'express';
+import multer from 'multer';
+import { z } from 'zod';
+import { getDb } from '../db/database.ts';
+import { isPostgresEnabled } from '../db/postgres/pool.ts';
+import { withPostgresTransaction } from '../db/postgres/transaction.ts';
+import { authenticateToken, AuthRequest, optionalAuth, requirePermission, resolveTenantContext, revokeSessionToken } from '../middleware/auth.ts';
+import { rateLimit, validateBody } from '../middleware/security.ts';
+import {
+  deleteTenantLogoObject,
+  getTenantLogoObject,
+  MAX_LOGO_FILE_BYTES,
+  putTenantLogoObject,
+} from '../services/storage/objectStorage.ts';
+import {
+  acceptInvitationToken,
+  authenticateIndividualUser,
+  changeUserPassword,
+  completePasswordReset,
+  createInvitationToken,
+  DEFAULT_ENABLED_MODULES,
+  getWorkspaceLogoKey,
+  initiatePasswordReset,
+  issueAccessTokenForSubject,
+  setWorkspaceLogoKey,
+  inspectInvitationByToken,
+  listOrganizationInvitations,
+  listWorkspacesForSubject,
+  onboardCompanyWorkspace,
+  registerIndividualUser,
+  revokeInvitation,
+  verifyUserEmailToken,
+} from '../services/tenant/saasAuthService.ts';
+import {
+  buildClearRefreshCookieHeader,
+  buildRefreshCookieHeader,
+  extractCookieValue,
+  issueRefreshSession,
+  revokeAllUserRefreshSessions,
+  revokeRefreshSession,
+  rotateRefreshSession,
+} from '../services/tenant/sessionStore.ts';
+import { config } from '../config.ts';
+import {
+  assertNoPrivilegeEscalation,
+  listOrganizationMembers,
+  revokeMembership,
+  suspendMembership,
+  activateMembership,
+  SYSTEM_ROLE_TEMPLATE_MAP,
+  updateOrganizationSettings,
+} from '../services/tenant/index.ts';
+import { recordAuditLog } from '../services/auditService.ts';
+import { isValidUuid, PermissionKey, TenantContext, TenantDomainError } from '../services/tenant/types.ts';
+
+function handleSaasError(res: Response, err: unknown, fallback = 'Request failed.') {
+  if (err instanceof TenantDomainError) {
+    return res.status(err.statusCode).json({ error: err.message, code: err.code });
+  }
+  console.error('[SaaS API Error]', { message: err instanceof Error ? err.message : 'unknown error' });
+  return res.status(500).json({ error: fallback });
+}
+
+export function withSaasTenant(permission?: PermissionKey) {
+  return async (req: AuthRequest, res: Response, next: NextFunction) => {
+    if (isPostgresEnabled()) {
+      return resolveTenantContext(req, res, () => {
+        if (!permission) return next();
+        return requirePermission(permission)(req, res, next);
+      });
+    }
+
+    try {
+      if (!req.user?.id) {
+        return res.status(401).json({ error: 'Authentication required. Please log in.' });
+      }
+      const orgId = String(req.params?.organizationId || req.headers['x-organization-id'] || '').trim();
+      if (!orgId) {
+        return res.status(400).json({ error: 'Organization selection is required.' });
+      }
+
+      const db = getDb();
+      let mem = db
+        .prepare(
+          `SELECT m.*, o.status AS org_status, u.is_active AS user_active
+           FROM saas_memberships m
+           JOIN saas_organizations o ON o.id = m.organization_id
+           JOIN saas_users u ON u.id = m.user_id
+           WHERE m.organization_id = ? AND (u.id = ? OR u.auth_subject = ?)
+           LIMIT 1`
+        )
+        .get(orgId, req.user.id, req.user.id) as any;
+
+      if (!mem || mem.status !== 'ACTIVE' || mem.org_status !== 'ACTIVE' || mem.user_active === 0) {
+        return res.status(403).json({ error: 'Access to this organization workspace is denied.', code: 'ORGANIZATION_ACCESS_DENIED' });
+      }
+
+      if (!isValidUuid(orgId) || !isValidUuid(mem.id) || !isValidUuid(mem.user_id)) {
+        return res.status(403).json({
+          error: 'Workspace membership identity is invalid. Please sign out and sign in again or contact your administrator.',
+          code: 'INVALID_TENANT_CONTEXT',
+        });
+      }
+
+      const roleKeys: string[] = JSON.parse(mem.role_keys || '[]');
+      const permissions: string[] = JSON.parse(mem.permissions || '[]');
+      if (permission && !permissions.includes(permission) && !roleKeys.includes('OWNER')) {
+        return res.status(403).json({ error: `Missing permission '${permission}'.`, code: 'PERMISSION_DENIED' });
+      }
+
+      req.tenantContext = Object.freeze({
+        organizationId: orgId,
+        membershipId: mem.id,
+        userId: mem.user_id,
+        roleKeys: Object.freeze(roleKeys),
+        permissions: Object.freeze(permissions as PermissionKey[]),
+        membershipVersion: Number(mem.version || 1),
+        requestId: crypto.randomUUID(),
+        source: 'staff' as const,
+      }) as TenantContext;
+      next();
+    } catch (err) {
+      return handleSaasError(res, err, 'Failed to authorize organization workspace.');
+    }
+  };
+}
+
+const registerSchema = z.object({
+  email: z.string().trim().email().max(254),
+  password: z.string().min(8).max(256),
+  displayName: z.string().trim().min(1).max(150),
+  username: z.string().trim().min(2).max(64).optional(),
+}).strict();
+
+const loginSchema = z.object({
+  identifier: z.string().trim().min(1).max(254),
+  password: z.string().min(1).max(256),
+}).strict();
+
+const onboardingSchema = z.object({
+  companyName: z.string().trim().min(1).max(150),
+  organizationSlug: z.string().trim().min(2).max(63).optional(),
+  businessCategory: z.string().trim().max(80).optional(),
+  businessEmail: z.string().trim().email().max(254).nullable().optional(),
+  contactPhone: z.string().trim().max(40).nullable().optional(),
+  country: z.string().trim().max(80).optional(),
+  publicCatalogEnabled: z.boolean().optional(),
+  account: registerSchema.optional(),
+}).strict();
+
+const changePasswordSchema = z.object({
+  currentPassword: z.string().min(1).max(256),
+  newPassword: z.string().min(8).max(256),
+}).strict();
+
+const logoUpload = multer({
+  storage: multer.memoryStorage(),
+  limits: { fileSize: MAX_LOGO_FILE_BYTES, files: 1 },
+});
+
+const inviteSchema = z.object({
+  email: z.string().trim().email().max(254),
+  roleKeys: z.array(z.string().trim().min(2).max(50)).min(1).max(5).optional(),
+  expiresInHours: z.number().int().min(1).max(336).optional(),
+}).strict();
+
+const acceptInviteSchema = z.object({
+  token: z.string().trim().min(16).max(256),
+}).strict();
+
+const updateConfigSchema = z.object({
+  displayName: z.string().trim().min(1).max(150).optional(),
+  branding: z.record(z.string(), z.unknown()).optional(),
+  publicCatalogEnabled: z.boolean().optional(),
+  businessCategory: z.string().trim().min(1).max(80).optional(),
+  businessEmail: z.string().trim().email().max(254).nullable().optional(),
+  contactPhone: z.string().trim().max(40).nullable().optional(),
+  country: z.string().trim().min(1).max(80).optional(),
+  enabledModules: z.array(z.string().trim().min(1).max(60)).max(20).optional(),
+  locale: z.string().trim().min(2).max(32).optional(),
+  timezone: z.string().trim().min(2).max(64).optional(),
+}).strict();
+
+export const saasRouter = Router();
+
+// Public platform metadata — STRICT COMPANY PRIVACY: never lists or enumerates companies on the platform
+saasRouter.get('/platform-meta', async (_req: Request, res: Response) => {
+  try {
+    res.json({
+      success: true,
+      providerName: 'Viyaan AI',
+      providerLogoUrl: '/viyaan-ai-logo.png',
+      productName: 'Universal Data Intelligence Platform',
+      productTagline: 'Bring your business records into one private company workspace—clean customer profiles, resolve duplicates, and make confident decisions.',
+      publicShowcases: [],
+    });
+  } catch (err) {
+    handleSaasError(res, err, 'Failed to load platform metadata.');
+  }
+});
+
+// Server-side session revocation on logout (persisted in DB + clears refresh cookie)
+saasRouter.post('/auth/logout', authenticateToken, async (req: AuthRequest, res: Response) => {
+  const authHeader = req.headers['authorization'];
+  const token = authHeader && authHeader.split(' ')[1];
+  if (token) {
+    const expSec = typeof (req.user as any)?.exp === 'number' ? (req.user as any).exp : undefined;
+    revokeSessionToken(token, expSec ? expSec * 1000 : undefined, req.user?.id);
+  }
+  const rawRefresh = extractCookieValue(req.headers.cookie, 'viyaan_refresh_token') || (typeof req.body?.refreshToken === 'string' ? req.body.refreshToken : null);
+  if (rawRefresh) {
+    await revokeRefreshSession(rawRefresh);
+  }
+  res.setHeader('Set-Cookie', buildClearRefreshCookieHeader(config.nodeEnv === 'production'));
+  res.json({ success: true, message: 'Signed out cleanly.' });
+});
+
+// Revoke ALL active refresh sessions across all devices for this user
+saasRouter.post('/auth/logout-all', authenticateToken, async (req: AuthRequest, res: Response) => {
+  const authHeader = req.headers['authorization'];
+  const token = authHeader && authHeader.split(' ')[1];
+  if (token) {
+    const expSec = typeof (req.user as any)?.exp === 'number' ? (req.user as any).exp : undefined;
+    revokeSessionToken(token, expSec ? expSec * 1000 : undefined, req.user?.id);
+  }
+  await revokeAllUserRefreshSessions(req.user!.id);
+  res.setHeader('Set-Cookie', buildClearRefreshCookieHeader(config.nodeEnv === 'production'));
+  res.json({ success: true, message: 'Signed out across all devices.' });
+});
+
+// Rotate persistent refresh session and mint fresh short-lived access JWT (15m)
+saasRouter.post('/auth/refresh', rateLimit('refresh', 60, 15 * 60_000), async (req: Request, res: Response) => {
+  try {
+    const rawRefresh = extractCookieValue(req.headers.cookie, 'viyaan_refresh_token') || (typeof req.body?.refreshToken === 'string' ? req.body.refreshToken : '');
+    const rotated = await rotateRefreshSession(rawRefresh, {
+      userAgent: req.headers['user-agent'],
+      ip: req.ip,
+    });
+    const issued = await issueAccessTokenForSubject(rotated.userId);
+    res.setHeader('Set-Cookie', buildRefreshCookieHeader(rotated.nextSession.refreshToken, config.nodeEnv === 'production'));
+    res.json({
+      success: true,
+      token: issued.token,
+      accessTokenExpiresIn: config.accessTokenExpiresIn,
+      refreshToken: rotated.nextSession.refreshToken,
+      refreshExpiresAt: rotated.nextSession.expiresAt,
+      user: issued.user,
+      organizations: issued.organizations,
+    });
+  } catch (err) {
+    res.setHeader('Set-Cookie', buildClearRefreshCookieHeader(config.nodeEnv === 'production'));
+    handleSaasError(res, err, 'Session refresh failed.');
+  }
+});
+
+// First-login or voluntary authenticated password change (revokes prior token & all refresh sessions, issues fresh session)
+saasRouter.post('/auth/change-password', authenticateToken, validateBody(changePasswordSchema), async (req: AuthRequest, res: Response) => {
+  try {
+    const result = await changeUserPassword({
+      authSubject: req.user!.id,
+      currentPassword: req.body.currentPassword,
+      newPassword: req.body.newPassword,
+    });
+    const authHeader = req.headers['authorization'];
+    const oldToken = authHeader && authHeader.split(' ')[1];
+    if (oldToken) {
+      const expSec = typeof (req.user as any)?.exp === 'number' ? (req.user as any).exp : undefined;
+      revokeSessionToken(oldToken, expSec ? expSec * 1000 : undefined, req.user?.id);
+    }
+    await revokeAllUserRefreshSessions(req.user!.id);
+    const freshRefresh = await issueRefreshSession(req.user!.id, null, { userAgent: req.headers['user-agent'], ip: req.ip });
+    res.setHeader('Set-Cookie', buildRefreshCookieHeader(freshRefresh.refreshToken, config.nodeEnv === 'production'));
+    res.json({ success: true, ...result, refreshToken: freshRefresh.refreshToken, accessTokenExpiresIn: config.accessTokenExpiresIn });
+  } catch (err) {
+    handleSaasError(res, err, 'Failed to update password.');
+  }
+});
+
+// Authentication & Registration
+saasRouter.post('/auth/register', rateLimit('register', 20, 15 * 60_000), validateBody(registerSchema), async (req: Request, res: Response) => {
+  try {
+    const result = await registerIndividualUser(req.body);
+    const refresh = await issueRefreshSession(result.user.authSubject, null, { userAgent: req.headers['user-agent'], ip: req.ip });
+    res.setHeader('Set-Cookie', buildRefreshCookieHeader(refresh.refreshToken, config.nodeEnv === 'production'));
+    res.status(201).json({ success: true, ...result, refreshToken: refresh.refreshToken, accessTokenExpiresIn: config.accessTokenExpiresIn, organizations: [] });
+  } catch (err) {
+    handleSaasError(res, err, 'Registration failed.');
+  }
+});
+
+saasRouter.post('/auth/login', rateLimit('login', Number(process.env.LOGIN_RATE_LIMIT || 15), 15 * 60_000), validateBody(loginSchema), async (req: Request, res: Response) => {
+  try {
+    const result = await authenticateIndividualUser(req.body);
+    const refresh = await issueRefreshSession(result.user.authSubject, result.organizations?.[0]?.organizationId || null, { userAgent: req.headers['user-agent'], ip: req.ip });
+    res.setHeader('Set-Cookie', buildRefreshCookieHeader(refresh.refreshToken, config.nodeEnv === 'production'));
+    res.json({ success: true, ...result, refreshToken: refresh.refreshToken, accessTokenExpiresIn: config.accessTokenExpiresIn });
+  } catch (err) {
+    handleSaasError(res, err, 'Login failed.');
+  }
+});
+
+saasRouter.get('/auth/me', authenticateToken, async (req: AuthRequest, res: Response) => {
+  try {
+    const organizations = await listWorkspacesForSubject(req.user!.id);
+    res.json({
+      success: true,
+      user: {
+        authSubject: req.user!.id,
+        email: req.user!.email,
+        username: req.user!.username,
+        displayName: req.user!.fullName,
+      },
+      organizations,
+    });
+  } catch (err) {
+    handleSaasError(res, err, 'Failed to load user session.');
+  }
+});
+
+saasRouter.post('/auth/verify-email', validateBody(z.object({ token: z.string().trim().min(10).max(256) }).strict()), async (req: Request, res: Response) => {
+  try {
+    const result = await verifyUserEmailToken(req.body.token);
+    res.json({ success: true, ...result });
+  } catch (err) {
+    handleSaasError(res, err, 'Email verification failed.');
+  }
+});
+
+saasRouter.post('/auth/forgot-password', rateLimit('forgot', 10, 15 * 60_000), validateBody(z.object({ email: z.string().trim().email().max(254) }).strict()), async (req: Request, res: Response) => {
+  try {
+    const result = await initiatePasswordReset(req.body.email);
+    res.json({ success: true, ...result });
+  } catch (err) {
+    handleSaasError(res, err, 'Password reset request failed.');
+  }
+});
+
+saasRouter.post('/auth/reset-password', validateBody(z.object({ token: z.string().trim().min(10).max(256), newPassword: z.string().min(8).max(256) }).strict()), async (req: Request, res: Response) => {
+  try {
+    const result = await completePasswordReset(req.body);
+    res.json({ success: true, ...result });
+  } catch (err) {
+    handleSaasError(res, err, 'Password reset failed.');
+  }
+});
+
+// Company Onboarding (works with existing JWT OR creates new individual owner + company atomically)
+saasRouter.post('/onboarding', rateLimit('onboard', 15, 15 * 60_000), optionalAuth, validateBody(onboardingSchema), async (req: AuthRequest, res: Response) => {
+  try {
+    const result = await onboardCompanyWorkspace({
+      existingAuthSubject: req.user?.id,
+      account: req.body.account,
+      companyName: req.body.companyName,
+      organizationSlug: req.body.organizationSlug,
+      businessCategory: req.body.businessCategory,
+      country: req.body.country,
+      publicCatalogEnabled: req.body.publicCatalogEnabled,
+    });
+    res.status(201).json({ success: true, ...result });
+  } catch (err) {
+    handleSaasError(res, err, 'Company workspace onboarding failed.');
+  }
+});
+
+// User Workspace Selection
+saasRouter.get('/workspaces', authenticateToken, async (req: AuthRequest, res: Response) => {
+  try {
+    const organizations = await listWorkspacesForSubject(req.user!.id);
+    res.json({ success: true, organizations });
+  } catch (err) {
+    handleSaasError(res, err, 'Failed to load workspaces.');
+  }
+});
+
+function buildApplicationProfile(org: { slug: string; display_name: string }, settings: { businessCategory: string; enabledModules: string[]; publicCatalogEnabled: boolean }) {
+  const isNova = String(org.slug || '').toLowerCase() === 'nova';
+  const isRealEstateTenant = String(settings.businessCategory || '').toLowerCase() === 'real_estate';
+  const enabledModules = Array.isArray(settings.enabledModules) ? settings.enabledModules : [];
+  const plotExplorerEnabled = isNova || enabledModules.includes('plot_explorer');
+  const applicationName = isNova
+    ? 'NOVA Plot Explorer'
+    : plotExplorerEnabled
+      ? `${org.display_name} Plot Explorer`
+      : `${org.display_name} Workspace`;
+  return {
+    isNovaTenant: isNova,
+    isRealEstateTenant,
+    plotExplorerEnabled,
+    applicationName,
+    publicStorefrontEnabled: Boolean(settings.publicCatalogEnabled),
+    publicStorefrontSlug: org.slug,
+  };
+}
+
+// Layer B Organization Configuration Read/Update
+saasRouter.get('/workspaces/:organizationId/config', authenticateToken, withSaasTenant('org:read'), async (req: AuthRequest, res: Response) => {
+  try {
+    const orgId = req.tenantContext!.organizationId;
+    if (isPostgresEnabled()) {
+      const data = await withPostgresTransaction({ readOnly: true }, async db => {
+        const oRes = await db.query<any>(`SELECT * FROM organizations WHERE id = $1`, [orgId]);
+        const sRes = await db.query<any>(`SELECT * FROM organization_settings WHERE organization_id = $1`, [orgId]);
+        return { org: oRes.rows[0], settings: sRes.rows[0] };
+      });
+      const resolvedSettings = {
+        branding: data.settings?.branding || {},
+        publicCatalogEnabled: Boolean(data.settings?.public_catalog_enabled),
+        locale: data.settings?.locale || 'en-IN',
+        timezone: data.settings?.timezone || 'Asia/Kolkata',
+        businessCategory: data.settings?.business_category || 'real_estate',
+        businessEmail: data.settings?.business_email || '',
+        contactPhone: data.settings?.contact_phone || '',
+        hasLogo: Boolean(data.settings?.logo_storage_key),
+        country: data.settings?.country || 'India',
+        enabledModules: data.settings?.enabled_modules || DEFAULT_ENABLED_MODULES,
+      };
+      return res.json({
+        success: true,
+        organization: {
+          id: data.org.id,
+          slug: data.org.slug,
+          displayName: data.org.display_name,
+          status: data.org.status,
+        },
+        settings: resolvedSettings,
+        applicationProfile: buildApplicationProfile(data.org, resolvedSettings),
+        tenantContext: req.tenantContext,
+      });
+    }
+
+    const db = getDb();
+    const org = db.prepare(`SELECT * FROM saas_organizations WHERE id = ?`).get(orgId) as any;
+    const settings = db.prepare(`SELECT * FROM saas_organization_settings WHERE organization_id = ?`).get(orgId) as any;
+    const resolvedSettings = {
+      branding: JSON.parse(settings?.branding || '{}'),
+      publicCatalogEnabled: Boolean(settings?.public_catalog_enabled),
+      locale: settings?.locale || 'en-IN',
+      timezone: settings?.timezone || 'Asia/Kolkata',
+      businessCategory: settings?.business_category || 'real_estate',
+      businessEmail: settings?.business_email || '',
+      contactPhone: settings?.contact_phone || '',
+      hasLogo: Boolean(settings?.logo_storage_key),
+      country: settings?.country || 'India',
+      enabledModules: JSON.parse(settings?.enabled_modules || JSON.stringify(DEFAULT_ENABLED_MODULES)),
+    };
+    res.json({
+      success: true,
+      organization: { id: org.id, slug: org.slug, displayName: org.display_name, status: org.status },
+      settings: resolvedSettings,
+      applicationProfile: buildApplicationProfile(org, resolvedSettings),
+      tenantContext: req.tenantContext,
+    });
+  } catch (err) {
+    handleSaasError(res, err, 'Failed to load workspace configuration.');
+  }
+});
+
+saasRouter.patch('/workspaces/:organizationId/config', authenticateToken, withSaasTenant('org:manage'), validateBody(updateConfigSchema), async (req: AuthRequest, res: Response) => {
+  try {
+    const orgId = req.tenantContext!.organizationId;
+    if (isPostgresEnabled()) {
+      await updateOrganizationSettings(orgId, {
+        displayName: req.body.displayName,
+        branding: req.body.branding,
+        publicCatalogEnabled: req.body.publicCatalogEnabled,
+        locale: req.body.locale,
+        timezone: req.body.timezone,
+      });
+      if (
+        req.body.businessCategory !== undefined ||
+        req.body.businessEmail !== undefined ||
+        req.body.contactPhone !== undefined ||
+        req.body.country !== undefined ||
+        req.body.enabledModules !== undefined
+      ) {
+        await withPostgresTransaction({}, async db => {
+          await db.query(
+            `UPDATE organization_settings
+             SET business_category = COALESCE($2, business_category),
+                 business_email = COALESCE($3, business_email),
+                 contact_phone = COALESCE($4, contact_phone),
+                 country = COALESCE($5, country),
+                 enabled_modules = COALESCE($6::jsonb, enabled_modules),
+                 updated_at = now()
+             WHERE organization_id = $1`,
+            [
+              orgId,
+              req.body.businessCategory ?? null,
+              req.body.businessEmail ?? null,
+              req.body.contactPhone ?? null,
+              req.body.country ?? null,
+              req.body.enabledModules ? JSON.stringify(req.body.enabledModules) : null,
+            ]
+          );
+        });
+      }
+      return res.json({ success: true });
+    }
+
+    const db = getDb();
+    const now = new Date().toISOString();
+    if (req.body.displayName) {
+      db.prepare(`UPDATE saas_organizations SET display_name = ?, updated_at = ? WHERE id = ?`).run(req.body.displayName, now, orgId);
+    }
+    const existing = db.prepare(`SELECT * FROM saas_organization_settings WHERE organization_id = ?`).get(orgId) as any;
+    const nextBranding = req.body.branding !== undefined ? req.body.branding : JSON.parse(existing?.branding || '{}');
+    const nextPublic = req.body.publicCatalogEnabled !== undefined ? (req.body.publicCatalogEnabled ? 1 : 0) : existing?.public_catalog_enabled;
+    const nextCat = req.body.businessCategory ?? existing?.business_category ?? 'real_estate';
+    const nextBusinessEmail = req.body.businessEmail !== undefined ? req.body.businessEmail : (existing?.business_email ?? null);
+    const nextContactPhone = req.body.contactPhone !== undefined ? req.body.contactPhone : (existing?.contact_phone ?? null);
+    const nextCountry = req.body.country ?? existing?.country ?? 'India';
+    const nextModules = req.body.enabledModules !== undefined ? req.body.enabledModules : JSON.parse(existing?.enabled_modules || JSON.stringify(DEFAULT_ENABLED_MODULES));
+    db.prepare(
+      `UPDATE saas_organization_settings
+       SET branding = ?, public_catalog_enabled = ?, business_category = ?, business_email = ?, contact_phone = ?, country = ?, enabled_modules = ?, updated_at = ?
+       WHERE organization_id = ?`
+    ).run(JSON.stringify(nextBranding), nextPublic, nextCat, nextBusinessEmail, nextContactPhone, nextCountry, JSON.stringify(nextModules), now, orgId);
+    return res.json({ success: true });
+  } catch (err) {
+    handleSaasError(res, err, 'Failed to update workspace configuration.');
+  }
+});
+
+// Private, Organization-Isolated Company Logo Upload / Fetch / Delete
+saasRouter.post(
+  '/workspaces/:organizationId/logo',
+  authenticateToken,
+  withSaasTenant('org:manage'),
+  logoUpload.single('logo'),
+  async (req: AuthRequest, res: Response) => {
+    try {
+      const orgId = req.tenantContext!.organizationId;
+      if (!req.file?.buffer) {
+        return res.status(400).json({ error: 'Logo image file is required.', code: 'LOGO_REQUIRED' });
+      }
+      const previousKey = await getWorkspaceLogoKey(orgId);
+      const stored = await putTenantLogoObject({ organizationId: orgId, buffer: req.file.buffer });
+      await setWorkspaceLogoKey(orgId, stored.storageKey);
+      if (previousKey && previousKey !== stored.storageKey) {
+        try {
+          await deleteTenantLogoObject(orgId, previousKey);
+        } catch {
+          // Best-effort cleanup of replaced logo
+        }
+      }
+      res.status(201).json({ success: true, hasLogo: true, mimeType: stored.mimeType, sizeBytes: stored.sizeBytes });
+    } catch (err: any) {
+      const message = err instanceof Error ? err.message : 'Failed to upload company logo.';
+      const status = message.includes('Invalid logo') || message.includes('exceeds') || message.includes('empty') ? 400 : 500;
+      res.status(status).json({ error: message });
+    }
+  }
+);
+
+saasRouter.get(
+  '/workspaces/:organizationId/logo',
+  authenticateToken,
+  withSaasTenant('org:read'),
+  async (req: AuthRequest, res: Response) => {
+    try {
+      const orgId = req.tenantContext!.organizationId;
+      const key = await getWorkspaceLogoKey(orgId);
+      if (!key) {
+        return res.status(404).json({ error: 'No custom logo configured for this company.' });
+      }
+      const obj = await getTenantLogoObject(orgId, key);
+      res.setHeader('Content-Type', obj.mimeType);
+      res.setHeader('Cache-Control', 'private, max-age=300');
+      res.send(obj.buffer);
+    } catch (err: any) {
+      res.status(404).json({ error: err instanceof Error ? err.message : 'Company logo not found.' });
+    }
+  }
+);
+
+saasRouter.delete(
+  '/workspaces/:organizationId/logo',
+  authenticateToken,
+  withSaasTenant('org:manage'),
+  async (req: AuthRequest, res: Response) => {
+    try {
+      const orgId = req.tenantContext!.organizationId;
+      const key = await getWorkspaceLogoKey(orgId);
+      if (key) {
+        try {
+          await deleteTenantLogoObject(orgId, key);
+        } catch {
+          // Best-effort delete
+        }
+      }
+      await setWorkspaceLogoKey(orgId, null);
+      res.json({ success: true, hasLogo: false });
+    } catch (err) {
+      handleSaasError(res, err, 'Failed to remove company logo.');
+    }
+  }
+);
+
+// Employee Invitations Lifecycle
+saasRouter.get('/invitations/inspect', async (req: Request, res: Response) => {
+  try {
+    const token = String(req.query.token || '');
+    const invitation = await inspectInvitationByToken(token);
+    res.json({ success: true, invitation });
+  } catch (err) {
+    handleSaasError(res, err, 'Failed to inspect invitation.');
+  }
+});
+
+saasRouter.post('/invitations/accept', authenticateToken, validateBody(acceptInviteSchema), async (req: AuthRequest, res: Response) => {
+  try {
+    const result = await acceptInvitationToken({
+      rawToken: req.body.token,
+      acceptingAuthSubject: req.user!.id,
+    });
+    res.json({ success: true, ...result });
+  } catch (err) {
+    handleSaasError(res, err, 'Failed to accept invitation.');
+  }
+});
+
+saasRouter.get('/workspaces/:organizationId/invitations', authenticateToken, withSaasTenant('members:read'), async (req: AuthRequest, res: Response) => {
+  try {
+    const invitations = await listOrganizationInvitations(req.tenantContext!.organizationId, req.tenantContext!.userId);
+    res.json({ success: true, invitations });
+  } catch (err) {
+    handleSaasError(res, err, 'Failed to load organization invitations.');
+  }
+});
+
+saasRouter.post('/workspaces/:organizationId/invitations', authenticateToken, withSaasTenant('members:manage'), validateBody(inviteSchema), async (req: AuthRequest, res: Response) => {
+  try {
+    const result = await createInvitationToken({
+      organizationId: req.tenantContext!.organizationId,
+      email: req.body.email,
+      roleKeys: req.body.roleKeys,
+      actorUserId: req.tenantContext!.userId,
+      actorRoleKeys: req.tenantContext!.roleKeys,
+      actorPermissions: req.tenantContext!.permissions,
+      expiresInHours: req.body.expiresInHours,
+    });
+    res.status(201).json({ success: true, ...result });
+  } catch (err) {
+    handleSaasError(res, err, 'Failed to create invitation.');
+  }
+});
+
+saasRouter.post('/workspaces/:organizationId/invitations/:invitationId/revoke', authenticateToken, withSaasTenant('members:manage'), async (req: AuthRequest, res: Response) => {
+  try {
+    const result = await revokeInvitation(
+      req.tenantContext!.organizationId,
+      String(req.params.invitationId),
+      req.tenantContext!.userId
+    );
+    res.json({ success: true, ...result });
+  } catch (err) {
+    handleSaasError(res, err, 'Failed to revoke invitation.');
+  }
+});
+
+// Workspace Member Directory & Status Control
+saasRouter.get('/workspaces/:organizationId/members', authenticateToken, withSaasTenant('members:read'), async (req: AuthRequest, res: Response) => {
+  try {
+    const orgId = req.tenantContext!.organizationId;
+    if (isPostgresEnabled()) {
+      const members = await listOrganizationMembers(orgId);
+      return res.json({ success: true, members });
+    }
+    const db = getDb();
+    const rows = db
+      .prepare(
+        `SELECT m.id AS membershipId, m.organization_id AS organizationId, m.user_id AS userId,
+                u.email, u.display_name AS displayName, m.status, m.role_keys AS roleKeys,
+                m.joined_at AS joinedAt, m.revoked_at AS revokedAt
+         FROM saas_memberships m
+         JOIN saas_users u ON u.id = m.user_id
+         WHERE m.organization_id = ?
+         ORDER BY m.created_at ASC`
+      )
+      .all(orgId) as any[];
+    res.json({
+      success: true,
+      members: rows.map(r => ({
+        membershipId: r.membershipId,
+        organizationId: r.organizationId,
+        userId: r.userId,
+        email: r.email,
+        displayName: r.displayName,
+        status: r.status,
+        roleKeys: JSON.parse(r.roleKeys || '[]'),
+        joinedAt: r.joinedAt,
+        revokedAt: r.revokedAt,
+      })),
+    });
+  } catch (err) {
+    handleSaasError(res, err, 'Failed to load workspace members.');
+  }
+});
+
+saasRouter.patch(
+  '/workspaces/:organizationId/members/:membershipId',
+  authenticateToken,
+  withSaasTenant('members:manage'),
+  validateBody(
+    z
+      .object({
+        status: z.enum(['ACTIVE', 'SUSPENDED', 'REVOKED']).optional(),
+        roleKeys: z.array(z.enum(['OWNER', 'ADMIN', 'INVENTORY_EDITOR', 'SALES', 'ANALYST', 'VIEWER'])).min(1).max(3).optional(),
+      })
+      .strict()
+      .refine(d => Boolean(d.status || d.roleKeys), { message: 'Either status or roleKeys must be provided.' })
+  ),
+  async (req: AuthRequest, res: Response) => {
+    try {
+      const orgId = req.tenantContext!.organizationId;
+      const membershipId = String(req.params.membershipId);
+      const nextStatus: 'ACTIVE' | 'SUSPENDED' | 'REVOKED' | undefined = req.body.status;
+      const nextRoleKeys: string[] | undefined = req.body.roleKeys;
+
+      if (nextRoleKeys) {
+        // Compute target permissions from RBAC catalog and block privilege escalation
+        const targetPerms = Array.from(
+          new Set(nextRoleKeys.flatMap(rk => [...(SYSTEM_ROLE_TEMPLATE_MAP.get(rk)?.permissions || [])]))
+        ) as PermissionKey[];
+        assertNoPrivilegeEscalation({
+          actorRoleKeys: req.tenantContext!.roleKeys,
+          actorPermissions: req.tenantContext!.permissions,
+          targetRoleKeys: nextRoleKeys,
+          targetPermissions: targetPerms,
+        });
+      }
+
+      if (isPostgresEnabled()) {
+        if (nextRoleKeys) {
+          await withPostgresTransaction(
+            { tenantContext: { organizationId: orgId, userId: req.tenantContext!.userId, source: 'staff' } },
+            async pg => {
+              const roleRows = await pg.query<{ id: string; key: string }>(
+                `SELECT id, key FROM roles WHERE organization_id = $1 AND key = ANY($2::text[])`,
+                [orgId, nextRoleKeys]
+              );
+              if (roleRows.rows.length === 0) {
+                throw new TenantDomainError(400, 'INVALID_ROLES', 'No matching organization roles found.');
+              }
+              await pg.query(`DELETE FROM membership_roles WHERE organization_id = $1 AND membership_id = $2`, [orgId, membershipId]);
+              for (const r of roleRows.rows) {
+                await pg.query(
+                  `INSERT INTO membership_roles (organization_id, membership_id, role_id, assigned_by) VALUES ($1, $2, $3, $4)`,
+                  [orgId, membershipId, r.id, req.tenantContext!.userId]
+                );
+              }
+              await pg.query(`UPDATE organization_memberships SET version = version + 1, updated_at = now() WHERE organization_id = $1 AND id = $2`, [orgId, membershipId]);
+            }
+          );
+        }
+        let membership: any = undefined;
+        if (nextStatus) {
+          membership = nextStatus === 'ACTIVE'
+            ? await activateMembership(orgId, membershipId)
+            : nextStatus === 'SUSPENDED'
+              ? await suspendMembership(orgId, membershipId, undefined, req.tenantContext!.roleKeys)
+              : await revokeMembership(orgId, membershipId, undefined, req.tenantContext!.roleKeys);
+        }
+        return res.json({ success: true, membership, roleKeys: nextRoleKeys });
+      }
+
+      const db = getDb();
+      const now = new Date().toISOString();
+      const targetMem = db
+        .prepare(`SELECT id, role_keys, status FROM saas_memberships WHERE organization_id = ? AND id = ? LIMIT 1`)
+        .get(orgId, membershipId) as any;
+      if (!targetMem) {
+        return res.status(404).json({ error: 'Membership not found in this organization.', code: 'MEMBERSHIP_NOT_FOUND' });
+      }
+
+      const currentRoles: string[] = JSON.parse(targetMem.role_keys || '[]');
+      const removingOwner =
+        currentRoles.includes('OWNER') &&
+        targetMem.status === 'ACTIVE' &&
+        ((nextStatus && nextStatus !== 'ACTIVE') || (nextRoleKeys && !nextRoleKeys.includes('OWNER')));
+
+      // Stage 5.1D: Never allow suspending, revoking, or demoting the last active OWNER
+      if (removingOwner) {
+        const allActive = db
+          .prepare(`SELECT id, role_keys FROM saas_memberships WHERE organization_id = ? AND status = 'ACTIVE'`)
+          .all(orgId) as any[];
+        const activeOwners = allActive.filter(m => {
+          try { return (JSON.parse(m.role_keys || '[]') as string[]).includes('OWNER'); } catch { return false; }
+        });
+        if (activeOwners.length <= 1) {
+          return res.status(409).json({
+            error: 'Cannot suspend, revoke, or demote the last active organization owner. Assign another owner first.',
+            code: 'LAST_OWNER_PROTECTED',
+          });
+        }
+      }
+
+      const finalStatus = nextStatus || targetMem.status;
+      const finalRoleKeys = nextRoleKeys || currentRoles;
+      const finalPerms = nextRoleKeys
+        ? Array.from(new Set(nextRoleKeys.flatMap(rk => [...(SYSTEM_ROLE_TEMPLATE_MAP.get(rk)?.permissions || [])])))
+        : JSON.parse(targetMem.permissions || '[]');
+
+      db.prepare(
+        `UPDATE saas_memberships
+         SET status = ?, role_keys = ?, permissions = ?, revoked_at = ?, version = version + 1, updated_at = ?
+         WHERE organization_id = ? AND id = ?`
+      ).run(
+        finalStatus,
+        JSON.stringify(finalRoleKeys),
+        JSON.stringify(finalPerms),
+        finalStatus === 'REVOKED' ? now : null,
+        now,
+        orgId,
+        membershipId
+      );
+
+      recordAuditLog({
+        entity_type: 'CONFIG',
+        entity_id: membershipId,
+        action: nextRoleKeys ? 'UPDATE_MEMBER_ROLE' : 'UPDATE_MEMBER_STATUS',
+        old_values: { status: targetMem.status, roleKeys: currentRoles },
+        new_values: { status: finalStatus, roleKeys: finalRoleKeys },
+        performed_by: req.tenantContext!.userId,
+        user_role: req.tenantContext!.roleKeys[0] || 'OWNER',
+      });
+
+      res.json({ success: true, status: finalStatus, roleKeys: finalRoleKeys });
+    } catch (err) {
+      handleSaasError(res, err, 'Failed to update membership.');
+    }
+  }
+);
+
+// Stage 5.1B: Validated, rate-limited, honeypot-protected public contact enquiry endpoint
+const publicContactSchema = z.object({
+  fullName: z.string().trim().min(2).max(120),
+  workEmail: z.string().trim().email().max(254),
+  companyName: z.string().trim().min(2).max(150),
+  industry: z.string().trim().min(2).max(80).optional(),
+  message: z.string().trim().min(10).max(2000),
+  website: z.string().max(200).optional(), // honeypot field — must stay empty for human submissions
+}).strict();
+
+saasRouter.post(
+  '/contact',
+  rateLimit('public_contact', 5, 15 * 60_000),
+  validateBody(publicContactSchema),
+  async (req: Request, res: Response) => {
+    try {
+      // Silently accept honeypot bot submissions without processing
+      if (req.body.website && String(req.body.website).trim().length > 0) {
+        return res.status(200).json({
+          success: true,
+          referenceId: `inq_ack_${Date.now().toString(36)}`,
+          message: 'Thank you. Your enquiry has been received by the Viyaan AI team.',
+        });
+      }
+      const referenceId = `inq_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
+      console.info('[Viyaan AI Public Contact]', {
+        referenceId,
+        companyName: req.body.companyName,
+        industry: req.body.industry || 'unspecified',
+      });
+      return res.status(201).json({
+        success: true,
+        referenceId,
+        message: 'Thank you for contacting Viyaan AI. Your request has been recorded for review.',
+      });
+    } catch (err) {
+      handleSaasError(res, err, 'Unable to submit contact request right now.');
+    }
+  }
+);

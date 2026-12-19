@@ -1,7 +1,7 @@
 import os from 'os';
 import fs from 'fs';
 import path from 'path';
-import * as xlsx from 'xlsx';
+import { buildXlsxBufferSync, readXlsxWorkbookSync } from '../server/services/ingestion/spreadsheetAdapter.ts';
 import { getDb, closeDb } from '../server/db/database.ts';
 import { seedDatabase } from '../server/db/seed.ts';
 import { 
@@ -119,9 +119,9 @@ async function runHeaderDetectionSuite() {
   const xlsxPath = path.join(rootDir, 'Nova Available List 18.7.26 (1).xlsx');
   if (fs.existsSync(xlsxPath)) {
     const fileBuffer = fs.readFileSync(xlsxPath);
-    const wb = xlsx.read(fileBuffer, { type: 'buffer' });
+    const wb = readXlsxWorkbookSync(fileBuffer, { sheetNamesOnly: true });
 
-    for (const sheetName of wb.SheetNames) {
+    for (const sheetName of wb.sheetNames) {
       const inspect = inspectSheetStructure(fileBuffer, sheetName);
       assert(inspect.headerRowIndex >= 1, `Sheet "${sheetName}": header row detected (Row ${inspect.headerRowIndex})`);
       assert(inspect.candidates.length > 0, `Sheet "${sheetName}": Property Identifier candidate detected (Top: "${inspect.candidates[0].header}")`);
@@ -136,7 +136,6 @@ async function runHeaderDetectionSuite() {
   // -------------------------------------------------------------
   console.log('\n--- TEST GROUP 5: Full End-to-End Import on NOVA NCR ---');
 
-  const ncrWb = xlsx.utils.book_new();
   const ncrData = [
     ['Nova NCR Sub-Division'],
     ['S.NO', 'Plot No', 'Sqft', 'Facing', 'Status', 'Share'],
@@ -144,9 +143,7 @@ async function runHeaderDetectionSuite() {
     [2, '501-B', 1434, 'East', 'Available', 'Nova'],
     [3, '502', 1500, 'West', 'Booked', 'Nova'],
   ];
-  const ncrWs = xlsx.utils.aoa_to_sheet(ncrData);
-  xlsx.utils.book_append_sheet(ncrWb, ncrWs, 'NOVA NCR');
-  const ncrBuffer = xlsx.write(ncrWb, { type: 'buffer', bookType: 'xlsx' });
+  const ncrBuffer = buildXlsxBufferSync([{ name: 'NOVA NCR', rows: ncrData }]);
 
   // 1. Generate Preview
   const preview = generateImportPreview(
@@ -182,15 +179,12 @@ async function runHeaderDetectionSuite() {
   console.log('\n--- TEST GROUP 6: Custom Mapping Overrides Flow ---');
 
   // Workbook with unconventional headers
-  const customWb = xlsx.utils.book_new();
   const customData = [
     ['Code', 'Dimension', 'Direction', 'State'],
     ['U-101', 1250, 'East', 'Available'],
     ['U-102', 1400, 'West', 'Booked'],
   ];
-  const customWs = xlsx.utils.aoa_to_sheet(customData);
-  xlsx.utils.book_append_sheet(customWb, customWs, 'Custom Units');
-  const customBuffer = xlsx.write(customWb, { type: 'buffer', bookType: 'xlsx' });
+  const customBuffer = buildXlsxBufferSync([{ name: 'Custom Units', rows: customData }]);
 
   // Custom mapping override specifying Code -> propertyNumber (0), Dimension -> areaSqft (1), Direction -> facing (2), State -> status (3)
   const customPreview = generateImportPreview(

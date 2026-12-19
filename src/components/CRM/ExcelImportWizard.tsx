@@ -49,8 +49,9 @@ export const ExcelImportWizard: React.FC<ExcelImportWizardProps> = ({
       setSheets(res.sheets || []);
       
       // Auto-select sheet matching project name if possible
-      const matchingSheet = (res.sheets || []).find((s: string) => 
-        s.toLowerCase().includes(project.name.toLowerCase().replace('nova ', ''))
+      const projectNeedle = String(project?.name || '').toLowerCase().replace('nova ', '').trim();
+      const matchingSheet = (res.sheets || []).find((s: string) =>
+        projectNeedle ? String(s || '').toLowerCase().includes(projectNeedle) : false
       ) || res.sheets?.[0] || '';
       
       setSelectedSheet(matchingSheet);
@@ -219,7 +220,7 @@ export const ExcelImportWizard: React.FC<ExcelImportWizardProps> = ({
             <div style={{ display: 'flex', flexDirection: 'column', gap: '1.25rem' }}>
               <div style={{ background: 'var(--bg-surface-raised)', padding: '1rem', borderRadius: 'var(--radius-sm)', border: '1px solid var(--border-subtle)' }}>
                 <span style={{ fontSize: '0.75rem', color: 'var(--text-muted)', textTransform: 'uppercase' }}>Target Project</span>
-                <div style={{ fontSize: '1.1rem', fontWeight: 700, color: '#fff' }}>{project.name} ({project.project_type})</div>
+                <div style={{ fontSize: '1.1rem', fontWeight: 700, color: '#fff' }}>{project?.name || 'Workspace Catalog'} ({project?.project_type || 'GENERAL'})</div>
               </div>
 
               <div>

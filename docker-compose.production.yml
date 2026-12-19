@@ -1,0 +1,140 @@
+# VIYAAN AI + VIYAAN CONNECT — Production Modular Monolith Docker Compose
+# Optimized for modest infrastructure (2 vCPU / 4-8 GB RAM).
+# Security: PostgreSQL is strictly on the internal bridge network (NEVER exposed publicly).
+# All secrets MUST be supplied via .env.production or host secret manager.
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-viyaan_prod}
+      POSTGRES_USER: ${POSTGRES_USER:-viyaan_migrator}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD is required}
+    volumes:
+      - viyaan_pgdata:/var/lib/postgresql/data
+      - ./deploy/viyaan-connect/backups:/backups
+    networks:
+      - viyaan_internal
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-viyaan_migrator} -d ${POSTGRES_DB:-viyaan_prod}"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    deploy:
+      resources:
+        limits:
+          memory: 1536M
+
+  viyaan-app:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    stop_grace_period: 20s
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "20m"
+        max-file: "5"
+    depends_on:
+      postgres:
+        condition: service_healthy
+    env_file:
+      - .env.production
+    environment:
+      NODE_ENV: production
+      PORT: "3001"
+      POSTGRES_ENABLED: "true"
+      POSTGRES_ENFORCE_RESTRICTED_ROLE: "true"
+      DATABASE_SSL: ${DATABASE_SSL:-true}
+      TRUST_PROXY: "true"
+    volumes:
+      - viyaan_private_storage:/app/private_object_storage
+    networks:
+      - viyaan_internal
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:3001/api/health || exit 1"]
+      interval: 20s
+      timeout: 5s
+      retries: 3
+    deploy:
+      resources:
+        limits:
+          memory: 1536M
+
+  viyaan-comm-worker:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    command: ["npm", "run", "worker:comm"]
+    restart: unless-stopped
+    stop_grace_period: 30s
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "20m"
+        max-file: "5"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      viyaan-app:
+        condition: service_healthy
+    env_file:
+      - .env.production
+    environment:
+      NODE_ENV: production
+      POSTGRES_ENABLED: "true"
+      POSTGRES_ENFORCE_RESTRICTED_ROLE: "true"
+      DATABASE_SSL: ${DATABASE_SSL:-true}
+      COMM_WORKER_POLL_MS: ${COMM_WORKER_POLL_MS:-2000}
+      COMM_WORKER_CONCURRENCY: ${COMM_WORKER_CONCURRENCY:-4}
+      COMM_WORKER_LEASE_MS: ${COMM_WORKER_LEASE_MS:-30000}
+    volumes:
+      - viyaan_private_storage:/app/private_object_storage
+    healthcheck:
+      disable: true
+    networks:
+      - viyaan_internal
+    deploy:
+      resources:
+        limits:
+          memory: 512M
+
+  caddy:
+    image: caddy:2-alpine
+    restart: unless-stopped
+    stop_grace_period: 20s
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "20m"
+        max-file: "5"
+    depends_on:
+      viyaan-app:
+        condition: service_healthy
+    ports:
+      - "80:80"
+      - "443:443"
+    environment:
+      VIYAAN_DOMAIN: ${VIYAAN_DOMAIN:?VIYAAN_DOMAIN is required (e.g. connect.example.com)}
+    volumes:
+      - ./deploy/viyaan-connect/Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+    networks:
+      - viyaan_internal
+    deploy:
+      resources:
+        limits:
+          memory: 256M
+
+networks:
+  viyaan_internal:
+    driver: bridge
+
+volumes:
+  viyaan_pgdata:
+  viyaan_private_storage:
+  caddy_data:
+  caddy_config:

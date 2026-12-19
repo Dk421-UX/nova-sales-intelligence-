@@ -1,4 +1,4 @@
-import * as xlsx from 'xlsx';
+import { readXlsxWorkbookSync } from './ingestion/spreadsheetAdapter.ts';
 import { getDb } from '../db/database.ts';
 import { recordAuditLog } from './auditService.ts';
 import { syncEntityToSupabase, syncBatchToSupabase } from '../db/supabaseSync.ts';
@@ -133,11 +133,11 @@ export function parseExcelSheets(buffer: Buffer) {
   if (buffer.length > 15 * 1024 * 1024) {
     throw new Error('File size exceeds the maximum limit of 15MB.');
   }
-  const wb = xlsx.read(buffer, { type: 'buffer' });
-  if (!wb.SheetNames || wb.SheetNames.length === 0) {
+  const wb = readXlsxWorkbookSync(buffer, { sheetNamesOnly: true });
+  if (!wb.sheetNames || wb.sheetNames.length === 0) {
     throw new Error('Uploaded Excel workbook contains no valid sheets.');
   }
-  return wb.SheetNames;
+  return wb.sheetNames;
 }
 
 export function scoreHeaderRow(row: any[], nextRow?: any[], projectType: string = 'PLOT'): number {
@@ -544,8 +544,8 @@ export function inspectSheetStructure(
   sheetName: string,
   targetProjectId?: string
 ) {
-  const wb = xlsx.read(buffer, { type: 'buffer' });
-  const sheet = wb.Sheets[sheetName] || wb.Sheets[wb.SheetNames[0]];
+  const wb = readXlsxWorkbookSync(buffer, { sheetName });
+  const sheet = wb.sheets[sheetName] || wb.sheets[wb.sheetNames[0]];
   if (!sheet) throw new Error(`Sheet '${sheetName}' not found in Excel workbook.`);
 
   let projectType = 'PLOT';
@@ -555,7 +555,7 @@ export function inspectSheetStructure(
     if (project?.project_type) projectType = project.project_type;
   }
 
-  const rawRows = xlsx.utils.sheet_to_json<any[]>(sheet, { header: 1 });
+  const rawRows = sheet.rows as any[][];
   if (rawRows.length < 2) throw new Error('Sheet does not contain sufficient header and data rows.');
 
   const headerRowIdx = detectHeaderRowIndex(rawRows, projectType);
@@ -585,15 +585,15 @@ export function generateImportPreview(
     throw new Error('File size exceeds the maximum limit of 15MB.');
   }
 
-  const wb = xlsx.read(buffer, { type: 'buffer' });
-  const sheet = wb.Sheets[sheetName] || wb.Sheets[wb.SheetNames[0]];
+  const wb = readXlsxWorkbookSync(buffer, { sheetName });
+  const sheet = wb.sheets[sheetName] || wb.sheets[wb.sheetNames[0]];
   if (!sheet) throw new Error(`Sheet '${sheetName}' not found in Excel workbook.`);
 
   const project = db.prepare('SELECT * FROM projects WHERE id = ?').get(targetProjectId) as any;
   if (!project) throw new Error(`Project ${targetProjectId} not found.`);
 
   // Parse rows as raw 2D array
-  const rawRows = xlsx.utils.sheet_to_json<any[]>(sheet, { header: 1 });
+  const rawRows = sheet.rows as any[][];
   if (rawRows.length < 2) throw new Error('Sheet does not contain sufficient header and data rows.');
 
   // Upgraded dynamic header row detection

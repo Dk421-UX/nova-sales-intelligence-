@@ -2,6 +2,7 @@ import { getDb } from '../db/database.ts';
 import { syncEntityToSupabase } from '../db/supabaseSync.ts';
 
 export interface AuditLogEntry {
+  organization_id?: string | null;
   entity_type: 'PROPERTY' | 'PROJECT' | 'LAYOUT' | 'IMPORT' | 'PUBLISH' | 'CONFIG';
   entity_id: string;
   project_id?: string | null;
@@ -21,15 +22,19 @@ export function recordAuditLog(entry: AuditLogEntry) {
 
     // Verify project_id exists if provided, otherwise safely store null to prevent FK violations
     let targetProjectId = entry.project_id || null;
+    let targetOrgId = entry.organization_id || null;
     if (targetProjectId) {
-      const projExists = db.prepare('SELECT 1 FROM projects WHERE id = ?').get(targetProjectId);
-      if (!projExists) {
+      const projRow = db.prepare('SELECT id, organization_id FROM projects WHERE id = ?').get(targetProjectId) as any;
+      if (!projRow) {
         targetProjectId = null;
+      } else if (!targetOrgId && projRow.organization_id) {
+        targetOrgId = projRow.organization_id;
       }
     }
 
     const auditPayload = {
       id,
+      organization_id: targetOrgId,
       entity_type: entry.entity_type,
       entity_id: entry.entity_id,
       project_id: targetProjectId,
@@ -42,23 +47,45 @@ export function recordAuditLog(entry: AuditLogEntry) {
       created_at: now
     };
 
-    db.prepare(`
-      INSERT INTO audit_logs (
-        id, entity_type, entity_id, project_id, action, old_values, new_values, performed_by, user_role, ip_address, created_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-    `).run(
-      auditPayload.id,
-      auditPayload.entity_type,
-      auditPayload.entity_id,
-      auditPayload.project_id,
-      auditPayload.action,
-      auditPayload.old_values,
-      auditPayload.new_values,
-      auditPayload.performed_by,
-      auditPayload.user_role,
-      auditPayload.ip_address,
-      auditPayload.created_at
-    );
+    const auditCols = db.prepare('PRAGMA table_info(audit_logs)').all() as Array<{ name: string }>;
+    if (auditCols.some(c => c.name === 'organization_id')) {
+      db.prepare(`
+        INSERT INTO audit_logs (
+          id, organization_id, entity_type, entity_id, project_id, action, old_values, new_values, performed_by, user_role, ip_address, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `).run(
+        auditPayload.id,
+        auditPayload.organization_id,
+        auditPayload.entity_type,
+        auditPayload.entity_id,
+        auditPayload.project_id,
+        auditPayload.action,
+        auditPayload.old_values,
+        auditPayload.new_values,
+        auditPayload.performed_by,
+        auditPayload.user_role,
+        auditPayload.ip_address,
+        auditPayload.created_at
+      );
+    } else {
+      db.prepare(`
+        INSERT INTO audit_logs (
+          id, entity_type, entity_id, project_id, action, old_values, new_values, performed_by, user_role, ip_address, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `).run(
+        auditPayload.id,
+        auditPayload.entity_type,
+        auditPayload.entity_id,
+        auditPayload.project_id,
+        auditPayload.action,
+        auditPayload.old_values,
+        auditPayload.new_values,
+        auditPayload.performed_by,
+        auditPayload.user_role,
+        auditPayload.ip_address,
+        auditPayload.created_at
+      );
+    }
 
     // Asynchronously sync audit entry to Supabase PostgreSQL
     syncEntityToSupabase('audit_logs', auditPayload).catch(() => {});
@@ -69,17 +96,22 @@ export function recordAuditLog(entry: AuditLogEntry) {
   }
 }
 
-export function getAuditLogs(projectId?: string, limit = 50, offset = 0) {
+export function getAuditLogs(projectId?: string, limit = 50, offset = 0, organizationId?: string) {
   const db = getDb();
-  let query = 'SELECT * FROM audit_logs';
+  const conditions: string[] = [];
   const params: any[] = [];
 
+  if (organizationId) {
+    conditions.push('(organization_id = ? OR project_id IN (SELECT id FROM projects WHERE organization_id = ?))');
+    params.push(organizationId, organizationId);
+  }
   if (projectId) {
-    query += ' WHERE project_id = ?';
+    conditions.push('project_id = ?');
     params.push(projectId);
   }
 
-  query += ' ORDER BY created_at DESC LIMIT ? OFFSET ?';
+  const whereClause = conditions.length > 0 ? ` WHERE ${conditions.join(' AND ')}` : '';
+  const query = `SELECT * FROM audit_logs${whereClause} ORDER BY created_at DESC LIMIT ? OFFSET ?`;
   params.push(limit, offset);
 
   const rows = db.prepare(query).all(...params) as any[];

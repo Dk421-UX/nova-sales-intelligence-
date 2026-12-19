@@ -1,40 +1,60 @@
 import React, { useState } from 'react';
-import { Compass, Sparkles, Shield, Building2, MapPin, ExternalLink, Menu, X } from 'lucide-react';
+import { Compass, Sparkles, MapPin, ExternalLink, Menu, X } from 'lucide-react';
 import { NovaLogo } from './NovaLogo.tsx';
 
 interface HeaderProps {
-  currentView: 'home' | 'project' | 'crm' | 'login';
-  onNavigate: (view: 'home' | 'crm' | 'login', projectSlug?: string) => void;
+  currentView: 'home' | 'project';
+  tenantSlug?: string;
+  tenantDisplayName?: string;
+  officialSiteUrl?: string | null;
+  onNavigate: (view: 'home', projectSlug?: string) => void;
   onOpenAi: () => void;
 }
 
-export const Header: React.FC<HeaderProps> = ({ currentView, onNavigate, onOpenAi }) => {
-  const isCrm = currentView === 'crm';
+export const Header: React.FC<HeaderProps> = ({
+  currentView,
+  tenantSlug = 'nova',
+  tenantDisplayName,
+  officialSiteUrl,
+  onNavigate,
+  onOpenAi,
+}) => {
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
+  const isNova = tenantSlug.toLowerCase() === 'nova';
+  const resolvedBrandName = tenantDisplayName || (isNova ? 'NOVA Life Space' : tenantSlug.toUpperCase());
+  const resolvedOfficialUrl = officialSiteUrl !== undefined ? officialSiteUrl : (isNova ? 'https://novalifespace.in' : null);
 
   return (
     <header className="site-header">
       <div className="max-w-7xl header-inner">
         <div className="header-brand-group">
-          <div 
-            className="brand-logo-wrap" 
-            style={{ cursor: 'pointer', minWidth: 0 }}
+          <div
+            className="brand-logo-wrap"
+            style={{ cursor: 'pointer', minWidth: 0, display: 'flex', alignItems: 'center', gap: '0.65rem' }}
             onClick={() => {
               onNavigate('home');
               setMobileMenuOpen(false);
             }}
           >
-            <NovaLogo height={32} />
+            {isNova ? (
+              <NovaLogo height={32} />
+            ) : (
+              <div style={{ display: 'flex', alignItems: 'center', gap: '0.55rem' }}>
+                <div style={{ padding: '0.35rem 0.6rem', borderRadius: 8, background: '#1e293b', border: '1px solid rgba(56,189,248,0.35)', color: '#7dd3fc', fontWeight: 700, fontSize: '0.85rem' }}>
+                  {resolvedBrandName.slice(0, 2).toUpperCase()}
+                </div>
+                <span style={{ fontWeight: 700, color: '#fff', fontSize: '1.05rem' }}>{resolvedBrandName}</span>
+              </div>
+            )}
           </div>
 
-          {/* Subtle Vertical Separator between NOVA brand and navigation */}
           <div className="header-separator desktop-only" aria-hidden="true" />
         </div>
 
-        {/* Desktop Navigation & Viyaan AI Brand Label */}
+        {/* Public Storefront Navigation ONLY — zero employee/staff CRM entries */}
         <div className="header-nav-group desktop-only">
-          <nav className="nav-links">
-            <button 
+          <nav className="nav-links" aria-label="Public Storefront Navigation">
+            <button
               className={`nav-link ${currentView === 'home' ? 'active' : ''}`}
               onClick={() => onNavigate('home')}
               style={{ display: 'flex', alignItems: 'center', gap: '0.4rem' }}
@@ -42,53 +62,47 @@ export const Header: React.FC<HeaderProps> = ({ currentView, onNavigate, onOpenA
               <Compass size={17} /> Explore Projects
             </button>
 
-            <a 
-              href="https://novalifespace.in" 
-              target="_blank" 
-              rel="noopener noreferrer"
-              className="nav-link"
-              style={{ display: 'flex', alignItems: 'center', gap: '0.35rem', color: 'var(--text-secondary)' }}
-              title="Visit Nova Official Website"
-            >
-              <span>Official Site</span>
-              <ExternalLink size={13} />
-            </a>
+            {resolvedOfficialUrl && (
+              <a
+                href={resolvedOfficialUrl}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="nav-link"
+                style={{ display: 'flex', alignItems: 'center', gap: '0.35rem', color: 'var(--text-secondary)' }}
+                title={`Visit ${resolvedBrandName} Official Website`}
+              >
+                <span>Official Site</span>
+                <ExternalLink size={13} />
+              </a>
+            )}
 
-            <button 
+            <button
               className="btn btn-outline-gold btn-sm"
               onClick={onOpenAi}
               style={{ display: 'flex', alignItems: 'center', gap: '0.45rem', padding: '0.45rem 0.9rem' }}
             >
-              <Sparkles size={16} /> Ask Nova AI
-            </button>
-
-            <button 
-              className={`btn btn-secondary btn-sm ${isCrm ? 'btn-primary' : ''}`}
-              onClick={() => onNavigate(localStorage.getItem('nova_auth_token') ? 'crm' : 'login')}
-              style={{ display: 'flex', alignItems: 'center', gap: '0.45rem' }}
-            >
-              <Shield size={16} /> {localStorage.getItem('nova_auth_token') ? 'Nova Staff CRM' : 'Staff Login'}
+              <Sparkles size={16} /> {isNova ? 'Ask Nova AI' : 'Ask Property AI'}
             </button>
           </nav>
 
-          {/* Viyaan AI Brand Badge */}
-          <div className="viyaan-header-badge" title="Viyaan AI Sales Operating System">
-            <img 
-              src="/viyaan-ai-logo.png" 
-              alt="Viyaan AI" 
+          {/* Subtle Platform Attribution */}
+          <div className="viyaan-header-badge" title="Powered by Viyaan AI">
+            <img
+              src="/viyaan-ai-logo.png"
+              alt="Viyaan AI"
               className="viyaan-header-logo"
             />
-            <span className="viyaan-header-text">Viyaan AI</span>
+            <span className="viyaan-header-text">Powered by Viyaan AI</span>
           </div>
         </div>
 
         {/* Mobile Header Actions */}
         <div className="mobile-header-actions">
-          <button 
+          <button
             className="btn btn-outline-gold btn-sm"
             onClick={onOpenAi}
             style={{ padding: '0.35rem 0.65rem', fontSize: '0.8rem', display: 'inline-flex', alignItems: 'center', gap: '0.3rem' }}
-            aria-label="Ask Nova AI"
+            aria-label={isNova ? 'Ask Nova AI' : 'Ask Property AI'}
           >
             <Sparkles size={14} />
             <span>AI</span>
@@ -116,9 +130,9 @@ export const Header: React.FC<HeaderProps> = ({ currentView, onNavigate, onOpenA
         </div>
       </div>
 
-      {/* Mobile Drawer Menu */}
+      {/* Mobile Drawer Menu — Public Storefront Only */}
       {mobileMenuOpen && (
-        <div 
+        <div
           className="mobile-nav-drawer"
           style={{
             background: 'var(--bg-surface-raised)',
@@ -130,7 +144,7 @@ export const Header: React.FC<HeaderProps> = ({ currentView, onNavigate, onOpenA
             gap: '0.75rem'
           }}
         >
-          <button 
+          <button
             className={`nav-link ${currentView === 'home' ? 'active' : ''}`}
             onClick={() => {
               onNavigate('home');
@@ -138,41 +152,35 @@ export const Header: React.FC<HeaderProps> = ({ currentView, onNavigate, onOpenA
             }}
             style={{ display: 'flex', alignItems: 'center', gap: '0.6rem', textAlign: 'left', padding: '0.6rem 0.5rem', width: '100%' }}
           >
-            <Compass size={18} color="var(--brand-gold)" /> Explore Verified Projects
+            <Compass size={18} color="var(--brand-gold)" /> Explore Projects
           </button>
 
-          <a 
-            href="https://novalifespace.in" 
-            target="_blank" 
-            rel="noopener noreferrer"
-            className="nav-link"
-            style={{ display: 'flex', alignItems: 'center', gap: '0.6rem', padding: '0.6rem 0.5rem', color: 'var(--text-secondary)' }}
-          >
-            <ExternalLink size={18} color="var(--brand-gold)" /> Visit novalifespace.in
-          </a>
+          {resolvedOfficialUrl && (
+            <a
+              href={resolvedOfficialUrl}
+              target="_blank"
+              rel="noopener noreferrer"
+              className="nav-link"
+              style={{ display: 'flex', alignItems: 'center', gap: '0.6rem', padding: '0.6rem 0.5rem', color: 'var(--text-secondary)' }}
+            >
+              <ExternalLink size={18} color="var(--brand-gold)" /> Official Website
+            </a>
+          )}
 
-          <button 
-            className={`btn btn-secondary btn-sm ${isCrm ? 'btn-primary' : ''}`}
-            onClick={() => {
-              onNavigate(localStorage.getItem('nova_auth_token') ? 'crm' : 'login');
-              setMobileMenuOpen(false);
+          <div
+            style={{
+              display: 'flex',
+              alignItems: 'center',
+              justifyContent: 'center',
+              gap: '0.45rem',
+              paddingTop: '0.5rem',
+              borderTop: '1px solid var(--border-subtle)',
+              fontSize: '0.74rem',
+              color: 'var(--text-muted)'
             }}
-            style={{ display: 'flex', alignItems: 'center', justifyContent: 'center', gap: '0.45rem', padding: '0.65rem' }}
           >
-            <Shield size={16} /> {localStorage.getItem('nova_auth_token') ? 'Nova Staff CRM' : 'Staff Login'}
-          </button>
-
-          {/* Mobile Drawer Viyaan AI Brand Badge */}
-          <div className="mobile-drawer-brand">
-            <span className="mobile-drawer-brand-label">Platform</span>
-            <div className="viyaan-header-badge">
-              <img 
-                src="/viyaan-ai-logo.png" 
-                alt="Viyaan AI" 
-                className="viyaan-header-logo"
-              />
-              <span className="viyaan-header-text">Viyaan AI</span>
-            </div>
+            <img src="/viyaan-ai-logo.png" alt="Viyaan AI" style={{ height: 18, width: 'auto' }} />
+            <span>Powered by Viyaan AI</span>
           </div>
         </div>
       )}
@@ -180,52 +188,42 @@ export const Header: React.FC<HeaderProps> = ({ currentView, onNavigate, onOpenA
   );
 };
 
-export const Footer: React.FC = () => {
+export const Footer: React.FC<{ tenantDisplayName?: string; tenantSlug?: string }> = ({
+  tenantDisplayName,
+  tenantSlug = 'nova',
+}) => {
+  const isNova = tenantSlug.toLowerCase() === 'nova';
+  const brandName = tenantDisplayName || (isNova ? 'Nova Lifespace' : tenantSlug.toUpperCase());
+
   return (
-    <footer style={{ background: 'var(--bg-surface)', borderTop: '1px solid var(--border-subtle)', padding: '3rem 0 2rem', marginTop: 'auto' }}>
-      <div className="max-w-7xl">
-        <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(240px, 1fr))', gap: '2.5rem', marginBottom: '2.5rem' }}>
-          <div>
-            <div style={{ marginBottom: '1rem' }}>
-              <NovaLogo height={34} />
-            </div>
-            <p style={{ fontSize: '0.85rem', color: 'var(--text-secondary)', lineHeight: 1.6 }}>
-              Discover verified residential plots, multi-storey apartments, and premium master-planned communities across Chennai and Coimbatore.
-            </p>
-            <div style={{ marginTop: '0.75rem' }}>
-              <a 
-                href="https://novalifespace.in" 
-                target="_blank" 
-                rel="noopener noreferrer"
-                style={{ color: 'var(--brand-gold)', fontSize: '0.82rem', display: 'inline-flex', alignItems: 'center', gap: '0.3rem', textDecoration: 'none' }}
-              >
-                novalifespace.in <ExternalLink size={12} />
-              </a>
-            </div>
+    <footer className="site-footer">
+      <div className="max-w-7xl footer-inner">
+        <div className="footer-brand">
+          <div style={{ marginBottom: '0.75rem' }}>
+            {isNova ? <NovaLogo height={28} /> : <strong style={{ color: '#fff', fontSize: '1rem' }}>{brandName}</strong>}
           </div>
-
-          <div>
-            <h4 style={{ fontSize: '0.95rem', marginBottom: '1rem', color: '#fff' }}>Property Explorer</h4>
-            <ul style={{ listStyle: 'none', fontSize: '0.85rem', color: 'var(--text-secondary)', display: 'flex', flexDirection: 'column', gap: '0.6rem', padding: 0 }}>
-              <li>• Official Master Layout Plans</li>
-              <li>• Published Availability</li>
-              <li>• Property Comparison</li>
-              <li>• Direct Project Inquiries</li>
-            </ul>
-          </div>
-
-          <div>
-            <h4 style={{ fontSize: '0.95rem', marginBottom: '1rem', color: '#fff' }}>Ask Nova AI</h4>
-            <p style={{ fontSize: '0.85rem', color: 'var(--text-secondary)', lineHeight: 1.6 }}>
-              Ask Nova AI provides interactive discovery to help you explore projects, check current availability, and compare properties across Nova communities.
-            </p>
-          </div>
+          <p className="footer-desc">
+            {isNova
+              ? 'Official interactive property inventory and availability showcase for DTCP/RERA approved plotted layouts and premium apartments.'
+              : `Public property catalog and availability showcase for ${brandName}.`}
+          </p>
         </div>
 
-        <div style={{ borderTop: '1px solid var(--border-subtle)', paddingTop: '1.5rem', display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '1rem', fontSize: '0.8rem', color: 'var(--text-muted)' }}>
-          <div>© {new Date().getFullYear()} Nova Life Space. All rights reserved.</div>
-          <div>Nova Property Explorer • Official Project Catalog</div>
+        <div className="footer-links-col">
+          <h4>Verified Portfolio</h4>
+          <p className="footer-info-item"><MapPin size={14} /> Verified Published Projects</p>
+          <p className="footer-info-item">Real-Time Availability Status</p>
+          <p className="footer-info-item">Interactive Plot &amp; Unit Discovery</p>
         </div>
+
+        <div className="footer-links-col">
+          <h4>Platform</h4>
+          <p className="footer-info-item">Powered by Viyaan AI</p>
+          <p className="footer-info-item">Public Customer Storefront</p>
+        </div>
+      </div>
+      <div className="footer-bottom">
+        <p>&copy; {new Date().getFullYear()} {brandName}. All verified property details are subject to final allotment confirmation.</p>
       </div>
     </footer>
   );

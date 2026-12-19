@@ -1,27 +1,103 @@
-import React, { useState, useEffect } from 'react';
-import { Project, Property, Building, LayoutPlan } from '../types/models.ts';
+import React, { useState, useEffect, useRef, lazy } from 'react';
+import { Project, Property, Building, LayoutPlan, OrganizationSummary } from '../types/models.ts';
 import { api } from '../services/api.ts';
-import { InventoryTable } from '../components/CRM/InventoryTable.tsx';
-import { PropertyEditModal } from '../components/CRM/PropertyEditModal.tsx';
-import { ExcelImportWizard } from '../components/CRM/ExcelImportWizard.tsx';
-import { LayoutMapperTool } from '../components/CRM/LayoutMapperTool.tsx';
+import { AppShell } from '../components/CRM/AppShell.tsx';
+import { LazyBoundary } from '../components/CRM/LazyBoundary.tsx';
 import { PublishBar } from '../components/CRM/PublishBar.tsx';
-import { AuditLogViewer } from '../components/CRM/AuditLogViewer.tsx';
-import { NovaLogo } from '../components/NovaLogo.tsx';
-import { Layers, Building as BuildingIcon, FileSpreadsheet, RefreshCw, LogOut, CheckCircle2, AlertTriangle, ShieldCheck, Settings, PlusCircle, Trash2 } from 'lucide-react';
+import {
+  mapPrimaryNavToSection,
+  mapSectionToPrimaryNav,
+  PrimaryNavKey,
+  WorkspaceSectionKey,
+} from '../utils/appRouter.ts';
+import { Layers, FileSpreadsheet, RefreshCw, LogOut, CheckCircle2, AlertTriangle, ShieldCheck, Settings, PlusCircle, Trash2 } from 'lucide-react';
+
+// Route-level code splitting for heavy CRM workspaces (Stage 6.1)
+const OverviewWorkspace = lazy(() =>
+  import('../components/CRM/OverviewWorkspace.tsx').then(m => ({ default: m.OverviewWorkspace }))
+);
+const CustomersHubWorkspace = lazy(() =>
+  import('../components/CRM/CustomersHubWorkspace.tsx').then(m => ({ default: m.CustomersHubWorkspace }))
+);
+// Data Hub integrates UniversalIngestionWorkspace (Data Ingestion & Records) and Record Quality
+const DataHubShellWorkspace = lazy(() =>
+  import('../components/CRM/DataHubShellWorkspace.tsx').then(m => ({ default: m.DataHubShellWorkspace }))
+);
+const InsightsHubWorkspace = lazy(() =>
+  import('../components/CRM/InsightsHubWorkspace.tsx').then(m => ({ default: m.InsightsHubWorkspace }))
+);
+const CampaignsHubWorkspace = lazy(() =>
+  import('../components/CRM/CampaignsHubWorkspace.tsx').then(m => ({ default: m.CampaignsHubWorkspace }))
+);
+const CommunicationsWorkspace = lazy(() =>
+  import('../components/CRM/CommunicationsWorkspace.tsx').then(m => ({ default: m.CommunicationsWorkspace }))
+);
+const AiBusinessIntelligenceWorkspace = lazy(() =>
+  import('../components/CRM/AiBusinessIntelligenceWorkspace.tsx').then(m => ({ default: m.AiBusinessIntelligenceWorkspace }))
+);
+const SettingsHubWorkspace = lazy(() =>
+  import('../components/CRM/SettingsHubWorkspace.tsx').then(m => ({ default: m.SettingsHubWorkspace }))
+);
+const TenantPlotExplorerWorkspace = lazy(() =>
+  import('../components/CRM/TenantPlotExplorerWorkspace.tsx').then(m => ({ default: m.TenantPlotExplorerWorkspace }))
+);
+const InventoryTable = lazy(() =>
+  import('../components/CRM/InventoryTable.tsx').then(m => ({ default: m.InventoryTable }))
+);
+const RealEstateMatchingPanel = lazy(() =>
+  import('../components/CRM/RealEstateMatchingPanel.tsx').then(m => ({ default: m.RealEstateMatchingPanel }))
+);
+const PropertyDiscoveryPanel = lazy(() =>
+  import('../components/CRM/PropertyDiscoveryPanel.tsx').then(m => ({ default: m.PropertyDiscoveryPanel }))
+);
+const PropertyEditModal = lazy(() =>
+  import('../components/CRM/PropertyEditModal.tsx').then(m => ({ default: m.PropertyEditModal }))
+);
+const ExcelImportWizard = lazy(() =>
+  import('../components/CRM/ExcelImportWizard.tsx').then(m => ({ default: m.ExcelImportWizard }))
+);
+const LayoutMapperTool = lazy(() =>
+  import('../components/CRM/LayoutMapperTool.tsx').then(m => ({ default: m.LayoutMapperTool }))
+);
 
 interface CrmDashboardViewProps {
+  routeOrganizationId?: string;
+  routeSection?: WorkspaceSectionKey;
+  routeProjectId?: string;
+  onRouteChange?: (organizationId: string, section: WorkspaceSectionKey, projectId?: string, replace?: boolean) => void;
   onLogout: () => void;
+  onOpenPublicShowcase?: (slug: string) => void;
+  onOpenWorkspaceSelector?: () => void;
 }
 
-export const CrmDashboardView: React.FC<CrmDashboardViewProps> = ({ onLogout }) => {
+export const CrmDashboardView: React.FC<CrmDashboardViewProps> = ({
+  routeOrganizationId,
+  routeSection,
+  routeProjectId,
+  onRouteChange,
+  onLogout,
+  onOpenPublicShowcase,
+  onOpenWorkspaceSelector,
+}) => {
+  const [organizations, setOrganizations] = useState<OrganizationSummary[]>([]);
+  const [selectedOrganizationId, setSelectedOrganizationId] = useState<string>(
+    routeOrganizationId || api.getActiveOrganizationId() || ''
+  );
+  const [companyLogoUrl, setCompanyLogoUrl] = useState<string | null>(null);
+  const [workspaceConfig, setWorkspaceConfig] = useState<any | null>(null);
+  const [workspaceAnalytics, setWorkspaceAnalytics] = useState<any | null>(null);
+  // Incremented only after a committed Data Hub change has been reconciled
+  // against the server. Mounted customer workspaces use this to discard their
+  // local directory/intelligence snapshots without trusting client counts.
+  const [workspaceDataVersion, setWorkspaceDataVersion] = useState(0);
+  const [permissionError, setPermissionError] = useState<string | null>(null);
   const [projects, setProjects] = useState<Project[]>([]);
-  const [selectedProjectId, setSelectedProjectId] = useState<string>('');
+  const [selectedProjectId, setSelectedProjectId] = useState<string>(routeProjectId || '');
   const [properties, setProperties] = useState<Property[]>([]);
   const [layout, setLayout] = useState<LayoutPlan | null>(null);
   const [buildings, setBuildings] = useState<Building[]>([]);
   const [draftCount, setDraftCount] = useState<number>(0);
-  const [activeTab, setActiveTab] = useState<'INVENTORY' | 'HEALTH' | 'AUDIT'>('INVENTORY');
+  const [activeTab, setActiveTab] = useState<WorkspaceSectionKey>(routeSection || 'OVERVIEW');
   const [projectHealth, setProjectHealth] = useState<any>(null);
   const [layoutAnalysis, setLayoutAnalysis] = useState<any>(null);
 
@@ -62,42 +138,308 @@ export const CrmDashboardView: React.FC<CrmDashboardViewProps> = ({ onLogout }) 
   const [clearInventoryInput, setClearInventoryInput] = useState('');
   const [isClearingInventory, setIsClearingInventory] = useState(false);
 
+  const [workspaceStatus, setWorkspaceStatus] = useState<'initializing' | 'ready' | 'error'>('initializing');
+  const [isSwitchingOrg, setIsSwitchingOrg] = useState(false);
+  const [analyticsWarning, setAnalyticsWarning] = useState<string | null>(null);
   const [isLoading, setIsLoading] = useState(true);
   const [loadError, setLoadError] = useState<string | null>(null);
+  const [pendingQuickAsk, setPendingQuickAsk] = useState<string | null>(null);
+  const [pendingAiContext, setPendingAiContext] = useState<{
+    customerId?: string | null;
+    projectId?: string | null;
+    propertyIds?: string[];
+    contextLabel?: string | null;
+  } | null>(null);
+  const [pendingMatchCustomerId, setPendingMatchCustomerId] = useState<string | null>(null);
+  const [commInitialSubTab, setCommInitialSubTab] = useState<'INBOX' | 'EXECUTION' | 'CONSENTS' | 'TEMPLATES' | 'CHANNELS'>('INBOX');
+  const [propertiesSubTab, setPropertiesSubTab] = useState<'EXPLORER' | 'DISCOVERY' | 'INVENTORY' | 'MATCHING' | 'HEALTH'>('EXPLORER');
+  const loadEpochRef = useRef(0);
+  // Multiple analytics reads can overlap (for example an initial load and an
+  // import cleanup). Only the newest response may update sidebar/overview
+  // counts, so an earlier request cannot restore deleted totals.
+  const analyticsRequestRef = useRef(0);
 
   useEffect(() => {
-    loadProjects();
+    void initializeWorkspace();
   }, []);
 
+  // Keyboard accessibility: allow Escape to dismiss open inline workspace modals when not mid-submission
   useEffect(() => {
-    if (selectedProjectId) {
-      loadProjectInventory(selectedProjectId);
-    }
-  }, [selectedProjectId]);
+    const anyModalOpen =
+      isLayoutModalOpen || isReconfigOpen || isCreateProjectOpen || isDeleteProjectOpen || isClearInventoryOpen;
+    if (!anyModalOpen) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key !== 'Escape') return;
+      if (isClearInventoryOpen && !isClearingInventory) setIsClearInventoryOpen(false);
+      else if (isDeleteProjectOpen && !isDeletingProject) setIsDeleteProjectOpen(false);
+      else if (isCreateProjectOpen && !isCreatingProject) setIsCreateProjectOpen(false);
+      else if (isReconfigOpen) setIsReconfigOpen(false);
+      else if (isLayoutModalOpen && !isUploadingLayout) setIsLayoutModalOpen(false);
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [
+    isLayoutModalOpen,
+    isUploadingLayout,
+    isReconfigOpen,
+    isCreateProjectOpen,
+    isCreatingProject,
+    isDeleteProjectOpen,
+    isDeletingProject,
+    isClearInventoryOpen,
+    isClearingInventory,
+  ]);
 
-  const loadProjects = async () => {
-    setLoadError(null);
-    try {
-      const projList = await api.getCrmProjects();
-      setProjects(projList || []);
-      if (projList && projList.length > 0) {
-        setSelectedProjectId(prev => prev || projList[0].id);
+  // Sync URL route changes (Browser Back / Forward / deep link) into workspace state
+  useEffect(() => {
+    if (routeSection && routeSection !== activeTab) {
+      setActiveTab(routeSection);
+    }
+  }, [routeSection]);
+
+  useEffect(() => {
+    if (routeProjectId !== undefined && routeProjectId !== selectedProjectId) {
+      setSelectedProjectId(routeProjectId);
+    }
+  }, [routeProjectId]);
+
+  useEffect(() => {
+    if (routeOrganizationId && routeOrganizationId !== selectedOrganizationId && organizations.length > 0) {
+      const allowed = organizations.some(o => o.organizationId === routeOrganizationId);
+      if (allowed) {
+        void handleOrganizationChange(routeOrganizationId, false);
       } else {
-        setLoadError('No projects found in CRM database.');
+        setPermissionError('You do not have access to the requested company workspace.');
+        onOpenWorkspaceSelector?.();
       }
-    } catch (err: any) {
-      console.error('Failed to load CRM projects:', err);
-      const msg = err.message || 'Failed to load projects';
-      if (msg.includes('401') || msg.toLowerCase().includes('unauthorized') || msg.toLowerCase().includes('token')) {
-        localStorage.removeItem('nova_auth_token');
-        onLogout();
+    }
+  }, [routeOrganizationId, organizations]);
+
+  useEffect(() => {
+    let active = true;
+    if (!selectedOrganizationId) {
+      setCompanyLogoUrl(null);
+      return;
+    }
+    api.fetchWorkspaceLogoBlobUrl(selectedOrganizationId).then(url => {
+      if (!active) {
+        if (url) URL.revokeObjectURL(url);
         return;
       }
-      setLoadError(msg);
+      setCompanyLogoUrl(prev => {
+        if (prev) URL.revokeObjectURL(prev);
+        return url;
+      });
+    });
+    return () => { active = false; };
+  }, [selectedOrganizationId]);
+
+  useEffect(() => {
+    if (selectedProjectId && projects.some(p => p.id === selectedProjectId)) {
+      void loadProjectInventory(selectedProjectId, loadEpochRef.current);
+    }
+  }, [selectedProjectId, projects]);
+
+  // Sync sub-tab inside Properties when navigating via deep link (/plot-explorer, /inventory, /project-health)
+  useEffect(() => {
+    if (activeTab === 'PLOT_EXPLORER') setPropertiesSubTab('EXPLORER');
+    else if (activeTab === 'INVENTORY') setPropertiesSubTab('INVENTORY');
+    else if (activeTab === 'HEALTH') setPropertiesSubTab('HEALTH');
+    else if (activeTab === 'PROPERTIES') {
+      setPropertiesSubTab(prev => {
+        if (prev === 'MATCHING' || prev === 'DISCOVERY') return prev;
+        return workspaceConfig?.applicationProfile?.plotExplorerEnabled ? 'EXPLORER' : 'DISCOVERY';
+      });
+    }
+  }, [activeTab, workspaceConfig?.applicationProfile?.plotExplorerEnabled]);
+
+  const loadWorkspaceConfig = async (orgId: string, epoch = loadEpochRef.current) => {
+    if (!orgId) {
+      setWorkspaceConfig(null);
+      return;
+    }
+    try {
+      const cfg = await api.getWorkspaceConfig(orgId);
+      if (epoch !== loadEpochRef.current) return;
+      setWorkspaceConfig(cfg || null);
+    } catch {
+      if (epoch !== loadEpochRef.current) return;
+      setWorkspaceConfig(null);
     }
   };
 
-  const loadProjectInventory = async (projId: string) => {
+  const loadAnalytics = async (epoch = loadEpochRef.current) => {
+    const requestVersion = ++analyticsRequestRef.current;
+    try {
+      const res = await api.getWorkspaceAnalytics();
+      if (epoch !== loadEpochRef.current || requestVersion !== analyticsRequestRef.current) return;
+      setWorkspaceAnalytics(res.analytics || null);
+      setAnalyticsWarning(null);
+    } catch (err: any) {
+      if (epoch !== loadEpochRef.current || requestVersion !== analyticsRequestRef.current) return;
+      setWorkspaceAnalytics(null);
+      setAnalyticsWarning(err?.message || 'Optional workspace analytics are temporarily unavailable.');
+    }
+  };
+
+  const initializeWorkspace = async () => {
+    const epoch = ++loadEpochRef.current;
+    setWorkspaceStatus('initializing');
+    setIsLoading(true);
+    setLoadError(null);
+    setPermissionError(null);
+    setAnalyticsWarning(null);
+
+    try {
+      let orgs: OrganizationSummary[] = [];
+      try {
+        orgs = await api.getSaasWorkspaces();
+      } catch (err: any) {
+        if (err?.status === 401) {
+          api.clearWorkspaceState();
+          onLogout();
+          return;
+        }
+        orgs = await api.getOrganizations().catch(() => []);
+      }
+
+      if (epoch !== loadEpochRef.current) return;
+      setOrganizations(orgs);
+
+      if (orgs.length > 0) {
+        const requested = routeOrganizationId || api.getActiveOrganizationId();
+        if (routeOrganizationId && !orgs.some(o => o.organizationId === routeOrganizationId)) {
+          setPermissionError('You do not have access to the requested company workspace.');
+          setLoadError('You do not have permission to open this organization workspace.');
+          setWorkspaceStatus('error');
+          onOpenWorkspaceSelector?.();
+          return;
+        }
+        const activeOrg = orgs.find(o => o.organizationId === requested) || orgs[0];
+        api.setActiveOrganizationId(activeOrg.organizationId);
+        setSelectedOrganizationId(activeOrg.organizationId);
+        onRouteChange?.(activeOrg.organizationId, routeSection || activeTab, routeProjectId || undefined, true);
+      }
+
+      const resolvedOrgId = orgs.length > 0 ? (orgs.find(o => o.organizationId === (routeOrganizationId || api.getActiveOrganizationId())) || orgs[0]).organizationId : selectedOrganizationId;
+      const [projectsOk] = await Promise.all([
+        loadProjects(epoch),
+        loadAnalytics(epoch),
+        loadWorkspaceConfig(resolvedOrgId, epoch),
+      ]);
+
+      if (epoch !== loadEpochRef.current) return;
+      setWorkspaceStatus(projectsOk ? 'ready' : 'error');
+    } catch (err: any) {
+      if (epoch !== loadEpochRef.current) return;
+      setLoadError(err?.message || 'Unable to initialize company workspace.');
+      setWorkspaceStatus('error');
+    } finally {
+      if (epoch === loadEpochRef.current) {
+        setIsLoading(false);
+      }
+    }
+  };
+
+  const handleTabChange = (nextTab: WorkspaceSectionKey) => {
+    setActiveTab(nextTab);
+    if (selectedOrganizationId) {
+      onRouteChange?.(selectedOrganizationId, nextTab, selectedProjectId || undefined, false);
+    }
+  };
+
+  const handleProjectSelect = (nextProjectId: string) => {
+    setSelectedProjectId(nextProjectId);
+    if (selectedOrganizationId) {
+      onRouteChange?.(selectedOrganizationId, activeTab, nextProjectId || undefined, false);
+    }
+  };
+
+  const handleOrganizationChange = async (orgId: string, pushUrl = true) => {
+    const epoch = ++loadEpochRef.current;
+    setIsSwitchingOrg(true);
+    setProjects([]);
+    setSelectedProjectId('');
+    setProperties([]);
+    setLayout(null);
+    setBuildings([]);
+    setDraftCount(0);
+    setProjectHealth(null);
+    setLayoutAnalysis(null);
+    setAllLayouts([]);
+    setWorkspaceConfig(null);
+    setWorkspaceAnalytics(null);
+    setAnalyticsWarning(null);
+    setLoadError(null);
+    setPermissionError(null);
+    setPendingQuickAsk(null);
+    setPendingAiContext(null);
+    setPendingMatchCustomerId(null);
+    setSelectedOrganizationId(orgId);
+    api.setActiveOrganizationId(orgId || null);
+    if (pushUrl && orgId) {
+      onRouteChange?.(orgId, 'OVERVIEW', undefined, false);
+      setActiveTab('OVERVIEW');
+    }
+    try {
+      const [projectsOk] = await Promise.all([
+        loadProjects(epoch),
+        loadAnalytics(epoch),
+        loadWorkspaceConfig(orgId, epoch),
+      ]);
+      if (epoch !== loadEpochRef.current) return;
+      setWorkspaceStatus(projectsOk ? 'ready' : 'error');
+    } finally {
+      if (epoch === loadEpochRef.current) {
+        setIsSwitchingOrg(false);
+        setIsLoading(false);
+      }
+    }
+  };
+
+  const loadProjects = async (epoch = loadEpochRef.current): Promise<boolean> => {
+    setLoadError(null);
+    setPermissionError(null);
+    try {
+      const projList = await api.getCrmProjects();
+      if (epoch !== loadEpochRef.current) return false;
+      const safeList = projList || [];
+      setProjects(safeList);
+      if (safeList.length > 0) {
+        setSelectedProjectId(prev => {
+          if (routeProjectId && safeList.some(p => p.id === routeProjectId)) return routeProjectId;
+          if (prev && safeList.some(p => p.id === prev)) return prev;
+          return safeList[0].id;
+        });
+      } else {
+        setSelectedProjectId('');
+        setProperties([]);
+        setLayout(null);
+        setBuildings([]);
+        setDraftCount(0);
+        setProjectHealth(null);
+        setLayoutAnalysis(null);
+        setAllLayouts([]);
+      }
+      return true;
+    } catch (err: any) {
+      if (epoch !== loadEpochRef.current) return false;
+      console.error('Failed to load CRM projects:', err);
+      const msg = err.message || 'Failed to load projects';
+      if (err?.status === 401 || msg.includes('401') || msg.toLowerCase().includes('unauthorized') || msg.toLowerCase().includes('token')) {
+        api.clearWorkspaceState();
+        onLogout();
+        return false;
+      }
+      if (err?.status === 403) {
+        setPermissionError(msg);
+      }
+      setLoadError(msg);
+      return false;
+    }
+  };
+
+  const loadProjectInventory = async (projId: string, epoch = loadEpochRef.current) => {
     setIsLoading(true);
     try {
       const selectedProj = projects.find(p => p.id === projId);
@@ -117,6 +459,7 @@ export const CrmDashboardView: React.FC<CrmDashboardViewProps> = ({ onLogout }) 
         selectedProj ? api.getProjectLayoutAnalysis(selectedProj.slug).catch(() => null) : Promise.resolve(null)
       ]);
 
+      if (epoch !== loadEpochRef.current) return;
       setProperties(propsData.properties || []);
       setDraftCount(draftsData?.count ?? draftsData?.totalDrafts ?? draftsData?.drafts?.length ?? 0);
       setBuildings(buildingsData || []);
@@ -127,7 +470,9 @@ export const CrmDashboardView: React.FC<CrmDashboardViewProps> = ({ onLogout }) 
     } catch (err: any) {
       console.error('Failed to load inventory for project:', err);
     } finally {
-      setIsLoading(false);
+      if (epoch === loadEpochRef.current) {
+        setIsLoading(false);
+      }
     }
   };
 
@@ -272,30 +617,62 @@ export const CrmDashboardView: React.FC<CrmDashboardViewProps> = ({ onLogout }) 
     }
   };
 
-  if (!currentProject) {
-    if (loadError) {
-      return (
-        <div className="max-w-7xl" style={{ padding: '4rem 1.5rem', textAlign: 'center' }}>
-          <div style={{ background: 'rgba(239, 68, 68, 0.1)', color: '#ef4444', padding: '2rem 1.5rem', borderRadius: 'var(--radius-lg)', maxWidth: '480px', margin: '0 auto', border: '1px solid rgba(239, 68, 68, 0.25)' }}>
-            <AlertTriangle size={36} style={{ margin: '0 auto 1rem', color: '#ef4444' }} />
-            <h3 style={{ fontSize: '1.2rem', marginBottom: '0.5rem', color: '#fff', fontWeight: 600 }}>CRM Connection Notice</h3>
-            <p style={{ fontSize: '0.88rem', color: 'var(--text-secondary)', marginBottom: '1.5rem', lineHeight: 1.5 }}>{loadError}</p>
-            <div style={{ display: 'flex', gap: '0.75rem', justifyContent: 'center' }}>
-              <button onClick={() => loadProjects()} className="btn btn-primary btn-sm" style={{ display: 'inline-flex', alignItems: 'center', gap: '0.4rem' }}>
-                <RefreshCw size={14} /> Retry Loading
-              </button>
-              <button onClick={onLogout} className="btn btn-secondary btn-sm" style={{ display: 'inline-flex', alignItems: 'center', gap: '0.4rem' }}>
-                <LogOut size={14} /> Re-login
-              </button>
+  if (workspaceStatus === 'initializing') {
+    return (
+      <div className="max-w-7xl" style={{ padding: '4rem 1.5rem', textAlign: 'center' }}>
+        <RefreshCw size={28} className="animate-spin" style={{ margin: '0 auto 1rem', color: 'var(--brand-gold)' }} />
+        <p style={{ color: 'var(--text-secondary)', margin: 0 }}>Loading Company Workspace...</p>
+      </div>
+    );
+  }
+
+  if (workspaceStatus === 'error' && loadError) {
+    return (
+      <div className="max-w-7xl" style={{ padding: '4rem 1.5rem', textAlign: 'center' }}>
+        <div style={{ background: 'rgba(239, 68, 68, 0.1)', color: '#ef4444', padding: '2rem 1.5rem', borderRadius: 'var(--radius-lg)', maxWidth: '520px', margin: '0 auto', border: '1px solid rgba(239, 68, 68, 0.25)' }}>
+          <AlertTriangle size={36} style={{ margin: '0 auto 1rem', color: '#ef4444' }} />
+          <h3 style={{ fontSize: '1.2rem', marginBottom: '0.5rem', color: '#fff', fontWeight: 600 }}>
+            {permissionError ? 'Workspace Permission Required' : 'Workspace Loading Error'}
+          </h3>
+          <p style={{ fontSize: '0.88rem', color: 'var(--text-secondary)', marginBottom: '1.25rem', lineHeight: 1.5 }}>{loadError}</p>
+          {organizations.length > 0 && (
+            <div style={{ marginBottom: '1.25rem' }}>
+              <select
+                aria-label="Workspace Organization"
+                value={selectedOrganizationId}
+                onChange={e => handleOrganizationChange(e.target.value)}
+                style={{
+                  padding: '0.55rem 1rem',
+                  fontSize: '0.88rem',
+                  fontWeight: 600,
+                  background: 'var(--bg-surface-raised)',
+                  borderColor: 'var(--border-medium)',
+                  color: '#fff',
+                  width: '100%',
+                }}
+              >
+                {organizations.map(org => (
+                  <option key={org.organizationId} value={org.organizationId}>
+                    {org.displayName} ({org.roleKeys.join(', ') || 'MEMBER'})
+                  </option>
+                ))}
+              </select>
             </div>
+          )}
+          <div style={{ display: 'flex', gap: '0.75rem', justifyContent: 'center', flexWrap: 'wrap' }}>
+            <button onClick={() => void initializeWorkspace()} className="btn btn-primary btn-sm" style={{ display: 'inline-flex', alignItems: 'center', gap: '0.4rem' }}>
+              <RefreshCw size={14} /> Retry Loading
+            </button>
+            {onOpenWorkspaceSelector && (
+              <button onClick={onOpenWorkspaceSelector} className="btn btn-secondary btn-sm">
+                Workspaces
+              </button>
+            )}
+            <button onClick={onLogout} className="btn btn-secondary btn-sm" style={{ display: 'inline-flex', alignItems: 'center', gap: '0.4rem' }}>
+              <LogOut size={14} /> Re-login
+            </button>
           </div>
         </div>
-      );
-    }
-    return (
-      <div className="max-w-7xl" style={{ padding: '4rem 0', textAlign: 'center' }}>
-        <RefreshCw size={28} className="animate-spin" style={{ margin: '0 auto 1rem', color: 'var(--brand-gold)' }} />
-        <p style={{ color: 'var(--text-secondary)' }}>Loading CRM Inventory System...</p>
       </div>
     );
   }
@@ -367,333 +744,652 @@ export const CrmDashboardView: React.FC<CrmDashboardViewProps> = ({ onLogout }) 
     }
   };
 
+  const activeOrgSummary = organizations.find(o => o.organizationId === selectedOrganizationId);
+  const organizationDisplayName = activeOrgSummary?.displayName || 'Company Workspace';
+  const activeRoleKeys = activeOrgSummary?.roleKeys || [];
+  const isAdmin = activeRoleKeys.length === 0 || activeRoleKeys.includes('OWNER') || activeRoleKeys.includes('ADMIN');
+  const canViewAudit = isAdmin || activeRoleKeys.includes('ANALYST');
+  const isNovaTenant = Boolean(workspaceConfig?.applicationProfile?.isNovaTenant || activeOrgSummary?.slug === 'nova');
+  const propertiesEnabled = Boolean(
+    workspaceConfig?.applicationProfile?.plotExplorerEnabled ||
+      workspaceConfig?.organization?.businessCategory === 'real_estate'
+  );
+  const activePrimaryNav: PrimaryNavKey = mapSectionToPrimaryNav(activeTab);
+
+  const PAGE_META: Record<PrimaryNavKey, { title: string; description: string }> = {
+    OVERVIEW: {
+      title: 'Overview',
+      description: `Business pulse, setup progress, and recommended priorities for ${organizationDisplayName}.`,
+    },
+    CUSTOMERS: {
+      title: 'Customers',
+      description: 'Customer directory, 360° relationship profiles, purchase records, follow-ups, and segments.',
+    },
+    PROPERTIES: {
+      title: isNovaTenant ? 'NOVA Properties & Plot Explorer' : 'Properties & Projects',
+      description: 'Projects, live inventory availability, interactive layouts, property matching, and readiness health.',
+    },
+    DATA_HUB: {
+      title: 'Data Hub',
+      description: 'Import Excel and CSV files, inspect data quality, and review potential duplicates or conflicts.',
+    },
+    INSIGHTS: {
+      title: 'Insights',
+      description: 'Unified 6-domain business analytics, evidence-backed next best actions, and open opportunities.',
+    },
+    CAMPAIGNS: {
+      title: 'Campaigns',
+      description: 'Plan consent-filtered audiences, manage templates, validate compliance, and approve campaigns.',
+    },
+    COMMUNICATIONS: {
+      title: 'Communications',
+      description: 'Monitor deliveries, inspect inbound customer replies, manage opt-outs, and configure channels.',
+    },
+    ASK_AI: {
+      title: 'Ask AI',
+      description: 'Ask natural-language business questions grounded in your authorized company records.',
+    },
+    SETTINGS: {
+      title: 'Settings',
+      description: 'Company profile, branding, team roles, AI privacy policies, integrations, and activity logs.',
+    },
+  };
+
+  const currentMeta = PAGE_META[activePrimaryNav];
+
   return (
-    <div style={{ display: 'flex', flexDirection: 'column', gap: '2rem', paddingBottom: '4rem' }}>
-      {/* Draft Publishing Sticky Bar */}
+    <>
       <PublishBar
         draftCount={draftCount}
         onPublish={handlePublishAllDrafts}
         onDiscard={handleDiscardAllDrafts}
       />
 
-      {/* CRM Navigation & Project Switcher Bar */}
-      <div style={{ background: 'var(--bg-surface)', borderBottom: '1px solid var(--border-subtle)', padding: '1.5rem 0' }}>
-        <div className="max-w-7xl">
-          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '1.5rem' }}>
-            <div style={{ display: 'flex', alignItems: 'center', gap: '1.5rem', flexWrap: 'wrap' }}>
-              <NovaLogo height={34} showSubtitle={false} />
+      <AppShell
+        activeNav={activePrimaryNav}
+        pageTitle={currentMeta.title}
+        pageDescription={currentMeta.description}
+        organizationName={organizationDisplayName}
+        organizationRole={activeRoleKeys.join(', ') || undefined}
+        companyLogoUrl={companyLogoUrl}
+        isNovaTenant={isNovaTenant}
+        propertiesEnabled={propertiesEnabled}
+        propertiesLabel={isNovaTenant ? 'Properties' : 'Properties'}
+        organizations={organizations}
+        selectedOrganizationId={selectedOrganizationId}
+        onSelectNav={nav => {
+          setCommInitialSubTab('INBOX');
+          handleTabChange(mapPrimaryNavToSection(nav));
+        }}
+        onSelectOrganization={orgId => void handleOrganizationChange(orgId)}
+        onOpenWorkspaceSelector={onOpenWorkspaceSelector}
+        onLogout={onLogout}
+        headerActions={
+          onOpenPublicShowcase && workspaceConfig?.settings?.publicCatalogEnabled !== false && propertiesEnabled ? (
+            <button
+              type="button"
+              className="btn btn-secondary btn-sm"
+              onClick={() => onOpenPublicShowcase(activeOrgSummary?.slug || 'nova')}
+            >
+              Public Storefront
+            </button>
+          ) : null
+        }
+      >
+        {permissionError && (
+          <div role="alert" style={{ padding: '0.65rem 0.95rem', marginBottom: '1rem', borderRadius: 'var(--radius-sm)', background: 'rgba(239,68,68,0.12)', border: '1px solid rgba(239,68,68,0.3)', color: '#fca5a5', fontSize: '0.84rem', fontWeight: 600 }}>
+            {permissionError}
+          </div>
+        )}
 
-              <div>
-                <span style={{ fontSize: '0.72rem', color: 'var(--brand-gold)', fontWeight: 600, textTransform: 'uppercase', letterSpacing: '0.05em' }}>
-                  Nova CRM
-                </span>
-                <h1 style={{ fontSize: '1.6rem', color: '#fff', margin: 0 }}>
-                  Manage Projects &amp; Inventory
-                </h1>
-              </div>
+        {isSwitchingOrg && (
+          <div style={{ padding: '0.65rem 1rem', marginBottom: '1rem', borderRadius: 'var(--radius-sm)', background: 'rgba(212, 175, 55, 0.12)', border: '1px solid rgba(212, 175, 55, 0.3)', color: 'var(--brand-gold)', fontSize: '0.84rem', display: 'flex', alignItems: 'center', gap: '0.5rem' }}>
+            <RefreshCw size={14} className="animate-spin" /> Switching organization workspace…
+          </div>
+        )}
 
-              {/* Project Switcher Dropdown & Add Button */}
-              <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem' }}>
-                <select
-                  value={selectedProjectId}
-                  onChange={e => setSelectedProjectId(e.target.value)}
-                  style={{
-                    padding: '0.65rem 1.25rem',
-                    fontSize: '0.95rem',
-                    fontWeight: 600,
-                    background: 'var(--bg-surface-raised)',
-                    borderColor: 'var(--border-medium)',
-                    color: '#fff'
-                  }}
-                >
-                  {projects.map(p => (
-                    <option key={p.id} value={p.id}>
-                      {p.name} ({p.project_type}) • {p.city}
-                    </option>
-                  ))}
-                </select>
+        {activePrimaryNav === 'OVERVIEW' && (
+          <LazyBoundary label="Overview">
+            <OverviewWorkspace
+              key={`ov-${selectedOrganizationId}`}
+              organizationId={selectedOrganizationId}
+              organizationName={organizationDisplayName}
+              workspaceConfig={workspaceConfig}
+              workspaceAnalytics={workspaceAnalytics}
+              analyticsWarning={analyticsWarning}
+              projects={projects}
+              propertiesCount={properties.length}
+              propertiesEnabled={propertiesEnabled}
+              isAdmin={isAdmin}
+              onNavigate={section => handleTabChange(section)}
+              onQuickAsk={q => {
+                setPendingQuickAsk(q);
+                handleTabChange('AI_BI');
+              }}
+              onCreateProject={() => setIsCreateProjectOpen(true)}
+              onRetryAnalytics={() => void loadAnalytics()}
+            />
+          </LazyBoundary>
+        )}
 
+        {activePrimaryNav === 'CUSTOMERS' && (
+          <LazyBoundary label="Customers">
+            <CustomersHubWorkspace
+              key={`custhub-${selectedOrganizationId}`}
+              organizationId={selectedOrganizationId}
+              dataVersion={workspaceDataVersion}
+              projects={projects}
+              propertiesEnabled={propertiesEnabled}
+              initialTab={
+                activeTab === 'PURCHASES'
+                  ? 'PURCHASES'
+                  : activeTab === 'RETENTION'
+                    ? 'FOLLOWUPS'
+                    : 'DIRECTORY'
+              }
+              onFindMatchingProperties={customerId => {
+                setPendingMatchCustomerId(customerId);
+                setPropertiesSubTab('MATCHING');
+                handleTabChange('PROPERTIES');
+              }}
+              onOpenCampaigns={() => handleTabChange('CAMPAIGNS')}
+              onAskAi={(prompt, ctx) => {
+                setPendingQuickAsk(prompt);
+                setPendingAiContext(ctx || null);
+                handleTabChange('AI_BI');
+              }}
+            />
+          </LazyBoundary>
+        )}
+
+        {activePrimaryNav === 'DATA_HUB' && (
+          <LazyBoundary label="Data Hub">
+            <DataHubShellWorkspace
+              key={`datahub-${selectedOrganizationId}`}
+              organizationId={selectedOrganizationId}
+              projects={projects}
+              currentProjectId={currentProject?.id || ''}
+              initialTab={activeTab === 'QUALITY' ? 'QUALITY' : 'IMPORT'}
+              propertiesEnabled={propertiesEnabled}
+              isAdmin={isAdmin}
+              onDataChanged={async () => {
+                await Promise.all([loadProjects(), loadAnalytics()]);
+                if (selectedProjectId) {
+                  await loadProjectInventory(selectedProjectId);
+                }
+                // Customer, follow-up, and retention modules retain their own
+                // local response state. Signal them only after the cleanup API
+                // has confirmed a committed deletion and the shell analytics
+                // have been requested again from the authoritative database.
+                setWorkspaceDataVersion(version => version + 1);
+              }}
+              onAskAi={(prompt, ctx) => {
+                setPendingQuickAsk(prompt);
+                setPendingAiContext(ctx || null);
+                handleTabChange('AI_BI');
+              }}
+            />
+          </LazyBoundary>
+        )}
+
+        {activePrimaryNav === 'INSIGHTS' && (
+          <LazyBoundary label="Insights">
+            <InsightsHubWorkspace
+              key={`inshub-${selectedOrganizationId}`}
+              organizationId={selectedOrganizationId}
+              projects={projects}
+              propertiesEnabled={propertiesEnabled}
+              onNavigate={section => handleTabChange(section)}
+            />
+          </LazyBoundary>
+        )}
+
+        {activePrimaryNav === 'CAMPAIGNS' && (
+          <LazyBoundary label="Campaigns">
+            <CampaignsHubWorkspace
+              key={`camp-${selectedOrganizationId}`}
+              organizationId={selectedOrganizationId}
+              projects={projects}
+              propertiesEnabled={propertiesEnabled}
+              isAdmin={isAdmin}
+              onOpenChannelSettings={() => {
+                setCommInitialSubTab('CHANNELS');
+                handleTabChange('COMMUNICATIONS');
+              }}
+              onAskAi={(prompt, ctx) => {
+                setPendingQuickAsk(prompt);
+                setPendingAiContext(ctx || null);
+                handleTabChange('AI_BI');
+              }}
+            />
+          </LazyBoundary>
+        )}
+
+        {activePrimaryNav === 'COMMUNICATIONS' && (
+          <LazyBoundary label="Communications">
+            <CommunicationsWorkspace
+              key={`comm-${selectedOrganizationId}`}
+              organizationId={selectedOrganizationId}
+              projects={projects}
+              initialSubTab={commInitialSubTab}
+              isAdmin={isAdmin}
+            />
+          </LazyBoundary>
+        )}
+
+        {activePrimaryNav === 'ASK_AI' && (
+          <LazyBoundary label="Ask AI">
+            <AiBusinessIntelligenceWorkspace
+              key={`aibi-${selectedOrganizationId}`}
+              organizationId={selectedOrganizationId}
+              projects={projects}
+              propertiesEnabled={propertiesEnabled}
+              streamlined
+              initialQuestion={pendingQuickAsk}
+              onInitialQuestionConsumed={() => setPendingQuickAsk(null)}
+              initialContext={pendingAiContext}
+              onInitialContextConsumed={() => setPendingAiContext(null)}
+            />
+          </LazyBoundary>
+        )}
+
+        {activePrimaryNav === 'SETTINGS' && (
+          <LazyBoundary label="Settings">
+            <SettingsHubWorkspace
+              key={`sethub-${selectedOrganizationId}`}
+              organizationId={selectedOrganizationId}
+              initialTab={
+                activeTab === 'TEAM'
+                  ? 'TEAM'
+                  : activeTab === 'AUDIT'
+                    ? 'ACTIVITY'
+                    : 'PROFILE'
+              }
+              isAdmin={isAdmin}
+              canViewAudit={canViewAudit}
+              onConfigUpdated={initializeWorkspace}
+              onOpenCommunicationsChannels={() => {
+                setCommInitialSubTab('CHANNELS');
+                handleTabChange('COMMUNICATIONS');
+              }}
+            />
+          </LazyBoundary>
+        )}
+
+        {activePrimaryNav === 'PROPERTIES' && (
+          <div style={{ display: 'flex', flexDirection: 'column', gap: '1rem' }}>
+            {/* Project Switcher & Contextual Property Actions */}
+            <div
+              style={{
+                background: 'var(--bg-surface)',
+                border: '1px solid var(--border-medium)',
+                borderRadius: 'var(--radius-md)',
+                padding: '0.9rem 1rem',
+                display: 'flex',
+                justifyContent: 'space-between',
+                alignItems: 'center',
+                flexWrap: 'wrap',
+                gap: '0.75rem',
+              }}
+            >
+              <div style={{ display: 'flex', alignItems: 'center', gap: '0.55rem', flexWrap: 'wrap' }}>
+                {projects.length > 0 ? (
+                  <select
+                    aria-label="Active Project"
+                    value={selectedProjectId}
+                    onChange={e => handleProjectSelect(e.target.value)}
+                    style={{
+                      padding: '0.5rem 0.9rem',
+                      fontSize: '0.88rem',
+                      fontWeight: 600,
+                      background: 'var(--bg-surface-raised)',
+                      border: '1px solid var(--border-medium)',
+                      borderRadius: 'var(--radius-sm)',
+                      color: '#fff',
+                    }}
+                  >
+                    {projects.map(p => (
+                      <option key={p.id} value={p.id}>
+                        {p.name} ({p.project_type}) • {p.city}
+                      </option>
+                    ))}
+                  </select>
+                ) : (
+                  <span style={{ fontSize: '0.84rem', color: 'var(--text-muted)' }}>
+                    No projects yet in this workspace
+                  </span>
+                )}
                 <button
+                  type="button"
                   className="btn btn-outline-gold btn-sm"
                   onClick={() => setIsCreateProjectOpen(true)}
-                  style={{ display: 'flex', alignItems: 'center', gap: '0.35rem', whiteSpace: 'nowrap' }}
-                  title="Create New Project"
+                  style={{ display: 'inline-flex', alignItems: 'center', gap: '0.35rem' }}
                 >
-                  <PlusCircle size={15} /> + Create Project
+                  <PlusCircle size={14} /> Create Project
                 </button>
               </div>
-            </div>
 
-            <div style={{ display: 'flex', alignItems: 'center', gap: '0.75rem', flexWrap: 'wrap' }}>
-              <button 
-                className="btn btn-secondary btn-sm"
-                onClick={() => setIsImportWizardOpen(true)}
-              >
-                <FileSpreadsheet size={15} /> Import Excel
-              </button>
-
-              <button 
-                className="btn btn-secondary btn-sm"
-                onClick={() => {
-                  setLayoutUploadName(`${currentProject.name} Official Layout`);
-                  setIsLayoutModalOpen(true);
-                }}
-              >
-                <Layers size={15} /> Upload Layout
-              </button>
-
-              <button 
-                className="btn btn-secondary btn-sm"
-                onClick={() => {
-                  setReconfigType(currentProject.project_type === 'PLOT' ? 'APARTMENT' : 'PLOT');
-                  setIsReconfigOpen(true);
-                }}
-                title="Reconfigure Project Type (e.g. PLOT -> APARTMENT)"
-              >
-                <Settings size={15} /> Project Settings
-              </button>
-
-              <button 
-                className="btn btn-secondary btn-sm"
-                onClick={() => {
-                  setClearInventoryInput('');
-                  setIsClearInventoryOpen(true);
-                }}
-                style={{ color: '#f59e0b', borderColor: 'rgba(245, 158, 11, 0.35)' }}
-                title={`Clear/Replace Inventory for ${currentProject.name}`}
-              >
-                <Trash2 size={15} /> Clear Inventory
-              </button>
-
-              <button 
-                className="btn btn-secondary btn-sm"
-                onClick={() => setIsDeleteProjectOpen(true)}
-                style={{ color: '#ef4444' }}
-                title="Delete Current Project"
-              >
-                <Trash2 size={15} /> Delete Project
-              </button>
-
-              <button 
-                className="btn btn-secondary btn-sm"
-                onClick={onLogout}
-                style={{ color: 'var(--text-secondary)' }}
-              >
-                <LogOut size={15} /> Logout
-              </button>
-            </div>
-          </div>
-
-          {/* Quick Metrics Bar */}
-          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(180px, 1fr))', gap: '1rem', marginTop: '1.5rem' }}>
-            <div style={{ background: 'var(--bg-surface-raised)', padding: '0.85rem 1rem', borderRadius: 'var(--radius-sm)', border: '1px solid var(--border-subtle)' }}>
-              <div style={{ fontSize: '0.72rem', color: 'var(--text-muted)', textTransform: 'uppercase' }}>Project Type</div>
-              <div style={{ fontSize: '1.1rem', fontWeight: 700, color: 'var(--brand-gold)' }}>{currentProject.project_type}</div>
-            </div>
-
-            <div style={{ background: 'var(--bg-surface-raised)', padding: '0.85rem 1rem', borderRadius: 'var(--radius-sm)', border: '1px solid var(--border-subtle)' }}>
-              <div style={{ fontSize: '0.72rem', color: 'var(--text-muted)', textTransform: 'uppercase' }}>Available Units</div>
-              <div style={{ fontSize: '1.1rem', fontWeight: 700, color: 'var(--status-available)' }}>{currentProject.stats.available}</div>
-            </div>
-
-            <div style={{ background: 'var(--bg-surface-raised)', padding: '0.85rem 1rem', borderRadius: 'var(--radius-sm)', border: '1px solid var(--border-subtle)' }}>
-              <div style={{ fontSize: '0.72rem', color: 'var(--text-muted)', textTransform: 'uppercase' }}>Booked / Registered</div>
-              <div style={{ fontSize: '1.1rem', fontWeight: 700, color: 'var(--status-booked)' }}>{currentProject.stats.booked + currentProject.stats.registered}</div>
-            </div>
-
-            <div style={{ background: 'var(--bg-surface-raised)', padding: '0.85rem 1rem', borderRadius: 'var(--radius-sm)', border: '1px solid var(--border-subtle)' }}>
-              <div style={{ fontSize: '0.72rem', color: 'var(--text-muted)', textTransform: 'uppercase' }}>Total Database Inventory</div>
-              <div style={{ fontSize: '1.1rem', fontWeight: 700, color: '#fff' }}>{currentProject.stats.total_inventory}</div>
-            </div>
-          </div>
-        </div>
-      </div>
-
-      {/* Main CRM Content Area */}
-      <div className="max-w-7xl" style={{ width: '100%' }}>
-        {/* Navigation Tabs */}
-        <div style={{ display: 'flex', gap: '0.5rem', marginBottom: '1.5rem', borderBottom: '1px solid var(--border-subtle)', paddingBottom: '0.5rem', flexWrap: 'wrap' }}>
-          <button
-            className={`btn btn-sm ${activeTab === 'INVENTORY' ? 'btn-primary' : 'btn-secondary'}`}
-            onClick={() => setActiveTab('INVENTORY')}
-          >
-            <Layers size={15} /> Inventory Management ({properties.length})
-          </button>
-          <button
-            className={`btn btn-sm ${activeTab === 'HEALTH' ? 'btn-primary' : 'btn-secondary'}`}
-            onClick={() => setActiveTab('HEALTH')}
-          >
-            <ShieldCheck size={15} /> Project Health & Readiness ({projectHealth ? `${projectHealth.readinessScore}%` : '100%'})
-          </button>
-          <button
-            className={`btn btn-sm ${activeTab === 'AUDIT' ? 'btn-primary' : 'btn-secondary'}`}
-            onClick={() => setActiveTab('AUDIT')}
-          >
-            <Settings size={15} /> Operational Audit Trail
-          </button>
-        </div>
-
-        {activeTab === 'INVENTORY' ? (
-          <InventoryTable
-            properties={properties}
-            project={currentProject}
-            onAddProperty={() => {
-              setEditingProperty(null);
-              setIsEditModalOpen(true);
-            }}
-            onEditProperty={p => {
-              setEditingProperty(p);
-              setIsEditModalOpen(true);
-            }}
-            onStageStatus={handleStageStatus}
-            onArchiveProperty={handleArchiveProperty}
-            onOpenMapper={p => {
-              setMappingProperty(p);
-              setIsMapperOpen(true);
-            }}
-          />
-        ) : activeTab === 'HEALTH' ? (
-          <div style={{ display: 'flex', flexDirection: 'column', gap: '1.5rem' }}>
-            {/* Deterministic Readiness Gauge Card */}
-            <div style={{ background: 'var(--bg-surface)', padding: '1.75rem', borderRadius: 'var(--radius-md)', border: '1px solid var(--border-medium)' }}>
-              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', flexWrap: 'wrap', gap: '1rem', marginBottom: '1.5rem' }}>
-                <div>
-                  <span style={{ fontSize: '0.75rem', color: 'var(--brand-gold)', fontWeight: 700, textTransform: 'uppercase', letterSpacing: '0.05em' }}>
-                    Deterministic Quality Standard
-                  </span>
-                  <h3 style={{ fontSize: '1.4rem', color: '#fff', margin: '0.25rem 0 0' }}>
-                    {currentProject.name} • Readiness Assessment
-                  </h3>
+              {currentProject && (
+                <div style={{ display: 'flex', alignItems: 'center', gap: '0.45rem', flexWrap: 'wrap' }}>
+                  <button type="button" className="btn btn-secondary btn-sm" onClick={() => setIsImportWizardOpen(true)}>
+                    <FileSpreadsheet size={14} /> Import Excel
+                  </button>
+                  <button
+                    type="button"
+                    className="btn btn-secondary btn-sm"
+                    onClick={() => {
+                      setLayoutUploadName(`${currentProject.name} Official Layout`);
+                      setIsLayoutModalOpen(true);
+                    }}
+                  >
+                    <Layers size={14} /> Upload Layout
+                  </button>
+                  <button
+                    type="button"
+                    className="btn btn-secondary btn-sm"
+                    onClick={() => {
+                      setReconfigType(currentProject.project_type === 'PLOT' ? 'APARTMENT' : 'PLOT');
+                      setIsReconfigOpen(true);
+                    }}
+                  >
+                    <Settings size={14} /> Project Settings
+                  </button>
+                  <button
+                    type="button"
+                    className="btn btn-secondary btn-sm"
+                    onClick={() => {
+                      setClearInventoryInput('');
+                      setIsClearInventoryOpen(true);
+                    }}
+                    style={{ color: '#f59e0b' }}
+                  >
+                    <Trash2 size={14} /> Clear Inventory
+                  </button>
+                  <button
+                    type="button"
+                    className="btn btn-secondary btn-sm"
+                    onClick={() => setIsDeleteProjectOpen(true)}
+                    style={{ color: '#ef4444' }}
+                  >
+                    <Trash2 size={14} /> Delete Project
+                  </button>
                 </div>
+              )}
+            </div>
 
-                <div style={{ textAlign: 'right' }}>
-                  <div style={{ fontSize: '2rem', fontWeight: 800, color: projectHealth?.readinessScore >= 90 ? 'var(--status-available)' : (projectHealth?.readinessScore >= 60 ? 'var(--brand-gold)' : '#ef4444') }}>
-                    {projectHealth?.readinessScore ?? 100}%
+            {/* Properties Sub-Tabs */}
+            <div className="viyaan-subtabs" role="tablist" aria-label="Properties Workspace Sections">
+              {[
+                ...(workspaceConfig?.applicationProfile?.plotExplorerEnabled
+                  ? [{ key: 'EXPLORER' as const, label: isNovaTenant ? 'NOVA Plot Explorer' : 'Plot Explorer' }]
+                  : []),
+                { key: 'DISCOVERY' as const, label: 'Overview & Discovery' },
+                { key: 'INVENTORY' as const, label: `Inventory (${properties.length})` },
+                { key: 'MATCHING' as const, label: 'Property Matching' },
+                { key: 'HEALTH' as const, label: `Project Health (${projectHealth ? `${projectHealth.readinessScore}%` : '—'})` },
+              ].map(t => (
+                <button
+                  key={t.key}
+                  type="button"
+                  role="tab"
+                  aria-selected={propertiesSubTab === t.key}
+                  className={`btn btn-sm ${propertiesSubTab === t.key ? 'btn-primary' : 'btn-secondary'}`}
+                  onClick={() => {
+                    setPropertiesSubTab(t.key);
+                    if (t.key === 'EXPLORER') handleTabChange('PLOT_EXPLORER');
+                    else if (t.key === 'INVENTORY') handleTabChange('INVENTORY');
+                    else if (t.key === 'HEALTH') handleTabChange('HEALTH');
+                  }}
+                >
+                  {t.label}
+                </button>
+              ))}
+            </div>
+
+            {propertiesSubTab === 'DISCOVERY' && (
+              <LazyBoundary label="Property Discovery">
+                <PropertyDiscoveryPanel
+                  key={`propdisc-${selectedOrganizationId}`}
+                  organizationId={selectedOrganizationId}
+                  projects={projects}
+                  plotExplorerEnabled={Boolean(workspaceConfig?.applicationProfile?.plotExplorerEnabled)}
+                  onOpenProjectInExplorer={projectId => {
+                    handleProjectSelect(projectId);
+                    setPropertiesSubTab('EXPLORER');
+                    handleTabChange('PLOT_EXPLORER');
+                  }}
+                  onAskAi={(prompt, ctx) => {
+                    setPendingQuickAsk(prompt);
+                    setPendingAiContext(ctx || null);
+                    handleTabChange('AI_BI');
+                  }}
+                />
+              </LazyBoundary>
+            )}
+
+            {propertiesSubTab === 'EXPLORER' && workspaceConfig?.applicationProfile?.plotExplorerEnabled && (
+              <LazyBoundary label="Plot Explorer">
+                <TenantPlotExplorerWorkspace
+                  key={`explorer-${selectedOrganizationId}`}
+                  applicationName={workspaceConfig?.applicationProfile?.applicationName || 'Plot Explorer'}
+                  organizationDisplayName={organizationDisplayName}
+                  projects={projects}
+                  currentProject={currentProject}
+                  properties={properties}
+                  layout={layout}
+                  buildings={buildings}
+                  publicStorefrontSlug={activeOrgSummary?.slug}
+                  publicStorefrontEnabled={workspaceConfig?.settings?.publicCatalogEnabled !== false}
+                  onSelectProject={handleProjectSelect}
+                  onOpenCreateProject={() => setIsCreateProjectOpen(true)}
+                  onOpenInventoryManagement={() => {
+                    setPropertiesSubTab('INVENTORY');
+                    handleTabChange('INVENTORY');
+                  }}
+                  onOpenLayoutManager={() => {
+                    if (currentProject) {
+                      setLayoutUploadName(`${currentProject.name} Official Layout`);
+                      setIsLayoutModalOpen(true);
+                    }
+                  }}
+                  onOpenPublicStorefront={onOpenPublicShowcase}
+                />
+              </LazyBoundary>
+            )}
+
+            {propertiesSubTab === 'INVENTORY' && (
+              <LazyBoundary label="Inventory">
+                {currentProject ? (
+                  <InventoryTable
+                    properties={properties}
+                    project={currentProject}
+                    onAddProperty={() => {
+                      setEditingProperty(null);
+                      setIsEditModalOpen(true);
+                    }}
+                    onEditProperty={p => {
+                      setEditingProperty(p);
+                      setIsEditModalOpen(true);
+                    }}
+                    onStageStatus={handleStageStatus}
+                    onArchiveProperty={handleArchiveProperty}
+                    onOpenMapper={p => {
+                      setMappingProperty(p);
+                      setIsMapperOpen(true);
+                    }}
+                  />
+                ) : (
+                  <div style={{ background: 'var(--bg-surface)', border: '1px solid var(--border-medium)', borderRadius: 'var(--radius-md)', padding: '1.5rem', color: 'var(--text-muted)' }}>
+                    No projects created in this organization yet. Create a project above or import records in Data Hub.
                   </div>
-                  <span className={`badge ${projectHealth?.readinessStatus === 'READY' ? 'badge-available' : (projectHealth?.readinessStatus === 'NEEDS_ATTENTION' ? 'badge-draft' : 'badge-sold')}`}>
-                    {projectHealth?.readinessStatus ?? 'READY'}
-                  </span>
-                </div>
-              </div>
+                )}
+              </LazyBoundary>
+            )}
 
-              {/* Checklist */}
-              <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(220px, 1fr))', gap: '1rem', background: 'var(--bg-surface-raised)', padding: '1.25rem', borderRadius: 'var(--radius-sm)' }}>
-                <div style={{ display: 'flex', alignItems: 'center', gap: '0.65rem' }}>
-                  <CheckCircle2 size={18} color={projectHealth?.checklist?.projectInfo ? 'var(--status-available)' : '#ef4444'} />
-                  <div>
-                    <div style={{ fontSize: '0.85rem', fontWeight: 600, color: '#fff' }}>Master Metadata</div>
-                    <div style={{ fontSize: '0.72rem', color: 'var(--text-muted)' }}>Name, Location, Highlights</div>
-                  </div>
-                </div>
+            {propertiesSubTab === 'MATCHING' && (
+              <LazyBoundary label="Property Matching">
+                <RealEstateMatchingPanel
+                  key={`match-${selectedOrganizationId}`}
+                  projectSummaries={projects.map(p => ({ projectId: p.id, name: p.name, city: p.city }))}
+                  initialCustomerId={pendingMatchCustomerId}
+                  onInitialCustomerConsumed={() => setPendingMatchCustomerId(null)}
+                  onAskAi={(prompt, ctx) => {
+                    setPendingQuickAsk(prompt);
+                    setPendingAiContext(ctx || null);
+                    handleTabChange('AI_BI');
+                  }}
+                />
+              </LazyBoundary>
+            )}
 
-                <div style={{ display: 'flex', alignItems: 'center', gap: '0.65rem' }}>
-                  <CheckCircle2 size={18} color={projectHealth?.checklist?.layoutPublished ? 'var(--status-available)' : '#ef4444'} />
-                  <div>
-                    <div style={{ fontSize: '0.85rem', fontWeight: 600, color: '#fff' }}>Official CAD Layout</div>
-                    <div style={{ fontSize: '0.72rem', color: 'var(--text-muted)' }}>{projectHealth?.layoutStatus}</div>
-                  </div>
-                </div>
-
-                <div style={{ display: 'flex', alignItems: 'center', gap: '0.65rem' }}>
-                  <CheckCircle2 size={18} color={projectHealth?.checklist?.layoutAnalysisVerified ? 'var(--status-available)' : 'var(--brand-gold)' } />
-                  <div>
-                    <div style={{ fontSize: '0.85rem', fontWeight: 600, color: '#fff' }}>Layout Intelligence</div>
-                    <div style={{ fontSize: '0.72rem', color: 'var(--text-muted)' }}>{projectHealth?.layoutAnalysisStatus}</div>
-                  </div>
-                </div>
-
-                <div style={{ display: 'flex', alignItems: 'center', gap: '0.65rem' }}>
-                  <CheckCircle2 size={18} color={projectHealth?.checklist?.cleanDataQuality ? 'var(--status-available)' : '#ef4444'} />
-                  <div>
-                    <div style={{ fontSize: '0.85rem', fontWeight: 600, color: '#fff' }}>Clean Data Quality</div>
-                    <div style={{ fontSize: '0.72rem', color: 'var(--text-muted)' }}>0 Duplicates • 0 Missing Extents</div>
-                  </div>
-                </div>
-              </div>
-            </div>
-
-            {/* Layout Intelligence Observations Card */}
-            {layoutAnalysis && (
-              <div style={{ background: 'var(--bg-surface)', padding: '1.75rem', borderRadius: 'var(--radius-md)', border: '1px solid var(--border-subtle)' }}>
-                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '1.25rem' }}>
-                  <div>
-                    <span style={{ fontSize: '0.72rem', color: 'var(--brand-gold)', fontWeight: 700, textTransform: 'uppercase' }}>
-                      Official Visual Grounding
-                    </span>
-                    <h4 style={{ fontSize: '1.15rem', color: '#fff', margin: 0 }}>
-                      Layout Intelligence Observations ({layoutAnalysis.projectName})
-                    </h4>
-                  </div>
-                  <span className="badge badge-available" style={{ fontSize: '0.72rem' }}>
-                    Confidence: {(layoutAnalysis.confidence?.overall * 100).toFixed(0)}%
-                  </span>
-                </div>
-
-                <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(280px, 1fr))', gap: '1.25rem' }}>
-                  <div style={{ background: 'var(--bg-surface-raised)', padding: '1rem', borderRadius: 'var(--radius-sm)' }}>
-                    <div style={{ fontSize: '0.82rem', fontWeight: 700, color: 'var(--brand-gold)', marginBottom: '0.5rem' }}>
-                      Roads & Corridors ({layoutAnalysis.roads?.length || 0})
+            {propertiesSubTab === 'HEALTH' && (
+              currentProject ? (
+                <div style={{ display: 'flex', flexDirection: 'column', gap: '1.5rem' }}>
+                  <div style={{ background: 'var(--bg-surface)', padding: '1.5rem', borderRadius: 'var(--radius-md)', border: '1px solid var(--border-medium)' }}>
+                    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', flexWrap: 'wrap', gap: '1rem', marginBottom: '1.25rem' }}>
+                      <div>
+                        <span style={{ fontSize: '0.75rem', color: 'var(--brand-gold)', fontWeight: 700, textTransform: 'uppercase', letterSpacing: '0.05em' }}>
+                          Deterministic Quality Standard
+                        </span>
+                        <h3 style={{ fontSize: '1.3rem', color: '#fff', margin: '0.25rem 0 0' }}>
+                          {currentProject.name} • Readiness Assessment
+                        </h3>
+                      </div>
+                      <div style={{ textAlign: 'right' }}>
+                        <div style={{ fontSize: '1.85rem', fontWeight: 800, color: projectHealth?.readinessScore >= 90 ? 'var(--status-available)' : (projectHealth?.readinessScore >= 60 ? 'var(--brand-gold)' : '#ef4444') }}>
+                          {projectHealth?.readinessScore ?? 100}%
+                        </div>
+                        <span className={`badge ${projectHealth?.readinessStatus === 'READY' ? 'badge-available' : (projectHealth?.readinessStatus === 'NEEDS_ATTENTION' ? 'badge-draft' : 'badge-sold')}`}>
+                          {projectHealth?.readinessStatus ?? 'READY'}
+                        </span>
+                      </div>
                     </div>
-                    <ul style={{ margin: 0, paddingLeft: '1.2rem', fontSize: '0.82rem', color: 'var(--text-secondary)' }}>
-                      {layoutAnalysis.roads?.map((r: string, idx: number) => <li key={idx}>{r}</li>)}
-                    </ul>
+
+                    <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(210px, 1fr))', gap: '0.9rem', background: 'var(--bg-surface-raised)', padding: '1.1rem', borderRadius: 'var(--radius-sm)' }}>
+                      <div style={{ display: 'flex', alignItems: 'center', gap: '0.6rem' }}>
+                        <CheckCircle2 size={18} color={projectHealth?.checklist?.projectInfo ? 'var(--status-available)' : '#ef4444'} />
+                        <div>
+                          <div style={{ fontSize: '0.85rem', fontWeight: 600, color: '#fff' }}>Master Metadata</div>
+                          <div style={{ fontSize: '0.72rem', color: 'var(--text-muted)' }}>Name, Location, Highlights</div>
+                        </div>
+                      </div>
+                      <div style={{ display: 'flex', alignItems: 'center', gap: '0.6rem' }}>
+                        <CheckCircle2 size={18} color={projectHealth?.checklist?.layoutPublished ? 'var(--status-available)' : '#ef4444'} />
+                        <div>
+                          <div style={{ fontSize: '0.85rem', fontWeight: 600, color: '#fff' }}>Official CAD Layout</div>
+                          <div style={{ fontSize: '0.72rem', color: 'var(--text-muted)' }}>{projectHealth?.layoutStatus}</div>
+                        </div>
+                      </div>
+                      <div style={{ display: 'flex', alignItems: 'center', gap: '0.6rem' }}>
+                        <CheckCircle2 size={18} color={projectHealth?.checklist?.layoutAnalysisVerified ? 'var(--status-available)' : 'var(--brand-gold)'} />
+                        <div>
+                          <div style={{ fontSize: '0.85rem', fontWeight: 600, color: '#fff' }}>Layout Intelligence</div>
+                          <div style={{ fontSize: '0.72rem', color: 'var(--text-muted)' }}>{projectHealth?.layoutAnalysisStatus}</div>
+                        </div>
+                      </div>
+                      <div style={{ display: 'flex', alignItems: 'center', gap: '0.6rem' }}>
+                        <CheckCircle2 size={18} color={projectHealth?.checklist?.cleanDataQuality ? 'var(--status-available)' : '#ef4444'} />
+                        <div>
+                          <div style={{ fontSize: '0.85rem', fontWeight: 600, color: '#fff' }}>Clean Data Quality</div>
+                          <div style={{ fontSize: '0.72rem', color: 'var(--text-muted)' }}>0 Duplicates • 0 Missing Extents</div>
+                        </div>
+                      </div>
+                    </div>
                   </div>
 
-                  <div style={{ background: 'var(--bg-surface-raised)', padding: '1rem', borderRadius: 'var(--radius-sm)' }}>
-                    <div style={{ fontSize: '0.82rem', fontWeight: 700, color: 'var(--brand-gold)', marginBottom: '0.5rem' }}>
-                      Parks & OSR Reserves ({layoutAnalysis.parks?.length || 0})
+                  {layoutAnalysis && (
+                    <div style={{ background: 'var(--bg-surface)', padding: '1.5rem', borderRadius: 'var(--radius-md)', border: '1px solid var(--border-subtle)' }}>
+                      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '1rem', flexWrap: 'wrap', gap: '0.5rem' }}>
+                        <div>
+                          <span style={{ fontSize: '0.72rem', color: 'var(--brand-gold)', fontWeight: 700, textTransform: 'uppercase' }}>
+                            Official Visual Grounding
+                          </span>
+                          <h4 style={{ fontSize: '1.1rem', color: '#fff', margin: 0 }}>
+                            Layout Intelligence Observations ({layoutAnalysis.projectName})
+                          </h4>
+                        </div>
+                        <span className="badge badge-available" style={{ fontSize: '0.72rem' }}>
+                          Confidence: {(layoutAnalysis.confidence?.overall * 100).toFixed(0)}%
+                        </span>
+                      </div>
+                      <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(260px, 1fr))', gap: '1rem' }}>
+                        <div style={{ background: 'var(--bg-surface-raised)', padding: '1rem', borderRadius: 'var(--radius-sm)' }}>
+                          <div style={{ fontSize: '0.82rem', fontWeight: 700, color: 'var(--brand-gold)', marginBottom: '0.5rem' }}>
+                            Roads &amp; Corridors ({layoutAnalysis.roads?.length || 0})
+                          </div>
+                          <ul style={{ margin: 0, paddingLeft: '1.2rem', fontSize: '0.82rem', color: 'var(--text-secondary)' }}>
+                            {layoutAnalysis.roads?.map((r: string, idx: number) => <li key={idx}>{r}</li>)}
+                          </ul>
+                        </div>
+                        <div style={{ background: 'var(--bg-surface-raised)', padding: '1rem', borderRadius: 'var(--radius-sm)' }}>
+                          <div style={{ fontSize: '0.82rem', fontWeight: 700, color: 'var(--brand-gold)', marginBottom: '0.5rem' }}>
+                            Parks &amp; OSR Reserves ({layoutAnalysis.parks?.length || 0})
+                          </div>
+                          <ul style={{ margin: 0, paddingLeft: '1.2rem', fontSize: '0.82rem', color: 'var(--text-secondary)' }}>
+                            {layoutAnalysis.parks?.map((p: string, idx: number) => <li key={idx}>{p}</li>)}
+                          </ul>
+                        </div>
+                        <div style={{ background: 'var(--bg-surface-raised)', padding: '1rem', borderRadius: 'var(--radius-sm)' }}>
+                          <div style={{ fontSize: '0.82rem', fontWeight: 700, color: 'var(--brand-gold)', marginBottom: '0.5rem' }}>
+                            Approved Utilities &amp; Infrastructure
+                          </div>
+                          <ul style={{ margin: 0, paddingLeft: '1.2rem', fontSize: '0.82rem', color: 'var(--text-secondary)' }}>
+                            {layoutAnalysis.amenities?.map((a: string, idx: number) => <li key={idx}>{a}</li>)}
+                          </ul>
+                        </div>
+                      </div>
                     </div>
-                    <ul style={{ margin: 0, paddingLeft: '1.2rem', fontSize: '0.82rem', color: 'var(--text-secondary)' }}>
-                      {layoutAnalysis.parks?.map((p: string, idx: number) => <li key={idx}>{p}</li>)}
-                    </ul>
-                  </div>
-
-                  <div style={{ background: 'var(--bg-surface-raised)', padding: '1rem', borderRadius: 'var(--radius-sm)' }}>
-                    <div style={{ fontSize: '0.82rem', fontWeight: 700, color: 'var(--brand-gold)', marginBottom: '0.5rem' }}>
-                      Approved Utilities & Infrastructure
-                    </div>
-                    <ul style={{ margin: 0, paddingLeft: '1.2rem', fontSize: '0.82rem', color: 'var(--text-secondary)' }}>
-                      {layoutAnalysis.amenities?.map((a: string, idx: number) => <li key={idx}>{a}</li>)}
-                    </ul>
-                  </div>
+                  )}
                 </div>
-              </div>
+              ) : (
+                <div style={{ background: 'var(--bg-surface)', border: '1px solid var(--border-medium)', borderRadius: 'var(--radius-md)', padding: '1.5rem', color: 'var(--text-muted)' }}>
+                  No projects exist in this organization yet. Create a project to inspect Project Health readiness metrics.
+                </div>
+              )
             )}
           </div>
-        ) : (
-          <AuditLogViewer projectId={currentProject.id} />
         )}
-      </div>
+      </AppShell>
 
       {/* Edit Property Modal */}
-      {isEditModalOpen && (
-        <PropertyEditModal
-          property={editingProperty}
-          project={currentProject}
-          buildings={buildings}
-          onClose={() => setIsEditModalOpen(false)}
-          onSave={handleSaveProperty}
-        />
+      {isEditModalOpen && currentProject && (
+        <LazyBoundary label="Property Editor">
+          <PropertyEditModal
+            property={editingProperty}
+            project={currentProject}
+            buildings={buildings}
+            onClose={() => setIsEditModalOpen(false)}
+            onSave={handleSaveProperty}
+          />
+        </LazyBoundary>
       )}
 
       {/* Excel Import Wizard */}
-      {isImportWizardOpen && (
-        <ExcelImportWizard
-          project={currentProject}
-          onClose={() => setIsImportWizardOpen(false)}
-          onImportComplete={async () => {
-            await loadProjects();
-            await loadProjectInventory(selectedProjectId);
-          }}
-        />
+      {isImportWizardOpen && currentProject && (
+        <LazyBoundary label="Excel Import Wizard">
+          <ExcelImportWizard
+            project={currentProject}
+            onClose={() => setIsImportWizardOpen(false)}
+            onImportComplete={async () => {
+              await loadProjects();
+              await loadProjectInventory(selectedProjectId);
+            }}
+          />
+        </LazyBoundary>
       )}
 
       {/* Layout Upload & Lifecycle Management Modal */}
-      {isLayoutModalOpen && (
-        <div className="modal-overlay" onClick={() => setIsLayoutModalOpen(false)}>
+      {isLayoutModalOpen && currentProject && (
+        <div
+          className="modal-overlay"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="modal-layout-manager-title"
+          onClick={() => !isUploadingLayout && setIsLayoutModalOpen(false)}
+        >
           <div className="modal-content" style={{ maxWidth: '640px', maxHeight: '90vh', overflowY: 'auto' }} onClick={e => e.stopPropagation()}>
             <div className="modal-header">
-              <h3 style={{ fontSize: '1.2rem', color: '#fff', margin: 0, display: 'flex', alignItems: 'center', gap: '0.45rem' }}>
+              <h3 id="modal-layout-manager-title" style={{ fontSize: '1.2rem', color: '#fff', margin: 0, display: 'flex', alignItems: 'center', gap: '0.45rem' }}>
                 <Layers size={18} color="var(--brand-gold)" /> Official Layout Lifecycle Manager
               </h3>
             </div>
@@ -885,22 +1581,30 @@ export const CrmDashboardView: React.FC<CrmDashboardViewProps> = ({ onLogout }) 
 
       {/* Layout Coordinate Mapper Tool */}
       {isMapperOpen && mappingProperty && (
-        <LayoutMapperTool
-          property={mappingProperty}
-          layout={layout}
-          onClose={() => setIsMapperOpen(false)}
-          onSaved={async () => {
-            await loadProjectInventory(selectedProjectId);
-          }}
-        />
+        <LazyBoundary label="Layout Mapper">
+          <LayoutMapperTool
+            property={mappingProperty}
+            layout={layout}
+            onClose={() => setIsMapperOpen(false)}
+            onSaved={async () => {
+              await loadProjectInventory(selectedProjectId);
+            }}
+          />
+        </LazyBoundary>
       )}
 
       {/* Project Reconfiguration Modal (e.g. PLOT -> APARTMENT) */}
-      {isReconfigOpen && (
-        <div className="modal-overlay" onClick={() => setIsReconfigOpen(false)}>
+      {isReconfigOpen && currentProject && (
+        <div
+          className="modal-overlay"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="modal-reconfig-project-title"
+          onClick={() => setIsReconfigOpen(false)}
+        >
           <div className="modal-content" style={{ maxWidth: '520px' }} onClick={e => e.stopPropagation()}>
             <div className="modal-header">
-              <h3 style={{ fontSize: '1.2rem', color: '#fff', margin: 0 }}>
+              <h3 id="modal-reconfig-project-title" style={{ fontSize: '1.2rem', color: '#fff', margin: 0 }}>
                 Reconfigure Project Classification
               </h3>
             </div>
@@ -931,7 +1635,7 @@ export const CrmDashboardView: React.FC<CrmDashboardViewProps> = ({ onLogout }) 
                 <textarea
                   rows={3}
                   required
-                  placeholder="e.g. Nova company board decision to construct multi-storey apartments..."
+                  placeholder="e.g. Board decision to transition project into multi-storey residences..."
                   value={reconfigReason}
                   onChange={e => setReconfigReason(e.target.value)}
                   style={{ width: '100%', resize: 'none' }}
@@ -952,12 +1656,18 @@ export const CrmDashboardView: React.FC<CrmDashboardViewProps> = ({ onLogout }) 
 
       {/* Create Project Modal */}
       {isCreateProjectOpen && (
-        <div className="modal-overlay" onClick={() => setIsCreateProjectOpen(false)}>
+        <div
+          className="modal-overlay"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="modal-create-project-title"
+          onClick={() => !isCreatingProject && setIsCreateProjectOpen(false)}
+        >
           <div className="modal-content" style={{ maxWidth: '540px' }} onClick={e => e.stopPropagation()}>
             <form onSubmit={handleCreateProject}>
               <div className="modal-header">
-                <h3 style={{ fontSize: '1.2rem', color: '#fff', margin: 0, display: 'flex', alignItems: 'center', gap: '0.45rem' }}>
-                  <PlusCircle size={18} color="var(--brand-gold)" /> + Create New Project
+                <h3 id="modal-create-project-title" style={{ fontSize: '1.2rem', color: '#fff', margin: 0, display: 'flex', alignItems: 'center', gap: '0.45rem' }}>
+                  <PlusCircle size={18} color="var(--brand-gold)" /> Create New Project
                 </h3>
               </div>
               <div className="modal-body" style={{ display: 'flex', flexDirection: 'column', gap: '1rem' }}>
@@ -968,7 +1678,7 @@ export const CrmDashboardView: React.FC<CrmDashboardViewProps> = ({ onLogout }) 
                   <input
                     type="text"
                     required
-                    placeholder="e.g. Nova Silver Springs"
+                    placeholder="e.g. Silver Springs Phase 1"
                     value={newProjectName}
                     onChange={e => setNewProjectName(e.target.value)}
                     style={{ width: '100%' }}
@@ -1063,11 +1773,17 @@ export const CrmDashboardView: React.FC<CrmDashboardViewProps> = ({ onLogout }) 
       )}
 
       {/* Delete Project Confirmation Modal */}
-      {isDeleteProjectOpen && (
-        <div className="modal-overlay" onClick={() => setIsDeleteProjectOpen(false)}>
+      {isDeleteProjectOpen && currentProject && (
+        <div
+          className="modal-overlay"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="modal-delete-project-title"
+          onClick={() => !isDeletingProject && setIsDeleteProjectOpen(false)}
+        >
           <div className="modal-content" style={{ maxWidth: '480px' }} onClick={e => e.stopPropagation()}>
             <div className="modal-header">
-              <h3 style={{ fontSize: '1.15rem', color: '#ef4444', margin: 0, display: 'flex', alignItems: 'center', gap: '0.45rem' }}>
+              <h3 id="modal-delete-project-title" style={{ fontSize: '1.15rem', color: '#ef4444', margin: 0, display: 'flex', alignItems: 'center', gap: '0.45rem' }}>
                 <AlertTriangle size={20} /> Delete Project Confirmation
               </h3>
             </div>
@@ -1105,10 +1821,16 @@ export const CrmDashboardView: React.FC<CrmDashboardViewProps> = ({ onLogout }) 
 
       {/* Clear Project Inventory Modal (Phase 10 & 11) */}
       {isClearInventoryOpen && currentProject && (
-        <div className="modal-overlay" onClick={() => setIsClearInventoryOpen(false)}>
+        <div
+          className="modal-overlay"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="modal-clear-inventory-title"
+          onClick={() => !isClearingInventory && setIsClearInventoryOpen(false)}
+        >
           <div className="modal-content" style={{ maxWidth: '520px', border: '1px solid rgba(245, 158, 11, 0.4)' }} onClick={e => e.stopPropagation()}>
             <div className="modal-header" style={{ background: 'rgba(245, 158, 11, 0.1)', borderBottom: '1px solid rgba(245, 158, 11, 0.25)' }}>
-              <h3 style={{ fontSize: '1.15rem', color: '#f59e0b', margin: 0, display: 'flex', alignItems: 'center', gap: '0.5rem', fontWeight: 700 }}>
+              <h3 id="modal-clear-inventory-title" style={{ fontSize: '1.15rem', color: '#f59e0b', margin: 0, display: 'flex', alignItems: 'center', gap: '0.5rem', fontWeight: 700 }}>
                 <AlertTriangle size={20} /> Clear Project Inventory: {currentProject.name}
               </h3>
             </div>
@@ -1167,6 +1889,6 @@ export const CrmDashboardView: React.FC<CrmDashboardViewProps> = ({ onLogout }) 
         </div>
       )}
 
-    </div>
+    </>
   );
 };

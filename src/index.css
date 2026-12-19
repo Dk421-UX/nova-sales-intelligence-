@@ -17,9 +17,9 @@
   --border-medium: #2a3a50;
   --border-highlight: #3d5470;
 
-  --text-primary: #eef2f7;
-  --text-secondary: #8fa3bc;
-  --text-muted: #546a82;
+  --text-primary: #f1f5f9;
+  --text-secondary: #b0c1d6;
+  --text-muted: #8fa3bc;
   --text-inverse: #0a0d12;
 
   --brand-gold: #d4af37;
@@ -124,6 +124,44 @@ button {
   background: none;
   font-family: inherit;
   font-size: inherit;
+}
+
+button:focus-visible,
+a:focus-visible,
+input:focus-visible,
+select:focus-visible,
+textarea:focus-visible {
+  outline: 2px solid var(--brand-gold);
+  outline-offset: 2px;
+}
+
+.viyaan-skip-link {
+  position: fixed;
+  top: -100px;
+  left: 1rem;
+  z-index: 9999;
+  padding: 0.55rem 0.95rem;
+  background: var(--brand-gold);
+  color: var(--text-inverse);
+  font-weight: 700;
+  font-size: 0.85rem;
+  border-radius: var(--radius-sm);
+  box-shadow: var(--shadow-md);
+  transition: top var(--transition-fast);
+}
+
+.viyaan-skip-link:focus,
+.viyaan-skip-link:focus-visible {
+  top: 0.75rem;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
 }
 
 input, select, textarea {
@@ -1253,3 +1291,982 @@ img {
     font-size: 0.9rem;
   }
 }
+
+/* ============================================================
+   VIYAAN AI — MOBILE-FIRST RESPONSIVE SAAS LAYOUT SYSTEM
+   Supports 360px, 390px, 430px, 768px, 1024px, 1440px cleanly
+   ============================================================ */
+.saas-nav-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 0.85rem 1.25rem;
+  gap: 0.85rem;
+  flex-wrap: wrap;
+}
+
+.saas-nav-actions {
+  display: flex;
+  align-items: center;
+  gap: 0.75rem;
+  flex-wrap: wrap;
+  font-size: 0.88rem;
+}
+
+.saas-nav-link {
+  color: #cbd5e1;
+  text-decoration: none;
+  padding: 0.25rem 0.15rem;
+}
+
+.saas-hero-grid {
+  padding: 3.75rem 1.25rem 3rem;
+  display: grid;
+  grid-template-columns: minmax(0, 1.25fr) minmax(0, 0.9fr);
+  gap: 2.25rem;
+  align-items: center;
+}
+
+.saas-customer-layout {
+  display: grid;
+  grid-template-columns: minmax(0, 0.95fr) minmax(0, 1.25fr);
+  gap: 1.25rem;
+  align-items: start;
+}
+
+.saas-customer-layout.single {
+  grid-template-columns: minmax(0, 1fr);
+}
+
+.saas-table-wrap {
+  width: 100%;
+  max-width: 100%;
+  overflow-x: auto;
+  -webkit-overflow-scrolling: touch;
+}
+
+@media (max-width: 1180px) {
+  .saas-customer-layout {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+@media (max-width: 960px) {
+  .saas-hero-grid {
+    grid-template-columns: minmax(0, 1fr);
+    padding: 2.25rem 1rem 2rem;
+    gap: 1.5rem;
+  }
+
+  .saas-customer-layout {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+@media (max-width: 640px) {
+  .saas-nav-bar {
+    padding: 0.75rem 1rem;
+  }
+
+  .saas-nav-link {
+    display: none;
+  }
+
+  .saas-nav-actions {
+    width: 100%;
+    justify-content: flex-start;
+    gap: 0.5rem;
+  }
+
+  .btn, .btn-sm {
+    min-height: 40px;
+  }
+
+  select, input, textarea {
+    max-width: 100%;
+  }
+}
+
+/* ============================================================
+   STAGE 6.1 — VIYAAN AI UNIFIED APPLICATION SHELL
+   ============================================================ */
+.viyaan-shell {
+  display: flex;
+  min-height: 100vh;
+  width: 100%;
+  background: var(--bg-primary);
+  color: var(--text-primary);
+  overflow-x: hidden;
+}
+
+.viyaan-sidebar {
+  width: 264px;
+  flex-shrink: 0;
+  background: var(--bg-surface);
+  border-right: 1px solid var(--border-subtle);
+  display: flex;
+  flex-direction: column;
+  position: sticky;
+  top: 0;
+  height: 100vh;
+  transition: width 0.2s ease;
+  z-index: 30;
+}
+
+.viyaan-shell.is-collapsed .viyaan-sidebar {
+  width: 72px;
+}
+
+.viyaan-sidebar-header {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 0.6rem;
+  padding: 0.9rem 0.9rem 0.85rem;
+  border-bottom: 1px solid var(--border-subtle);
+  min-height: 64px;
+}
+
+.viyaan-shell.is-collapsed .viyaan-sidebar .viyaan-sidebar-header {
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 0.55rem;
+  padding: 0.75rem 0.5rem;
+}
+
+.viyaan-brand-block {
+  display: flex;
+  align-items: center;
+  gap: 0.65rem;
+  flex: 1;
+  min-width: 0;
+}
+
+.viyaan-brand-block.is-stacked {
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 0.45rem;
+}
+
+.viyaan-brand-logo-wrap {
+  display: flex;
+  align-items: center;
+  flex-shrink: 0;
+  max-width: 100%;
+}
+
+.viyaan-brand-logo-sq {
+  width: 36px;
+  height: 36px;
+  border-radius: 8px;
+  object-fit: contain;
+  background: rgba(255, 255, 255, 0.06);
+  padding: 3px;
+  flex-shrink: 0;
+  display: block;
+}
+
+.viyaan-brand-compact {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 100%;
+}
+
+.viyaan-brand-logo-compact-pill {
+  width: 48px;
+  height: 32px;
+  border-radius: 7px;
+  background: #ffffff;
+  padding: 3px 5px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  overflow: hidden;
+  flex-shrink: 0;
+  border: 1px solid rgba(255, 255, 255, 0.16);
+}
+
+.viyaan-brand-logo-wide-mini {
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+  display: block;
+}
+
+.viyaan-brand-text {
+  min-width: 0;
+  flex: 1;
+  width: 100%;
+}
+
+.viyaan-brand-name {
+  font-weight: 700;
+  font-size: 0.94rem;
+  line-height: 1.25;
+  color: #f8fafc;
+  overflow: hidden;
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  line-clamp: 2;
+  -webkit-box-orient: vertical;
+  word-break: break-word;
+}
+
+.viyaan-brand-sub {
+  margin-top: 0.16rem;
+  font-size: 0.72rem;
+  line-height: 1.3;
+  color: var(--text-muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.viyaan-sidebar-toggle {
+  align-self: flex-start;
+  margin-top: 0.05rem;
+}
+
+.viyaan-shell.is-collapsed .viyaan-sidebar .viyaan-sidebar-toggle {
+  align-self: center;
+  margin-top: 0;
+}
+
+.viyaan-sidebar-body {
+  flex: 1;
+  overflow-y: auto;
+  padding: 0.75rem 0.6rem;
+}
+
+.viyaan-sidebar-footer {
+  padding: 0.65rem 0.6rem 0.85rem;
+  border-top: 1px solid var(--border-subtle);
+}
+
+.viyaan-nav-list {
+  display: flex;
+  flex-direction: column;
+  gap: 0.28rem;
+}
+
+.viyaan-nav-item {
+  width: 100%;
+  min-height: 40px;
+  display: flex;
+  align-items: center;
+  gap: 0.65rem;
+  padding: 0.55rem 0.7rem;
+  border-radius: var(--radius-sm);
+  color: var(--text-secondary);
+  font-size: 0.87rem;
+  font-weight: 500;
+  text-align: left;
+  transition: background var(--transition-fast), color var(--transition-fast), border-color var(--transition-fast);
+  border: 1px solid transparent;
+}
+
+.viyaan-nav-item:hover {
+  background: var(--bg-surface-raised);
+  color: #fff;
+}
+
+.viyaan-nav-item.is-active {
+  background: rgba(212, 175, 55, 0.13);
+  border-color: rgba(212, 175, 55, 0.32);
+  color: var(--brand-gold);
+  font-weight: 600;
+}
+
+.viyaan-shell.is-collapsed .viyaan-sidebar .viyaan-nav-item {
+  justify-content: center;
+  padding: 0.55rem;
+}
+
+.viyaan-nav-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+}
+
+.viyaan-nav-label {
+  flex: 1;
+  min-width: 0;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.viyaan-nav-badge {
+  font-size: 0.7rem;
+  font-weight: 700;
+  padding: 0.1rem 0.45rem;
+  border-radius: var(--radius-full);
+  background: rgba(148, 163, 184, 0.16);
+  color: #e2e8f0;
+}
+
+.viyaan-icon-btn {
+  width: 34px;
+  height: 34px;
+  border-radius: var(--radius-sm);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--text-secondary);
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-surface-raised);
+  flex-shrink: 0;
+}
+
+.viyaan-icon-btn:hover {
+  color: #fff;
+  border-color: var(--border-highlight);
+}
+
+.viyaan-main {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+}
+
+.viyaan-topbar {
+  position: sticky;
+  top: 0;
+  z-index: 25;
+  min-height: 64px;
+  padding: 0.65rem 1.5rem;
+  background: var(--bg-glass);
+  backdrop-filter: blur(10px);
+  border-bottom: 1px solid var(--border-subtle);
+  display: flex;
+  align-items: center;
+}
+
+.viyaan-topbar-inner {
+  max-width: 1320px;
+  margin: 0 auto;
+  width: 100%;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.75rem;
+  flex-wrap: wrap;
+}
+
+.viyaan-topbar-left,
+.viyaan-topbar-right {
+  display: flex;
+  align-items: center;
+  gap: 0.6rem;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+
+.viyaan-topbar-left {
+  flex: 1 1 auto;
+}
+
+.viyaan-workspace-controls {
+  display: flex;
+  align-items: center;
+  gap: 0.55rem;
+  flex-wrap: wrap;
+  min-width: 0;
+  flex: 1 1 auto;
+}
+
+.viyaan-workspaces-btn {
+  height: 36px;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.viyaan-org-select {
+  height: 36px;
+  padding: 0 2rem 0 0.75rem;
+  font-size: 0.84rem;
+  font-weight: 600;
+  background: var(--bg-surface-raised);
+  border: 1px solid var(--border-medium);
+  border-radius: var(--radius-sm);
+  color: #fff;
+  width: auto;
+  min-width: 180px;
+  max-width: min(320px, 100%);
+  text-overflow: ellipsis;
+}
+
+.viyaan-desktop-logout {
+  height: 36px;
+  color: var(--text-secondary);
+  white-space: nowrap;
+}
+
+.viyaan-mobile-menu-btn {
+  display: none;
+  width: 40px;
+  height: 40px;
+  border-radius: var(--radius-sm);
+  align-items: center;
+  justify-content: center;
+  background: var(--bg-surface-raised);
+  border: 1px solid var(--border-medium);
+  color: #fff;
+  flex-shrink: 0;
+}
+
+.viyaan-content {
+  flex: 1;
+  padding: 1.35rem 1.5rem 2.5rem;
+  min-width: 0;
+}
+
+.viyaan-content-inner {
+  max-width: 1320px;
+  margin: 0 auto;
+  width: 100%;
+  min-width: 0;
+}
+
+.viyaan-page-header {
+  display: flex;
+  align-items: flex-end;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 0.75rem;
+  margin-bottom: 1.25rem;
+}
+
+.viyaan-page-title {
+  margin: 0;
+  font-size: clamp(1.25rem, 2.2vw, 1.55rem);
+  font-weight: 700;
+  color: #f8fafc;
+}
+
+.viyaan-page-desc {
+  margin: 0.25rem 0 0;
+  font-size: 0.86rem;
+  color: var(--text-muted);
+}
+
+.viyaan-subtabs {
+  display: flex;
+  gap: 0.45rem;
+  flex-wrap: wrap;
+  margin-bottom: 1.15rem;
+  padding-bottom: 0.65rem;
+  border-bottom: 1px solid var(--border-subtle);
+}
+
+.viyaan-drawer-backdrop {
+  position: fixed;
+  inset: 0;
+  background: rgba(4, 7, 12, 0.72);
+  z-index: 60;
+  display: flex;
+}
+
+.viyaan-drawer {
+  width: min(290px, 86vw);
+  height: 100%;
+  background: var(--bg-surface);
+  border-right: 1px solid var(--border-medium);
+  display: flex;
+  flex-direction: column;
+  box-shadow: var(--shadow-lg);
+}
+
+@media (max-width: 1023px) {
+  .viyaan-sidebar {
+    display: none;
+  }
+
+  .viyaan-mobile-menu-btn {
+    display: inline-flex;
+  }
+
+  .viyaan-desktop-logout {
+    display: none;
+  }
+
+  .viyaan-content {
+    padding: 1rem 0.9rem 2rem;
+  }
+
+  .viyaan-topbar {
+    padding: 0.6rem 0.9rem;
+  }
+
+  .viyaan-org-select {
+    min-width: 0;
+    flex: 1 1 140px;
+    max-width: 100%;
+  }
+}
+
+/* ============================================================
+   STAGE 6.1 — ASK AI RESPONSIVE LAYOUT (DESKTOP + MOBILE)
+   ============================================================ */
+.viyaan-ask-root {
+  display: flex;
+  flex-direction: column;
+  gap: 1.15rem;
+  width: 100%;
+  min-width: 0;
+  max-width: 100%;
+}
+
+.viyaan-ask-panel {
+  width: 100%;
+  min-width: 0;
+  max-width: 100%;
+  background: var(--bg-surface);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-md);
+  padding: 1.05rem 1.15rem;
+  box-sizing: border-box;
+}
+
+.viyaan-ask-conv-header {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 0.55rem;
+  margin-bottom: 0.75rem;
+  min-width: 0;
+}
+
+.viyaan-ask-context-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 0.7rem;
+  margin-bottom: 0.85rem;
+  width: 100%;
+  min-width: 0;
+}
+
+.viyaan-ask-context-field {
+  min-width: 0;
+  width: 100%;
+}
+
+.viyaan-ask-context-select {
+  width: 100%;
+  max-width: 100%;
+  min-width: 0;
+  text-overflow: ellipsis;
+  overflow: hidden;
+}
+
+.viyaan-ask-prompts {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.5rem;
+  width: 100%;
+  min-width: 0;
+}
+
+.viyaan-ask-prompt-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: flex-start;
+  text-align: left;
+  flex: 0 1 auto;
+  max-width: 100%;
+  min-width: 0;
+  white-space: normal;
+  word-break: break-word;
+  overflow-wrap: break-word;
+  line-height: 1.4;
+  height: auto;
+  min-height: 38px;
+  padding: 0.5rem 0.8rem;
+}
+
+.viyaan-ask-form {
+  display: flex;
+  align-items: stretch;
+  gap: 0.6rem;
+  width: 100%;
+  min-width: 0;
+}
+
+.viyaan-ask-input {
+  flex: 1 1 0%;
+  min-width: 0;
+  width: 100%;
+  max-width: 100%;
+  padding: 0.7rem 0.95rem;
+  border-radius: var(--radius-sm);
+  background: var(--bg-surface);
+  border: 1px solid var(--border-medium);
+  color: #fff;
+  font-size: 0.9rem;
+}
+
+.viyaan-ask-submit {
+  flex-shrink: 0;
+  min-height: 42px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 0.4rem;
+}
+
+.viyaan-ask-turn {
+  min-width: 0;
+  max-width: 100%;
+  overflow-wrap: break-word;
+  word-break: break-word;
+}
+
+/* Customer Relationship Space — deliberately separate from the employee CRM shell. */
+.relationship-space {
+  --brand: #d4af37;
+  min-height: 100vh;
+  max-width: 1080px;
+  margin: 0 auto;
+  padding: clamp(1rem, 3vw, 2.5rem);
+  display: flex;
+  flex-direction: column;
+  gap: 1rem;
+  color: #edf3ff;
+}
+.relationship-space::before { content: ''; position: fixed; z-index: -1; inset: 0; background: radial-gradient(circle at 5% 0%, color-mix(in srgb, var(--brand) 16%, transparent), transparent 34%), radial-gradient(circle at 95% 100%, rgba(56,189,248,.12), transparent 38%), #07111f; }
+.relationship-hero { position: relative; overflow: hidden; padding: clamp(1.35rem, 3vw, 2.5rem) !important; border: 1px solid color-mix(in srgb, var(--brand) 44%, #334155) !important; border-left: 4px solid var(--brand) !important; border-radius: 20px !important; background: linear-gradient(125deg, rgba(15,23,42,.96), rgba(12,30,48,.92)) !important; box-shadow: 0 24px 60px rgba(0,0,0,.22); }
+.relationship-hero::after { content: ''; position: absolute; width: 260px; height: 260px; border-radius: 999px; right: -100px; top: -130px; background: color-mix(in srgb, var(--brand) 18%, transparent); filter: blur(3px); }
+.relationship-hero > * { position: relative; z-index: 1; }
+.relationship-hero-copy { margin: .55rem 0 0; max-width: 37rem; color: #b8c6da; font-size: .94rem; line-height: 1.55; }
+.relationship-overview { border-radius: 16px !important; background: rgba(15,27,46,.78) !important; border-color: rgba(148,163,184,.22) !important; }
+.relationship-space .card { border-radius: 16px; box-shadow: 0 10px 30px rgba(0,0,0,.13); }
+.relationship-space .btn-primary { background: var(--brand); border-color: var(--brand); color: #101827; font-weight: 750; }
+.relationship-space .btn-primary:hover { filter: brightness(1.08); transform: translateY(-1px); }
+.relationship-space .btn { transition: transform .18s ease, filter .18s ease, border-color .18s ease; }
+@media (max-width: 640px) { .relationship-space { padding: .75rem; gap: .75rem; } .relationship-hero { border-radius: 14px !important; } .relationship-space .btn { min-height: 40px; } }
+
+@media (max-width: 640px) {
+  .viyaan-ask-panel {
+    padding: 0.9rem;
+  }
+
+  .viyaan-ask-context-grid {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 0.6rem;
+  }
+
+  .viyaan-ask-prompts {
+    flex-direction: column;
+    gap: 0.5rem;
+  }
+
+  .viyaan-ask-prompt-btn {
+    width: 100%;
+    flex: 0 0 auto;
+    min-height: 44px;
+    padding: 0.62rem 0.85rem;
+    font-size: 0.84rem;
+  }
+
+  .viyaan-ask-form {
+    flex-direction: column;
+    gap: 0.55rem;
+  }
+
+  .viyaan-ask-submit {
+    width: 100%;
+  }
+
+  .viyaan-ask-new-conv-btn {
+    width: 100%;
+    justify-content: center;
+  }
+}
+
+/* ============================================================
+   VIYAAN CONNECT — CUSTOMER 360 WORKSPACE & BULK DISTRIBUTION
+   ============================================================ */
+.c360-shell {
+  background: var(--bg-surface);
+  border: 1px solid rgba(56, 189, 248, 0.3);
+  border-radius: var(--radius-md);
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  overflow: hidden;
+  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.28);
+}
+
+.c360-header {
+  padding: 1.15rem 1.25rem 0.95rem;
+  background: linear-gradient(180deg, rgba(15, 23, 42, 0.95), rgba(15, 23, 42, 0.6));
+  border-bottom: 1px solid var(--border-subtle);
+  display: flex;
+  flex-direction: column;
+  gap: 0.85rem;
+}
+
+.c360-identity-row {
+  display: flex;
+  justify-content: space-between;
+  align-items: flex-start;
+  gap: 0.75rem;
+}
+
+.c360-avatar {
+  width: 44px;
+  height: 44px;
+  border-radius: 12px;
+  background: linear-gradient(135deg, rgba(56, 189, 248, 0.24), rgba(16, 185, 129, 0.22));
+  border: 1px solid rgba(56, 189, 248, 0.4);
+  color: #e0f2fe;
+  font-weight: 800;
+  font-size: 0.95rem;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+}
+
+.c360-meta-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+  gap: 0.5rem 0.85rem;
+  padding: 0.65rem 0.8rem;
+  border-radius: 8px;
+  background: rgba(7, 11, 20, 0.55);
+  border: 1px solid var(--border-subtle);
+  font-size: 0.76rem;
+}
+
+.c360-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 0.5rem;
+}
+
+.c360-primary-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.45rem;
+  align-items: center;
+}
+
+.c360-menu-wrap {
+  position: relative;
+}
+
+.c360-dropdown {
+  position: absolute;
+  right: 0;
+  top: calc(100% + 6px);
+  min-width: 220px;
+  background: #0b1220;
+  border: 1px solid rgba(148, 163, 184, 0.28);
+  border-radius: 10px;
+  padding: 0.35rem;
+  box-shadow: 0 18px 36px rgba(0, 0, 0, 0.55);
+  z-index: 40;
+  display: flex;
+  flex-direction: column;
+  gap: 0.15rem;
+}
+
+.c360-dropdown-portal {
+  position: fixed;
+  width: min(248px, calc(100vw - 24px));
+  overflow-y: auto;
+  background: #0b1220;
+  border: 1px solid rgba(148, 163, 184, 0.34);
+  border-radius: 10px;
+  padding: 0.4rem;
+  box-shadow: 0 20px 48px rgba(0, 0, 0, 0.68);
+  z-index: 200;
+  display: flex;
+  flex-direction: column;
+  gap: 0.14rem;
+}
+
+.c360-dropdown-group-label {
+  font-size: 0.65rem;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+  color: #64748b;
+  padding: 0.35rem 0.6rem 0.18rem;
+}
+
+.c360-dropdown-item {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  padding: 0.48rem 0.65rem;
+  border-radius: 7px;
+  border: none;
+  background: transparent;
+  color: #e2e8f0;
+  font-size: 0.78rem;
+  font-weight: 500;
+  text-align: left;
+  cursor: pointer;
+}
+
+.c360-dropdown-item:hover {
+  background: rgba(56, 189, 248, 0.14);
+  color: #fff;
+}
+
+.c360-dropdown-item.danger {
+  color: #fca5a5;
+}
+
+.c360-dropdown-item.danger:hover {
+  background: rgba(239, 68, 68, 0.16);
+  color: #fecaca;
+}
+
+.c360-dropdown-sep {
+  height: 1px;
+  background: rgba(148, 163, 184, 0.18);
+  margin: 0.25rem 0.3rem;
+}
+
+.c360-tabs {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.35rem;
+  padding: 0.65rem 1.05rem;
+  background: rgba(7, 11, 20, 0.48);
+  border-bottom: 1px solid var(--border-subtle);
+}
+
+.c360-tab {
+  flex: 0 1 auto;
+  white-space: nowrap;
+  padding: 0.42rem 0.78rem;
+  background: rgba(15, 23, 42, 0.75);
+  border: 1px solid var(--border-subtle);
+  border-radius: 999px;
+  color: #94a3b8;
+  font-size: 0.75rem;
+  font-weight: 600;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  gap: 0.35rem;
+  transition: color 0.15s ease, border-color 0.15s ease, background 0.15s ease;
+}
+
+.c360-tab:hover {
+  color: #e2e8f0;
+  border-color: rgba(148, 163, 184, 0.45);
+}
+
+.c360-tab.active {
+  color: #e0f2fe;
+  background: rgba(56, 189, 248, 0.18);
+  border-color: rgba(56, 189, 248, 0.62);
+}
+
+.c360-body {
+  padding: 1.1rem 1.25rem 1.25rem;
+  display: flex;
+  flex-direction: column;
+  gap: 1rem;
+  min-width: 0;
+}
+
+.c360-section {
+  padding: 0.9rem 1rem;
+  border-radius: 10px;
+  background: rgba(15, 23, 42, 0.65);
+  border: 1px solid var(--border-subtle);
+  display: flex;
+  flex-direction: column;
+  gap: 0.65rem;
+  min-width: 0;
+}
+
+.c360-section-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 0.5rem;
+}
+
+.c360-section-title {
+  margin: 0;
+  font-size: 0.84rem;
+  font-weight: 700;
+  color: #f1f5f9;
+  display: inline-flex;
+  align-items: center;
+  gap: 0.4rem;
+}
+
+.c360-modal-backdrop {
+  position: fixed;
+  inset: 0;
+  background: rgba(4, 7, 14, 0.78);
+  z-index: 90;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 1rem;
+}
+
+.c360-modal {
+  width: min(520px, 100%);
+  max-height: 90vh;
+  overflow-y: auto;
+  background: #0b1220;
+  border: 1px solid rgba(248, 113, 113, 0.45);
+  border-radius: 14px;
+  padding: 1.25rem 1.35rem;
+  box-shadow: 0 24px 60px rgba(0, 0, 0, 0.65);
+  display: flex;
+  flex-direction: column;
+  gap: 0.85rem;
+}
+
+.c360-mobile-back-row {
+  display: none;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+}
+
+@media (max-width: 1180px) {
+  .c360-mobile-back-row {
+    display: flex;
+  }
+}
+
+@media (max-width: 640px) {
+  .c360-header,
+  .c360-body {
+    padding: 0.85rem;
+  }
+
+  .c360-tabs {
+    padding: 0 0.5rem;
+  }
+
+  .c360-dropdown {
+    left: 0;
+    right: auto;
+    min-width: min(240px, 82vw);
+  }
+}
+
+

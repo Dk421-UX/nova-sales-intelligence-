@@ -4,31 +4,89 @@ import path from 'path';
 import fs from 'fs';
 import { fileURLToPath } from 'url';
 import { config } from './config.ts';
-import { getDb } from './db/database.ts';
+import { closeDb, getDb } from './db/database.ts';
+import { assertRestrictedApplicationRole, closePostgresPool, getPostgresHealth, isPostgresEnabled } from './db/postgres/index.ts';
 import { runMigrations } from './db/migrations.ts';
 import { seedDatabase } from './db/seed.ts';
 import { validateEnvironment, printStartupStatus } from './utils/envValidator.ts';
+import { validatePublicOrigin } from './services/relationship/publicUrlPolicy.ts';
 import { getSystemHealth } from './services/healthService.ts';
 import { isSupabaseConfigured } from './db/supabaseClient.ts';
 import { initAndSyncFromSupabase, waitForHydration, isDatabaseReady, getHydrationStats } from './db/supabaseSync.ts';
 import { publicRouter } from './routes/publicApi.ts';
 import { crmRouter } from './routes/crmApi.ts';
+import { ingestionRouter } from './routes/ingestionApi.ts';
+import { customerRouter } from './routes/customerApi.ts';
+import { qualityRouter } from './routes/qualityApi.ts';
+import { retentionRouter } from './routes/retentionApi.ts';
+import { intelligenceRouter } from './routes/intelligenceApi.ts';
+import { aiBiRouter } from './routes/aiBiApi.ts';
+import { communicationRouter } from './routes/communicationApi.ts';
+import { campaignStudioRouter } from './routes/campaignStudioApi.ts';
+import { executionRouter } from './routes/executionApi.ts';
+import { webhookRouter } from './routes/webhookApi.ts';
+import { connectRouter } from './routes/connectApi.ts';
+import { portalRouter } from './routes/portalApi.ts';
+import { crmRelationshipRouter, publicRelationshipRouter } from './routes/relationshipApi.ts';
+import { businessUpdateRouter } from './routes/businessUpdateApi.ts';
+import { communicationCenterRouter } from './routes/communicationCenterApi.ts';
+import { v1CommunicationRouter } from './routes/v1CommunicationApi.ts';
+import { v1PlatformRouter } from './routes/v1PlatformApi.ts';
+import { notificationRouter } from './routes/notificationApi.ts';
+import { humanizeBusinessText } from './services/intelligence/humanLanguageFormatter.ts';
+import { attachConnectWebSocketServer, closeConnectWebSocketServer, getConnectRealtimeStats } from './services/connect/realtimeGateway.ts';
+import { dataIntelligenceRouter } from './routes/dataIntelligenceApi.ts';
 import { aiRouter } from './routes/aiApi.ts';
+import { organizationRouter } from './routes/organizationApi.ts';
+import { saasRouter } from './routes/saasApi.ts';
+import { applySecurityHeaders, rateLimit } from './middleware/security.ts';
+import { resolveSafeFilePath } from './services/storage/fileSecurity.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 const rootDir = path.resolve(__dirname, '..');
 
 const app = express();
+app.disable('x-powered-by');
+app.use(applySecurityHeaders(config.nodeEnv === 'production'));
+
+// Structured request correlation ID middleware (never logs tokens, passwords, or message bodies)
+app.use((req, res, next) => {
+  const incoming = typeof req.headers['x-request-id'] === 'string' && /^[a-zA-Z0-9._-]{8,64}$/.test(req.headers['x-request-id'])
+    ? req.headers['x-request-id']
+    : `req_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
+  res.setHeader('X-Request-Id', incoming);
+  (req as any).requestId = incoming;
+  next();
+});
 
 // Validate Environment on Startup
 const envValidation = validateEnvironment();
 printStartupStatus(envValidation);
+if (!envValidation.isValid) throw new Error('Invalid runtime security configuration. Review startup errors.');
 
 // Middleware
-app.use(cors());
-app.use(express.json({ limit: '50mb' }));
-app.use(express.urlencoded({ extended: true, limit: '50mb' }));
+app.set('trust proxy', config.trustProxy ? 1 : false);
+const isLoopbackOrigin = (origin: string) => /^https?:\/\/(localhost|127\.0\.0\.1|\[::1\])(:\d+)?$/i.test(origin);
+app.use(cors({
+  origin(origin, callback) {
+    if (!origin) return callback(null, true);
+    if (config.corsOrigins.includes(origin)) return callback(null, true);
+    if (config.nodeEnv !== 'production' && isLoopbackOrigin(origin)) return callback(null, true);
+    const error: any = new Error('Origin is not allowed by CORS policy.');
+    error.status = 403;
+    return callback(error);
+  },
+  methods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
+  allowedHeaders: ['Content-Type', 'Authorization', 'X-API-Key', 'X-Organization-Id', 'X-Organization-Slug', 'X-Request-Id'],
+  maxAge: 600
+}));
+// Mount provider webhooks BEFORE express.json() so HMAC signatures verify exact raw request bytes
+app.use('/api/webhooks/communications', webhookRouter);
+app.use('/webhooks/communications', webhookRouter);
+
+app.use(express.json({ limit: '1mb' }));
+app.use(express.urlencoded({ extended: true, limit: '1mb' }));
 
 // Static uploads & layouts directory
 const persistentUploadsDir = config.uploadsDir;
@@ -47,18 +105,77 @@ try {
   }
 } catch (e) {}
 
-app.use('/uploads', express.static(persistentUploadsDir));
-app.use('/layouts', express.static(persistentLayoutsDir));
-app.use('/layouts', express.static(publicLayoutsDir));
+// Private storage protection (Stage 5.1A):
+// Never expose /uploads via unauthenticated express.static.
+// Private tenant files (spreadsheets, logos, draft layouts) must be accessed only via authenticated, tenant-authorized APIs.
+app.use('/uploads', (_req, res) => {
+  return res.status(403).json({
+    error: 'Direct access to private storage is prohibited. Use an authorized workspace endpoint.',
+    code: 'PRIVATE_STORAGE_ACCESS_DENIED',
+  });
+});
+
+// Explicitly public storefront layouts only (published project + public catalog enabled + canonical path boundary check).
+app.get('/layouts/:filename', (req, res) => {
+  const requested = String(req.params.filename || '');
+  const resolved = resolveSafeFilePath(publicLayoutsDir, requested);
+  if (!resolved) {
+    return res.status(404).json({ error: 'Public layout asset not found.', code: 'LAYOUT_NOT_FOUND' });
+  }
+
+  // Verify the asset belongs to a PUBLISHED layout of a published project whose organization enables public catalog
+  if (!isPostgresEnabled()) {
+    try {
+      const db = getDb();
+      const expectedUrl = `/layouts/${resolved.filename}`;
+      const match = db
+        .prepare(
+          `SELECT l.id, l.status, p.is_published, COALESCE(s.public_catalog_enabled, 1) AS public_catalog_enabled
+           FROM layouts l
+           JOIN projects p ON p.id = l.project_id
+           LEFT JOIN saas_organization_settings s ON s.organization_id = p.organization_id
+           WHERE l.image_url = ?
+           ORDER BY CASE WHEN l.status = 'PUBLISHED' THEN 0 ELSE 1 END
+           LIMIT 1`
+        )
+        .get(expectedUrl) as any;
+
+      if (match && (match.status !== 'PUBLISHED' || !match.is_published || match.public_catalog_enabled === 0)) {
+        return res.status(403).json({
+          error: 'This layout is private and requires authorized workspace access.',
+          code: 'PRIVATE_LAYOUT_ACCESS_DENIED',
+        });
+      }
+    } catch {
+      // If saas tables are not present in minimal legacy test DB, allow only verified publicLayoutsDir file
+    }
+  }
+
+  res.setHeader('Content-Type', resolved.mimeType);
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('Cache-Control', 'public, max-age=300');
+  return res.sendFile(resolved.safePath);
+});
+
+app.use('/layouts', (_req, res) => {
+  return res.status(403).json({ error: 'Invalid layout path.', code: 'INVALID_LAYOUT_PATH' });
+});
 
 // Initialize Database & Startup Safety Check
 try {
-  if (config.nodeEnv === 'production' || isSupabaseConfigured()) {
+  if (isPostgresEnabled()) {
+    console.log('[Startup] Direct PostgreSQL tenant persistence is enabled.');
+    if (process.env.POSTGRES_ENFORCE_RESTRICTED_ROLE === 'true' || process.env.DATABASE_APP_URL) {
+      await assertRestrictedApplicationRole();
+    }
+  } else if (config.nodeEnv === 'production' || isSupabaseConfigured()) {
     if (config.nodeEnv === 'production' && !isSupabaseConfigured()) {
       const errMsg = '[Startup FATAL] Production mode requires Supabase PostgreSQL. SUPABASE_URL and Service/Anon keys are missing.';
       console.error(errMsg);
       throw new Error(errMsg);
     }
+    // Always run SQLite migrations synchronously when SQLite serves request-time queries
+    runMigrations(getDb());
     console.log('[Startup] Production Database: Supabase PostgreSQL is the permanent authoritative source of truth.');
     // Hydrate state from Supabase PostgreSQL asynchronously
     initAndSyncFromSupabase().catch(err => {
@@ -88,7 +205,17 @@ try {
 app.get(['/api/health', '/health', '/api/liveness', '/liveness'], async (req, res) => {
   try {
     const health = await getSystemHealth();
-    res.json(health);
+    const pubOrigin = validatePublicOrigin();
+    res.json({
+      ...health,
+      publicOrigin: {
+        status: pubOrigin.status,
+        externalShareSafe: pubOrigin.externalShareSafe,
+        mode: pubOrigin.externalShareSafe ? 'PUBLIC_HTTPS' : config.nodeEnv === 'production' ? 'UNCONFIGURED' : 'LOCAL_DEVELOPMENT',
+      },
+      connectRealtime: getConnectRealtimeStats(),
+      requestId: (req as any).requestId || null,
+    });
   } catch (err: any) {
     res.status(500).json({
       status: 'error',
@@ -118,6 +245,19 @@ app.get(['/api/ready', '/ready', '/api/readiness', '/readiness'], (req, res) => 
 
 // Startup Readiness Gate: Guarantees full data hydration before serving customer API requests
 const readinessMiddleware = async (req: express.Request, res: express.Response, next: express.NextFunction) => {
+  if (isPostgresEnabled()) {
+    const pgHealth = await getPostgresHealth();
+    if (!pgHealth.healthy) {
+      return res.status(503).json({
+        success: false,
+        error: {
+          code: 'DATABASE_NOT_READY',
+          message: 'PostgreSQL database is unavailable. Please retry shortly.'
+        }
+      });
+    }
+    return next();
+  }
   try {
     await waitForHydration();
     if (!isDatabaseReady()) {
@@ -125,7 +265,7 @@ const readinessMiddleware = async (req: express.Request, res: express.Response, 
         success: false,
         error: {
           code: 'DATABASE_NOT_READY',
-          message: 'Nova property data is temporarily synchronizing or unavailable. Please retry shortly.'
+          message: 'Workspace data is temporarily synchronizing or unavailable. Please retry shortly.'
         }
       });
     }
@@ -136,24 +276,91 @@ const readinessMiddleware = async (req: express.Request, res: express.Response, 
       success: false,
       error: {
         code: 'DATABASE_NOT_READY',
-        message: 'Nova property data is temporarily synchronizing or unavailable. Please retry shortly.'
+        message: 'Workspace data is temporarily synchronizing or unavailable. Please retry shortly.'
       }
     });
   }
 };
 
-app.use(['/api/public', '/public', '/api/crm', '/crm', '/api/ai', '/ai'], readinessMiddleware);
+app.use(['/api/public', '/public', '/api/crm', '/crm', '/api/ai', '/ai', '/api/connect', '/connect', '/api/portal', '/portal'], readinessMiddleware);
 
 
 // API Routers (mounted with and without /api prefix to support all proxy/Vercel rewrites)
-app.use('/api/public', publicRouter);
-app.use('/public', publicRouter);
+app.use('/api/public', rateLimit('public', Number(process.env.PUBLIC_RATE_LIMIT || 120), 60_000), publicRouter);
+app.use('/public', rateLimit('public', Number(process.env.PUBLIC_RATE_LIMIT || 120), 60_000), publicRouter);
+
+app.use('/api/crm/ingestion', ingestionRouter);
+app.use('/crm/ingestion', ingestionRouter);
+
+app.use('/api/crm/customers', customerRouter);
+app.use('/crm/customers', customerRouter);
+
+app.use('/api/crm/quality', qualityRouter);
+app.use('/crm/quality', qualityRouter);
+
+app.use('/api/crm/retention', retentionRouter);
+app.use('/crm/retention', retentionRouter);
+
+app.use('/api/crm/intelligence', intelligenceRouter);
+app.use('/crm/intelligence', intelligenceRouter);
+
+app.use('/api/crm/ai-bi', aiBiRouter);
+app.use('/crm/ai-bi', aiBiRouter);
+
+app.use('/api/crm/communications', communicationRouter);
+app.use('/crm/communications', communicationRouter);
+
+app.use('/api/crm/campaign-studio', campaignStudioRouter);
+app.use('/crm/campaign-studio', campaignStudioRouter);
+
+app.use('/api/crm/execution', executionRouter);
+app.use('/crm/execution', executionRouter);
+
+app.use('/api/connect', connectRouter);
+app.use('/connect', connectRouter);
+
+app.use('/api/portal', portalRouter);
+app.use('/portal', portalRouter);
+
+// Phase 4: Permanent Customer Relationship Spaces (opaque URL + staff lifecycle)
+app.use('/api/r', publicRelationshipRouter);
+app.use('/api/crm/relationships', crmRelationshipRouter);
+app.use('/crm/relationships', crmRelationshipRouter);
+
+// VIYAAN CONNECT: Universal Business Update Publishing & Personalized Bulk Delivery
+app.use('/api/crm/updates', businessUpdateRouter);
+app.use('/crm/updates', businessUpdateRouter);
+
+// VIYAAN CONNECT: Unified Communication Center & Bulk Relationship URL Distribution
+app.use('/api/crm/comm-center', communicationCenterRouter);
+app.use('/crm/comm-center', communicationCenterRouter);
+
+// Phase 5: Versioned Universal Communication & Notification API
+app.use('/api/v1/communications', v1CommunicationRouter);
+
+// Phase 6: Unified Notification Intelligence Center API
+app.use('/api/v1/notifications', notificationRouter);
+
+// Phase 8: Complete Universal Platform Public API, Webhooks, Onboarding & Operations
+app.use('/api/v1', v1PlatformRouter);
+
+app.use('/api/crm/data-intelligence', dataIntelligenceRouter);
+app.use('/crm/data-intelligence', dataIntelligenceRouter);
 
 app.use('/api/crm', crmRouter);
 app.use('/crm', crmRouter);
 
 app.use('/api/ai', aiRouter);
 app.use('/ai', aiRouter);
+
+app.use('/api/organizations', organizationRouter);
+app.use('/organizations', organizationRouter);
+
+// Universal SaaS identity, onboarding, invitations and workspace administration.
+// These routes retain their own authentication and tenant guards; mounting them
+// separately keeps the legacy CRM path backward-compatible during migration.
+app.use('/api/saas', saasRouter);
+app.use('/saas', saasRouter);
 
 // Strict 404 for unhandled API routes (prevents accidental HTML fallback for missing API endpoints)
 app.use(['/api', '/public', '/crm/api', '/ai'], (req, res) => {
@@ -177,19 +384,58 @@ if (!process.env.VERCEL) {
   }
 }
 
-// Global Error Handler (guarantees clean JSON output on all errors)
+// Global Error Handler (guarantees clean, non-technical JSON output on all errors — never leaks stack traces or raw DB errors)
 app.use((err: any, req: express.Request, res: express.Response, next: express.NextFunction) => {
-  console.error('[Server Error]:', err);
-  res.status(err.status || 500).json({ 
-    error: err.message || 'An unexpected internal error occurred. Please try again later.' 
-  });
+  const status = err?.code === 'LIMIT_FILE_SIZE' || err?.code === 'LIMIT_FILE_COUNT' ? 400 : (err?.status || 500);
+  console.error('[Server Error]', { method: req.method, path: req.path, status, code: err?.code, message: err?.message });
+  const rawMessage = typeof err?.message === 'string' ? err.message : '';
+  const looksInternal = /sqlite|postgres|syntax error|column|relation|constraint|stack|ECONNREFUSED|ENOTFOUND/i.test(rawMessage);
+  const safeMessage =
+    status >= 500 || looksInternal
+      ? "We couldn't complete that request right now. Please try again."
+      : humanizeBusinessText(rawMessage || 'Please check your input and try again.');
+  res.status(status).json({ error: safeMessage });
 });
 
 // Start Server (Binds to 0.0.0.0 for cloud/Render compatibility, skipped in Vercel Serverless)
 if (process.env.NODE_ENV !== 'test' && !process.env.VERCEL) {
-  app.listen(config.port, '0.0.0.0', () => {
+  const httpServer = app.listen(config.port, '0.0.0.0', () => {
     console.log(`[Server] Live on http://0.0.0.0:${config.port}`);
   });
+  attachConnectWebSocketServer(httpServer);
+
+  let shuttingDown = false;
+  const gracefulShutdown = (signal: string) => {
+    if (shuttingDown) return;
+    shuttingDown = true;
+    console.log(`[Server] Received ${signal}. Draining active connections and closing database handles...`);
+    const forceTimer = setTimeout(() => {
+      console.error('[Server] Forced shutdown after 8s grace window.');
+      process.exit(1);
+    }, 8000);
+    forceTimer.unref();
+
+    httpServer.close(async () => {
+      try {
+        await closeConnectWebSocketServer();
+        if (isPostgresEnabled()) {
+          await closePostgresPool();
+        } else {
+          closeDb();
+        }
+        clearTimeout(forceTimer);
+        console.log('[Server] Graceful shutdown complete.');
+        process.exit(0);
+      } catch (err: any) {
+        console.error('[Server] Error during shutdown cleanup:', err?.message || err);
+        clearTimeout(forceTimer);
+        process.exit(1);
+      }
+    });
+  };
+
+  process.once('SIGINT', () => gracefulShutdown('SIGINT'));
+  process.once('SIGTERM', () => gracefulShutdown('SIGTERM'));
 }
 
 export default app;

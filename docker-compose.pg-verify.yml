@@ -1,0 +1,30 @@
+# VIYAAN CONNECT — Isolated Local PostgreSQL 16 Verification Environment
+# Completely separate from any existing Docker containers/volumes.
+# Binds strictly to 127.0.0.1:${PG_VERIFY_PORT:-5442} with dedicated migration & restricted app roles.
+# Supply credentials via environment or `.env.pg-verify` (copy from `.env.pg-verify.example`, NEVER commit secrets).
+
+services:
+  pg-verify:
+    image: postgres:16-alpine
+    container_name: viyaan-pg-verify-16
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:${PG_VERIFY_PORT:-5442}:5432"
+    environment:
+      POSTGRES_DB: ${PG_VERIFY_DB:-viyaan_pg_verify_test}
+      POSTGRES_USER: ${PG_VERIFY_ADMIN_USER:-viyaan_migrator}
+      POSTGRES_PASSWORD: ${PG_VERIFY_ADMIN_PASSWORD:?PG_VERIFY_ADMIN_PASSWORD is required}
+      VIYAAN_APP_PASSWORD: ${PG_VERIFY_APP_PASSWORD:?PG_VERIFY_APP_PASSWORD is required}
+      VIYAAN_WORKER_PASSWORD: ${PG_VERIFY_WORKER_PASSWORD:?PG_VERIFY_WORKER_PASSWORD is required}
+      POSTGRES_INITDB_ARGS: "--auth-host=scram-sha-256 --auth-local=scram-sha-256"
+    volumes:
+      - viyaan_pg_verify_16_data:/var/lib/postgresql/data
+      - ./deploy/pg-verify/init-roles.sh:/docker-entrypoint-initdb.d/01-init-roles.sh:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${PG_VERIFY_ADMIN_USER:-viyaan_migrator} -d ${PG_VERIFY_DB:-viyaan_pg_verify_test}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+volumes:
+  viyaan_pg_verify_16_data:

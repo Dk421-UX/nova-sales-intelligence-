@@ -1,0 +1,75 @@
+name: VIYAAN CONNECT CI
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main, "viyaan-connect/**"]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  verify:
+    name: Typecheck, Build & Automated Tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      NODE_ENV: test
+      JWT_SECRET: ci-only-jwt-secret-at-least-32-chars-0123456789
+      RELATIONSHIP_LINK_SECRET: ci-only-link-secret-at-least-32-chars-0123456789
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 20
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: TypeScript typecheck
+        run: npx tsc --noEmit
+
+      - name: Production frontend build
+        run: npm run build
+
+      - name: Run full automated test suite
+        run: npm test
+
+      - name: Verify production bundle contains no localhost API calls
+        run: |
+          if grep -rnE "http://(localhost|127\.0\.0\.1):3001" dist/assets/; then
+            echo "ERROR: Found hardcoded localhost:3001 API reference in dist/assets/"
+            exit 1
+          fi
+          echo "OK: No hardcoded localhost:3001 API references in production bundle."
+
+  docker-build:
+    name: Verify Production Docker Image Build
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    needs: verify
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Build production image (no push)
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: Dockerfile
+          push: false
+          tags: viyaan-connect:ci-check
+          cache-from: type=gha
+          cache-to: type=gha,mode=max

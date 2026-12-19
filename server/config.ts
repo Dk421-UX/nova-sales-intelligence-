@@ -15,15 +15,42 @@ const defaultDbPath = isServerless
 const defaultUploadsDir = isServerless 
   ? path.join('/tmp', 'uploads') 
   : path.join(rootDir, 'uploads');
+const databaseUrl = process.env.DATABASE_URL || '';
+const postgresEnabled = process.env.POSTGRES_ENABLED === 'true';
+const configuredPublicUrl = process.env.PUBLIC_APP_URL || process.env.PUBLIC_BASE_URL || process.env.VIYAAN_DOMAIN || '';
+const positiveInt = (value: string | undefined, fallback: number) => {
+  const parsed = Number.parseInt(value || '', 10);
+  return Number.isInteger(parsed) && parsed > 0 ? parsed : fallback;
+};
 
 export const config = {
   port: parseInt(process.env.PORT || '3001', 10),
-  jwtSecret: process.env.JWT_SECRET || 'nova-property-explorer-super-secure-jwt-key-2026',
+  // Test mode has an explicit non-production key so isolated tests do not weaken deploys.
+  jwtSecret: process.env.JWT_SECRET || (process.env.NODE_ENV === 'test' ? 'test-only-jwt-secret-not-for-production-0123456789' : ''),
   jwtExpiresIn: process.env.JWT_EXPIRES_IN || '7d',
+  accessTokenExpiresIn: process.env.ACCESS_TOKEN_EXPIRES_IN || '15m',
+  refreshTokenTtlDays: positiveInt(process.env.REFRESH_TOKEN_TTL_DAYS, 14),
   dbPath: process.env.DB_PATH || defaultDbPath,
   uploadsDir: defaultUploadsDir,
   nodeEnv: process.env.NODE_ENV || 'development',
   isServerless,
+  corsOrigins: (process.env.CORS_ALLOWED_ORIGINS || '').split(',').map(origin => origin.trim()).filter(Boolean),
+  trustProxy: process.env.TRUST_PROXY === 'true',
+  // Customer-facing links must have an explicit public origin in production.
+  publicAppUrl: configuredPublicUrl
+    ? (/^https?:\/\//i.test(configuredPublicUrl) ? configuredPublicUrl : `https://${configuredPublicUrl}`).replace(/\/+$/, '')
+    : '',
+  postgres: {
+    enabled: postgresEnabled,
+    databaseUrl,
+    appDatabaseUrl: process.env.DATABASE_APP_URL || '',
+    enforceRestrictedRole: process.env.POSTGRES_ENFORCE_RESTRICTED_ROLE === 'true',
+    poolMax: positiveInt(process.env.DATABASE_POOL_MAX, 5),
+    connectionTimeoutMs: positiveInt(process.env.DATABASE_CONNECTION_TIMEOUT, 5000),
+    idleTimeoutMs: positiveInt(process.env.DATABASE_IDLE_TIMEOUT, 10000),
+    statementTimeoutMs: positiveInt(process.env.DATABASE_STATEMENT_TIMEOUT, 15000),
+    ssl: process.env.DATABASE_SSL === 'true'
+  },
   
   // Supabase PostgreSQL & Cloud Configuration
   supabaseUrl: process.env.SUPABASE_URL || '',
@@ -35,8 +62,8 @@ export const config = {
   aiApiUrl: process.env.GROQ_API_URL || (process.env.GROK_API_URL ? process.env.GROK_API_URL : 'https://api.groq.com/openai/v1'),
   aiModel: process.env.GROQ_MODEL || process.env.GROK_MODEL || 'llama-3.3-70b-versatile',
 
-  // Official Nova Website Configuration
-  officialWebsiteUrl: process.env.NOVA_OFFICIAL_WEBSITE_URL || 'https://novalifespace.in',
+  // Tenant Adapter Website Reference (configurable per deployment via PILOT_TENANT_WEBSITE_URL / NOVA_OFFICIAL_WEBSITE_URL)
+  officialWebsiteUrl: process.env.PILOT_TENANT_WEBSITE_URL || process.env.NOVA_OFFICIAL_WEBSITE_URL || 'https://novalifespace.in',
 
   // Data Freshness Engine Thresholds (in Hours)
   freshness: {

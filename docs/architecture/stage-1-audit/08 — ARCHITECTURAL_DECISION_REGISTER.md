@@ -1,0 +1,18 @@
+# Architectural decision register
+
+| ID | Decision | Reason / evidence | Alternatives considered | Trade-offs and consequences |
+|---|---|---|---|---|
+| ADR-001 | Evolve as a modular monolith. | Existing Express services already form useful module seams; no measured service-scale need. | Immediate microservices. | Requires disciplined module boundaries, but avoids distributed auth/data/ops complexity. Revisit only with measured independent scaling/ownership needs. |
+| ADR-002 | PostgreSQL is the sole production system of record. | Current SQLite-to-Supabase async mirror has no atomicity/retry ledger and serverless `/tmp` is ephemeral. | Maintain dual writable stores. | Requires repository migration and reconciliation; removes split-brain class of failures. SQLite may remain developer/test fixture only. |
+| ADR-003 | Organization-per-tenant with shared database + RLS and app policies. | Fits commercial SaaS, lower cost/ops than DB-per-tenant, and preserves relational cross-module platform. | Schema-per-tenant; DB-per-tenant. | Strict tenant-scoping/RLS tests are mandatory; larger regulated customers may later require dedicated isolation tier. |
+| ADR-004 | Resolve tenant before all resource access and require context in repositories/jobs/storage/AI. | Current IDs and queries are globally scoped; missed predicates cause leakage. | Add `organization_id` opportunistically. | More call-site change initially; prevents a broad class of future defects. |
+| ADR-005 | Retain existing property/project/layout/import concepts. | They implement real pilot value and have schema/service/UI support. | Replace with generic CRM/listing system. | Adapter/refactor work needed; avoids data/functionality loss and preserves user workflow. |
+| ADR-006 | Build a universal ingestion pipeline around evidence and asynchronous jobs. | Excel importer has reusable mapping/preview logic but documents/OCR are not request-safe/synchronous. | Add format-specific direct CRUD endpoints. | Adds operational components; provides provenance, retries, review and extensibility. |
+| ADR-007 | Use provider abstraction with grounded, evidence-citing AI. | Current AI has retrieval/grounding but provider/config and fallback are NOVA-specific; no durable usage/evaluation. | Custom train a model now; provider lock-in. | Adapter/evaluation investment; portable costs and safer factual claims. Custom training deferred pending data. |
+| ADR-008 | Private object storage by default; publish explicit derivatives. | Current local/public layout serving and duplicated files cannot provide tenant/media governance. | Public bucket/static disk. | Signed URL/CDN implementation needed; supports privacy, lifecycle and auditability. |
+| ADR-009 | Introduce outbox + worker rather than synchronous/best-effort side effects. | Current cloud sync is frequently fire-and-forget; import/document/AI work needs reliability. | Continue request-thread processing; separate microservices. | Requires job monitoring/idempotency; improves recovery without premature service decomposition. |
+| ADR-010 | Do not assign capacity/cost/SLA figures until workloads are measured. | No traffic/load/cost evidence was inspected. | Assumed estimates. | Requires discovery/load testing; avoids misleading commercial commitments. |
+
+## Change control
+
+Any decision above should be revised by adding a new dated ADR entry with the trigger, evidence, migration impact and rollback plan. In particular, changes to tenant isolation, system-of-record, RLS model, data retention, AI providers or public asset access require security review and migration tests.
