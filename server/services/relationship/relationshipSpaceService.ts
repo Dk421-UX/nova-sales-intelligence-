@@ -104,7 +104,80 @@ async function buildBearerDashboard(input: {
     categoryPreferences: { ...DEFAULT_CATEGORY_PREFS },
   };
 
-  if (!isPostgresEnabled()) {
+  if (isPostgresEnabled()) {
+    await withPostgresTransaction(
+      { tenantContext: { organizationId: input.organizationId, source: 'public' } },
+      async db => {
+        try {
+          const updRes = await db.query<any>(
+            `SELECT d.id AS delivery_id, d.update_id, d.rendered_title, d.rendered_body, d.viewed_at, d.created_at,
+                    u.category, u.image_url, u.attachment_url, u.attachment_name, u.published_at, u.expires_at
+             FROM business_update_deliveries d
+             JOIN business_updates u ON u.id = d.update_id AND u.organization_id = d.organization_id
+             WHERE d.organization_id = $1::uuid AND d.customer_id = $2 AND d.channel = 'PERSONAL_SPACE'
+               AND u.status IN ('PUBLISHED', 'ARCHIVED')
+             ORDER BY COALESCE(u.published_at, d.created_at) DESC LIMIT 40`,
+            [input.organizationId, input.customerId]
+          );
+          const nowIso = new Date().toISOString();
+          for (const r of updRes.rows) {
+            if (r.expires_at && String(r.expires_at) < nowIso) continue;
+            const safeImg = isSafePublicUrl(r.image_url) ? r.image_url : null;
+            const safeAtt = isSafePublicUrl(r.attachment_url) ? r.attachment_url : null;
+            publishedUpdates.push({
+              id: String(r.update_id),
+              title: String(r.rendered_title),
+              summary: String(r.rendered_body),
+              occurredAt: String(r.published_at || r.created_at),
+              category: String(r.category || 'ANNOUNCEMENT'),
+              imageUrl: safeImg,
+              attachmentUrl: safeAtt,
+              attachmentName: r.attachment_name ? String(r.attachment_name) : null,
+              isPublishedUpdate: true,
+              viewedAt: r.viewed_at ? String(r.viewed_at) : null,
+            });
+            if (safeAtt) {
+              publishedDocs.push({
+                id: `doc_${r.delivery_id}`,
+                title: String(r.attachment_name || r.rendered_title || 'Shared Document'),
+                documentType: String(r.category || 'DOCUMENT_SHARED'),
+                projectOrGroupName: input.organization.displayName,
+                url: safeAtt,
+                publishedAt: String(r.published_at || r.created_at),
+              });
+            }
+          }
+        } catch {}
+
+        try {
+          const devRes = await db.query<any>(
+            `SELECT COUNT(*)::int AS c FROM customer_web_push_subscriptions WHERE organization_id = $1::uuid AND customer_id = $2 AND status = 'ACTIVE'`,
+            [input.organizationId, input.customerId]
+          );
+          activePushDeviceCount = Number(devRes.rows[0]?.c || 0);
+        } catch {}
+
+        try {
+          const prefRes = await db.query<any>(
+            `SELECT web_push_enabled, opted_out_all, category_prefs_json FROM customer_notification_preferences WHERE organization_id = $1::uuid AND customer_id = $2`,
+            [input.organizationId, input.customerId]
+          );
+          const prefRow = prefRes.rows[0];
+          if (prefRow) {
+            const parsedCats = parseJsonSafe<Record<string, boolean>>(prefRow.category_prefs_json, {});
+            notificationPreferences = {
+              webPushEnabled: Boolean(prefRow.web_push_enabled),
+              optedOutAll: Boolean(prefRow.opted_out_all),
+              categoryPreferences: {
+                ...DEFAULT_CATEGORY_PREFS,
+                ...parsedCats,
+              },
+            };
+          }
+        } catch {}
+      }
+    );
+  } else {
     const db = getDb();
     try {
       const updRows = db
@@ -1108,22 +1181,22 @@ export const relationshipSpaceService = {
 
     if (isPostgresEnabled()) {
       return withPostgresTransaction({}, async db => {
-        // Resolve token globally by unique SHA-256 hash; tenant scope is derived from token row, NEVER client header
+        // Resolve token globally via narrow SECURITY DEFINER function so FORCE RLS stays intact;
+        // tenant scope is derived strictly from the verified token row, NEVER from any client header.
         const tRes = await db.query<any>(
-          `SELECT t.id AS token_id, t.status AS token_status, t.organization_id, t.relationship_space_id,
-                  s.customer_id, s.status AS space_status, s.requires_verification,
-                  o.slug AS org_slug, o.display_name AS org_name
-           FROM relationship_space_tokens t
-           JOIN customer_relationship_spaces s ON s.id = t.relationship_space_id AND s.organization_id = t.organization_id
-           JOIN organizations o ON o.id = t.organization_id
-           WHERE t.token_hash = $1`,
+          `SELECT token_id, token_status, organization_id, relationship_space_id,
+                  customer_id, space_status, requires_verification,
+                  org_slug, org_name, customer_name, customer_city
+           FROM public.resolve_relationship_token($1)`,
           [tokenHash]
         );
         const row = tRes.rows[0];
         if (!row || row.token_status !== 'ACTIVE' || row.space_status !== 'ACTIVE') {
           throw new TenantDomainError(404, 'RELATIONSHIP_URL_INVALID', 'This relationship link is invalid or no longer active.');
         }
+        await db.query(`SELECT set_config('app.organization_id', $1, true)`, [row.organization_id]);
         await db.query(`SELECT set_config('app.current_organization_id', $1, true)`, [row.organization_id]);
+        await db.query(`SELECT set_config('app.tenant_mode', 'public', true)`);
         await db.query(`UPDATE relationship_space_tokens SET last_used_at = $2::timestamptz WHERE id = $1`, [row.token_id, now]);
         await db.query(`UPDATE customer_relationship_spaces SET last_accessed_at = $2::timestamptz WHERE id = $1`, [row.relationship_space_id, now]);
         await db.query(

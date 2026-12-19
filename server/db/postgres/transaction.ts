@@ -45,6 +45,7 @@ async function setLocalContext(executor: DbExecutor, context?: TenantTransaction
   const validated = validateTenantContext(context, requireStaffIds);
   const settings: Array<[string, string]> = [
     ['app.organization_id', validated.organizationId],
+    ['app.current_organization_id', validated.organizationId],
     ['app.tenant_mode', validated.tenantMode],
     ['app.request_id', validated.requestId],
   ];

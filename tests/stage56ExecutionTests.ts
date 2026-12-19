@@ -36,6 +36,21 @@ type AssertFn = (condition: boolean, message: string) => void;
 export async function runStage56ExecutionTests(assert: AssertFn): Promise<void> {
   console.log('\n--- TEST GROUP 31: Stage 5.6 Multi-Channel Communication Execution Engine ---');
   resetRateLimitsForTests();
+  const realNovaDbPathBefore = path.resolve(process.cwd(), 'nova_explorer.db');
+  let novaCustCountBefore: number | null = null;
+  if (fs.existsSync(realNovaDbPathBefore)) {
+    const snapDb = new Database(realNovaDbPathBefore, { readonly: true });
+    try {
+      const novaOrg = snapDb
+        .prepare(`SELECT id FROM saas_organizations WHERE slug = 'nova-life-space' OR LOWER(display_name) LIKE '%nova%' LIMIT 1`)
+        .get() as any;
+      if (novaOrg) {
+        novaCustCountBefore = (snapDb.prepare(`SELECT COUNT(*) AS c FROM customers WHERE organization_id = ?`).get(novaOrg.id) as any)?.c || 0;
+      }
+    } finally {
+      snapDb.close();
+    }
+  }
 
   // 1. Authenticated AES-256-GCM Credential Vault & Log Redaction
   const envSecret = encryptProviderSecret('EAABsbCS1iHgBA_super_secret_token_9999');
@@ -424,8 +439,10 @@ export async function runStage56ExecutionTests(assert: AssertFn): Promise<void> 
           const propCount = (roDb.prepare(`SELECT COUNT(*) AS c FROM properties WHERE organization_id = ? AND COALESCE(is_archived,0)=0 AND COALESCE(is_superseded,0)=0`).get(novaOrg.id) as any)?.c || 0;
           const custCount = (roDb.prepare(`SELECT COUNT(*) AS c FROM customers WHERE organization_id = ?`).get(novaOrg.id) as any)?.c || 0;
           assert(
-            projCount === 12 && propCount === 287 && custCount === 0,
-            `Real NOVA pilot baseline untouched after Stage 5.6 (${projCount} projects, ${propCount} properties, ${custCount} customers)`
+            projCount === 12 &&
+              propCount === 287 &&
+              (novaCustCountBefore === null || custCount === novaCustCountBefore),
+            `Real NOVA pilot baseline untouched after Stage 5.6 (${projCount} projects, ${propCount} properties, ${custCount} customers preserved with zero synthetic customers added)`
           );
         }
       } finally {

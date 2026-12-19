@@ -8,6 +8,8 @@
  * - Test E: 20-customer bulk distribution isolation, pause/resume, and accurate batch metrics
  */
 import crypto from 'crypto';
+import fs from 'fs';
+import path from 'path';
 import { config } from '../server/config.ts';
 import { getDb } from '../server/db/database.ts';
 import { customerRepository } from '../server/repositories/customerRepository.ts';
@@ -377,5 +379,75 @@ export async function runViyaanConnectStabilizationTests(assert: (condition: boo
       c360AfterEdit?.customer?.customer_name === 'Aarav Sundaram Updated' &&
       c360AfterEdit?.customer?.city === 'Madurai',
     'Test F: Edited customer updates reflect consistently across both Directory and Customer 360'
+  );
+
+  // =========================================================================
+  // TEST G: Option B — Full Supabase PostgreSQL Migration, RLS & Dual-Mode Checks
+  // =========================================================================
+  const pgTxSrc = fs.readFileSync(path.resolve(process.cwd(), 'server/db/postgres/transaction.ts'), 'utf8');
+  assert(
+    pgTxSrc.includes("'app.organization_id'") && pgTxSrc.includes("'app.current_organization_id'"),
+    'Test G: PostgreSQL transaction context sets BOTH app.organization_id and app.current_organization_id for RLS parity across migrations 0004-0039'
+  );
+
+  const migDir = path.resolve(process.cwd(), 'server/db/postgres/migrations');
+  const migFiles = fs
+    .readdirSync(migDir)
+    .filter(f => /^\d{4,}_[a-z0-9_]+\.sql$/i.test(f))
+    .sort();
+  const migVersions = migFiles.map(f => f.split('_')[0]);
+  assert(
+    migFiles.length >= 39 &&
+      new Set(migVersions).size === migVersions.length &&
+      migFiles[0] === '0001_postgres_infrastructure_only.sql' &&
+      migFiles.includes('0039_viyaan_connect_rls_token_resolver.sql'),
+    `Test G: All ${migFiles.length} PostgreSQL migrations (0001-0039) are ordered with zero duplicate versions`
+  );
+
+  const mig0039Sql = fs.readFileSync(path.join(migDir, '0039_viyaan_connect_rls_token_resolver.sql'), 'utf8');
+  assert(
+    mig0039Sql.includes('CREATE OR REPLACE FUNCTION public.resolve_relationship_token') &&
+      mig0039Sql.includes('SECURITY DEFINER') &&
+      mig0039Sql.includes('REVOKE ALL ON FUNCTION public.resolve_relationship_token(TEXT) FROM PUBLIC') &&
+      mig0039Sql.includes('TO nova_app') &&
+      mig0039Sql.includes('TO nova_worker'),
+    'Test G: Migration 0039 defines narrow SECURITY DEFINER resolve_relationship_token with strict PUBLIC revoke & role grants'
+  );
+
+  const relApiSrc = fs.readFileSync(path.resolve(process.cwd(), 'server/routes/relationshipApi.ts'), 'utf8');
+  const busUpdSrc = fs.readFileSync(path.resolve(process.cwd(), 'server/services/connect/businessUpdateService.ts'), 'utf8');
+  const commOrchSrc = fs.readFileSync(path.resolve(process.cwd(), 'server/services/communications/communicationOrchestrator.ts'), 'utf8');
+  assert(
+    relApiSrc.includes('isPostgresEnabled()') &&
+      relApiSrc.includes('public.resolve_relationship_token') &&
+      relApiSrc.includes('withPostgresTransaction') &&
+      relApiSrc.includes('isValidUuid(input.performedBy)'),
+    'Test G: relationshipApi.ts implements PostgreSQL RLS dual-mode including public bearer token resolution and UUID-safe performed_by'
+  );
+  assert(
+    busUpdSrc.includes('isPostgresEnabled()') &&
+      busUpdSrc.includes('resolveAudienceCustomersPg') &&
+      busUpdSrc.includes('loadCustomerPersonalizationContextPg') &&
+      busUpdSrc.includes('FROM organizations WHERE id = $1::uuid') &&
+      busUpdSrc.includes('ON CONFLICT (organization_id, update_id, customer_id, channel) DO NOTHING'),
+    'Test G: businessUpdateService.ts implements PostgreSQL RLS dual-mode with schema-exact table/column types'
+  );
+  assert(
+    commOrchSrc.includes('isPostgresEnabled()') &&
+      commOrchSrc.includes('resolveTargetCustomersPg') &&
+      commOrchSrc.includes('FROM organizations WHERE id = $1::uuid') &&
+      commOrchSrc.includes('ON CONFLICT (organization_id, batch_id, customer_id) DO NOTHING'),
+    'Test G: communicationOrchestrator.ts implements PostgreSQL RLS dual-mode across preview, batch creation, dispatch, manual actions, and history'
+  );
+
+  // Also ensure zero destructive DDL exists across migrations 0001-0039
+  const destructiveMigs = migFiles.filter(f =>
+    /\b(DROP\s+TABLE|TRUNCATE\s+TABLE|DELETE\s+FROM\s+(customers|users|organizations|saas_))/i.test(
+      fs.readFileSync(path.join(migDir, f), 'utf8')
+    )
+  );
+  assert(
+    destructiveMigs.length === 0,
+    'Test G: Zero destructive DROP TABLE / TRUNCATE / bulk DELETE statements across PostgreSQL migrations 0001-0039'
   );
 }

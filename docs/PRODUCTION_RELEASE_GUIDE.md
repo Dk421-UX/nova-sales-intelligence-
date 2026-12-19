@@ -13,7 +13,7 @@ This guide is the authoritative release reference for moving from `viyaan-connec
 | Frontend SPA | React 19 + TypeScript + Vite 8 | `dist/` (built by `npm run build`), uses relative `/api` |
 | Backend API & Static SPA | Express 5 + Node.js 20 + `tsx` + WebSocket (`ws`) | `server/index.ts` (port `3001`, binds `0.0.0.0`) |
 | Background Worker | Durable Queue Worker (`FOR UPDATE SKIP LOCKED`) | `server/workers/commWorker.ts` (`npm run worker:comm`) |
-| Primary Database | PostgreSQL 16 (restricted `nova_app` role + RLS) | `server/db/postgres/migrations/0001–0038` |
+| Primary Database | PostgreSQL 16 (restricted `nova_app` role + RLS) | `server/db/postgres/migrations/0001–0039` |
 | Reverse Proxy / TLS | Caddy 2 (automatic HTTPS, HSTS, WSS forwarding) | `deploy/viyaan-connect/Caddyfile` |
 | Container Stack | Multi-stage Dockerfile + Docker Compose | `Dockerfile`, `docker-compose.production.yml` |
 | Optional Serverless SPA/API | Vercel | `vercel.json`, `api/index.ts` |
@@ -71,13 +71,13 @@ Copy [`.env.production.example`](../.env.production.example) to `.env.production
 
 ---
 
-## 4. Database Migration Package (PostgreSQL `0001–0038`)
+## 4. Database Migration Package (PostgreSQL `0001–0039`)
 
 PostgreSQL migrations are **not** run automatically by the Express runtime container (which connects as the restricted `nova_app` role). Run them as an explicit, idempotent release step using the migrator connection (`DATABASE_URL`).
 
-- All **38** migrations (`0001_postgres_infrastructure_only.sql` → `0038_customer_soft_delete_and_comm_skip.sql`) run inside per-migration transactions protected by `pg_advisory_lock`.
+- All **39** migrations (`0001_postgres_infrastructure_only.sql` → `0039_viyaan_connect_rls_token_resolver.sql`) run inside per-migration transactions protected by `pg_advisory_lock`.
 - Checksums are tracked in `app_schema_migrations`; any accidental edit to an applied historical migration fails loudly before altering data.
-- **No destructive schema changes** exist in `0031–0038` (additive columns/tables/indexes preserving customers, purchases, tokens, and communication history).
+- **No destructive schema changes** exist in `0031–0039` (additive columns/tables/indexes/SECURITY DEFINER resolver preserving customers, purchases, tokens, and communication history).
 
 ### Exact Migration Commands
 ```bash

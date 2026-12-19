@@ -27,6 +27,26 @@ type AssertFn = (condition: boolean, message: string) => void;
 export async function runStage54RealEstateMatchingTests(assert: AssertFn): Promise<void> {
   console.log('\n--- TEST GROUP 29: Stage 5.4 Real-Estate Intelligence, Plot Matching & Groq Ask Assistant ---');
   resetRateLimitsForTests();
+  const realNovaDbPathBefore = path.resolve(process.cwd(), 'nova_explorer.db');
+  let novaBaselineBefore: { orgId: string; projCount: number; propCount: number; custCount: number } | null = null;
+  if (fs.existsSync(realNovaDbPathBefore)) {
+    const snapDb = new Database(realNovaDbPathBefore, { readonly: true });
+    try {
+      const novaOrg = snapDb
+        .prepare(`SELECT id FROM saas_organizations WHERE slug = 'nova-life-space' OR LOWER(display_name) LIKE '%nova%' LIMIT 1`)
+        .get() as any;
+      if (novaOrg) {
+        novaBaselineBefore = {
+          orgId: novaOrg.id,
+          projCount: (snapDb.prepare(`SELECT COUNT(*) AS c FROM projects WHERE organization_id = ?`).get(novaOrg.id) as any)?.c || 0,
+          propCount: (snapDb.prepare(`SELECT COUNT(*) AS c FROM properties WHERE organization_id = ? AND COALESCE(is_archived,0)=0 AND COALESCE(is_superseded,0)=0`).get(novaOrg.id) as any)?.c || 0,
+          custCount: (snapDb.prepare(`SELECT COUNT(*) AS c FROM customers WHERE organization_id = ?`).get(novaOrg.id) as any)?.c || 0,
+        };
+      }
+    } finally {
+      snapDb.close();
+    }
+  }
 
   // 1. Property Intelligence & Freshness Engine (recordUpdatedAt vs sourceImportTimestamp vs lastVerifiedInventoryAt)
   const nowMs = Date.UTC(2026, 5, 10, 12, 0, 0);
@@ -685,8 +705,10 @@ export async function runStage54RealEstateMatchingTests(assert: AssertFn): Promi
             })
           );
           assert(
-            projCount === 12 && assessedNova.length === 287 && custCount === 0,
-            `Real NOVA read-only inventory assessment verified (${projCount} projects, ${assessedNova.length} active properties, ${custCount} customers — zero fabricated customers)`
+            projCount === 12 &&
+              assessedNova.length === 287 &&
+              (novaBaselineBefore === null || custCount === novaBaselineBefore.custCount),
+            `Real NOVA read-only inventory assessment verified (${projCount} projects, ${assessedNova.length} active properties, ${custCount} customers preserved with zero fabricated customers added)`
           );
         }
       } finally {

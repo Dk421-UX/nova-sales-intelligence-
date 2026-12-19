@@ -2,6 +2,8 @@ import crypto from 'crypto';
 import express, { Request, Response } from 'express';
 import { z } from 'zod';
 import { getDb } from '../db/database.ts';
+import { isPostgresEnabled } from '../db/postgres/pool.ts';
+import { withPostgresTransaction } from '../db/postgres/transaction.ts';
 import { config } from '../config.ts';
 import { authenticateToken, AuthRequest } from '../middleware/auth.ts';
 import { rateLimit, validateBody } from '../middleware/security.ts';
@@ -11,7 +13,7 @@ import { getRuntimeVapidKeys, webPushService } from '../services/communications/
 import { notificationIntelligenceService } from '../services/notifications/notificationIntelligenceService.ts';
 import { buildRelationshipShareMetadata } from '../services/relationship/publicUrlPolicy.ts';
 import { hashRelationshipToken, relationshipSpaceService } from '../services/relationship/relationshipSpaceService.ts';
-import { TenantContext, TenantDomainError } from '../services/tenant/types.ts';
+import { isValidUuid, TenantContext, TenantDomainError } from '../services/tenant/types.ts';
 import { withSaasTenant } from './saasApi.ts';
 
 function handleRelationshipError(res: Response, err: unknown, fallback = 'Relationship space request failed.') {
@@ -86,6 +88,109 @@ const customerPushUnsubSchema = z.object({
   endpoint: z.string().trim().url().max(1000).optional(),
 }).strict();
 
+async function lookupActiveRelationshipTokenRow(rawToken: string): Promise<{
+  organization_id: string;
+  relationship_space_id: string;
+  customer_id: string;
+  space_status: string;
+  customer_name: string;
+} | undefined> {
+  const tokenHash = hashRelationshipToken(rawToken);
+  if (isPostgresEnabled()) {
+    return withPostgresTransaction({}, async db => {
+      const res = await db.query<any>(
+        `SELECT organization_id, relationship_space_id, customer_id, space_status, customer_name
+         FROM public.resolve_relationship_token($1)`,
+        [tokenHash]
+      );
+      const row = res.rows[0];
+      if (!row) return undefined;
+      return {
+        organization_id: String(row.organization_id),
+        relationship_space_id: String(row.relationship_space_id),
+        customer_id: String(row.customer_id),
+        space_status: String(row.space_status),
+        customer_name: String(row.customer_name || 'Customer'),
+      };
+    });
+  }
+  return getDb()
+    .prepare(
+      `SELECT t.organization_id, t.relationship_space_id, s.customer_id, s.status AS space_status, c.customer_name
+       FROM relationship_space_tokens t
+       JOIN customer_relationship_spaces s ON s.id = t.relationship_space_id AND s.organization_id = t.organization_id
+       JOIN customers c ON c.id = s.customer_id AND c.organization_id = s.organization_id
+       WHERE t.token_hash = ? AND t.status = 'ACTIVE'`
+    )
+    .get(tokenHash) as
+    | { organization_id: string; relationship_space_id: string; customer_id: string; space_status: string; customer_name: string }
+    | undefined;
+}
+
+async function recordCustomerActivity(input: {
+  organizationId: string;
+  customerId: string;
+  activityType: string;
+  title: string;
+  details: Record<string, unknown>;
+  source: string;
+  dedupeKey: string;
+  performedBy: string;
+  occurredAt: string;
+}): Promise<void> {
+  const activityId = `act_${crypto.randomUUID().slice(0, 12)}`;
+  if (isPostgresEnabled()) {
+    try {
+      const performedByUuid = isValidUuid(input.performedBy) ? input.performedBy : null;
+      await withPostgresTransaction(
+        { tenantContext: { organizationId: input.organizationId, source: 'public' } },
+        async db => {
+          await db.query(
+            `INSERT INTO customer_activities (
+               id, organization_id, customer_id, activity_type, title, details, source, dedupe_key, performed_by, occurred_at, created_at
+             ) VALUES ($1, $2::uuid, $3, $4, $5, $6::jsonb, $7, $8, $9::uuid, $10::timestamptz, $10::timestamptz)
+             ON CONFLICT (organization_id, dedupe_key) DO NOTHING`,
+            [
+              activityId,
+              input.organizationId,
+              input.customerId,
+              input.activityType,
+              input.title,
+              JSON.stringify(input.details),
+              input.source,
+              input.dedupeKey,
+              performedByUuid,
+              input.occurredAt,
+            ]
+          );
+        }
+      );
+    } catch {}
+    return;
+  }
+  try {
+    getDb()
+      .prepare(
+        `INSERT OR IGNORE INTO customer_activities (
+           id, organization_id, customer_id, activity_type, title, details, source, dedupe_key, performed_by, occurred_at, created_at
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      )
+      .run(
+        activityId,
+        input.organizationId,
+        input.customerId,
+        input.activityType,
+        input.title,
+        JSON.stringify(input.details),
+        input.source,
+        input.dedupeKey,
+        input.performedBy,
+        input.occurredAt,
+        input.occurredAt
+      );
+  } catch {}
+}
+
 /**
  * Resolves customer identity strictly from an active SHA-256 hashed personal Relationship Space token.
  * Enables passwordless customer actions (push subscription, category preferences, reading notifications,
@@ -101,18 +206,7 @@ async function resolvePublicBearerCustomerIdentity(rawToken: string): Promise<{
   if (!rawToken || rawToken.length < 16 || rawToken.length > 128) {
     throw new TenantDomainError(404, 'RELATIONSHIP_URL_INVALID', 'This relationship link is invalid or no longer active.');
   }
-  const db = getDb();
-  const tokRow = db
-    .prepare(
-      `SELECT t.organization_id, t.relationship_space_id, s.customer_id, s.status AS space_status, c.customer_name
-       FROM relationship_space_tokens t
-       JOIN customer_relationship_spaces s ON s.id = t.relationship_space_id AND s.organization_id = t.organization_id
-       JOIN customers c ON c.id = s.customer_id AND c.organization_id = s.organization_id
-       WHERE t.token_hash = ? AND t.status = 'ACTIVE'`
-    )
-    .get(hashRelationshipToken(rawToken)) as
-    | { organization_id: string; relationship_space_id: string; customer_id: string; space_status: string; customer_name: string }
-    | undefined;
+  const tokRow = await lookupActiveRelationshipTokenRow(rawToken);
   if (!tokRow || tokRow.space_status !== 'ACTIVE') {
     throw new TenantDomainError(404, 'RELATIONSHIP_URL_INVALID', 'This relationship link is invalid or no longer active.');
   }
@@ -158,14 +252,10 @@ async function resolveVerifiedCustomerIdentity(rawToken: string, authHeader: str
 }> {
   const bearer = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
   const ws = await relationshipSpaceService.resolveVerifiedSpaceByToken(rawToken, bearer);
-  const tokRow = getDb()
-    .prepare(
-      `SELECT t.organization_id, t.relationship_space_id, s.customer_id
-       FROM relationship_space_tokens t
-       JOIN customer_relationship_spaces s ON s.id = t.relationship_space_id AND s.organization_id = t.organization_id
-       WHERE t.token_hash = ? AND t.status = 'ACTIVE'`
-    )
-    .get(hashRelationshipToken(rawToken)) as { organization_id: string; relationship_space_id: string; customer_id: string };
+  const tokRow = await lookupActiveRelationshipTokenRow(rawToken);
+  if (!tokRow || tokRow.space_status !== 'ACTIVE') {
+    throw new TenantDomainError(404, 'RELATIONSHIP_URL_INVALID', 'This relationship link is invalid or no longer active.');
+  }
   const uid = crypto.randomUUID();
   return {
     organizationId: tokRow.organization_id,
@@ -386,23 +476,17 @@ publicRelationshipRouter.post(
       });
       await universalCommEngine.upsertNotificationPreferences(ident.systemCtx, ident.customerId, { webPushEnabled: true });
       const now = new Date().toISOString();
-      try {
-        getDb()
-          .prepare(
-            `INSERT OR IGNORE INTO customer_activities (
-               id, organization_id, customer_id, activity_type, title, details, source, dedupe_key, performed_by, occurred_at, created_at
-             ) VALUES (?, ?, ?, 'NOTIFICATIONS_ENABLED', 'Customer enabled browser notifications', ?, 'RELATIONSHIP_SPACE', ?, 'customer', ?, ?)`
-          )
-          .run(
-            `act_${crypto.randomUUID().slice(0, 12)}`,
-            ident.organizationId,
-            ident.customerId,
-            JSON.stringify({ subscriptionId: subscription.id, deviceLabel: subscription.deviceLabel }),
-            `push_sub:${subscription.id}:${now.slice(0, 10)}`,
-            now,
-            now
-          );
-      } catch {}
+      await recordCustomerActivity({
+        organizationId: ident.organizationId,
+        customerId: ident.customerId,
+        activityType: 'NOTIFICATIONS_ENABLED',
+        title: 'Customer enabled browser notifications',
+        details: { subscriptionId: subscription.id, deviceLabel: subscription.deviceLabel },
+        source: 'RELATIONSHIP_SPACE',
+        dedupeKey: `push_sub:${subscription.id}:${now.slice(0, 10)}`,
+        performedBy: 'customer',
+        occurredAt: now,
+      });
       res.status(201).json({ success: true, subscription });
     } catch (err) {
       handleRelationshipError(res, err, 'Unable to enable browser notifications.');
@@ -426,23 +510,17 @@ publicRelationshipRouter.delete(
         await universalCommEngine.upsertNotificationPreferences(ident.systemCtx, ident.customerId, { webPushEnabled: false });
       }
       const now = new Date().toISOString();
-      try {
-        getDb()
-          .prepare(
-            `INSERT OR IGNORE INTO customer_activities (
-               id, organization_id, customer_id, activity_type, title, details, source, dedupe_key, performed_by, occurred_at, created_at
-             ) VALUES (?, ?, ?, 'NOTIFICATIONS_DISABLED', 'Customer disabled browser notifications', ?, 'RELATIONSHIP_SPACE', ?, 'customer', ?, ?)`
-          )
-          .run(
-            `act_${crypto.randomUUID().slice(0, 12)}`,
-            ident.organizationId,
-            ident.customerId,
-            JSON.stringify({ remainingDevices: remaining.length }),
-            `push_unsub:${ident.customerId}:${now.slice(0, 13)}`,
-            now,
-            now
-          );
-      } catch {}
+      await recordCustomerActivity({
+        organizationId: ident.organizationId,
+        customerId: ident.customerId,
+        activityType: 'NOTIFICATIONS_DISABLED',
+        title: 'Customer disabled browser notifications',
+        details: { remainingDevices: remaining.length },
+        source: 'RELATIONSHIP_SPACE',
+        dedupeKey: `push_unsub:${ident.customerId}:${now.slice(0, 13)}`,
+        performedBy: 'customer',
+        occurredAt: now,
+      });
       res.json({ success: true, remainingActiveDevices: remaining.length });
     } catch (err) {
       handleRelationshipError(res, err, 'Unable to disable browser notifications.');
@@ -462,24 +540,17 @@ publicRelationshipRouter.post(
       const now = new Date().toISOString();
       const reqId = `creq_${crypto.randomUUID().slice(0, 12)}`;
 
-      try {
-        getDb()
-          .prepare(
-            `INSERT OR IGNORE INTO customer_activities (
-               id, organization_id, customer_id, activity_type, title, details, source, dedupe_key, performed_by, occurred_at, created_at
-             ) VALUES (?, ?, ?, 'CUSTOMER_REQUEST', ?, ?, 'RELATIONSHIP_SPACE', ?, 'customer', ?, ?)`
-          )
-          .run(
-            `act_${crypto.randomUUID().slice(0, 12)}`,
-            ident.organizationId,
-            ident.customerId,
-            `Customer submitted a request: ${subject}`,
-            JSON.stringify({ requestId: reqId, subject, message }),
-            `cust_req:${reqId}`,
-            now,
-            now
-          );
-      } catch {}
+      await recordCustomerActivity({
+        organizationId: ident.organizationId,
+        customerId: ident.customerId,
+        activityType: 'CUSTOMER_REQUEST',
+        title: `Customer submitted a request: ${subject}`,
+        details: { requestId: reqId, subject, message },
+        source: 'RELATIONSHIP_SPACE',
+        dedupeKey: `cust_req:${reqId}`,
+        performedBy: 'customer',
+        occurredAt: now,
+      });
 
       await notificationIntelligenceService.emitNotification(ident.systemCtx, {
         audienceType: 'STAFF',
@@ -512,32 +583,44 @@ publicRelationshipRouter.post(
       const ident = await resolveBearerOrVerifiedCustomerIdentity(String(req.params.token || ''), String(req.headers.authorization || ''));
       const updateId = String(req.params.updateId || '').trim();
       const now = new Date().toISOString();
-      const db = getDb();
-      const info = db
-        .prepare(
-          `UPDATE business_update_deliveries
-           SET viewed_at = COALESCE(viewed_at, ?), updated_at = ?
-           WHERE organization_id = ? AND update_id = ? AND customer_id = ? AND channel = 'PERSONAL_SPACE'`
-        )
-        .run(now, now, ident.organizationId, updateId, ident.customerId);
-      if (info.changes > 0) {
-        try {
-          db.prepare(
-            `INSERT OR IGNORE INTO customer_activities (
-               id, organization_id, customer_id, activity_type, title, details, source, dedupe_key, performed_by, occurred_at, created_at
-             ) VALUES (?, ?, ?, 'UPDATE_VIEWED', 'Customer viewed a published update', ?, 'RELATIONSHIP_SPACE', ?, 'customer', ?, ?)`
-          ).run(
-            `act_${crypto.randomUUID().slice(0, 12)}`,
-            ident.organizationId,
-            ident.customerId,
-            JSON.stringify({ updateId }),
-            `upd_view:${updateId}:${ident.customerId}`,
-            now,
-            now
-          );
-        } catch {}
+      let recorded = false;
+      if (isPostgresEnabled()) {
+        recorded = await withPostgresTransaction(
+          { tenantContext: { organizationId: ident.organizationId, source: 'public' } },
+          async db => {
+            const upd = await db.query(
+              `UPDATE business_update_deliveries
+               SET viewed_at = COALESCE(viewed_at, $1::timestamptz), updated_at = $1::timestamptz
+               WHERE organization_id = $2::uuid AND update_id = $3 AND customer_id = $4 AND channel = 'PERSONAL_SPACE'`,
+              [now, ident.organizationId, updateId, ident.customerId]
+            );
+            return (upd.rowCount || 0) > 0;
+          }
+        );
+      } else {
+        const info = getDb()
+          .prepare(
+            `UPDATE business_update_deliveries
+             SET viewed_at = COALESCE(viewed_at, ?), updated_at = ?
+             WHERE organization_id = ? AND update_id = ? AND customer_id = ? AND channel = 'PERSONAL_SPACE'`
+          )
+          .run(now, now, ident.organizationId, updateId, ident.customerId);
+        recorded = info.changes > 0;
       }
-      res.json({ success: true, recorded: info.changes > 0 });
+      if (recorded) {
+        await recordCustomerActivity({
+          organizationId: ident.organizationId,
+          customerId: ident.customerId,
+          activityType: 'UPDATE_VIEWED',
+          title: 'Customer viewed a published update',
+          details: { updateId },
+          source: 'RELATIONSHIP_SPACE',
+          dedupeKey: `upd_view:${updateId}:${ident.customerId}`,
+          performedBy: 'customer',
+          occurredAt: now,
+        });
+      }
+      res.json({ success: true, recorded });
     } catch (err) {
       handleRelationshipError(res, err, 'Unable to record update view.');
     }
@@ -580,24 +663,17 @@ crmRelationshipRouter.post(
       const customerId = String(req.params.customerId);
       const now = new Date().toISOString();
       const actor = 'userId' in ctx && ctx.userId ? ctx.userId : 'staff';
-      try {
-        getDb()
-          .prepare(
-            `INSERT OR IGNORE INTO customer_activities (
-               id, organization_id, customer_id, activity_type, title, details, source, dedupe_key, performed_by, occurred_at, created_at
-             ) VALUES (?, ?, ?, 'WHATSAPP_REVIEW_OPENED', 'Employee opened WhatsApp message for review', ?, 'CRM_WHATSAPP', ?, ?, ?, ?)`
-          )
-          .run(
-            `act_${crypto.randomUUID().slice(0, 12)}`,
-            ctx.organizationId,
-            customerId,
-            JSON.stringify({ includedPersonalLink: Boolean(req.body?.includedPersonalLink) }),
-            `wa_review:${customerId}:${now.slice(0, 16)}`,
-            actor,
-            now,
-            now
-          );
-      } catch {}
+      await recordCustomerActivity({
+        organizationId: ctx.organizationId,
+        customerId,
+        activityType: 'WHATSAPP_REVIEW_OPENED',
+        title: 'Employee opened WhatsApp message for review',
+        details: { includedPersonalLink: Boolean(req.body?.includedPersonalLink) },
+        source: 'CRM_WHATSAPP',
+        dedupeKey: `wa_review:${customerId}:${now.slice(0, 16)}`,
+        performedBy: actor,
+        occurredAt: now,
+      });
       res.json({ success: true });
     } catch (err) {
       handleRelationshipError(res, err, 'Unable to log WhatsApp review event.');
