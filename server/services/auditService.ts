@@ -1,5 +1,8 @@
 import { getDb } from '../db/database.ts';
+import { isPostgresEnabled } from '../db/postgres/pool.ts';
+import { withPostgresTransaction } from '../db/postgres/transaction.ts';
 import { syncEntityToSupabase } from '../db/supabaseSync.ts';
+import { isValidUuid } from './tenant/types.ts';
 
 export interface AuditLogEntry {
   organization_id?: string | null;
@@ -15,6 +18,37 @@ export interface AuditLogEntry {
 }
 
 export function recordAuditLog(entry: AuditLogEntry) {
+  if (isPostgresEnabled()) {
+    const orgId = entry.organization_id && isValidUuid(entry.organization_id) ? entry.organization_id : null;
+    if (!orgId) return;
+    const id = `aud_${Date.now()}_${Math.random().toString(36).substring(2, 7)}`;
+    const actor = isValidUuid(entry.performed_by) ? entry.performed_by : null;
+    void withPostgresTransaction({ tenantContext: { organizationId: orgId, source: 'system' } }, async pg => {
+      await pg.query(
+        `INSERT INTO audit_logs (
+           id, organization_id, entity_type, entity_id, project_id, action,
+           old_values, new_values, performed_by, user_role, ip_address, created_at
+         ) VALUES ($1, $2::uuid, $3, $4, $5, $6, $7::jsonb, $8::jsonb, $9::uuid, $10, $11, NOW())`,
+        [
+          id,
+          orgId,
+          entry.entity_type,
+          entry.entity_id,
+          entry.project_id || null,
+          entry.action,
+          entry.old_values ? JSON.stringify(entry.old_values) : null,
+          entry.new_values ? JSON.stringify(entry.new_values) : null,
+          actor,
+          entry.user_role,
+          entry.ip_address || null,
+        ]
+      );
+    }).catch(err => {
+      console.error('[AuditService] PostgreSQL audit insert failed:', err?.message || 'unknown error');
+    });
+    return;
+  }
+
   try {
     const db = getDb();
     const id = `aud_${Date.now()}_${Math.random().toString(36).substring(2, 7)}`;
@@ -90,8 +124,8 @@ export function recordAuditLog(entry: AuditLogEntry) {
     // Asynchronously sync audit entry to Supabase PostgreSQL
     syncEntityToSupabase('audit_logs', auditPayload).catch(() => {});
 
-  } catch (err) {
-    console.error('[AuditService] Failed to record audit log:', err);
+  } catch (err: any) {
+    console.error('[AuditService] Failed to record audit log:', err?.message || 'unknown error');
     throw err;
   }
 }

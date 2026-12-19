@@ -14,7 +14,9 @@ import type http from 'http';
 import type { Duplex } from 'stream';
 import { URL } from 'url';
 import { WebSocketServer, WebSocket } from 'ws';
+import { config } from '../../config.ts';
 import { getPostgresPool, isPostgresEnabled } from '../../db/postgres/pool.ts';
+import { evaluateCorsOrigin, parseConfiguredCorsOrigins } from '../../utils/corsPolicy.ts';
 
 export type WsSubjectType = 'STAFF' | 'PORTAL_CUSTOMER';
 
@@ -222,18 +224,22 @@ export function attachConnectWebSocketServer(httpServer: http.Server): WebSocket
     }
 
     // Production WebSocket Origin verification (prevents Cross-Site WebSocket Hijacking)
-    const originHeader = String(req.headers.origin || '').trim();
-    const hostHeader = String(req.headers.host || '').trim();
-    if (process.env.NODE_ENV === 'production' && originHeader) {
-      const allowedOrigins = (process.env.CORS_ALLOWED_ORIGINS || '')
-        .split(',')
-        .map(o => o.trim().toLowerCase())
-        .filter(Boolean);
-      const originLower = originHeader.toLowerCase();
-      const sameHostAllowed =
-        hostHeader &&
-        (originLower === `https://${hostHeader.toLowerCase()}` || originLower === `http://${hostHeader.toLowerCase()}`);
-      if (!sameHostAllowed && allowedOrigins.length > 0 && !allowedOrigins.includes(originLower)) {
+    const isProduction = process.env.NODE_ENV === 'production' || config.nodeEnv === 'production';
+    const rawOriginHeader = typeof req.headers.origin === 'string' ? req.headers.origin : undefined;
+    if (isProduction) {
+      const parsedEnvOrigins = parseConfiguredCorsOrigins(
+        process.env.CORS_ALLOWED_ORIGINS || '',
+        process.env.PUBLIC_APP_URL || config.publicAppUrl,
+        true
+      );
+      const allowedOrigins = Array.from(new Set([...config.corsOrigins, ...parsedEnvOrigins.allowedOrigins]));
+      const decision = evaluateCorsOrigin(rawOriginHeader, req, {
+        allowedOrigins,
+        publicAppUrl: process.env.PUBLIC_APP_URL || config.publicAppUrl,
+        isProduction: true,
+        requireOriginInProduction: true,
+      });
+      if (!decision.allowed) {
         socket.write('HTTP/1.1 403 Forbidden\r\n\r\n');
         socket.destroy();
         return;

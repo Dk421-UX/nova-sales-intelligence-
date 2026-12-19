@@ -1,5 +1,6 @@
 // VIYAAN CONNECT Phase 2 — Frontend API & Realtime WebSocket Client
 import { api } from './api.ts';
+import { isExpiredAccessTokenResponse, refreshStaffAccessToken } from './authRefresh.ts';
 
 const API_BASE = '/api';
 
@@ -13,11 +14,23 @@ function headers(extra: Record<string, string> = {}): Record<string, string> {
   };
 }
 
-async function req<T>(path: string, init: RequestInit = {}, fallback = 'Connect request failed'): Promise<T> {
-  const res = await fetch(`${API_BASE}${path}`, { ...init, headers: headers((init.headers as Record<string, string>) || {}) });
+async function req<T>(path: string, init: RequestInit = {}, fallback = 'Connect request failed', didRefresh = false): Promise<T> {
+  const reqHeaders = headers((init.headers as Record<string, string>) || {});
+  const res = await fetch(`${API_BASE}${path}`, {
+    ...init,
+    credentials: init.credentials ?? 'include',
+    cache: init.cache ?? 'no-store',
+    headers: reqHeaders,
+  });
   let data: any = null;
   try { data = await res.json(); } catch {}
   if (!res.ok) {
+    if (reqHeaders.Authorization && !didRefresh && isExpiredAccessTokenResponse(res.status, data)) {
+      const nextToken = await refreshStaffAccessToken();
+      if (nextToken) {
+        return req<T>(path, init, fallback, true);
+      }
+    }
     throw new Error(data?.error?.message || data?.error || fallback);
   }
   return data as T;

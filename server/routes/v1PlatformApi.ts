@@ -9,8 +9,10 @@ import crypto from 'crypto';
 import express, { NextFunction, Response } from 'express';
 import { z } from 'zod';
 import { getDb } from '../db/database.ts';
+import { isPostgresEnabled } from '../db/postgres/pool.ts';
 import { authenticateToken, AuthRequest } from '../middleware/auth.ts';
 import { rateLimit, validateBody } from '../middleware/security.ts';
+import { runScopedRead } from '../repositories/types.ts';
 import { ALL_API_KEY_SCOPES, commApiKeyService, CommApiKeyScope } from '../services/communications/commApiKeyService.ts';
 import { campaignLifecycleService } from '../services/campaigns/campaignLifecycleService.ts';
 import { universalBusinessInsightsService } from '../services/intelligence/universalBusinessInsightsService.ts';
@@ -100,20 +102,40 @@ v1PlatformRouter.get(
       const { limit, offset } = parsePagination(req.query);
       const search = typeof req.query.search === 'string' ? req.query.search.trim().toLowerCase() : '';
       const orgId = req.tenantContext!.organizationId;
-      const db = getDb();
 
-      const where = search
-        ? `WHERE organization_id = ? AND (LOWER(customer_name) LIKE ? OR LOWER(COALESCE(city, '')) LIKE ?)`
-        : `WHERE organization_id = ?`;
-      const params = search ? [orgId, `%${search}%`, `%${search}%`] : [orgId];
-
-      const totalRow = db.prepare(`SELECT COUNT(*) AS c FROM customers ${where}`).get(...params) as { c?: number };
-      const rows = db
-        .prepare(
-          `SELECT id, customer_name, city, customer_status, verification_status, created_at, updated_at
-           FROM customers ${where} ORDER BY updated_at DESC LIMIT ? OFFSET ?`
-        )
-        .all(...params, limit, offset) as any[];
+      let total = 0;
+      let rows: any[] = [];
+      if (isPostgresEnabled()) {
+        const resPg = await runScopedRead(req.tenantContext!, async db => {
+          const where = search
+            ? `WHERE organization_id = $1::uuid AND (LOWER(customer_name) LIKE $2 OR LOWER(COALESCE(city, '')) LIKE $2)`
+            : `WHERE organization_id = $1::uuid`;
+          const params = search ? [orgId, `%${search}%`] : [orgId];
+          const tot = await db.query<{ c: string }>(`SELECT COUNT(*)::text AS c FROM customers ${where}`, params);
+          const list = await db.query<any>(
+            `SELECT id, customer_name, city, customer_status, verification_status, created_at, updated_at
+             FROM customers ${where} ORDER BY updated_at DESC LIMIT $${params.length + 1} OFFSET $${params.length + 2}`,
+            [...params, limit, offset]
+          );
+          return { total: Number(tot.rows[0]?.c || 0), rows: list.rows };
+        });
+        total = resPg.total;
+        rows = resPg.rows;
+      } else {
+        const db = getDb();
+        const where = search
+          ? `WHERE organization_id = ? AND (LOWER(customer_name) LIKE ? OR LOWER(COALESCE(city, '')) LIKE ?)`
+          : `WHERE organization_id = ?`;
+        const params = search ? [orgId, `%${search}%`, `%${search}%`] : [orgId];
+        const totalRow = db.prepare(`SELECT COUNT(*) AS c FROM customers ${where}`).get(...params) as { c?: number };
+        total = Number(totalRow?.c || 0);
+        rows = db
+          .prepare(
+            `SELECT id, customer_name, city, customer_status, verification_status, created_at, updated_at
+             FROM customers ${where} ORDER BY updated_at DESC LIMIT ? OFFSET ?`
+          )
+          .all(...params, limit, offset) as any[];
+      }
 
       res.json({
         apiVersion: 'v1',
@@ -126,7 +148,7 @@ v1PlatformRouter.get(
           createdAt: String(r.created_at),
           updatedAt: String(r.updated_at),
         })),
-        pagination: { total: Number(totalRow?.c || 0), limit, offset },
+        pagination: { total, limit, offset },
       });
     } catch (err) {
       handleV1Error(res, err, 'Unable to load customers.');
@@ -144,24 +166,51 @@ v1PlatformRouter.get(
       const { limit, offset } = parsePagination(req.query);
       const status = typeof req.query.status === 'string' ? req.query.status.trim().toUpperCase() : '';
       const orgId = req.tenantContext!.organizationId;
-      const db = getDb();
 
-      const groups = db
-        .prepare(`SELECT id, name, slug, project_type, location, city, status, updated_at FROM projects WHERE organization_id = ? ORDER BY name ASC LIMIT 100`)
-        .all(orgId) as any[];
+      let groups: any[] = [];
+      let items: any[] = [];
+      let total = 0;
 
-      const where = status
-        ? `WHERE organization_id = ? AND is_archived = 0 AND UPPER(status) = ?`
-        : `WHERE organization_id = ? AND is_archived = 0`;
-      const params = status ? [orgId, status] : [orgId];
-
-      const totalRow = db.prepare(`SELECT COUNT(*) AS c FROM properties ${where}`).get(...params) as { c?: number };
-      const items = db
-        .prepare(
-          `SELECT id, project_id, property_type, property_number, status, area_sqft, price, facing, section_or_phase, updated_at
-           FROM properties ${where} ORDER BY updated_at DESC LIMIT ? OFFSET ?`
-        )
-        .all(...params, limit, offset) as any[];
+      if (isPostgresEnabled()) {
+        const resPg = await runScopedRead(req.tenantContext!, async db => {
+          const g = await db.query<any>(
+            `SELECT id, name, slug, project_type, location, city, status, updated_at
+             FROM projects WHERE organization_id = $1::uuid ORDER BY name ASC LIMIT 100`,
+            [orgId]
+          );
+          const where = status
+            ? `WHERE organization_id = $1::uuid AND is_archived = FALSE AND UPPER(status) = $2`
+            : `WHERE organization_id = $1::uuid AND is_archived = FALSE`;
+          const params = status ? [orgId, status] : [orgId];
+          const tot = await db.query<{ c: string }>(`SELECT COUNT(*)::text AS c FROM properties ${where}`, params);
+          const it = await db.query<any>(
+            `SELECT id, project_id, property_type, property_number, status, area_sqft, price, facing, section_or_phase, updated_at
+             FROM properties ${where} ORDER BY updated_at DESC LIMIT $${params.length + 1} OFFSET $${params.length + 2}`,
+            [...params, limit, offset]
+          );
+          return { groups: g.rows, items: it.rows, total: Number(tot.rows[0]?.c || 0) };
+        });
+        groups = resPg.groups;
+        items = resPg.items;
+        total = resPg.total;
+      } else {
+        const db = getDb();
+        groups = db
+          .prepare(`SELECT id, name, slug, project_type, location, city, status, updated_at FROM projects WHERE organization_id = ? ORDER BY name ASC LIMIT 100`)
+          .all(orgId) as any[];
+        const where = status
+          ? `WHERE organization_id = ? AND is_archived = 0 AND UPPER(status) = ?`
+          : `WHERE organization_id = ? AND is_archived = 0`;
+        const params = status ? [orgId, status] : [orgId];
+        const totalRow = db.prepare(`SELECT COUNT(*) AS c FROM properties ${where}`).get(...params) as { c?: number };
+        total = Number(totalRow?.c || 0);
+        items = db
+          .prepare(
+            `SELECT id, project_id, property_type, property_number, status, area_sqft, price, facing, section_or_phase, updated_at
+             FROM properties ${where} ORDER BY updated_at DESC LIMIT ? OFFSET ?`
+          )
+          .all(...params, limit, offset) as any[];
+      }
 
       res.json({
         apiVersion: 'v1',
@@ -185,7 +234,7 @@ v1PlatformRouter.get(
           attributes: { areaSqft: i.area_sqft ?? null, facing: i.facing ?? null, section: i.section_or_phase ?? null },
           updatedAt: String(i.updated_at),
         })),
-        pagination: { total: Number(totalRow?.c || 0), limit, offset },
+        pagination: { total, limit, offset },
       });
     } catch (err) {
       handleV1Error(res, err, 'Unable to load catalog records.');
@@ -203,18 +252,38 @@ v1PlatformRouter.get(
       const { limit, offset } = parsePagination(req.query);
       const customerId = typeof req.query.customerId === 'string' ? req.query.customerId.trim() : '';
       const orgId = req.tenantContext!.organizationId;
-      const db = getDb();
 
-      const where = customerId ? `WHERE organization_id = ? AND customer_id = ?` : `WHERE organization_id = ?`;
-      const params = customerId ? [orgId, customerId] : [orgId];
-      const totalRow = db.prepare(`SELECT COUNT(*) AS c FROM customer_purchases ${where}`).get(...params) as { c?: number };
-      const rows = db
-        .prepare(
-          `SELECT id, customer_id, project_id, project_name_raw, property_id, property_number_raw,
-                  purchase_date, amount, currency, transaction_status, created_at
-           FROM customer_purchases ${where} ORDER BY created_at DESC LIMIT ? OFFSET ?`
-        )
-        .all(...params, limit, offset) as any[];
+      let total = 0;
+      let rows: any[] = [];
+      if (isPostgresEnabled()) {
+        const resPg = await runScopedRead(req.tenantContext!, async db => {
+          const where = customerId ? `WHERE organization_id = $1::uuid AND customer_id = $2` : `WHERE organization_id = $1::uuid`;
+          const params = customerId ? [orgId, customerId] : [orgId];
+          const tot = await db.query<{ c: string }>(`SELECT COUNT(*)::text AS c FROM customer_purchases ${where}`, params);
+          const list = await db.query<any>(
+            `SELECT id, customer_id, project_id, project_name_raw, property_id, property_number_raw,
+                    purchase_date, amount, currency, transaction_status, created_at
+             FROM customer_purchases ${where} ORDER BY created_at DESC LIMIT $${params.length + 1} OFFSET $${params.length + 2}`,
+            [...params, limit, offset]
+          );
+          return { total: Number(tot.rows[0]?.c || 0), rows: list.rows };
+        });
+        total = resPg.total;
+        rows = resPg.rows;
+      } else {
+        const db = getDb();
+        const where = customerId ? `WHERE organization_id = ? AND customer_id = ?` : `WHERE organization_id = ?`;
+        const params = customerId ? [orgId, customerId] : [orgId];
+        const totalRow = db.prepare(`SELECT COUNT(*) AS c FROM customer_purchases ${where}`).get(...params) as { c?: number };
+        total = Number(totalRow?.c || 0);
+        rows = db
+          .prepare(
+            `SELECT id, customer_id, project_id, project_name_raw, property_id, property_number_raw,
+                    purchase_date, amount, currency, transaction_status, created_at
+             FROM customer_purchases ${where} ORDER BY created_at DESC LIMIT ? OFFSET ?`
+          )
+          .all(...params, limit, offset) as any[];
+      }
 
       res.json({
         apiVersion: 'v1',
@@ -231,7 +300,7 @@ v1PlatformRouter.get(
           status: String(r.transaction_status || 'RECORDED'),
           createdAt: String(r.created_at),
         })),
-        pagination: { total: Number(totalRow?.c || 0), limit, offset },
+        pagination: { total, limit, offset },
       });
     } catch (err) {
       handleV1Error(res, err, 'Unable to load purchase history.');
@@ -248,17 +317,39 @@ v1PlatformRouter.get(
     try {
       const { limit, offset } = parsePagination(req.query);
       const orgId = req.tenantContext!.organizationId;
-      const db = getDb();
-      const totalRow = db
-        .prepare(`SELECT COUNT(*) AS c FROM customer_relationship_spaces WHERE organization_id = ?`)
-        .get(orgId) as { c?: number };
-      const rows = db
-        .prepare(
-          `SELECT id, customer_id, status, active_token_version, requires_verification, last_accessed_at, created_at, updated_at
-           FROM customer_relationship_spaces WHERE organization_id = ?
-           ORDER BY updated_at DESC LIMIT ? OFFSET ?`
-        )
-        .all(orgId, limit, offset) as any[];
+
+      let total = 0;
+      let rows: any[] = [];
+      if (isPostgresEnabled()) {
+        const resPg = await runScopedRead(req.tenantContext!, async db => {
+          const tot = await db.query<{ c: string }>(
+            `SELECT COUNT(*)::text AS c FROM customer_relationship_spaces WHERE organization_id = $1::uuid`,
+            [orgId]
+          );
+          const list = await db.query<any>(
+            `SELECT id, customer_id, status, active_token_version, requires_verification, last_accessed_at, created_at, updated_at
+             FROM customer_relationship_spaces WHERE organization_id = $1::uuid
+             ORDER BY updated_at DESC LIMIT $2 OFFSET $3`,
+            [orgId, limit, offset]
+          );
+          return { total: Number(tot.rows[0]?.c || 0), rows: list.rows };
+        });
+        total = resPg.total;
+        rows = resPg.rows;
+      } else {
+        const db = getDb();
+        const totalRow = db
+          .prepare(`SELECT COUNT(*) AS c FROM customer_relationship_spaces WHERE organization_id = ?`)
+          .get(orgId) as { c?: number };
+        total = Number(totalRow?.c || 0);
+        rows = db
+          .prepare(
+            `SELECT id, customer_id, status, active_token_version, requires_verification, last_accessed_at, created_at, updated_at
+             FROM customer_relationship_spaces WHERE organization_id = ?
+             ORDER BY updated_at DESC LIMIT ? OFFSET ?`
+          )
+          .all(orgId, limit, offset) as any[];
+      }
 
       res.json({
         apiVersion: 'v1',
@@ -272,7 +363,7 @@ v1PlatformRouter.get(
           createdAt: String(r.created_at),
           updatedAt: String(r.updated_at),
         })),
-        pagination: { total: Number(totalRow?.c || 0), limit, offset },
+        pagination: { total, limit, offset },
       });
     } catch (err) {
       handleV1Error(res, err, 'Unable to load relationship spaces.');

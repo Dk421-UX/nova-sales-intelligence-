@@ -1,5 +1,6 @@
 import crypto from 'crypto';
 import express, { Request, Response, Router } from 'express';
+import { config } from '../config.ts';
 import { rateLimit } from '../middleware/security.ts';
 import { executionRepository } from '../repositories/executionRepository.ts';
 import { getProviderAdapter } from '../services/communications/providers/providerRegistry.ts';
@@ -27,7 +28,14 @@ webhookRouter.get('/:provider', (req: Request, res: Response) => {
   const challenge = String(req.query['hub.challenge'] || '');
   const expected = process.env.WHATSAPP_WEBHOOK_VERIFY_TOKEN || '';
 
-  if (!expected || mode !== 'subscribe' || !token || token !== expected) {
+  const tokenBuf = Buffer.from(token, 'utf8');
+  const expectedBuf = Buffer.from(expected, 'utf8');
+  const tokenMatches =
+    expectedBuf.length > 0 &&
+    tokenBuf.length === expectedBuf.length &&
+    crypto.timingSafeEqual(tokenBuf, expectedBuf);
+
+  if (mode !== 'subscribe' || !tokenMatches) {
     return res.status(403).send('Forbidden');
   }
   return res.status(200).type('text/plain').send(challenge);
@@ -42,6 +50,9 @@ webhookRouter.get('/:provider', (req: Request, res: Response) => {
  */
 webhookRouter.post('/:provider', async (req: Request, res: Response) => {
   const providerParam = String(req.params.provider || '').trim() as ProviderName;
+  if (config.nodeEnv === 'production' && providerParam.startsWith('mock_')) {
+    return res.status(404).json({ error: 'Mock communication provider webhooks are disabled in production.' });
+  }
   let adapter;
   try {
     adapter = getProviderAdapter(providerParam);

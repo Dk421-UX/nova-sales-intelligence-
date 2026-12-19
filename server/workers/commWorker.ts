@@ -16,6 +16,7 @@ import { getDb } from '../db/database.ts';
 import { runMigrations } from '../db/migrations.ts';
 import { isPostgresEnabled } from '../db/postgres/pool.ts';
 import { withPostgresTransaction } from '../db/postgres/transaction.ts';
+import { runScopedRead, ScopeContext } from '../repositories/types.ts';
 import { OutboxMessageRecord, universalCommEngine } from '../services/communications/universalCommEngine.ts';
 
 export interface CommWorkerOptions {
@@ -56,13 +57,12 @@ export class DurableCommunicationWorker {
   async recoverExpiredLeases(nowIso = new Date().toISOString()): Promise<number> {
     if (isPostgresEnabled()) {
       return withPostgresTransaction({}, async db => {
-        const res = await db.query(
-          `UPDATE comm_outbox_messages
-           SET status = 'RETRY_WAIT', lease_owner = NULL, lease_expires_at = NULL, next_retry_at = $1::timestamptz, updated_at = $1::timestamptz
-           WHERE status = 'PROCESSING' AND lease_expires_at IS NOT NULL AND lease_expires_at < $1::timestamptz`,
-          [nowIso]
+        // Uses narrow SECURITY DEFINER function (migration 0040) so nova_worker/nova_app
+        // can recover expired leases across tenants under FORCE ROW LEVEL SECURITY.
+        const res = await db.query<{ recovered: number }>(
+          `SELECT public.recover_expired_comm_outbox_leases() AS recovered`
         );
-        return res.rowCount || 0;
+        return Number(res.rows[0]?.recovered || 0);
       });
     }
     const db = getDb();
@@ -82,23 +82,15 @@ export class DurableCommunicationWorker {
    */
   async claimNextBatch(limit = this.batchSize, nowIso = new Date().toISOString()): Promise<OutboxMessageRecord[]> {
     const leaseUntil = new Date(Date.parse(nowIso) + this.leaseDurationMs).toISOString();
+    const leaseSeconds = Math.max(10, Math.round(this.leaseDurationMs / 1000));
 
     if (isPostgresEnabled()) {
       return withPostgresTransaction({}, async db => {
+        // Uses narrow SECURITY DEFINER function (migration 0040) implementing FOR UPDATE SKIP LOCKED
+        // cleanly under FORCE ROW LEVEL SECURITY without granting BYPASSRLS.
         const res = await db.query<any>(
-          `WITH due AS (
-             SELECT id FROM comm_outbox_messages
-             WHERE (status = 'PENDING' OR (status = 'RETRY_WAIT' AND (next_retry_at IS NULL OR next_retry_at <= $1::timestamptz)))
-             ORDER BY created_at ASC
-             LIMIT $2
-             FOR UPDATE SKIP LOCKED
-           )
-           UPDATE comm_outbox_messages m
-           SET status = 'PROCESSING', lease_owner = $3, lease_expires_at = $4::timestamptz, updated_at = $1::timestamptz
-           FROM due
-           WHERE m.id = due.id
-           RETURNING m.*`,
-          [nowIso, limit, this.workerId, leaseUntil]
+          `SELECT * FROM public.claim_comm_outbox_batch($1, $2, $3)`,
+          [this.workerId, limit, leaseSeconds]
         );
         return res.rows.map((r: any) => ({
           id: String(r.id),
@@ -118,7 +110,7 @@ export class DurableCommunicationWorker {
           maxAttempts: Number(r.max_attempts || 5),
           nextRetryAt: r.next_retry_at ? String(r.next_retry_at) : null,
           leaseOwner: this.workerId,
-          leaseExpiresAt: leaseUntil,
+          leaseExpiresAt: r.lease_expires_at ? String(r.lease_expires_at) : leaseUntil,
           providerMessageId: r.provider_message_id ?? null,
           errorClass: r.error_class ?? null,
           errorCode: r.error_code ?? null,
@@ -325,6 +317,57 @@ export function getWorkerHealthMetrics() {
       failedDeadLetter: Number(queueDepth?.failed_dead_letter || 0),
     },
     workers: workers.map(w => ({
+      workerId: String(w.worker_id),
+      status: String(w.status),
+      activeJobs: Number(w.active_jobs || 0),
+      processedCount: Number(w.processed_count || 0),
+      failedCount: Number(w.failed_count || 0),
+      retryCount: Number(w.retry_count || 0),
+      avgLatencyMs: Number(w.avg_latency_ms || 0),
+      lastHeartbeatAt: String(w.last_heartbeat_at),
+      startedAt: String(w.started_at),
+    })),
+  };
+}
+
+export async function getWorkerHealthMetricsAsync(ctx?: ScopeContext) {
+  if (!isPostgresEnabled()) {
+    return getWorkerHealthMetrics();
+  }
+
+  const workers = await withPostgresTransaction({ readOnly: true }, async db => {
+    const res = await db.query<any>(
+      `SELECT * FROM comm_worker_heartbeats ORDER BY last_heartbeat_at DESC LIMIT 20`
+    );
+    return res.rows;
+  });
+
+  let queueDepth = { pending: 0, processing: 0, retryWait: 0, failedDeadLetter: 0 };
+  if (ctx?.organizationId) {
+    queueDepth = await runScopedRead(ctx, async db => {
+      const res = await db.query<any>(
+        `SELECT
+           COALESCE(SUM(CASE WHEN status = 'PENDING' THEN 1 ELSE 0 END), 0) AS pending,
+           COALESCE(SUM(CASE WHEN status = 'PROCESSING' THEN 1 ELSE 0 END), 0) AS processing,
+           COALESCE(SUM(CASE WHEN status = 'RETRY_WAIT' THEN 1 ELSE 0 END), 0) AS retry_wait,
+           COALESCE(SUM(CASE WHEN status = 'FAILED' THEN 1 ELSE 0 END), 0) AS failed_dead_letter
+         FROM comm_outbox_messages
+         WHERE organization_id = $1::uuid`,
+        [ctx.organizationId]
+      );
+      const r = res.rows[0] || {};
+      return {
+        pending: Number(r.pending || 0),
+        processing: Number(r.processing || 0),
+        retryWait: Number(r.retry_wait || 0),
+        failedDeadLetter: Number(r.failed_dead_letter || 0),
+      };
+    });
+  }
+
+  return {
+    queueDepth,
+    workers: workers.map((w: any) => ({
       workerId: String(w.worker_id),
       status: String(w.status),
       activeJobs: Number(w.active_jobs || 0),

@@ -80,8 +80,14 @@ export function isAccessTokenRevokedSqliteSync(rawAccessToken: string): boolean 
       }
     }
     return false;
-  } catch {
-    return false;
+  } catch (err: any) {
+    // Only tolerate missing table in minimal unmigrated legacy unit tests;
+    // fail closed on all genuine database outages or errors.
+    const msg = String(err?.message || '');
+    if (process.env.NODE_ENV === 'test' && /no such table:\s*revoked_access_tokens/i.test(msg)) {
+      return false;
+    }
+    throw err;
   }
 }
 
@@ -98,22 +104,18 @@ export async function isAccessTokenRevokedPersistent(rawAccessToken: string): Pr
     return false;
   }
 
-  try {
-    const found = await withPostgresTransaction({ readOnly: true }, async pg => {
-      const res = await pg.query<{ expires_at: string }>(
-        `SELECT expires_at FROM revoked_access_tokens WHERE token_hash = $1 AND expires_at > NOW() LIMIT 1`,
-        [hash]
-      );
-      return res.rows[0] || null;
-    });
-    if (found) {
-      revokedAccessCache.set(hash, Date.parse(found.expires_at) || Date.now() + 3600_000);
-      return true;
-    }
-    return false;
-  } catch {
-    return false;
+  const found = await withPostgresTransaction({ readOnly: true }, async pg => {
+    const res = await pg.query<{ expires_at: string }>(
+      `SELECT expires_at FROM revoked_access_tokens WHERE token_hash = $1 AND expires_at > NOW() LIMIT 1`,
+      [hash]
+    );
+    return res.rows[0] || null;
+  });
+  if (found) {
+    revokedAccessCache.set(hash, Date.parse(found.expires_at) || Date.now() + 3600_000);
+    return true;
   }
+  return false;
 }
 
 export interface IssuedRefreshSession {

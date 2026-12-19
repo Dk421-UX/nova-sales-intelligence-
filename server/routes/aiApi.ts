@@ -11,7 +11,7 @@ export const aiRouter = Router();
 
 const askSchema = z.object({
   messages: z.array(z.object({
-    role: z.enum(['system', 'user', 'assistant', 'tool']),
+    role: z.enum(['user', 'assistant']),
     content: z.string().trim().min(1).max(4000)
   }).strict()).min(1).max(20),
   projectSlug: z.string().trim().max(160).optional(),
@@ -68,7 +68,7 @@ aiRouter.post('/ask', rateLimit('ai', Number(process.env.AI_RATE_LIMIT || 30), 6
     if (err instanceof TenantDomainError) {
       return res.status(err.statusCode).json({ error: err.message, code: err.code });
     }
-    console.error('[AI Route Error]:', err);
+    console.error('[AI Route Error]:', err?.message || 'Unexpected AI error');
     res.status(500).json({
       error: 'Ask Nova is currently unable to process your request. Please try again or explore properties directly on the interactive map.'
     });

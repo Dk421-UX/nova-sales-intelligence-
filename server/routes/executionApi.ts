@@ -1,10 +1,12 @@
 import { Response, Router } from 'express';
 import { z } from 'zod';
+import { config } from '../config.ts';
 import { authenticateToken, AuthRequest } from '../middleware/auth.ts';
 import { rateLimit, validateBody } from '../middleware/security.ts';
 import { executionRepository } from '../repositories/executionRepository.ts';
 import { campaignLifecycleService } from '../services/campaigns/campaignLifecycleService.ts';
 import { TenantDomainError } from '../services/tenant/types.ts';
+import { validateOutboundUrlSyntax } from '../utils/ssrfGuard.ts';
 import { withSaasTenant } from './saasApi.ts';
 
 function handleExecError(res: Response, err: unknown, fallback = 'Communication execution request failed.') {
@@ -92,6 +94,15 @@ executionRouter.get('/providers', authenticateToken, withSaasTenant('org:read'),
 
 executionRouter.put('/providers', authenticateToken, withSaasTenant('org:manage'), validateBody(upsertProviderSchema), async (req: AuthRequest, res: Response) => {
   try {
+    if (config.nodeEnv === 'production' && String(req.body.providerName || '').startsWith('mock_')) {
+      return res.status(400).json({ error: 'Mock communication providers cannot be enabled in production.', code: 'MOCK_PROVIDER_DISABLED' });
+    }
+    if (req.body.endpointUrl) {
+      req.body.endpointUrl = validateOutboundUrlSyntax(req.body.endpointUrl, {
+        label: 'Provider endpoint URL',
+        errorCode: 'INVALID_PROVIDER_ENDPOINT',
+      });
+    }
     const data = await executionRepository.upsertProviderConfig(req.tenantContext!, req.body);
     res.json({ success: true, ...data });
   } catch (err) {

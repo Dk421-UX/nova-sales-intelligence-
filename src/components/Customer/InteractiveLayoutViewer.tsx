@@ -1,5 +1,6 @@
 import React, { useState, useRef, useEffect } from 'react';
 import { Property, LayoutPlan } from '../../types/models.ts';
+import { sanitizeSvgForRender } from '../../utils/sanitizeSvg.ts';
 import { 
   ZoomIn, ZoomOut, RotateCcw, Maximize2, Minimize2, 
   Search, Eye, ShieldCheck, FileText, CheckCircle2, 
@@ -708,7 +709,7 @@ export const InteractiveLayoutViewer: React.FC<LayoutViewerProps> = ({
               }}
             >
               <g 
-                dangerouslySetInnerHTML={{ __html: layout.svg_content.replace(/<svg[^>]*>/, '').replace(/<\/svg>/, '') }}
+                dangerouslySetInnerHTML={{ __html: sanitizeSvgForRender(layout.svg_content).replace(/<svg[^>]*>/, '').replace(/<\/svg>/, '') }}
                 style={{ opacity: 0.95 }}
               />
             </svg>

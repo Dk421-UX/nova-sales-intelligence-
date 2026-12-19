@@ -1,5 +1,4 @@
 import express from 'express';
-import cors from 'cors';
 import path from 'path';
 import fs from 'fs';
 import { fileURLToPath } from 'url';
@@ -41,6 +40,8 @@ import { organizationRouter } from './routes/organizationApi.ts';
 import { saasRouter } from './routes/saasApi.ts';
 import { applySecurityHeaders, rateLimit } from './middleware/security.ts';
 import { resolveSafeFilePath } from './services/storage/fileSecurity.ts';
+import { createCorsMiddleware } from './utils/corsPolicy.ts';
+import { DurableCommunicationWorker } from './workers/commWorker.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -66,21 +67,14 @@ printStartupStatus(envValidation);
 if (!envValidation.isValid) throw new Error('Invalid runtime security configuration. Review startup errors.');
 
 // Middleware
-app.set('trust proxy', config.trustProxy ? 1 : false);
-const isLoopbackOrigin = (origin: string) => /^https?:\/\/(localhost|127\.0\.0\.1|\[::1\])(:\d+)?$/i.test(origin);
-app.use(cors({
-  origin(origin, callback) {
-    if (!origin) return callback(null, true);
-    if (config.corsOrigins.includes(origin)) return callback(null, true);
-    if (config.nodeEnv !== 'production' && isLoopbackOrigin(origin)) return callback(null, true);
-    const error: any = new Error('Origin is not allowed by CORS policy.');
-    error.status = 403;
-    return callback(error);
-  },
-  methods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
-  allowedHeaders: ['Content-Type', 'Authorization', 'X-API-Key', 'X-Organization-Id', 'X-Organization-Slug', 'X-Request-Id'],
-  maxAge: 600
-}));
+app.set('trust proxy', config.trustProxyHops > 0 ? config.trustProxyHops : false);
+app.use(
+  createCorsMiddleware(() => ({
+    allowedOrigins: config.corsOrigins,
+    publicAppUrl: config.publicAppUrl,
+    isProduction: config.nodeEnv === 'production',
+  }))
+);
 // Mount provider webhooks BEFORE express.json() so HMAC signatures verify exact raw request bytes
 app.use('/api/webhooks/communications', webhookRouter);
 app.use('/webhooks/communications', webhookRouter);
@@ -154,6 +148,15 @@ app.get('/layouts/:filename', (req, res) => {
   res.setHeader('Content-Type', resolved.mimeType);
   res.setHeader('X-Content-Type-Options', 'nosniff');
   res.setHeader('Cache-Control', 'public, max-age=300');
+  if (resolved.mimeType === 'image/svg+xml') {
+    // Defense-in-depth: never render uploaded SVGs inline with script capabilities
+    res.setHeader('Content-Security-Policy', "default-src 'none'; sandbox");
+    res.setHeader('Content-Disposition', `attachment; filename="${resolved.filename.replace(/"/g, '')}"`);
+  } else {
+    // Allow legitimate same-origin embedding for published PDF/image master plans inside Nova Plot Viewer
+    res.setHeader('X-Frame-Options', 'SAMEORIGIN');
+    res.setHeader('Content-Security-Policy', "default-src 'self'; frame-ancestors 'self'");
+  }
   return res.sendFile(resolved.safePath);
 });
 
@@ -217,16 +220,32 @@ app.get(['/api/health', '/health', '/api/liveness', '/liveness'], async (req, re
       requestId: (req as any).requestId || null,
     });
   } catch (err: any) {
+    console.error('[Health Check Error]:', err?.message || err);
     res.status(500).json({
       status: 'error',
       timestamp: new Date().toISOString(),
-      error: err.message
+      error: config.nodeEnv === 'production' ? 'Health check failed.' : (err?.message || 'Health check failed.')
     });
   }
 });
 
 // Explicit Database Readiness Probe (Readiness)
-app.get(['/api/ready', '/ready', '/api/readiness', '/readiness'], (req, res) => {
+app.get(['/api/ready', '/ready', '/api/readiness', '/readiness'], async (req, res) => {
+  if (isPostgresEnabled()) {
+    const pgHealth = await getPostgresHealth();
+    if (pgHealth.healthy) {
+      return res.json({
+        status: 'ready',
+        databaseProvider: 'postgresql',
+        timestamp: new Date().toISOString(),
+      });
+    }
+    return res.status(503).json({
+      status: 'not_ready',
+      databaseProvider: 'postgresql',
+      timestamp: new Date().toISOString(),
+    });
+  }
   const stats = getHydrationStats();
   if (stats.isReady) {
     return res.json({
@@ -282,7 +301,27 @@ const readinessMiddleware = async (req: express.Request, res: express.Response, 
   }
 };
 
-app.use(['/api/public', '/public', '/api/crm', '/crm', '/api/ai', '/ai', '/api/connect', '/connect', '/api/portal', '/portal'], readinessMiddleware);
+app.use(
+  [
+    '/api/public',
+    '/public',
+    '/api/crm',
+    '/crm',
+    '/api/ai',
+    '/ai',
+    '/api/connect',
+    '/connect',
+    '/api/portal',
+    '/portal',
+    '/api/saas',
+    '/saas',
+    '/api/organizations',
+    '/organizations',
+    '/api/r',
+    '/api/v1',
+  ],
+  readinessMiddleware
+);
 
 
 // API Routers (mounted with and without /api prefix to support all proxy/Vercel rewrites)
@@ -404,6 +443,13 @@ if (process.env.NODE_ENV !== 'test' && !process.env.VERCEL) {
   });
   attachConnectWebSocketServer(httpServer);
 
+  let inProcessCommWorker: DurableCommunicationWorker | null = null;
+  if (process.env.ENABLE_IN_PROCESS_COMM_WORKER === 'true') {
+    inProcessCommWorker = new DurableCommunicationWorker();
+    inProcessCommWorker.start();
+    console.log(`[Server] In-process durable communication worker started (${inProcessCommWorker.workerId}).`);
+  }
+
   let shuttingDown = false;
   const gracefulShutdown = (signal: string) => {
     if (shuttingDown) return;
@@ -417,6 +463,9 @@ if (process.env.NODE_ENV !== 'test' && !process.env.VERCEL) {
 
     httpServer.close(async () => {
       try {
+        if (inProcessCommWorker) {
+          await inProcessCommWorker.stopGracefully(5000);
+        }
         await closeConnectWebSocketServer();
         if (isPostgresEnabled()) {
           await closePostgresPool();

@@ -7,7 +7,8 @@
  * Zero tenant-specific assumptions; adapts terminology by industry.
  */
 import { getDb } from '../../db/database.ts';
-import { assertStaffContext, ScopeContext } from '../../repositories/types.ts';
+import { isPostgresEnabled } from '../../db/postgres/pool.ts';
+import { assertStaffContext, runScopedRead, ScopeContext } from '../../repositories/types.ts';
 import { humanizeBusinessText } from './humanLanguageFormatter.ts';
 
 export interface IndustryVocabulary {
@@ -107,7 +108,6 @@ export const universalBusinessInsightsService = {
     filters: { from?: string | null; to?: string | null; industryOverride?: string | null } = {}
   ): Promise<UniversalBusinessPulse> {
     assertStaffContext(ctx);
-    const db = getDb();
     const orgId = ctx.organizationId;
     const now = new Date();
     const fromIso = filters.from && !Number.isNaN(Date.parse(filters.from)) ? new Date(filters.from).toISOString() : null;
@@ -115,134 +115,258 @@ export const universalBusinessInsightsService = {
     const thirtyDaysAgo = new Date(now.getTime() - 30 * 86_400_000).toISOString();
     const sixtyDaysAgo = new Date(now.getTime() - 60 * 86_400_000).toISOString();
 
-    let rawIndustry = filters.industryOverride || null;
-    if (!rawIndustry) {
-      try {
-        const sRow = db.prepare(`SELECT business_category FROM saas_organization_settings WHERE organization_id = ?`).get(orgId) as any;
-        rawIndustry = sRow?.business_category || null;
-      } catch {}
-    }
-    const vocab = resolveIndustryVocabulary(rawIndustry);
-
-    const safeCount = (sql: string, params: unknown[]): number => {
-      try {
-        const r = db.prepare(sql).get(...params) as { c?: number } | undefined;
-        return Number(r?.c || 0);
-      } catch {
-        return 0;
-      }
-    };
-
-    const dateClause = (col: string, baseParams: unknown[]) => {
-      const clauses: string[] = [];
-      const params = [...baseParams];
-      if (fromIso) {
-        clauses.push(`${col} >= ?`);
-        params.push(fromIso);
-      }
-      if (toIso) {
-        clauses.push(`${col} <= ?`);
-        params.push(toIso);
-      }
-      return { sql: clauses.length > 0 ? ` AND ${clauses.join(' AND ')}` : '', params };
-    };
-
-    // 1. Customers & Retention
-    const totalCustomers = safeCount(`SELECT COUNT(*) AS c FROM customers WHERE organization_id = ?`, [orgId]);
-    const newFilter = dateClause('created_at', [orgId]);
-    const newInPeriod = fromIso || toIso
-      ? safeCount(`SELECT COUNT(*) AS c FROM customers WHERE organization_id = ?${newFilter.sql}`, newFilter.params)
-      : safeCount(`SELECT COUNT(*) AS c FROM customers WHERE organization_id = ? AND created_at >= ?`, [orgId, thirtyDaysAgo]);
-
-    const withPurchases = safeCount(
-      `SELECT COUNT(DISTINCT customer_id) AS c FROM customer_purchases WHERE organization_id = ?`,
-      [orgId]
-    );
-    const returningBuyers = safeCount(
-      `SELECT COUNT(*) AS c FROM (SELECT customer_id FROM customer_purchases WHERE organization_id = ? GROUP BY customer_id HAVING COUNT(*) >= 2)`,
-      [orgId]
-    );
-    const inactiveEstimate = safeCount(
-      `SELECT COUNT(*) AS c FROM customers WHERE organization_id = ? AND updated_at < ?`,
-      [orgId, sixtyDaysAgo]
-    );
-    const pendingFollowups = safeCount(
-      `SELECT COUNT(*) AS c FROM customer_followups WHERE organization_id = ? AND UPPER(status) IN ('OPEN', 'PENDING')`,
-      [orgId]
-    );
-    const overdueFollowups = safeCount(
-      `SELECT COUNT(*) AS c FROM customer_followups WHERE organization_id = ? AND UPPER(status) IN ('OPEN', 'PENDING') AND due_at IS NOT NULL AND due_at < ?`,
-      [orgId, now.toISOString()]
-    );
-
-    // 2. Engagement
-    const actFilter = dateClause('created_at', [orgId]);
-    const recentActivities = fromIso || toIso
-      ? safeCount(`SELECT COUNT(*) AS c FROM customer_activities WHERE organization_id = ?${actFilter.sql}`, actFilter.params)
-      : safeCount(`SELECT COUNT(*) AS c FROM customer_activities WHERE organization_id = ? AND created_at >= ?`, [orgId, thirtyDaysAgo]);
-
-    const relVisits = safeCount(
-      `SELECT COUNT(*) AS c FROM relationship_space_events WHERE organization_id = ? AND event_type IN ('PUBLIC_ACCESSED', 'VERIFIED_ACCESSED')`,
-      [orgId]
-    );
-    const unreadStaffNotifications = safeCount(
-      `SELECT COUNT(*) AS c FROM viyaan_notifications WHERE organization_id = ? AND audience_type = 'STAFF' AND is_read = 0`,
-      [orgId]
-    );
-    const openSupportConversations = safeCount(
-      `SELECT COUNT(*) AS c FROM connect_conversations WHERE organization_id = ? AND UPPER(status) IN ('OPEN', 'PENDING')`,
-      [orgId]
-    );
-
-    // 3. Products & Opportunities (respecting permissions)
     const perms = new Set('permissions' in ctx ? ctx.permissions || [] : []);
     const canReadCatalog = perms.has('projects:read') || perms.has('properties:read') || perms.has('org:manage');
-    const totalGroups = canReadCatalog ? safeCount(`SELECT COUNT(*) AS c FROM projects WHERE organization_id = ?`, [orgId]) : 0;
-    const availableOfferings = canReadCatalog
-      ? safeCount(`SELECT COUNT(*) AS c FROM properties WHERE organization_id = ? AND status = 'AVAILABLE' AND is_archived = 0`, [orgId])
-      : 0;
-    const openOpportunities = safeCount(
-      `SELECT COUNT(*) AS c FROM business_opportunities WHERE organization_id = ? AND status IN ('NEW', 'REVIEWED')`,
-      [orgId]
-    );
-    const recordedMatchFeedback = safeCount(
-      `SELECT COUNT(*) AS c FROM matching_recommendation_feedback WHERE organization_id = ?`,
-      [orgId]
-    );
-    const interestedMatches = safeCount(
-      `SELECT COUNT(*) AS c FROM matching_recommendation_feedback WHERE organization_id = ? AND feedback_status IN ('INTERESTED', 'SHORTLISTED', 'SITE_VISIT_SCHEDULED')`,
-      [orgId]
-    );
 
+    let rawIndustry = filters.industryOverride || null;
+    let totalCustomers = 0;
+    let newInPeriod = 0;
+    let withPurchases = 0;
+    let returningBuyers = 0;
+    let inactiveEstimate = 0;
+    let pendingFollowups = 0;
+    let overdueFollowups = 0;
+    let recentActivities = 0;
+    let relVisits = 0;
+    let unreadStaffNotifications = 0;
+    let openSupportConversations = 0;
+    let totalGroups = 0;
+    let availableOfferings = 0;
+    let openOpportunities = 0;
+    let recordedMatchFeedback = 0;
+    let interestedMatches = 0;
     let popularGroups: Array<{ name: string; interestCount: number }> = [];
-    if (canReadCatalog) {
-      try {
-        const rows = db
-          .prepare(
-            `SELECT COALESCE(p.name, cp.project_name_raw, 'General') AS grp_name, COUNT(*) AS cnt
-             FROM customer_purchases cp
-             LEFT JOIN projects p ON p.id = cp.project_id AND p.organization_id = cp.organization_id
-             WHERE cp.organization_id = ?
-             GROUP BY grp_name ORDER BY cnt DESC LIMIT 5`
-          )
-          .all(orgId) as Array<{ grp_name: string; cnt: number }>;
-        popularGroups = rows.map(r => ({ name: String(r.grp_name), interestCount: Number(r.cnt) }));
-      } catch {}
+    let activeCount = 0;
+    let scheduledCount = 0;
+    let pausedCount = 0;
+    let completedCount = 0;
+    let archivedCount = 0;
+    let totalActiveOrDraft = 0;
+    let messagesAttempted = 0;
+    let messagesSent = 0;
+    let messagesDelivered = 0;
+    let messagesFailed = 0;
+
+    if (isPostgresEnabled()) {
+      const pgData = await runScopedRead(ctx, async pg => {
+        const qCount = async (sql: string, params: unknown[]): Promise<number> => {
+          try {
+            const r = await pg.query<{ c: string }>(sql, params);
+            return Number(r.rows[0]?.c || 0);
+          } catch {
+            return 0;
+          }
+        };
+        const pgDateClause = (col: string, baseParams: unknown[]) => {
+          const clauses: string[] = [];
+          const params = [...baseParams];
+          if (fromIso) {
+            params.push(fromIso);
+            clauses.push(`${col} >= $${params.length}::timestamptz`);
+          }
+          if (toIso) {
+            params.push(toIso);
+            clauses.push(`${col} <= $${params.length}::timestamptz`);
+          }
+          return { sql: clauses.length > 0 ? ` AND ${clauses.join(' AND ')}` : '', params };
+        };
+
+        let ind = rawIndustry;
+        if (!ind) {
+          const sRes = await pg
+            .query<{ business_category: string | null }>(
+              `SELECT business_category FROM organization_settings WHERE organization_id = $1::uuid LIMIT 1`,
+              [orgId]
+            )
+            .catch(() => ({ rows: [] as Array<{ business_category: string | null }> }));
+          ind = sRes.rows[0]?.business_category || null;
+        }
+
+        const newF = pgDateClause('created_at', [orgId]);
+        const actF = pgDateClause('created_at', [orgId]);
+        const msgF = pgDateClause('created_at', [orgId]);
+
+        let popGroups: Array<{ name: string; interestCount: number }> = [];
+        if (canReadCatalog) {
+          const gRes = await pg
+            .query<{ grp_name: string; cnt: string }>(
+              `SELECT COALESCE(p.name, cp.project_name_raw, 'General') AS grp_name, COUNT(*)::text AS cnt
+               FROM customer_purchases cp
+               LEFT JOIN projects p ON p.id = cp.project_id AND p.organization_id = cp.organization_id
+               WHERE cp.organization_id = $1::uuid
+               GROUP BY grp_name ORDER BY COUNT(*) DESC LIMIT 5`,
+              [orgId]
+            )
+            .catch(() => ({ rows: [] as Array<{ grp_name: string; cnt: string }> }));
+          popGroups = gRes.rows.map(r => ({ name: String(r.grp_name), interestCount: Number(r.cnt) }));
+        }
+
+        return {
+          ind,
+          totalCustomers: await qCount(`SELECT COUNT(*)::text AS c FROM customers WHERE organization_id = $1::uuid AND deleted_at IS NULL`, [orgId]),
+          newInPeriod: fromIso || toIso
+            ? await qCount(`SELECT COUNT(*)::text AS c FROM customers WHERE organization_id = $1::uuid AND deleted_at IS NULL${newF.sql}`, newF.params)
+            : await qCount(`SELECT COUNT(*)::text AS c FROM customers WHERE organization_id = $1::uuid AND deleted_at IS NULL AND created_at >= $2::timestamptz`, [orgId, thirtyDaysAgo]),
+          withPurchases: await qCount(`SELECT COUNT(DISTINCT customer_id)::text AS c FROM customer_purchases WHERE organization_id = $1::uuid`, [orgId]),
+          returningBuyers: await qCount(`SELECT COUNT(*)::text AS c FROM (SELECT customer_id FROM customer_purchases WHERE organization_id = $1::uuid GROUP BY customer_id HAVING COUNT(*) >= 2) sub`, [orgId]),
+          inactiveEstimate: await qCount(`SELECT COUNT(*)::text AS c FROM customers WHERE organization_id = $1::uuid AND deleted_at IS NULL AND updated_at < $2::timestamptz`, [orgId, sixtyDaysAgo]),
+          pendingFollowups: await qCount(`SELECT COUNT(*)::text AS c FROM customer_followups WHERE organization_id = $1::uuid AND UPPER(status) IN ('OPEN', 'PENDING')`, [orgId]),
+          overdueFollowups: await qCount(`SELECT COUNT(*)::text AS c FROM customer_followups WHERE organization_id = $1::uuid AND UPPER(status) IN ('OPEN', 'PENDING') AND due_at IS NOT NULL AND due_at < $2::timestamptz`, [orgId, now.toISOString()]),
+          recentActivities: fromIso || toIso
+            ? await qCount(`SELECT COUNT(*)::text AS c FROM customer_activities WHERE organization_id = $1::uuid${actF.sql}`, actF.params)
+            : await qCount(`SELECT COUNT(*)::text AS c FROM customer_activities WHERE organization_id = $1::uuid AND created_at >= $2::timestamptz`, [orgId, thirtyDaysAgo]),
+          relVisits: await qCount(`SELECT COUNT(*)::text AS c FROM relationship_space_events WHERE organization_id = $1::uuid AND event_type IN ('PUBLIC_ACCESSED', 'VERIFIED_ACCESSED')`, [orgId]),
+          unreadStaffNotifications: await qCount(`SELECT COUNT(*)::text AS c FROM viyaan_notifications WHERE organization_id = $1::uuid AND audience_type = 'STAFF' AND is_read = FALSE`, [orgId]),
+          openSupportConversations: await qCount(`SELECT COUNT(*)::text AS c FROM connect_conversations WHERE organization_id = $1::uuid AND UPPER(status) IN ('OPEN', 'PENDING')`, [orgId]),
+          totalGroups: canReadCatalog ? await qCount(`SELECT COUNT(*)::text AS c FROM projects WHERE organization_id = $1::uuid`, [orgId]) : 0,
+          availableOfferings: canReadCatalog ? await qCount(`SELECT COUNT(*)::text AS c FROM properties WHERE organization_id = $1::uuid AND status = 'AVAILABLE' AND is_archived = FALSE`, [orgId]) : 0,
+          openOpportunities: await qCount(`SELECT COUNT(*)::text AS c FROM business_opportunities WHERE organization_id = $1::uuid AND status IN ('NEW', 'REVIEWED')`, [orgId]),
+          recordedMatchFeedback: await qCount(`SELECT COUNT(*)::text AS c FROM matching_recommendation_feedback WHERE organization_id = $1::uuid`, [orgId]),
+          interestedMatches: await qCount(`SELECT COUNT(*)::text AS c FROM matching_recommendation_feedback WHERE organization_id = $1::uuid AND feedback_status IN ('INTERESTED', 'SHORTLISTED', 'SITE_VISIT_SCHEDULED')`, [orgId]),
+          popGroups,
+          activeCount: await qCount(`SELECT COUNT(*)::text AS c FROM campaign_studio_campaigns WHERE organization_id = $1::uuid AND deleted_at IS NULL AND status IN ('ACTIVE', 'EXECUTING', 'APPROVED')`, [orgId]),
+          scheduledCount: await qCount(`SELECT COUNT(*)::text AS c FROM campaign_studio_campaigns WHERE organization_id = $1::uuid AND deleted_at IS NULL AND status = 'SCHEDULED'`, [orgId]),
+          pausedCount: await qCount(`SELECT COUNT(*)::text AS c FROM campaign_studio_campaigns WHERE organization_id = $1::uuid AND deleted_at IS NULL AND status = 'PAUSED'`, [orgId]),
+          completedCount: await qCount(`SELECT COUNT(*)::text AS c FROM campaign_studio_campaigns WHERE organization_id = $1::uuid AND deleted_at IS NULL AND status = 'COMPLETED'`, [orgId]),
+          archivedCount: await qCount(`SELECT COUNT(*)::text AS c FROM campaign_studio_campaigns WHERE organization_id = $1::uuid AND deleted_at IS NULL AND status = 'ARCHIVED'`, [orgId]),
+          totalActiveOrDraft: await qCount(`SELECT COUNT(*)::text AS c FROM campaign_studio_campaigns WHERE organization_id = $1::uuid AND deleted_at IS NULL AND status != 'ARCHIVED'`, [orgId]),
+          messagesAttempted: await qCount(`SELECT COUNT(*)::text AS c FROM comm_outbox_messages WHERE organization_id = $1::uuid${msgF.sql}`, msgF.params),
+          messagesSent: await qCount(`SELECT COUNT(*)::text AS c FROM comm_outbox_messages WHERE organization_id = $1::uuid AND status IN ('SENT', 'DELIVERED')${msgF.sql}`, msgF.params),
+          messagesDelivered: await qCount(`SELECT COUNT(*)::text AS c FROM comm_outbox_messages WHERE organization_id = $1::uuid AND status = 'DELIVERED'${msgF.sql}`, msgF.params),
+          messagesFailed: await qCount(`SELECT COUNT(*)::text AS c FROM comm_outbox_messages WHERE organization_id = $1::uuid AND status = 'FAILED'${msgF.sql}`, msgF.params),
+        };
+      });
+      rawIndustry = pgData.ind;
+      totalCustomers = pgData.totalCustomers;
+      newInPeriod = pgData.newInPeriod;
+      withPurchases = pgData.withPurchases;
+      returningBuyers = pgData.returningBuyers;
+      inactiveEstimate = pgData.inactiveEstimate;
+      pendingFollowups = pgData.pendingFollowups;
+      overdueFollowups = pgData.overdueFollowups;
+      recentActivities = pgData.recentActivities;
+      relVisits = pgData.relVisits;
+      unreadStaffNotifications = pgData.unreadStaffNotifications;
+      openSupportConversations = pgData.openSupportConversations;
+      totalGroups = pgData.totalGroups;
+      availableOfferings = pgData.availableOfferings;
+      openOpportunities = pgData.openOpportunities;
+      recordedMatchFeedback = pgData.recordedMatchFeedback;
+      interestedMatches = pgData.interestedMatches;
+      popularGroups = pgData.popGroups;
+      activeCount = pgData.activeCount;
+      scheduledCount = pgData.scheduledCount;
+      pausedCount = pgData.pausedCount;
+      completedCount = pgData.completedCount;
+      archivedCount = pgData.archivedCount;
+      totalActiveOrDraft = pgData.totalActiveOrDraft;
+      messagesAttempted = pgData.messagesAttempted;
+      messagesSent = pgData.messagesSent;
+      messagesDelivered = pgData.messagesDelivered;
+      messagesFailed = pgData.messagesFailed;
+    } else {
+      const db = getDb();
+      if (!rawIndustry) {
+        try {
+          const sRow = db.prepare(`SELECT business_category FROM saas_organization_settings WHERE organization_id = ?`).get(orgId) as any;
+          rawIndustry = sRow?.business_category || null;
+        } catch {}
+      }
+
+      const safeCount = (sql: string, params: unknown[]): number => {
+        try {
+          const r = db.prepare(sql).get(...params) as { c?: number } | undefined;
+          return Number(r?.c || 0);
+        } catch {
+          return 0;
+        }
+      };
+
+      const dateClause = (col: string, baseParams: unknown[]) => {
+        const clauses: string[] = [];
+        const params = [...baseParams];
+        if (fromIso) {
+          clauses.push(`${col} >= ?`);
+          params.push(fromIso);
+        }
+        if (toIso) {
+          clauses.push(`${col} <= ?`);
+          params.push(toIso);
+        }
+        return { sql: clauses.length > 0 ? ` AND ${clauses.join(' AND ')}` : '', params };
+      };
+
+      totalCustomers = safeCount(`SELECT COUNT(*) AS c FROM customers WHERE organization_id = ?`, [orgId]);
+      const newFilter = dateClause('created_at', [orgId]);
+      newInPeriod = fromIso || toIso
+        ? safeCount(`SELECT COUNT(*) AS c FROM customers WHERE organization_id = ?${newFilter.sql}`, newFilter.params)
+        : safeCount(`SELECT COUNT(*) AS c FROM customers WHERE organization_id = ? AND created_at >= ?`, [orgId, thirtyDaysAgo]);
+
+      withPurchases = safeCount(`SELECT COUNT(DISTINCT customer_id) AS c FROM customer_purchases WHERE organization_id = ?`, [orgId]);
+      returningBuyers = safeCount(
+        `SELECT COUNT(*) AS c FROM (SELECT customer_id FROM customer_purchases WHERE organization_id = ? GROUP BY customer_id HAVING COUNT(*) >= 2)`,
+        [orgId]
+      );
+      inactiveEstimate = safeCount(`SELECT COUNT(*) AS c FROM customers WHERE organization_id = ? AND updated_at < ?`, [orgId, sixtyDaysAgo]);
+      pendingFollowups = safeCount(`SELECT COUNT(*) AS c FROM customer_followups WHERE organization_id = ? AND UPPER(status) IN ('OPEN', 'PENDING')`, [orgId]);
+      overdueFollowups = safeCount(
+        `SELECT COUNT(*) AS c FROM customer_followups WHERE organization_id = ? AND UPPER(status) IN ('OPEN', 'PENDING') AND due_at IS NOT NULL AND due_at < ?`,
+        [orgId, now.toISOString()]
+      );
+
+      const actFilter = dateClause('created_at', [orgId]);
+      recentActivities = fromIso || toIso
+        ? safeCount(`SELECT COUNT(*) AS c FROM customer_activities WHERE organization_id = ?${actFilter.sql}`, actFilter.params)
+        : safeCount(`SELECT COUNT(*) AS c FROM customer_activities WHERE organization_id = ? AND created_at >= ?`, [orgId, thirtyDaysAgo]);
+
+      relVisits = safeCount(
+        `SELECT COUNT(*) AS c FROM relationship_space_events WHERE organization_id = ? AND event_type IN ('PUBLIC_ACCESSED', 'VERIFIED_ACCESSED')`,
+        [orgId]
+      );
+      unreadStaffNotifications = safeCount(`SELECT COUNT(*) AS c FROM viyaan_notifications WHERE organization_id = ? AND audience_type = 'STAFF' AND is_read = 0`, [orgId]);
+      openSupportConversations = safeCount(`SELECT COUNT(*) AS c FROM connect_conversations WHERE organization_id = ? AND UPPER(status) IN ('OPEN', 'PENDING')`, [orgId]);
+
+      totalGroups = canReadCatalog ? safeCount(`SELECT COUNT(*) AS c FROM projects WHERE organization_id = ?`, [orgId]) : 0;
+      availableOfferings = canReadCatalog
+        ? safeCount(`SELECT COUNT(*) AS c FROM properties WHERE organization_id = ? AND status = 'AVAILABLE' AND is_archived = 0`, [orgId])
+        : 0;
+      openOpportunities = safeCount(`SELECT COUNT(*) AS c FROM business_opportunities WHERE organization_id = ? AND status IN ('NEW', 'REVIEWED')`, [orgId]);
+      recordedMatchFeedback = safeCount(`SELECT COUNT(*) AS c FROM matching_recommendation_feedback WHERE organization_id = ?`, [orgId]);
+      interestedMatches = safeCount(
+        `SELECT COUNT(*) AS c FROM matching_recommendation_feedback WHERE organization_id = ? AND feedback_status IN ('INTERESTED', 'SHORTLISTED', 'SITE_VISIT_SCHEDULED')`,
+        [orgId]
+      );
+
+      if (canReadCatalog) {
+        try {
+          const rows = db
+            .prepare(
+              `SELECT COALESCE(p.name, cp.project_name_raw, 'General') AS grp_name, COUNT(*) AS cnt
+               FROM customer_purchases cp
+               LEFT JOIN projects p ON p.id = cp.project_id AND p.organization_id = cp.organization_id
+               WHERE cp.organization_id = ?
+               GROUP BY grp_name ORDER BY cnt DESC LIMIT 5`
+            )
+            .all(orgId) as Array<{ grp_name: string; cnt: number }>;
+          popularGroups = rows.map(r => ({ name: String(r.grp_name), interestCount: Number(r.cnt) }));
+        } catch {}
+      }
+
+      activeCount = safeCount(`SELECT COUNT(*) AS c FROM campaign_studio_campaigns WHERE organization_id = ? AND deleted_at IS NULL AND status IN ('ACTIVE', 'EXECUTING', 'APPROVED')`, [orgId]);
+      scheduledCount = safeCount(`SELECT COUNT(*) AS c FROM campaign_studio_campaigns WHERE organization_id = ? AND deleted_at IS NULL AND status = 'SCHEDULED'`, [orgId]);
+      pausedCount = safeCount(`SELECT COUNT(*) AS c FROM campaign_studio_campaigns WHERE organization_id = ? AND deleted_at IS NULL AND status = 'PAUSED'`, [orgId]);
+      completedCount = safeCount(`SELECT COUNT(*) AS c FROM campaign_studio_campaigns WHERE organization_id = ? AND deleted_at IS NULL AND status = 'COMPLETED'`, [orgId]);
+      archivedCount = safeCount(`SELECT COUNT(*) AS c FROM campaign_studio_campaigns WHERE organization_id = ? AND deleted_at IS NULL AND status = 'ARCHIVED'`, [orgId]);
+      totalActiveOrDraft = safeCount(`SELECT COUNT(*) AS c FROM campaign_studio_campaigns WHERE organization_id = ? AND deleted_at IS NULL AND status != 'ARCHIVED'`, [orgId]);
+
+      const msgFilter = dateClause('created_at', [orgId]);
+      messagesAttempted = safeCount(`SELECT COUNT(*) AS c FROM comm_outbox_messages WHERE organization_id = ?${msgFilter.sql}`, msgFilter.params);
+      messagesSent = safeCount(`SELECT COUNT(*) AS c FROM comm_outbox_messages WHERE organization_id = ? AND status IN ('SENT', 'DELIVERED')${msgFilter.sql}`, msgFilter.params);
+      messagesDelivered = safeCount(`SELECT COUNT(*) AS c FROM comm_outbox_messages WHERE organization_id = ? AND status = 'DELIVERED'${msgFilter.sql}`, msgFilter.params);
+      messagesFailed = safeCount(`SELECT COUNT(*) AS c FROM comm_outbox_messages WHERE organization_id = ? AND status = 'FAILED'${msgFilter.sql}`, msgFilter.params);
     }
 
-    // 4. Campaigns (strictly separating sent vs delivered; excluding soft-deleted from active totals)
-    const activeCount = safeCount(`SELECT COUNT(*) AS c FROM campaign_studio_campaigns WHERE organization_id = ? AND deleted_at IS NULL AND status IN ('ACTIVE', 'EXECUTING', 'APPROVED')`, [orgId]);
-    const scheduledCount = safeCount(`SELECT COUNT(*) AS c FROM campaign_studio_campaigns WHERE organization_id = ? AND deleted_at IS NULL AND status = 'SCHEDULED'`, [orgId]);
-    const pausedCount = safeCount(`SELECT COUNT(*) AS c FROM campaign_studio_campaigns WHERE organization_id = ? AND deleted_at IS NULL AND status = 'PAUSED'`, [orgId]);
-    const completedCount = safeCount(`SELECT COUNT(*) AS c FROM campaign_studio_campaigns WHERE organization_id = ? AND deleted_at IS NULL AND status = 'COMPLETED'`, [orgId]);
-    const archivedCount = safeCount(`SELECT COUNT(*) AS c FROM campaign_studio_campaigns WHERE organization_id = ? AND deleted_at IS NULL AND status = 'ARCHIVED'`, [orgId]);
-    const totalActiveOrDraft = safeCount(`SELECT COUNT(*) AS c FROM campaign_studio_campaigns WHERE organization_id = ? AND deleted_at IS NULL AND status != 'ARCHIVED'`, [orgId]);
-
-    const msgFilter = dateClause('created_at', [orgId]);
-    const messagesAttempted = safeCount(`SELECT COUNT(*) AS c FROM comm_outbox_messages WHERE organization_id = ?${msgFilter.sql}`, msgFilter.params);
-    const messagesSent = safeCount(`SELECT COUNT(*) AS c FROM comm_outbox_messages WHERE organization_id = ? AND status IN ('SENT', 'DELIVERED')${msgFilter.sql}`, msgFilter.params);
-    const messagesDelivered = safeCount(`SELECT COUNT(*) AS c FROM comm_outbox_messages WHERE organization_id = ? AND status = 'DELIVERED'${msgFilter.sql}`, msgFilter.params);
-    const messagesFailed = safeCount(`SELECT COUNT(*) AS c FROM comm_outbox_messages WHERE organization_id = ? AND status = 'FAILED'${msgFilter.sql}`, msgFilter.params);
+    const vocab = resolveIndustryVocabulary(rawIndustry);
 
     // 5. Missing Data Honesty & Proactive Attention Board
     const missingDataNotes: string[] = [];

@@ -5,7 +5,7 @@ import { z } from 'zod';
 import { getDb } from '../db/database.ts';
 import { isPostgresEnabled } from '../db/postgres/pool.ts';
 import { withPostgresTransaction } from '../db/postgres/transaction.ts';
-import { authenticateToken, AuthRequest, optionalAuth, requirePermission, resolveTenantContext, revokeSessionToken } from '../middleware/auth.ts';
+import { authenticateToken, AuthRequest, optionalAuth, requirePermission, resolveTenantContext, revokeSessionTokenAsync } from '../middleware/auth.ts';
 import { rateLimit, validateBody } from '../middleware/security.ts';
 import {
   deleteTenantLogoObject,
@@ -200,17 +200,24 @@ saasRouter.get('/platform-meta', async (_req: Request, res: Response) => {
   }
 });
 
-// Server-side session revocation on logout (persisted in DB + clears refresh cookie)
-saasRouter.post('/auth/logout', authenticateToken, async (req: AuthRequest, res: Response) => {
+// Server-side session revocation on logout (persisted in DB + clears refresh cookie even if 15m access JWT already expired)
+saasRouter.post('/auth/logout', optionalAuth, async (req: AuthRequest, res: Response) => {
   const authHeader = req.headers['authorization'];
   const token = authHeader && authHeader.split(' ')[1];
+  const rawRefresh =
+    extractCookieValue(req.headers.cookie, 'viyaan_refresh_token') ||
+    (typeof req.body?.refreshToken === 'string' ? req.body.refreshToken : null);
+
+  if (!token && !rawRefresh) {
+    return res.status(401).json({ error: 'Authentication required. Please log in.' });
+  }
+
   if (token) {
     const expSec = typeof (req.user as any)?.exp === 'number' ? (req.user as any).exp : undefined;
-    revokeSessionToken(token, expSec ? expSec * 1000 : undefined, req.user?.id);
+    await revokeSessionTokenAsync(token, expSec ? expSec * 1000 : undefined, req.user?.id);
   }
-  const rawRefresh = extractCookieValue(req.headers.cookie, 'viyaan_refresh_token') || (typeof req.body?.refreshToken === 'string' ? req.body.refreshToken : null);
   if (rawRefresh) {
-    await revokeRefreshSession(rawRefresh);
+    await revokeRefreshSession(rawRefresh).catch(() => undefined);
   }
   res.setHeader('Set-Cookie', buildClearRefreshCookieHeader(config.nodeEnv === 'production'));
   res.json({ success: true, message: 'Signed out cleanly.' });
@@ -222,7 +229,7 @@ saasRouter.post('/auth/logout-all', authenticateToken, async (req: AuthRequest, 
   const token = authHeader && authHeader.split(' ')[1];
   if (token) {
     const expSec = typeof (req.user as any)?.exp === 'number' ? (req.user as any).exp : undefined;
-    revokeSessionToken(token, expSec ? expSec * 1000 : undefined, req.user?.id);
+    await revokeSessionTokenAsync(token, expSec ? expSec * 1000 : undefined, req.user?.id);
   }
   await revokeAllUserRefreshSessions(req.user!.id);
   res.setHeader('Set-Cookie', buildClearRefreshCookieHeader(config.nodeEnv === 'production'));
@@ -255,7 +262,7 @@ saasRouter.post('/auth/refresh', rateLimit('refresh', 60, 15 * 60_000), async (r
 });
 
 // First-login or voluntary authenticated password change (revokes prior token & all refresh sessions, issues fresh session)
-saasRouter.post('/auth/change-password', authenticateToken, validateBody(changePasswordSchema), async (req: AuthRequest, res: Response) => {
+saasRouter.post('/auth/change-password', rateLimit('change_password', 15, 15 * 60_000), authenticateToken, validateBody(changePasswordSchema), async (req: AuthRequest, res: Response) => {
   try {
     const result = await changeUserPassword({
       authSubject: req.user!.id,
@@ -266,7 +273,7 @@ saasRouter.post('/auth/change-password', authenticateToken, validateBody(changeP
     const oldToken = authHeader && authHeader.split(' ')[1];
     if (oldToken) {
       const expSec = typeof (req.user as any)?.exp === 'number' ? (req.user as any).exp : undefined;
-      revokeSessionToken(oldToken, expSec ? expSec * 1000 : undefined, req.user?.id);
+      await revokeSessionTokenAsync(oldToken, expSec ? expSec * 1000 : undefined, req.user?.id);
     }
     await revokeAllUserRefreshSessions(req.user!.id);
     const freshRefresh = await issueRefreshSession(req.user!.id, null, { userAgent: req.headers['user-agent'], ip: req.ip });
@@ -318,7 +325,7 @@ saasRouter.get('/auth/me', authenticateToken, async (req: AuthRequest, res: Resp
   }
 });
 
-saasRouter.post('/auth/verify-email', validateBody(z.object({ token: z.string().trim().min(10).max(256) }).strict()), async (req: Request, res: Response) => {
+saasRouter.post('/auth/verify-email', rateLimit('verify_email', 15, 15 * 60_000), validateBody(z.object({ token: z.string().trim().min(10).max(256) }).strict()), async (req: Request, res: Response) => {
   try {
     const result = await verifyUserEmailToken(req.body.token);
     res.json({ success: true, ...result });
@@ -336,7 +343,7 @@ saasRouter.post('/auth/forgot-password', rateLimit('forgot', 10, 15 * 60_000), v
   }
 });
 
-saasRouter.post('/auth/reset-password', validateBody(z.object({ token: z.string().trim().min(10).max(256), newPassword: z.string().min(8).max(256) }).strict()), async (req: Request, res: Response) => {
+saasRouter.post('/auth/reset-password', rateLimit('reset_password', 15, 15 * 60_000), validateBody(z.object({ token: z.string().trim().min(10).max(256), newPassword: z.string().min(8).max(256) }).strict()), async (req: Request, res: Response) => {
   try {
     const result = await completePasswordReset(req.body);
     res.json({ success: true, ...result });
@@ -598,7 +605,7 @@ saasRouter.delete(
 );
 
 // Employee Invitations Lifecycle
-saasRouter.get('/invitations/inspect', async (req: Request, res: Response) => {
+saasRouter.get('/invitations/inspect', rateLimit('invite_inspect', 20, 15 * 60_000), async (req: Request, res: Response) => {
   try {
     const token = String(req.query.token || '');
     const invitation = await inspectInvitationByToken(token);

@@ -66,9 +66,13 @@ export function applySecurityHeaders(isProduction: boolean) {
     const connectSrc = isProduction ? "'self' wss: https:" : "'self' ws: wss: http: https:";
     res.setHeader(
       'Content-Security-Policy',
-      `default-src 'self'; img-src 'self' data: blob: https:; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' data: https://fonts.gstatic.com; script-src 'self'; object-src 'none'; connect-src ${connectSrc}; frame-ancestors 'none'; base-uri 'self'; form-action 'self'`
+      `default-src 'self'; img-src 'self' data: blob: https:; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' data: https://fonts.gstatic.com; script-src 'self'; frame-src 'self' https: blob:; object-src 'none'; connect-src ${connectSrc}; frame-ancestors 'none'; base-uri 'self'; form-action 'self'`
     );
-    if (isProduction && (req.secure || req.headers['x-forwarded-proto'] === 'https')) {
+    const forwardedProto = String(req.headers['x-forwarded-proto'] || '')
+      .split(',')[0]
+      .trim()
+      .toLowerCase();
+    if (isProduction && (req.secure || forwardedProto === 'https')) {
       res.setHeader('Strict-Transport-Security', 'max-age=31536000; includeSubDomains');
     }
     next();

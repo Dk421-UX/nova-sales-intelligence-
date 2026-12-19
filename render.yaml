@@ -1,0 +1,71 @@
+# VIYAAN CONNECT — Render Deployment Blueprint Reference
+# NOTE: Do NOT apply automated database migrations or flip POSTGRES_ENABLED=true
+# until the pre-cutover schema/ETL checklist and manual backup are explicitly approved.
+# All secrets use `sync: false` so values are configured strictly inside Render Dashboard.
+
+services:
+  - type: web
+    name: nova-property-explorer
+    runtime: node
+    plan: starter
+    buildCommand: npm ci && npm run build
+    startCommand: npm start
+    healthCheckPath: /api/health
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: TRUST_PROXY
+        value: "2"
+      - key: PUBLIC_APP_URL
+        value: https://nova-property-explorer.onrender.com
+      - key: CORS_ALLOWED_ORIGINS
+        value: https://nova-property-explorer.onrender.com
+      - key: POSTGRES_ENABLED
+        sync: false
+      - key: DATABASE_SSL
+        sync: false
+      - key: POSTGRES_ENFORCE_RESTRICTED_ROLE
+        sync: false
+      - key: DATABASE_APP_URL
+        sync: false
+      - key: SUPABASE_URL
+        sync: false
+      - key: SUPABASE_ANON_KEY
+        sync: false
+      - key: SUPABASE_SERVICE_ROLE_KEY
+        sync: false
+      - key: JWT_SECRET
+        sync: false
+      - key: RELATIONSHIP_LINK_SECRET
+        sync: false
+      - key: COMM_CREDENTIAL_MASTER_KEY
+        sync: false
+      - key: GROQ_API_KEY
+        sync: false
+      - key: ENABLE_IN_PROCESS_COMM_WORKER
+        value: "false"
+
+  # Recommended dedicated background worker service (activate AFTER approved PostgreSQL cutover):
+  # - type: worker
+  #   name: viyaan-connect-comm-worker
+  #   runtime: node
+  #   plan: starter
+  #   buildCommand: npm ci
+  #   startCommand: npm run worker:comm
+  #   envVars:
+  #     - key: NODE_ENV
+  #       value: production
+  #     - key: POSTGRES_ENABLED
+  #       value: "true"
+  #     - key: DATABASE_SSL
+  #       value: "true"
+  #     - key: POSTGRES_ENFORCE_RESTRICTED_ROLE
+  #       value: "true"
+  #     - key: DATABASE_APP_URL
+  #       sync: false # Use nova_worker restricted credentials
+  #     - key: COMM_CREDENTIAL_MASTER_KEY
+  #       sync: false
+  #     - key: VAPID_PUBLIC_KEY
+  #       sync: false
+  #     - key: VAPID_PRIVATE_KEY_PEM
+  #       sync: false

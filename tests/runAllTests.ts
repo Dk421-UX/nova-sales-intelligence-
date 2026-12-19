@@ -957,6 +957,10 @@ async function runSuite() {
   const { runViyaanConnectStabilizationTests } = await import('./viyaanConnectStabilizationTests.ts');
   await runViyaanConnectStabilizationTests(assert);
 
+  // Test Group 52: Production CORS, Static Assets, WebSocket Origin & Stabilization Contracts
+  const { runProductionCorsAndStabilizationTests } = await import('./productionCorsAndStabilizationTests.ts');
+  await runProductionCorsAndStabilizationTests(assert);
+
   // -------------------------------------------------------------
   // SUMMARY & CLEANUP
   // -------------------------------------------------------------

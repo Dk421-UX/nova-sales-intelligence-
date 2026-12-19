@@ -5,7 +5,8 @@
  * so any company across any industry can configure its workspace without engineers.
  */
 import { getDb } from '../../db/database.ts';
-import { assertStaffContext, ScopeContext } from '../../repositories/types.ts';
+import { isPostgresEnabled } from '../../db/postgres/pool.ts';
+import { assertStaffContext, runScopedRead, runScopedWrite, ScopeContext } from '../../repositories/types.ts';
 import { resolveIndustryVocabulary } from '../intelligence/universalBusinessInsightsService.ts';
 import { TenantDomainError } from '../tenant/types.ts';
 
@@ -122,39 +123,109 @@ const VALID_STEP_KEYS = new Set<string>(STEP_DEFINITIONS.map(s => s.key));
 export const companyOnboardingService = {
   async getOnboardingStatus(ctx: ScopeContext): Promise<CompanyOnboardingSnapshot> {
     assertStaffContext(ctx);
-    const db = getDb();
     const orgId = ctx.organizationId;
 
-    const safeCount = (sql: string, params: unknown[]): number => {
-      try {
-        const r = db.prepare(sql).get(...params) as { c?: number } | undefined;
-        return Number(r?.c || 0);
-      } catch {
-        return 0;
-      }
-    };
-
     let settingsRow: any = null;
-    try {
-      settingsRow = db.prepare(`SELECT * FROM saas_organization_settings WHERE organization_id = ?`).get(orgId);
-    } catch {}
+    let hasOrg = false;
+    let hasIdentity = false;
+    let hasCatalog = false;
+    let hasCustomers = false;
+    let hasTeam = false;
+    let hasRelSpaces = false;
+    let hasWebPush = false;
+    let hasExternalProviders = false;
+    let hasAiConfig = false;
+    let persistedRows: Array<{ step_key: string; status: OnboardingStepStatus }> = [];
+
+    if (isPostgresEnabled()) {
+      const pgSnap = await runScopedRead(ctx, async db => {
+        const safeCountPg = async (sql: string, params: unknown[]): Promise<number> => {
+          try {
+            const r = await db.query<{ c: string }>(sql, params);
+            return Number(r.rows[0]?.c || 0);
+          } catch {
+            return 0;
+          }
+        };
+        const setRes = await db
+          .query<any>(`SELECT * FROM organization_settings WHERE organization_id = $1::uuid LIMIT 1`, [orgId])
+          .catch(() => ({ rows: [] as any[] }));
+        const sRow = setRes.rows[0] || null;
+        const pRows = await db
+          .query<{ step_key: string; status: OnboardingStepStatus }>(
+            `SELECT step_key, status FROM organization_onboarding_progress WHERE organization_id = $1::uuid`,
+            [orgId]
+          )
+          .then(r => r.rows)
+          .catch(() => []);
+        return {
+          sRow,
+          hasOrg: (await safeCountPg(`SELECT COUNT(*)::text AS c FROM organizations WHERE id = $1::uuid`, [orgId])) > 0,
+          hasCatalog:
+            (await safeCountPg(`SELECT COUNT(*)::text AS c FROM projects WHERE organization_id = $1::uuid`, [orgId])) > 0 ||
+            (await safeCountPg(`SELECT COUNT(*)::text AS c FROM properties WHERE organization_id = $1::uuid`, [orgId])) > 0,
+          hasCustomers: (await safeCountPg(`SELECT COUNT(*)::text AS c FROM customers WHERE organization_id = $1::uuid`, [orgId])) > 0,
+          hasTeam:
+            (await safeCountPg(`SELECT COUNT(*)::text AS c FROM organization_memberships WHERE organization_id = $1::uuid AND status = 'ACTIVE'`, [orgId])) > 1 ||
+            (await safeCountPg(`SELECT COUNT(*)::text AS c FROM organization_invitations WHERE organization_id = $1::uuid`, [orgId])) > 0,
+          hasRelSpaces: (await safeCountPg(`SELECT COUNT(*)::text AS c FROM customer_relationship_spaces WHERE organization_id = $1::uuid`, [orgId])) > 0,
+          hasWebPush: (await safeCountPg(`SELECT COUNT(*)::text AS c FROM customer_web_push_subscriptions WHERE organization_id = $1::uuid AND status = 'ACTIVE'`, [orgId])) > 0,
+          hasExternalProviders: (await safeCountPg(`SELECT COUNT(*)::text AS c FROM comm_provider_configs WHERE organization_id = $1::uuid AND is_enabled = true`, [orgId])) > 0,
+          hasAiConfig: (await safeCountPg(`SELECT COUNT(*)::text AS c FROM organization_ai_settings WHERE organization_id = $1::uuid`, [orgId])) > 0,
+          pRows,
+        };
+      });
+      settingsRow = pgSnap.sRow;
+      hasOrg = pgSnap.hasOrg;
+      hasIdentity = Boolean(
+        settingsRow?.business_category || settingsRow?.brand_name || settingsRow?.website_url || settingsRow?.support_email
+      );
+      hasCatalog = pgSnap.hasCatalog;
+      hasCustomers = pgSnap.hasCustomers;
+      hasTeam = pgSnap.hasTeam;
+      hasRelSpaces = pgSnap.hasRelSpaces;
+      hasWebPush = pgSnap.hasWebPush;
+      hasExternalProviders = pgSnap.hasExternalProviders;
+      hasAiConfig = pgSnap.hasAiConfig;
+      persistedRows = pgSnap.pRows;
+    } else {
+      const db = getDb();
+      const safeCount = (sql: string, params: unknown[]): number => {
+        try {
+          const r = db.prepare(sql).get(...params) as { c?: number } | undefined;
+          return Number(r?.c || 0);
+        } catch {
+          return 0;
+        }
+      };
+      try {
+        settingsRow = db.prepare(`SELECT * FROM saas_organization_settings WHERE organization_id = ?`).get(orgId);
+      } catch {}
+      hasOrg = safeCount(`SELECT COUNT(*) AS c FROM saas_organizations WHERE id = ?`, [orgId]) > 0;
+      hasIdentity = Boolean(settingsRow?.business_category || settingsRow?.brand_name || settingsRow?.website_url || settingsRow?.support_email);
+      hasCatalog =
+        safeCount(`SELECT COUNT(*) AS c FROM projects WHERE organization_id = ?`, [orgId]) > 0 ||
+        safeCount(`SELECT COUNT(*) AS c FROM properties WHERE organization_id = ?`, [orgId]) > 0;
+      hasCustomers = safeCount(`SELECT COUNT(*) AS c FROM customers WHERE organization_id = ?`, [orgId]) > 0;
+      hasTeam =
+        safeCount(`SELECT COUNT(*) AS c FROM saas_memberships WHERE organization_id = ? AND status = 'ACTIVE'`, [orgId]) > 1 ||
+        safeCount(`SELECT COUNT(*) AS c FROM saas_invitations WHERE organization_id = ?`, [orgId]) > 0;
+      hasRelSpaces = safeCount(`SELECT COUNT(*) AS c FROM customer_relationship_spaces WHERE organization_id = ?`, [orgId]) > 0;
+      hasWebPush = safeCount(`SELECT COUNT(*) AS c FROM customer_web_push_subscriptions WHERE organization_id = ? AND status = 'ACTIVE'`, [orgId]) > 0;
+      hasExternalProviders = safeCount(`SELECT COUNT(*) AS c FROM comm_provider_configs WHERE organization_id = ? AND is_enabled = 1`, [orgId]) > 0;
+      hasAiConfig = safeCount(`SELECT COUNT(*) AS c FROM organization_ai_settings WHERE organization_id = ?`, [orgId]) > 0;
+      persistedRows = (() => {
+        try {
+          return db
+            .prepare(`SELECT step_key, status FROM organization_onboarding_progress WHERE organization_id = ?`)
+            .all(orgId) as Array<{ step_key: string; status: OnboardingStepStatus }>;
+        } catch {
+          return [];
+        }
+      })();
+    }
 
     const vocab = resolveIndustryVocabulary(settingsRow?.business_category || null);
-
-    // Inspect real workspace signals without mutating any data
-    const hasOrg = safeCount(`SELECT COUNT(*) AS c FROM saas_organizations WHERE id = ?`, [orgId]) > 0;
-    const hasIdentity = Boolean(settingsRow?.business_category || settingsRow?.brand_name || settingsRow?.website_url || settingsRow?.support_email);
-    const hasCatalog =
-      safeCount(`SELECT COUNT(*) AS c FROM projects WHERE organization_id = ?`, [orgId]) > 0 ||
-      safeCount(`SELECT COUNT(*) AS c FROM properties WHERE organization_id = ?`, [orgId]) > 0;
-    const hasCustomers = safeCount(`SELECT COUNT(*) AS c FROM customers WHERE organization_id = ?`, [orgId]) > 0;
-    const hasTeam =
-      safeCount(`SELECT COUNT(*) AS c FROM saas_memberships WHERE organization_id = ? AND status = 'ACTIVE'`, [orgId]) > 1 ||
-      safeCount(`SELECT COUNT(*) AS c FROM saas_invitations WHERE organization_id = ?`, [orgId]) > 0;
-    const hasRelSpaces = safeCount(`SELECT COUNT(*) AS c FROM customer_relationship_spaces WHERE organization_id = ?`, [orgId]) > 0;
-    const hasWebPush = safeCount(`SELECT COUNT(*) AS c FROM web_push_subscriptions WHERE organization_id = ? AND is_active = 1`, [orgId]) > 0;
-    const hasExternalProviders = safeCount(`SELECT COUNT(*) AS c FROM comm_provider_configs WHERE organization_id = ? AND is_enabled = 1`, [orgId]) > 0;
-    const hasAiConfig = safeCount(`SELECT COUNT(*) AS c FROM ai_organization_configs WHERE organization_id = ?`, [orgId]) > 0;
 
     const autoMap: Record<string, boolean> = {
       create_organization: hasOrg || true,
@@ -169,15 +240,6 @@ export const companyOnboardingService = {
       finish_setup: false,
     };
 
-    const persistedRows = (() => {
-      try {
-        return db
-          .prepare(`SELECT step_key, status FROM organization_onboarding_progress WHERE organization_id = ?`)
-          .all(orgId) as Array<{ step_key: string; status: OnboardingStepStatus }>;
-      } catch {
-        return [];
-      }
-    })();
     const persisted = new Map<string, OnboardingStepStatus>(persistedRows.map(r => [r.step_key, r.status]));
 
     const steps: OnboardingStepItem[] = STEP_DEFINITIONS.map(def => {
@@ -246,14 +308,26 @@ export const companyOnboardingService = {
 
     const now = new Date().toISOString();
     const actor = 'userId' in ctx && ctx.userId ? ctx.userId : 'system';
-    getDb()
-      .prepare(
-        `INSERT INTO organization_onboarding_progress (organization_id, step_key, status, updated_by, updated_at)
-         VALUES (?, ?, ?, ?, ?)
-         ON CONFLICT (organization_id, step_key)
-         DO UPDATE SET status = excluded.status, updated_by = excluded.updated_by, updated_at = excluded.updated_at`
-      )
-      .run(ctx.organizationId, cleanKey, status, actor, now);
+    if (isPostgresEnabled()) {
+      await runScopedWrite(ctx, async db => {
+        await db.query(
+          `INSERT INTO organization_onboarding_progress (organization_id, step_key, status, updated_by, updated_at)
+           VALUES ($1::uuid, $2, $3, $4, $5::timestamptz)
+           ON CONFLICT (organization_id, step_key)
+           DO UPDATE SET status = EXCLUDED.status, updated_by = EXCLUDED.updated_by, updated_at = EXCLUDED.updated_at`,
+          [ctx.organizationId, cleanKey, status, actor, now]
+        );
+      });
+    } else {
+      getDb()
+        .prepare(
+          `INSERT INTO organization_onboarding_progress (organization_id, step_key, status, updated_by, updated_at)
+           VALUES (?, ?, ?, ?, ?)
+           ON CONFLICT (organization_id, step_key)
+           DO UPDATE SET status = excluded.status, updated_by = excluded.updated_by, updated_at = excluded.updated_at`
+        )
+        .run(ctx.organizationId, cleanKey, status, actor, now);
+    }
 
     return this.getOnboardingStatus(ctx);
   },

@@ -7,9 +7,9 @@
  */
 import { getDb } from '../../db/database.ts';
 import { getPostgresHealth, isPostgresEnabled } from '../../db/postgres/index.ts';
-import { assertStaffContext, ScopeContext } from '../../repositories/types.ts';
+import { assertStaffContext, runScopedRead, ScopeContext } from '../../repositories/types.ts';
 import { getProviderCircuitHealth } from '../ai/universalAiGateway.ts';
-import { getWorkerHealthMetrics } from '../../workers/commWorker.ts';
+import { getWorkerHealthMetrics, getWorkerHealthMetricsAsync } from '../../workers/commWorker.ts';
 
 export interface OperationalAlert {
   severity: 'CRITICAL' | 'WARNING' | 'INFO';
@@ -71,40 +71,94 @@ export const operationalMonitoringService = {
       dbConnected = pg.healthy;
     }
 
-    const db = getDb();
-    const safeCount = (sql: string, params: unknown[]): number => {
-      try {
-        const r = db.prepare(sql).get(...params) as { c?: number } | undefined;
-        return Number(r?.c || 0);
-      } catch {
-        return 0;
-      }
-    };
+    let commPending = 0;
+    let commRetry = 0;
+    let commFailed = 0;
+    let commDead = 0;
+    let commDelivered24h = 0;
+    let activeEndpoints = 0;
+    let whRetry = 0;
+    let whDead = 0;
+    let whDelivered24h = 0;
+    let unreadStaff = 0;
+    let unreadCustomers = 0;
+    let aiErrors24h = 0;
 
-    const commPending = safeCount(`SELECT COUNT(*) AS c FROM comm_outbox_messages WHERE organization_id = ? AND status = 'PENDING'`, [orgId]);
-    const commRetry = safeCount(`SELECT COUNT(*) AS c FROM comm_outbox_messages WHERE organization_id = ? AND status = 'RETRY_WAIT'`, [orgId]);
-    const commFailed = safeCount(`SELECT COUNT(*) AS c FROM comm_outbox_messages WHERE organization_id = ? AND status = 'FAILED'`, [orgId]);
-    const commDead = safeCount(`SELECT COUNT(*) AS c FROM comm_outbox_messages WHERE organization_id = ? AND status = 'DEAD_LETTER'`, [orgId]);
-    const commDelivered24h = safeCount(
-      `SELECT COUNT(*) AS c FROM comm_outbox_messages WHERE organization_id = ? AND status = 'DELIVERED' AND updated_at >= ?`,
-      [orgId, yesterdayIso]
-    );
+    if (engine === 'POSTGRESQL' && dbConnected) {
+      const counts = await runScopedRead(ctx, async pg => {
+        const qCount = async (sql: string, params: unknown[]) => {
+          try {
+            const r = await pg.query<{ c: string }>(sql, params);
+            return Number(r.rows[0]?.c || 0);
+          } catch {
+            return 0;
+          }
+        };
+        return {
+          commPending: await qCount(`SELECT COUNT(*)::text AS c FROM comm_outbox_messages WHERE organization_id = $1::uuid AND status = 'PENDING'`, [orgId]),
+          commRetry: await qCount(`SELECT COUNT(*)::text AS c FROM comm_outbox_messages WHERE organization_id = $1::uuid AND status = 'RETRY_WAIT'`, [orgId]),
+          commFailed: await qCount(`SELECT COUNT(*)::text AS c FROM comm_outbox_messages WHERE organization_id = $1::uuid AND status = 'FAILED'`, [orgId]),
+          commDead: await qCount(`SELECT COUNT(*)::text AS c FROM comm_outbox_messages WHERE organization_id = $1::uuid AND dead_lettered_at IS NOT NULL`, [orgId]),
+          commDelivered24h: await qCount(`SELECT COUNT(*)::text AS c FROM comm_outbox_messages WHERE organization_id = $1::uuid AND status = 'DELIVERED' AND updated_at >= $2::timestamptz`, [orgId, yesterdayIso]),
+          activeEndpoints: await qCount(`SELECT COUNT(*)::text AS c FROM webhook_endpoints WHERE organization_id = $1::uuid AND status = 'ACTIVE'`, [orgId]),
+          whRetry: await qCount(`SELECT COUNT(*)::text AS c FROM webhook_deliveries WHERE organization_id = $1::uuid AND status = 'RETRY_WAIT'`, [orgId]),
+          whDead: await qCount(`SELECT COUNT(*)::text AS c FROM webhook_deliveries WHERE organization_id = $1::uuid AND status = 'DEAD_LETTER'`, [orgId]),
+          whDelivered24h: await qCount(`SELECT COUNT(*)::text AS c FROM webhook_deliveries WHERE organization_id = $1::uuid AND status = 'DELIVERED' AND updated_at >= $2::timestamptz`, [orgId, yesterdayIso]),
+          unreadStaff: await qCount(`SELECT COUNT(*)::text AS c FROM viyaan_notifications WHERE organization_id = $1::uuid AND audience_type = 'STAFF' AND is_read = FALSE`, [orgId]),
+          unreadCustomers: await qCount(`SELECT COUNT(*)::text AS c FROM viyaan_notifications WHERE organization_id = $1::uuid AND audience_type = 'CUSTOMER' AND is_read = FALSE`, [orgId]),
+          aiErrors24h: await qCount(`SELECT COUNT(*)::text AS c FROM ai_usage_ledger WHERE organization_id = $1::uuid AND status = 'ERROR' AND created_at >= $2::timestamptz`, [orgId, yesterdayIso]),
+        };
+      });
+      commPending = counts.commPending;
+      commRetry = counts.commRetry;
+      commFailed = counts.commFailed;
+      commDead = counts.commDead;
+      commDelivered24h = counts.commDelivered24h;
+      activeEndpoints = counts.activeEndpoints;
+      whRetry = counts.whRetry;
+      whDead = counts.whDead;
+      whDelivered24h = counts.whDelivered24h;
+      unreadStaff = counts.unreadStaff;
+      unreadCustomers = counts.unreadCustomers;
+      aiErrors24h = counts.aiErrors24h;
+    } else if (engine === 'SQLITE') {
+      const db = getDb();
+      const safeCount = (sql: string, params: unknown[]): number => {
+        try {
+          const r = db.prepare(sql).get(...params) as { c?: number } | undefined;
+          return Number(r?.c || 0);
+        } catch {
+          return 0;
+        }
+      };
 
-    const activeEndpoints = safeCount(`SELECT COUNT(*) AS c FROM webhook_endpoints WHERE organization_id = ? AND status = 'ACTIVE'`, [orgId]);
-    const whRetry = safeCount(`SELECT COUNT(*) AS c FROM webhook_deliveries WHERE organization_id = ? AND status = 'RETRY_WAIT'`, [orgId]);
-    const whDead = safeCount(`SELECT COUNT(*) AS c FROM webhook_deliveries WHERE organization_id = ? AND status = 'DEAD_LETTER'`, [orgId]);
-    const whDelivered24h = safeCount(
-      `SELECT COUNT(*) AS c FROM webhook_deliveries WHERE organization_id = ? AND status = 'DELIVERED' AND updated_at >= ?`,
-      [orgId, yesterdayIso]
-    );
+      commPending = safeCount(`SELECT COUNT(*) AS c FROM comm_outbox_messages WHERE organization_id = ? AND status = 'PENDING'`, [orgId]);
+      commRetry = safeCount(`SELECT COUNT(*) AS c FROM comm_outbox_messages WHERE organization_id = ? AND status = 'RETRY_WAIT'`, [orgId]);
+      commFailed = safeCount(`SELECT COUNT(*) AS c FROM comm_outbox_messages WHERE organization_id = ? AND status = 'FAILED'`, [orgId]);
+      commDead = safeCount(`SELECT COUNT(*) AS c FROM comm_outbox_messages WHERE organization_id = ? AND status = 'DEAD_LETTER'`, [orgId]);
+      commDelivered24h = safeCount(
+        `SELECT COUNT(*) AS c FROM comm_outbox_messages WHERE organization_id = ? AND status = 'DELIVERED' AND updated_at >= ?`,
+        [orgId, yesterdayIso]
+      );
 
-    const unreadStaff = safeCount(`SELECT COUNT(*) AS c FROM viyaan_notifications WHERE organization_id = ? AND audience_type = 'STAFF' AND is_read = 0`, [orgId]);
-    const unreadCustomers = safeCount(`SELECT COUNT(*) AS c FROM viyaan_notifications WHERE organization_id = ? AND audience_type = 'CUSTOMER' AND is_read = 0`, [orgId]);
+      activeEndpoints = safeCount(`SELECT COUNT(*) AS c FROM webhook_endpoints WHERE organization_id = ? AND status = 'ACTIVE'`, [orgId]);
+      whRetry = safeCount(`SELECT COUNT(*) AS c FROM webhook_deliveries WHERE organization_id = ? AND status = 'RETRY_WAIT'`, [orgId]);
+      whDead = safeCount(`SELECT COUNT(*) AS c FROM webhook_deliveries WHERE organization_id = ? AND status = 'DEAD_LETTER'`, [orgId]);
+      whDelivered24h = safeCount(
+        `SELECT COUNT(*) AS c FROM webhook_deliveries WHERE organization_id = ? AND status = 'DELIVERED' AND updated_at >= ?`,
+        [orgId, yesterdayIso]
+      );
 
-    const aiErrors24h = safeCount(
-      `SELECT COUNT(*) AS c FROM ai_usage_ledger WHERE organization_id = ? AND status = 'ERROR' AND created_at >= ?`,
-      [orgId, yesterdayIso]
-    );
+      unreadStaff = safeCount(`SELECT COUNT(*) AS c FROM viyaan_notifications WHERE organization_id = ? AND audience_type = 'STAFF' AND is_read = 0`, [orgId]);
+      unreadCustomers = safeCount(`SELECT COUNT(*) AS c FROM viyaan_notifications WHERE organization_id = ? AND audience_type = 'CUSTOMER' AND is_read = 0`, [orgId]);
+
+      aiErrors24h = safeCount(
+        `SELECT COUNT(*) AS c FROM ai_usage_ledger WHERE organization_id = ? AND status = 'ERROR' AND created_at >= ?`,
+        [orgId, yesterdayIso]
+      );
+    }
+
+    const workerMetrics = await getWorkerHealthMetricsAsync(ctx);
 
     const circuitBreakers: Record<string, any> = {
       groq: getProviderCircuitHealth(orgId, 'groq'),
@@ -170,7 +224,7 @@ export const operationalMonitoringService = {
         failed: commFailed,
         deadLetter: commDead,
         delivered24h: commDelivered24h,
-        workerMetrics: getWorkerHealthMetrics(),
+        workerMetrics,
       },
       webhooks: {
         activeEndpoints,

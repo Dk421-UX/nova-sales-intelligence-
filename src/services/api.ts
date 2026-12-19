@@ -1,4 +1,5 @@
 import { Project, Property, LayoutPlan, Building, User, AuditLog, OrganizationSummary, TenantContextSummary } from '../types/models.ts';
+import { isExpiredAccessTokenResponse, refreshStaffAccessToken } from './authRefresh.ts';
 
 const API_BASE = '/api';
 const AUTH_TOKEN_KEY = 'nova_auth_token';
@@ -24,12 +25,13 @@ function getPublicWorkspaceHeaders(extra: Record<string, string> = {}): Record<s
   return slug ? { 'X-Organization-Slug': slug, ...extra } : extra;
 }
 
-// Safe central request handler that guarantees proper JSON parsing and graceful error messages
+// Safe central request handler that guarantees proper JSON parsing, transparent single-flight 15m token refresh, and graceful error messages
 async function request<T = any>(
   endpoint: string, 
   options: RequestInit = {}, 
   fallbackMessage = 'Request failed',
-  retryCount = 0
+  retryCount = 0,
+  didRefreshAuth = false
 ): Promise<T> {
   const url = endpoint.startsWith('http') 
     ? endpoint 
@@ -40,13 +42,17 @@ async function request<T = any>(
     // Workspace data is private and mutable. In particular, an import cleanup
     // must be reflected by the next directory/analytics request rather than a
     // browser cache entry from before the cleanup transaction committed.
-    res = await fetch(url, { ...options, cache: options.cache ?? 'no-store' });
+    res = await fetch(url, {
+      ...options,
+      credentials: options.credentials ?? 'include',
+      cache: options.cache ?? 'no-store',
+    });
   } catch (netErr: any) {
     // Polite bounded single retry for GET requests during server cold-wake
     const method = (options.method || 'GET').toUpperCase();
     if (method === 'GET' && retryCount < 1) {
       await new Promise(r => setTimeout(r, 1000));
-      return request<T>(endpoint, options, fallbackMessage, retryCount + 1);
+      return request<T>(endpoint, options, fallbackMessage, retryCount + 1, didRefreshAuth);
     }
     console.error(`[API Network Error] ${options.method || 'GET'} ${url}:`, netErr);
     throw new Error('Unable to connect to the server. Please check your network connection.');
@@ -63,6 +69,20 @@ async function request<T = any>(
     }
 
     if (!res.ok) {
+      // Transparent single-flight refresh when an authenticated request hits an expired 15m access JWT
+      const headersObj = (options.headers && !(options.headers instanceof Headers) && !Array.isArray(options.headers))
+        ? (options.headers as Record<string, string>)
+        : null;
+      const hadAuthHeader = Boolean(headersObj?.Authorization || headersObj?.authorization);
+      const isAuthEndpoint = endpoint.startsWith('/saas/auth/') || endpoint.startsWith('/crm/auth/');
+      if (hadAuthHeader && !didRefreshAuth && !isAuthEndpoint && isExpiredAccessTokenResponse(res.status, data)) {
+        const refreshedToken = await refreshStaffAccessToken();
+        if (refreshedToken) {
+          const nextHeaders = { ...(headersObj || {}), Authorization: `Bearer ${refreshedToken}` };
+          return request<T>(endpoint, { ...options, headers: nextHeaders }, fallbackMessage, retryCount, true);
+        }
+      }
+
       const errorMsg = typeof data?.error === 'string' 
         ? data.error 
         : (data?.error?.message || data?.message || `${fallbackMessage} (HTTP ${res.status})`);

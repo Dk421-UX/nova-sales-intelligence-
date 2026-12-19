@@ -547,6 +547,7 @@ export async function runNovaMigration(options: NovaMigrationOptions = {}): Prom
 
       // Establish transaction-local tenant RLS scope so FORCE ROW LEVEL SECURITY permits inserts for this organizationId
       await db.query(`SELECT set_config('app.organization_id', $1, true)`, [organizationId]);
+      await db.query(`SELECT set_config('app.current_organization_id', $1, true)`, [organizationId]);
       await db.query(`SELECT set_config('app.tenant_mode', 'system', true)`);
       await db.query(`SELECT set_config('app.request_id', $1, true)`, [crypto.randomUUID()]);
 

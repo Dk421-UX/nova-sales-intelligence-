@@ -7,8 +7,9 @@
 import crypto from 'crypto';
 import { getDb } from '../../db/database.ts';
 import { isPostgresEnabled } from '../../db/postgres/pool.ts';
+import { withPostgresTransaction } from '../../db/postgres/transaction.ts';
 import { AiProviderType, OrganizationAiSettings } from '../aiBi/providerLayer.ts';
-import { TenantDomainError } from '../tenant/types.ts';
+import { isValidUuid, TenantDomainError } from '../tenant/types.ts';
 
 export interface ProviderCapabilities {
   providerType: AiProviderType;
@@ -148,6 +149,35 @@ export function checkTenantDailyAiLimit(organizationId: string, dailyTokenLimit 
   }
 }
 
+export async function checkTenantDailyAiLimitAsync(
+  organizationId: string,
+  dailyTokenLimit = Number(process.env.AI_TENANT_DAILY_TOKEN_LIMIT || 250_000)
+): Promise<{ allowed: boolean; usedTokensToday: number; limit: number }> {
+  if (!isPostgresEnabled()) {
+    return checkTenantDailyAiLimit(organizationId, dailyTokenLimit);
+  }
+  if (!isValidUuid(organizationId)) {
+    return { allowed: true, usedTokensToday: 0, limit: dailyTokenLimit };
+  }
+  try {
+    const sinceIso = new Date(Date.now() - 86_400_000).toISOString();
+    const used = await withPostgresTransaction(
+      { tenantContext: { organizationId, source: 'system' }, readOnly: true },
+      async pg => {
+        const r = await pg.query<{ total: string }>(
+          `SELECT COALESCE(SUM(total_tokens), 0)::text AS total
+           FROM ai_usage_ledger WHERE organization_id = $1::uuid AND created_at >= $2::timestamptz`,
+          [organizationId, sinceIso]
+        );
+        return Number(r.rows[0]?.total || 0);
+      }
+    );
+    return { allowed: used < dailyTokenLimit, usedTokensToday: used, limit: dailyTokenLimit };
+  } catch {
+    return { allowed: true, usedTokensToday: 0, limit: dailyTokenLimit };
+  }
+}
+
 export function recordAiUsage(entry: {
   organizationId: string;
   actorType: 'STAFF' | 'CUSTOMER' | 'SYSTEM';
@@ -164,7 +194,34 @@ export function recordAiUsage(entry: {
   const totalTokens = entry.promptTokens + entry.completionTokens;
   const caps = PROVIDER_CAPABILITY_MATRIX[entry.providerType] || PROVIDER_CAPABILITY_MATRIX.deterministic_only;
   const estCost = Number(((totalTokens / 1000) * caps.estimatedCostPer1kTokensUsd).toFixed(6));
-  if (isPostgresEnabled()) return;
+  if (isPostgresEnabled()) {
+    if (!isValidUuid(entry.organizationId)) return;
+    void withPostgresTransaction({ tenantContext: { organizationId: entry.organizationId, source: 'system' } }, async pg => {
+      await pg.query(
+        `INSERT INTO ai_usage_ledger (
+           id, organization_id, actor_type, actor_id, provider_type, model_name, fallback_used,
+           prompt_tokens, completion_tokens, total_tokens, estimated_cost_usd, latency_ms, status, error_code, created_at
+         ) VALUES ($1, $2::uuid, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, NOW())`,
+        [
+          `aiu_${crypto.randomUUID().slice(0, 12)}`,
+          entry.organizationId,
+          entry.actorType,
+          entry.actorId ?? null,
+          entry.providerType,
+          entry.modelName,
+          entry.fallbackUsed,
+          entry.promptTokens,
+          entry.completionTokens,
+          totalTokens,
+          estCost,
+          Math.max(0, Math.round(entry.latencyMs)),
+          entry.status,
+          entry.errorCode ?? null,
+        ]
+      );
+    }).catch(() => undefined);
+    return;
+  }
   try {
     getDb()
       .prepare(
@@ -291,7 +348,7 @@ export async function executeUniversalAiCompletion(req: UniversalAiRequest): Pro
   const promptTokens = estimateTokenCount(req.systemPrompt + safeUser);
 
   // Per-tenant daily usage limit enforcement
-  const quota = checkTenantDailyAiLimit(req.organizationId, req.dailyTokenLimit);
+  const quota = await checkTenantDailyAiLimitAsync(req.organizationId, req.dailyTokenLimit);
   if (!quota.allowed) {
     const completionTokens = estimateTokenCount(req.deterministicFallback);
     recordAiUsage({

@@ -51,6 +51,18 @@ export function revokeSessionToken(token: string, expiresAtMs?: number, userId?:
   void persistRevokedAccessToken(token, userId || null, expiresAtMs);
 }
 
+export async function revokeSessionTokenAsync(token: string, expiresAtMs?: number, userId?: string): Promise<void> {
+  if (!token) return;
+  const now = Date.now();
+  if (revokedTokenHashes.size > 1000) {
+    for (const [hash, exp] of revokedTokenHashes.entries()) {
+      if (exp <= now) revokedTokenHashes.delete(hash);
+    }
+  }
+  revokedTokenHashes.set(hashSessionToken(token), expiresAtMs || now + 24 * 3600_000);
+  await persistRevokedAccessToken(token, userId || null, expiresAtMs);
+}
+
 export function isSessionTokenRevoked(token: string): boolean {
   const hash = hashSessionToken(token);
   const exp = revokedTokenHashes.get(hash);
@@ -148,16 +160,35 @@ export function optionalAuth(req: AuthRequest, res: Response, next: NextFunction
   const authHeader = req.headers['authorization'];
   const token = authHeader && authHeader.split(' ')[1];
 
-  if (token && config.jwtSecret && !isSessionTokenRevoked(token)) {
+  if (!token || !config.jwtSecret || isSessionTokenRevoked(token)) {
+    return next();
+  }
+
+  const verify = () => {
     jwt.verify(token, config.jwtSecret, { algorithms: ['HS256'] }, (err, decoded) => {
       if (!err && decoded && typeof decoded === 'object' && (decoded as any).id) {
         req.user = decoded as AuthenticatedUser;
       }
       next();
     });
-  } else {
-    next();
+  };
+
+  if (!revocationCheckerOverride && !isPostgresEnabled()) {
+    try {
+      if (isAccessTokenRevokedSqliteSync(token)) return next();
+      return verify();
+    } catch {
+      return next();
+    }
   }
+
+  const checkFn = revocationCheckerOverride || isAccessTokenRevokedPersistent;
+  void checkFn(token)
+    .then(revoked => {
+      if (revoked) return next();
+      return verify();
+    })
+    .catch(() => next());
 }
 
 function readSingleString(value: unknown): string | undefined {

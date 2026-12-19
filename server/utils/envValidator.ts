@@ -83,8 +83,25 @@ export function validateEnvironment(): EnvValidationResult {
   if (isProduction && (!config.jwtSecret || config.jwtSecret.length < 32)) {
     errors.push('JWT_SECRET must be set to a cryptographically random value of at least 32 characters in production.');
   }
+
+  const invalidCorsEntries = Array.isArray((config as any).corsInvalidOrigins)
+    ? (config as any).corsInvalidOrigins
+    : [];
+  for (const invalid of invalidCorsEntries) {
+    const msg = `Invalid CORS_ALLOWED_ORIGINS entry "${invalid.raw}": ${invalid.reason}`;
+    if (isProduction) {
+      errors.push(msg);
+    } else {
+      warnings.push(msg);
+    }
+  }
+
   if (isProduction && config.corsOrigins.length === 0) {
     errors.push('CORS_ALLOWED_ORIGINS must list one or more explicit HTTPS application origins in production.');
+  }
+
+  if (isProduction && !config.trustProxy) {
+    warnings.push('TRUST_PROXY is disabled in production. Behind Render/Cloudflare proxies, set TRUST_PROXY=true (or hop count, e.g. 2) for accurate client IP rate limiting and HTTPS detection.');
   }
 
   // Validate PUBLIC_APP_URL cleanly for production vs local development
@@ -146,6 +163,8 @@ export function printStartupStatus(validation: EnvValidationResult) {
   console.log(` Credential Vault Key:     ${validation.configuredItems.commMasterEncryptionKey ? '✓ Configured (AES-256-GCM)' : '⚠ Ephemeral Dev Key'}`);
   console.log(` Relationship Link Secret: ${validation.configuredItems.relationshipLinkSecret ? '✓ Configured (32+ chars)' : '⚠ Not set / <32 chars'}`);
   console.log(` Public App Origin:        ${validation.configuredItems.publicAppUrlValid ? `✓ Configured (${config.publicAppUrl})` : config.nodeEnv === 'production' ? `⚠ ${validation.configuredItems.publicAppUrlStatus} (External Relationship Space links disabled)` : `⚠ ${validation.configuredItems.publicAppUrlStatus} (Local testing only)`}`);
+  console.log(` Allowed CORS Origins:     ${config.corsOrigins.length > 0 ? `✓ ${config.corsOrigins.length} normalized origin(s)` : '⚠ None explicitly configured'}`);
+  console.log(` Trust Proxy Hops:         ${config.trustProxyHops > 0 ? `✓ ${config.trustProxyHops}` : '⚠ Disabled'}`);
   console.log(` Local Storage Fallback:   ${config.dbPath}`);
 
   if (validation.warnings.length > 0) {

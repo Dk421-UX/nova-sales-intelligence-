@@ -3,6 +3,7 @@ import bcrypt from 'bcryptjs';
 import jwt from 'jsonwebtoken';
 import multer from 'multer';
 import { config } from '../config.ts';
+import { sanitizeSvgContent } from '../utils/svgSanitizer.ts';
 import { ensureLocalNovaPilotOrg } from '../services/tenant/saasAuthService.ts';
 import { getPilotTenantAdapterConfig } from '../services/tenant/adapters/pilotTenantAdapter.ts';
 import { getDb } from '../db/database.ts';
@@ -506,7 +507,9 @@ crmRouter.post('/projects/:id/layout', rateLimit('upload', Number(process.env.UP
     }
 
     let imageUrl: string | undefined = undefined;
-    let svgContent: string | undefined = req.body.svgContent;
+    let svgContent: string | undefined = typeof req.body.svgContent === 'string'
+      ? sanitizeSvgContent(req.body.svgContent)
+      : undefined;
 
     if (req.file) {
       const ext = path.extname(req.file.originalname).toLowerCase();
@@ -514,13 +517,15 @@ crmRouter.post('/projects/:id/layout', rateLimit('upload', Number(process.env.UP
         return res.status(400).json({ error: 'Unsupported file format. Supported formats: PDF, JPG, JPEG, PNG, SVG.' });
       }
 
+      let uploadBuffer = req.file.buffer;
       if (ext === '.svg') {
-        svgContent = req.file.buffer.toString('utf-8');
+        svgContent = sanitizeSvgContent(req.file.buffer.toString('utf-8'));
+        uploadBuffer = Buffer.from(svgContent, 'utf-8');
       }
 
       const storageResult = await uploadLayoutToStorage(
         projectId,
-        req.file.buffer,
+        uploadBuffer,
         req.file.originalname,
         req.file.mimetype,
         req.tenantContext?.organizationId
@@ -536,14 +541,14 @@ crmRouter.post('/projects/:id/layout', rateLimit('upload', Number(process.env.UP
 
         const safeFilename = `${projectId.replace(/[^a-zA-Z0-9]/g, '_')}_layout_${Date.now()}${ext}`;
         const persistentPath = path.join(persistentLayoutsDir, safeFilename);
-        fs.writeFileSync(persistentPath, req.file.buffer);
+        fs.writeFileSync(persistentPath, uploadBuffer);
 
         // Stage 5.1A: Only copy PUBLISHED layouts to public/layouts; DRAFT layouts remain strictly private in uploadsDir
         const isDraftUpload = status === 'DRAFT' || isDraft === 'true' || isDraft === true;
         if (!isDraftUpload) {
           if (!fs.existsSync(publicLayoutsDir)) fs.mkdirSync(publicLayoutsDir, { recursive: true });
           const publicPath = path.join(publicLayoutsDir, safeFilename);
-          try { fs.writeFileSync(publicPath, req.file.buffer); } catch (e) {}
+          try { fs.writeFileSync(publicPath, uploadBuffer); } catch (e) {}
         }
         imageUrl = `/layouts/${safeFilename}`;
 

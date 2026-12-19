@@ -116,6 +116,16 @@ export const SharedInboxWorkspace: React.FC<SharedInboxWorkspaceProps> = ({
     void loadInbox(epoch);
 
     let cancelled = false;
+    let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+    const scheduleReconnect = () => {
+      if (cancelled || epoch !== epochRef.current || reconnectTimer) return;
+      reconnectTimer = setTimeout(() => {
+        reconnectTimer = null;
+        if (!cancelled && epoch === epochRef.current) {
+          void connectWs();
+        }
+      }, 5000);
+    };
     const connectWs = async () => {
       try {
         const ticketRes = await connectApi.getWsTicket();
@@ -127,7 +137,10 @@ export const SharedInboxWorkspace: React.FC<SharedInboxWorkspaceProps> = ({
           if (!cancelled) setWsConnected(true);
         };
         ws.onclose = () => {
-          if (!cancelled) setWsConnected(false);
+          if (!cancelled) {
+            setWsConnected(false);
+            scheduleReconnect();
+          }
         };
         ws.onerror = () => {
           if (!cancelled) setWsConnected(false);
@@ -147,13 +160,20 @@ export const SharedInboxWorkspace: React.FC<SharedInboxWorkspaceProps> = ({
           } catch {}
         };
       } catch {
-        if (!cancelled) setWsConnected(false);
+        if (!cancelled) {
+          setWsConnected(false);
+          scheduleReconnect();
+        }
       }
     };
     void connectWs();
 
     return () => {
       cancelled = true;
+      if (reconnectTimer) {
+        clearTimeout(reconnectTimer);
+        reconnectTimer = null;
+      }
       if (wsRef.current) {
         try { wsRef.current.close(); } catch {}
         wsRef.current = null;

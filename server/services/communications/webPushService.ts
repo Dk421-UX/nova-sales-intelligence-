@@ -8,6 +8,7 @@ import { getDb } from '../../db/database.ts';
 import { isPostgresEnabled } from '../../db/postgres/pool.ts';
 import { assertStaffContext, runScopedRead, runScopedWrite, ScopeContext } from '../../repositories/types.ts';
 import { TenantDomainError } from '../tenant/types.ts';
+import { assertSsrfSafeOutboundUrl, validateOutboundUrlSyntax } from '../../utils/ssrfGuard.ts';
 
 export interface VapidKeyPair {
   publicKeyBase64Url: string;
@@ -117,9 +118,11 @@ export const webPushService = {
     }
   ): Promise<WebPushSubscriptionRecord> {
     assertStaffContext(ctx);
-    if (!/^https:\/\/[^\s]+$/i.test(input.endpoint)) {
-      throw new TenantDomainError(400, 'INVALID_PUSH_ENDPOINT', 'Web Push subscription endpoint must be a valid HTTPS URL.');
-    }
+    const validatedEndpoint = validateOutboundUrlSyntax(input.endpoint, {
+      requireHttpsAlways: true,
+      errorCode: 'INVALID_PUSH_ENDPOINT',
+      label: 'Web Push subscription endpoint',
+    });
     const id = `wpush_${crypto.randomUUID().slice(0, 12)}`;
     const now = new Date().toISOString();
 
@@ -138,7 +141,7 @@ export const webPushService = {
              last_error = NULL,
              updated_at = EXCLUDED.updated_at
            RETURNING *`,
-          [id, ctx.organizationId, input.customerId, input.endpoint, input.p256dh, input.authSecret, input.deviceLabel ?? null, input.userAgent ?? null, now]
+          [id, ctx.organizationId, input.customerId, validatedEndpoint, input.p256dh, input.authSecret, input.deviceLabel ?? null, input.userAgent ?? null, now]
         );
         return mapSubRow(res.rows[0]);
       });
@@ -147,7 +150,7 @@ export const webPushService = {
     const db = getDb();
     const existingOwner = db
       .prepare(`SELECT customer_id, status FROM customer_web_push_subscriptions WHERE organization_id = ? AND endpoint = ?`)
-      .get(ctx.organizationId, input.endpoint) as { customer_id: string; status: string } | undefined;
+      .get(ctx.organizationId, validatedEndpoint) as { customer_id: string; status: string } | undefined;
     if (existingOwner && existingOwner.customer_id !== input.customerId && existingOwner.status === 'ACTIVE') {
       throw new TenantDomainError(
         409,
@@ -316,8 +319,16 @@ export const webPushService = {
     });
     const doFetch = input.fetchImpl || fetch;
     try {
+      await assertSsrfSafeOutboundUrl(input.endpoint, {
+        requireHttpsAlways: true,
+        skipDnsLookup: Boolean(input.fetchImpl),
+        errorCode: 'INVALID_PUSH_ENDPOINT',
+        label: 'Web Push endpoint',
+      });
       const res = await doFetch(input.endpoint, {
         method: 'POST',
+        redirect: 'error',
+        signal: AbortSignal.timeout(8000),
         headers: {
           TTL: '86400',
           Authorization: authHeader,

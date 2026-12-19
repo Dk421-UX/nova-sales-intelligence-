@@ -225,18 +225,123 @@ function defaultProviderForChannel(ch: UniversalCommChannel, isTestEnv: boolean)
   }
 }
 
-function evaluateDeterministicSendPolicy(input: {
-  organizationId: string;
-  customerId?: string | null;
-  channel: UniversalCommChannel;
-  recipientAddress: string;
-  messageCategory: OutboxMessageCategory;
-  templateId?: string | null;
-  nowDate?: Date;
-}): { allowed: boolean; reasonCode?: string; reason?: string } {
-  if (!input.customerId || isPostgresEnabled()) {
+async function evaluateDeterministicSendPolicy(
+  ctx: ScopeContext,
+  input: {
+    organizationId: string;
+    customerId?: string | null;
+    channel: UniversalCommChannel;
+    recipientAddress: string;
+    messageCategory: OutboxMessageCategory;
+    templateId?: string | null;
+    nowDate?: Date;
+  }
+): Promise<{ allowed: boolean; reasonCode?: string; reason?: string }> {
+  if (!input.customerId) {
     return { allowed: true };
   }
+
+  if (isPostgresEnabled()) {
+    return runScopedRead(ctx, async db => {
+      // 0. Block soft-deleted or merged customers from receiving any communication
+      const custRes = await db.query<{ customer_status: string | null; deleted_at: string | null }>(
+        `SELECT customer_status, deleted_at FROM customers WHERE organization_id = $1::uuid AND id = $2 LIMIT 1`,
+        [input.organizationId, input.customerId]
+      );
+      const cust = custRes.rows[0];
+      if (cust && (String(cust.customer_status || '').toUpperCase() === 'DELETED' || Boolean(cust.deleted_at))) {
+        return { allowed: false, reasonCode: 'CUSTOMER_DELETED', reason: 'Customer has been deleted and cannot receive communications.' };
+      }
+      if (cust && String(cust.customer_status || '').toUpperCase() === 'MERGED') {
+        return { allowed: false, reasonCode: 'CUSTOMER_MERGED', reason: 'Customer record was merged into another profile.' };
+      }
+
+      // 1. Check comm_suppressions
+      const supRes = await db.query<{ id: string; reason: string | null }>(
+        `SELECT id, reason FROM comm_suppressions
+         WHERE organization_id = $1::uuid AND (customer_id = $2 OR LOWER(normalized_contact) = LOWER($3))
+         LIMIT 1`,
+        [input.organizationId, input.customerId, input.recipientAddress]
+      );
+      if (supRes.rows[0]) {
+        return {
+          allowed: false,
+          reasonCode: 'SUPPRESSED_RECIPIENT',
+          reason: `Recipient is suppressed (${supRes.rows[0].reason || 'policy'}).`,
+        };
+      }
+
+      // 2. Check customer_comm_consents
+      const consRes = await db.query<{ channel_type: string; consent_status: string }>(
+        `SELECT channel_type, consent_status FROM customer_comm_consents
+         WHERE organization_id = $1::uuid AND customer_id = $2`,
+        [input.organizationId, input.customerId]
+      );
+      if (consRes.rows.some(c => String(c.consent_status).toUpperCase() === 'SUPPRESSED')) {
+        return { allowed: false, reasonCode: 'CONSENT_SUPPRESSED', reason: 'Customer consent status is SUPPRESSED.' };
+      }
+      if (consRes.rows.some(c => String(c.consent_status).toUpperCase() === 'OPTED_OUT')) {
+        return { allowed: false, reasonCode: 'CONSENT_OPTED_OUT', reason: 'Customer has opted out of communications.' };
+      }
+
+      // 3. Check customer_notification_preferences
+      const prefRes = await db.query<any>(
+        `SELECT * FROM customer_notification_preferences
+         WHERE organization_id = $1::uuid AND customer_id = $2 LIMIT 1`,
+        [input.organizationId, input.customerId]
+      );
+      const pref = prefRes.rows[0];
+      if (pref) {
+        if (Boolean(pref.opted_out_all)) {
+          return { allowed: false, reasonCode: 'OPTED_OUT_ALL', reason: 'Customer opted out of all notifications.' };
+        }
+        const chMap: Record<UniversalCommChannel, boolean> = {
+          WHATSAPP: Boolean(pref.whatsapp_enabled),
+          SMS: Boolean(pref.sms_enabled),
+          TELEGRAM: Boolean(pref.telegram_enabled),
+          EMAIL: Boolean(pref.email_enabled),
+          WEB_PUSH: Boolean(pref.web_push_enabled),
+        };
+        if (!chMap[input.channel]) {
+          return { allowed: false, reasonCode: 'CHANNEL_OPTED_OUT', reason: `Customer disabled ${input.channel} notifications.` };
+        }
+        if (isWithinQuietHours(pref.quiet_hours_start, pref.quiet_hours_end, input.nowDate || new Date())) {
+          return { allowed: false, reasonCode: 'QUIET_HOURS_ACTIVE', reason: `Blocked by customer quiet hours (${pref.quiet_hours_start}–${pref.quiet_hours_end}).` };
+        }
+        const maxPerDay = Math.max(1, Number(pref.max_messages_per_day || 5));
+        const sinceIso = new Date((input.nowDate || new Date()).getTime() - 86_400_000).toISOString();
+        const sentTodayRes = await db.query<{ c: string }>(
+          `SELECT COUNT(*)::text AS c FROM comm_outbox_messages
+           WHERE organization_id = $1::uuid AND customer_id = $2
+             AND status IN ('PENDING','PROCESSING','SENT','DELIVERED')
+             AND created_at >= $3::timestamptz`,
+          [input.organizationId, input.customerId, sinceIso]
+        );
+        if (Number(sentTodayRes.rows[0]?.c || 0) >= maxPerDay) {
+          return { allowed: false, reasonCode: 'FREQUENCY_LIMIT_EXCEEDED', reason: `Daily frequency limit (${maxPerDay}/day) reached for customer.` };
+        }
+      }
+
+      // 4. WhatsApp marketing/campaign template approval policy
+      if (input.channel === 'WHATSAPP' && input.messageCategory === 'CAMPAIGN' && input.templateId) {
+        const tplRes = await db.query<{ approval_status: string | null }>(
+          `SELECT approval_status FROM comm_templates WHERE organization_id = $1::uuid AND id = $2 LIMIT 1`,
+          [input.organizationId, input.templateId]
+        );
+        const tpl = tplRes.rows[0];
+        if (tpl && String(tpl.approval_status || '').toUpperCase() !== 'APPROVED') {
+          return {
+            allowed: false,
+            reasonCode: 'UNAPPROVED_WHATSAPP_TEMPLATE',
+            reason: `WhatsApp template '${input.templateId}' is not APPROVED (status: ${tpl.approval_status || 'DRAFT'}).`,
+          };
+        }
+      }
+
+      return { allowed: true };
+    });
+  }
+
   const db = getDb();
 
   // 0. Block soft-deleted or merged customers from receiving any communication
@@ -439,37 +544,82 @@ export const universalCommEngine = {
     const actor = 'userId' in ctx && ctx.userId ? ctx.userId : 'system';
 
     if (isPostgresEnabled()) {
-      return runScopedWrite(ctx, async db => {
+      const existingCheck = await runScopedRead(ctx, async db => {
         const existing = await db.query<any>(
-          `SELECT * FROM comm_outbox_messages WHERE organization_id = $1 AND idempotency_key = $2`,
+          `SELECT * FROM comm_outbox_messages WHERE organization_id = $1::uuid AND idempotency_key = $2 LIMIT 1`,
           [ctx.organizationId, idempotencyKey]
         );
-        if (existing.rows[0]) {
-          return { message: mapOutboxRow(existing.rows[0]), deduplicated: true, suppressed: existing.rows[0].status === 'SUPPRESSED' };
-        }
-        const id = `cmsg_${crypto.randomUUID().slice(0, 12)}`;
+        return existing.rows[0] || null;
+      });
+      if (existingCheck) {
+        return {
+          message: mapOutboxRow(existingCheck),
+          deduplicated: true,
+          suppressed: existingCheck.status === 'SUPPRESSED',
+        };
+      }
+
+      const policy = await evaluateDeterministicSendPolicy(ctx, {
+        organizationId: ctx.organizationId,
+        customerId: input.customerId,
+        channel: input.channel,
+        recipientAddress: input.recipientAddress,
+        messageCategory: category,
+        templateId: input.templateId,
+        nowDate: input.nowDate,
+      });
+
+      const initialStatus: OutboxMessageStatus = policy.allowed ? 'PENDING' : 'SUPPRESSED';
+      const id = `cmsg_${crypto.randomUUID().slice(0, 12)}`;
+      return runScopedWrite(ctx, async db => {
         const res = await db.query<any>(
           `INSERT INTO comm_outbox_messages (
              id, organization_id, customer_id, channel, provider_name, message_category,
              recipient_address, template_id, subject, body_text, payload_json,
-             idempotency_key, status, attempt_count, max_attempts, created_by, created_at, updated_at
+             idempotency_key, status, attempt_count, max_attempts,
+             error_class, error_code, error_message, created_by, created_at, updated_at
            ) VALUES (
-             $1, $2, $3, $4, $5, $6,
+             $1, $2::uuid, $3, $4, $5, $6,
              $7, $8, $9, $10, $11::jsonb,
-             $12, 'PENDING', 0, $13, $14, $15::timestamptz, $15::timestamptz
+             $12, $13, 0, $14,
+             $15, $16, $17, $18, $19::timestamptz, $19::timestamptz
            ) RETURNING *`,
           [
-            id, ctx.organizationId, input.customerId ?? null, input.channel, providerName, category,
-            input.recipientAddress.trim(), input.templateId ?? null, input.subject ?? null, input.bodyText,
-            JSON.stringify(input.payload || {}), idempotencyKey, maxAttempts, actor, now,
+            id,
+            ctx.organizationId,
+            input.customerId ?? null,
+            input.channel,
+            providerName,
+            category,
+            input.recipientAddress.trim(),
+            input.templateId ?? null,
+            input.subject ?? null,
+            input.bodyText,
+            JSON.stringify(input.payload || {}),
+            idempotencyKey,
+            initialStatus,
+            maxAttempts,
+            policy.allowed ? null : 'POLICY_BLOCKED',
+            policy.allowed ? null : policy.reasonCode || 'POLICY_SUPPRESSED',
+            policy.allowed ? null : policy.reason || 'Suppressed by communication policy',
+            actor,
+            now,
           ]
         );
         await db.query(
           `INSERT INTO comm_outbox_events (id, organization_id, message_id, previous_status, new_status, event_source, detail, created_at)
-           VALUES ($1, $2, $3, NULL, 'PENDING', 'API_ENQUEUE', 'Message persisted to durable outbox', $4::timestamptz)`,
-          [`cevt_${crypto.randomUUID().slice(0, 12)}`, ctx.organizationId, id, now]
+           VALUES ($1, $2::uuid, $3, NULL, $4, $5, $6, $7::timestamptz)`,
+          [
+            `cevt_${crypto.randomUUID().slice(0, 12)}`,
+            ctx.organizationId,
+            id,
+            initialStatus,
+            policy.allowed ? 'API_ENQUEUE' : 'POLICY_GUARD',
+            policy.allowed ? 'Message persisted to durable outbox' : (policy.reason || 'Suppressed by communication policy'),
+            now,
+          ]
         );
-        return { message: mapOutboxRow(res.rows[0]), deduplicated: false, suppressed: false };
+        return { message: mapOutboxRow(res.rows[0]), deduplicated: false, suppressed: !policy.allowed };
       });
     }
 
@@ -485,7 +635,7 @@ export const universalCommEngine = {
       };
     }
 
-    const policy = evaluateDeterministicSendPolicy({
+    const policy = await evaluateDeterministicSendPolicy(ctx, {
       organizationId: ctx.organizationId,
       customerId: input.customerId,
       channel: input.channel,
@@ -945,6 +1095,21 @@ export const universalCommEngine = {
 
   async getMessageWithEvents(ctx: ScopeContext, messageId: string): Promise<{ message: OutboxMessageRecord; events: DeliveryEventRecord[] } | null> {
     assertStaffContext(ctx);
+    if (isPostgresEnabled()) {
+      return runScopedRead(ctx, async db => {
+        const rowRes = await db.query<any>(
+          `SELECT * FROM comm_outbox_messages WHERE organization_id = $1::uuid AND id = $2 LIMIT 1`,
+          [ctx.organizationId, messageId]
+        );
+        const row = rowRes.rows[0];
+        if (!row) return null;
+        const evRes = await db.query<any>(
+          `SELECT * FROM comm_outbox_events WHERE organization_id = $1::uuid AND message_id = $2 ORDER BY created_at ASC`,
+          [ctx.organizationId, messageId]
+        );
+        return { message: mapOutboxRow(row), events: evRes.rows.map(mapEventRow) };
+      });
+    }
     const db = getDb();
     const row = db
       .prepare(`SELECT * FROM comm_outbox_messages WHERE organization_id = ? AND id = ?`)
@@ -958,6 +1123,34 @@ export const universalCommEngine = {
 
   async cancelMessage(ctx: ScopeContext, messageId: string): Promise<OutboxMessageRecord> {
     assertStaffContext(ctx);
+    if (isPostgresEnabled()) {
+      return runScopedWrite(ctx, async db => {
+        const res = await db.query<any>(
+          `SELECT * FROM comm_outbox_messages WHERE organization_id = $1::uuid AND id = $2 LIMIT 1`,
+          [ctx.organizationId, messageId]
+        );
+        const row = res.rows[0];
+        if (!row) throw new TenantDomainError(404, 'MESSAGE_NOT_FOUND', 'Message not found in this organization.');
+        if (row.status !== 'PENDING' && row.status !== 'RETRY_WAIT') {
+          throw new TenantDomainError(409, 'MESSAGE_NOT_CANCELLABLE', `Cannot cancel message in '${row.status}' state.`);
+        }
+        const now = new Date().toISOString();
+        const upd = await db.query<any>(
+          `UPDATE comm_outbox_messages
+           SET status = 'CANCELLED', next_retry_at = NULL, updated_at = $3::timestamptz
+           WHERE organization_id = $1::uuid AND id = $2
+           RETURNING *`,
+          [ctx.organizationId, messageId, now]
+        );
+        await db.query(
+          `INSERT INTO comm_outbox_events (
+             id, organization_id, message_id, previous_status, new_status, event_source, detail, metadata_json, created_at
+           ) VALUES ($1, $2::uuid, $3, $4, 'CANCELLED', 'STAFF_CANCEL', 'Cancelled prior to provider dispatch.', '{}'::jsonb, $5::timestamptz)`,
+          [`cevt_${crypto.randomUUID().slice(0, 12)}`, ctx.organizationId, messageId, row.status, now]
+        );
+        return mapOutboxRow(upd.rows[0]);
+      });
+    }
     const db = getDb();
     const row = db
       .prepare(`SELECT * FROM comm_outbox_messages WHERE organization_id = ? AND id = ?`)
@@ -984,13 +1177,31 @@ export const universalCommEngine = {
 
   async getAnalytics(ctx: ScopeContext) {
     assertStaffContext(ctx);
-    const db = getDb();
-    const byStatus = db
-      .prepare(`SELECT status, COUNT(*) AS count FROM comm_outbox_messages WHERE organization_id = ? GROUP BY status`)
-      .all(ctx.organizationId) as Array<{ status: string; count: number }>;
-    const byChannel = db
-      .prepare(`SELECT channel, COUNT(*) AS count FROM comm_outbox_messages WHERE organization_id = ? GROUP BY channel`)
-      .all(ctx.organizationId) as Array<{ channel: string; count: number }>;
+    let byStatus: Array<{ status: string; count: number | string }>;
+    let byChannel: Array<{ channel: string; count: number | string }>;
+    if (isPostgresEnabled()) {
+      const pgRes = await runScopedRead(ctx, async db => {
+        const s = await db.query<{ status: string; count: string }>(
+          `SELECT status, COUNT(*)::text AS count FROM comm_outbox_messages WHERE organization_id = $1::uuid GROUP BY status`,
+          [ctx.organizationId]
+        );
+        const c = await db.query<{ channel: string; count: string }>(
+          `SELECT channel, COUNT(*)::text AS count FROM comm_outbox_messages WHERE organization_id = $1::uuid GROUP BY channel`,
+          [ctx.organizationId]
+        );
+        return { s: s.rows, c: c.rows };
+      });
+      byStatus = pgRes.s;
+      byChannel = pgRes.c;
+    } else {
+      const db = getDb();
+      byStatus = db
+        .prepare(`SELECT status, COUNT(*) AS count FROM comm_outbox_messages WHERE organization_id = ? GROUP BY status`)
+        .all(ctx.organizationId) as Array<{ status: string; count: number }>;
+      byChannel = db
+        .prepare(`SELECT channel, COUNT(*) AS count FROM comm_outbox_messages WHERE organization_id = ? GROUP BY channel`)
+        .all(ctx.organizationId) as Array<{ channel: string; count: number }>;
+    }
     const statusMap: Record<string, number> = {};
     for (const r of byStatus) statusMap[r.status] = Number(r.count);
     const channelMap: Record<string, number> = {};
@@ -1008,9 +1219,17 @@ export const universalCommEngine = {
 
   async getNotificationPreferences(ctx: ScopeContext, customerId: string): Promise<CustomerNotificationPreferences> {
     assertStaffContext(ctx);
-    const row = getDb()
-      .prepare(`SELECT * FROM customer_notification_preferences WHERE organization_id = ? AND customer_id = ?`)
-      .get(ctx.organizationId, customerId) as any;
+    const row = isPostgresEnabled()
+      ? await runScopedRead(ctx, async db => {
+          const r = await db.query<any>(
+            `SELECT * FROM customer_notification_preferences WHERE organization_id = $1::uuid AND customer_id = $2 LIMIT 1`,
+            [ctx.organizationId, customerId]
+          );
+          return r.rows[0] || null;
+        })
+      : (getDb()
+          .prepare(`SELECT * FROM customer_notification_preferences WHERE organization_id = ? AND customer_id = ?`)
+          .get(ctx.organizationId, customerId) as any);
     if (!row) {
       return {
         organizationId: ctx.organizationId,
@@ -1029,7 +1248,10 @@ export const universalCommEngine = {
         updatedAt: null,
       };
     }
-    const parsedCats = parseJsonSafe<Partial<NotificationCategoryPreferences>>(row.category_prefs_json, {});
+    const parsedCats =
+      row.category_prefs_json && typeof row.category_prefs_json === 'object'
+        ? (row.category_prefs_json as Partial<NotificationCategoryPreferences>)
+        : parseJsonSafe<Partial<NotificationCategoryPreferences>>(row.category_prefs_json, {});
     return {
       organizationId: String(row.organization_id),
       customerId: String(row.customer_id),
@@ -1069,6 +1291,47 @@ export const universalCommEngine = {
       updatedAt: new Date().toISOString(),
     };
     const id = `cnp_${crypto.randomUUID().slice(0, 12)}`;
+    if (isPostgresEnabled()) {
+      await runScopedWrite(ctx, async db => {
+        await db.query(
+          `INSERT INTO customer_notification_preferences (
+             id, organization_id, customer_id, whatsapp_enabled, sms_enabled, telegram_enabled, email_enabled, web_push_enabled,
+             quiet_hours_start, quiet_hours_end, timezone, max_messages_per_day, opted_out_all, category_prefs_json, updated_at
+           ) VALUES ($1, $2::uuid, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14::jsonb, $15::timestamptz)
+           ON CONFLICT (organization_id, customer_id) DO UPDATE SET
+             whatsapp_enabled = EXCLUDED.whatsapp_enabled,
+             sms_enabled = EXCLUDED.sms_enabled,
+             telegram_enabled = EXCLUDED.telegram_enabled,
+             email_enabled = EXCLUDED.email_enabled,
+             web_push_enabled = EXCLUDED.web_push_enabled,
+             quiet_hours_start = EXCLUDED.quiet_hours_start,
+             quiet_hours_end = EXCLUDED.quiet_hours_end,
+             timezone = EXCLUDED.timezone,
+             max_messages_per_day = EXCLUDED.max_messages_per_day,
+             opted_out_all = EXCLUDED.opted_out_all,
+             category_prefs_json = EXCLUDED.category_prefs_json,
+             updated_at = EXCLUDED.updated_at`,
+          [
+            id,
+            ctx.organizationId,
+            customerId,
+            next.whatsappEnabled,
+            next.smsEnabled,
+            next.telegramEnabled,
+            next.emailEnabled,
+            next.webPushEnabled,
+            next.quietHoursStart,
+            next.quietHoursEnd,
+            next.timezone,
+            next.maxMessagesPerDay,
+            next.optedOutAll,
+            JSON.stringify(next.categoryPreferences),
+            next.updatedAt,
+          ]
+        );
+      });
+      return next;
+    }
     getDb()
       .prepare(
         `INSERT INTO customer_notification_preferences (

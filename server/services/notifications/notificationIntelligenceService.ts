@@ -11,7 +11,9 @@
  */
 import crypto from 'crypto';
 import { getDb } from '../../db/database.ts';
-import { assertStaffContext, ScopeContext } from '../../repositories/types.ts';
+import { isPostgresEnabled } from '../../db/postgres/pool.ts';
+import { withPostgresTransaction } from '../../db/postgres/transaction.ts';
+import { assertStaffContext, runScopedRead, runScopedWrite, ScopeContext } from '../../repositories/types.ts';
 import { isWithinQuietHours, universalCommEngine } from '../communications/universalCommEngine.ts';
 import { webPushService } from '../communications/webPushService.ts';
 import { TenantDomainError } from '../tenant/types.ts';
@@ -58,7 +60,12 @@ function mapNotifRow(r: any): NotificationRecord {
     readAt: r.read_at ? String(r.read_at) : null,
     deliveryChannel: r.delivery_channel,
     outboxMessageId: r.outbox_message_id ?? null,
-    metadata: typeof r.metadata_json === 'string' ? JSON.parse(r.metadata_json || '{}') : {},
+    metadata:
+      r.metadata_json && typeof r.metadata_json === 'object'
+        ? r.metadata_json
+        : typeof r.metadata_json === 'string'
+        ? JSON.parse(r.metadata_json || '{}')
+        : {},
     createdAt: String(r.created_at),
   };
 }
@@ -106,12 +113,19 @@ export const notificationIntelligenceService = {
     fallbackReason?: string | null;
   }> {
     assertStaffContext(ctx);
-    const db = getDb();
 
     if (input.dedupeKey) {
-      const existing = db
-        .prepare(`SELECT * FROM viyaan_notifications WHERE organization_id = ? AND dedupe_key = ?`)
-        .get(ctx.organizationId, input.dedupeKey);
+      const existing = isPostgresEnabled()
+        ? await runScopedRead(ctx, async db => {
+            const r = await db.query<any>(
+              `SELECT * FROM viyaan_notifications WHERE organization_id = $1::uuid AND dedupe_key = $2 LIMIT 1`,
+              [ctx.organizationId, input.dedupeKey]
+            );
+            return r.rows[0] || null;
+          })
+        : getDb()
+            .prepare(`SELECT * FROM viyaan_notifications WHERE organization_id = ? AND dedupe_key = ?`)
+            .get(ctx.organizationId, input.dedupeKey);
       if (existing) {
         return {
           notification: mapNotifRow(existing),
@@ -168,6 +182,44 @@ export const notificationIntelligenceService = {
       }
     }
 
+    if (isPostgresEnabled()) {
+      const inserted = await runScopedWrite(ctx, async db => {
+        const res = await db.query<any>(
+          `INSERT INTO viyaan_notifications (
+             id, organization_id, audience_type, customer_id, user_id, event_type, priority,
+             title, body, deep_link, group_key, dedupe_key, is_read, delivery_channel, outbox_message_id, metadata_json, created_at
+           ) VALUES ($1, $2::uuid, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, FALSE, $13, $14, $15::jsonb, $16::timestamptz)
+           RETURNING *`,
+          [
+            id,
+            ctx.organizationId,
+            input.audienceType,
+            input.customerId ?? null,
+            input.userId ?? null,
+            input.eventType.trim().toUpperCase(),
+            priority,
+            input.title.trim().slice(0, 180),
+            input.body.trim().slice(0, 1000),
+            input.deepLink ?? null,
+            input.groupKey ?? null,
+            input.dedupeKey ?? null,
+            deliveryChannel,
+            outboxMessageId,
+            JSON.stringify(input.metadata || {}),
+            now,
+          ]
+        );
+        return res.rows[0];
+      });
+      return {
+        notification: mapNotifRow(inserted),
+        deduplicated: false,
+        webPushQueued,
+        fallbackReason,
+      };
+    }
+
+    const db = getDb();
     db.prepare(
       `INSERT INTO viyaan_notifications (
          id, organization_id, audience_type, customer_id, user_id, event_type, priority,
@@ -206,8 +258,44 @@ export const notificationIntelligenceService = {
     filters: { unreadOnly?: boolean; priority?: string; limit?: number } = {}
   ): Promise<{ notifications: NotificationRecord[]; unreadCount: number }> {
     assertStaffContext(ctx);
-    const db = getDb();
     const userId = 'userId' in ctx && ctx.userId ? ctx.userId : null;
+    const limit = Math.max(1, Math.min(100, filters.limit || 40));
+
+    if (isPostgresEnabled()) {
+      return runScopedRead(ctx, async db => {
+        const clauses = ['organization_id = $1::uuid', `audience_type = 'STAFF'`];
+        const params: unknown[] = [ctx.organizationId];
+        if (userId) {
+          params.push(userId);
+          clauses.push(`(user_id IS NULL OR user_id = $${params.length})`);
+        } else {
+          clauses.push('user_id IS NULL');
+        }
+        if (filters.unreadOnly) clauses.push('is_read = FALSE');
+        if (filters.priority) {
+          params.push(filters.priority.toUpperCase());
+          clauses.push(`priority = $${params.length}`);
+        }
+        params.push(limit);
+        const rowsRes = await db.query<any>(
+          `SELECT * FROM viyaan_notifications WHERE ${clauses.join(' AND ')} ORDER BY created_at DESC LIMIT $${params.length}`,
+          params
+        );
+        const unreadRes = await db.query<{ c: string }>(
+          `SELECT COUNT(*)::text AS c FROM viyaan_notifications
+           WHERE organization_id = $1::uuid AND audience_type = 'STAFF' AND is_read = FALSE AND ${
+             userId ? '(user_id IS NULL OR user_id = $2)' : 'user_id IS NULL'
+           }`,
+          userId ? [ctx.organizationId, userId] : [ctx.organizationId]
+        );
+        return {
+          notifications: rowsRes.rows.map(mapNotifRow),
+          unreadCount: Number(unreadRes.rows[0]?.c || 0),
+        };
+      });
+    }
+
+    const db = getDb();
     const clauses = [
       'organization_id = ?',
       `audience_type = 'STAFF'`,
@@ -219,7 +307,6 @@ export const notificationIntelligenceService = {
       clauses.push('priority = ?');
       params.push(filters.priority.toUpperCase());
     }
-    const limit = Math.max(1, Math.min(100, filters.limit || 40));
     const rows = db
       .prepare(`SELECT * FROM viyaan_notifications WHERE ${clauses.join(' AND ')} ORDER BY created_at DESC LIMIT ?`)
       .all(...params, limit) as any[];
@@ -240,11 +327,34 @@ export const notificationIntelligenceService = {
     customerId: string,
     opts: { unreadOnly?: boolean; limit?: number } = {}
   ): Promise<{ notifications: NotificationRecord[]; unreadCount: number }> {
+    const limit = Math.max(1, Math.min(100, opts.limit || 40));
+    if (isPostgresEnabled()) {
+      return withPostgresTransaction(
+        { tenantContext: { organizationId, source: 'system' }, readOnly: true },
+        async db => {
+          const clauses = ['organization_id = $1::uuid', `audience_type = 'CUSTOMER'`, 'customer_id = $2'];
+          if (opts.unreadOnly) clauses.push('is_read = FALSE');
+          const rowsRes = await db.query<any>(
+            `SELECT * FROM viyaan_notifications WHERE ${clauses.join(' AND ')} ORDER BY created_at DESC LIMIT $3`,
+            [organizationId, customerId, limit]
+          );
+          const unreadRes = await db.query<{ c: string }>(
+            `SELECT COUNT(*)::text AS c FROM viyaan_notifications
+             WHERE organization_id = $1::uuid AND audience_type = 'CUSTOMER' AND customer_id = $2 AND is_read = FALSE`,
+            [organizationId, customerId]
+          );
+          return {
+            notifications: rowsRes.rows.map(mapNotifRow),
+            unreadCount: Number(unreadRes.rows[0]?.c || 0),
+          };
+        }
+      );
+    }
+
     const db = getDb();
     const clauses = ['organization_id = ?', `audience_type = 'CUSTOMER'`, 'customer_id = ?'];
     const params: unknown[] = [organizationId, customerId];
     if (opts.unreadOnly) clauses.push('is_read = 0');
-    const limit = Math.max(1, Math.min(100, opts.limit || 40));
     const rows = db
       .prepare(`SELECT * FROM viyaan_notifications WHERE ${clauses.join(' AND ')} ORDER BY created_at DESC LIMIT ?`)
       .all(...params, limit) as any[];
@@ -266,8 +376,29 @@ export const notificationIntelligenceService = {
     notificationId: string,
     scope: { customerId?: string; userId?: string } = {}
   ): Promise<NotificationRecord> {
-    const db = getDb();
     const now = new Date().toISOString();
+    if (isPostgresEnabled()) {
+      return withPostgresTransaction({ tenantContext: { organizationId, source: 'system' } }, async db => {
+        const clauses = ['organization_id = $1::uuid', 'audience_type = $2', 'id = $3'];
+        const params: unknown[] = [organizationId, audienceType, notificationId];
+        if (audienceType === 'CUSTOMER' && scope.customerId) {
+          params.push(scope.customerId);
+          clauses.push(`customer_id = $${params.length}`);
+        }
+        params.push(now);
+        const res = await db.query<any>(
+          `UPDATE viyaan_notifications SET is_read = TRUE, read_at = $${params.length}::timestamptz
+           WHERE ${clauses.join(' AND ')} RETURNING *`,
+          params
+        );
+        if (!res.rows[0]) {
+          throw new TenantDomainError(404, 'NOTIFICATION_NOT_FOUND', 'Notification not found.');
+        }
+        return mapNotifRow(res.rows[0]);
+      });
+    }
+
+    const db = getDb();
     const clauses = ['organization_id = ?', 'audience_type = ?', 'id = ?'];
     const params: unknown[] = [organizationId, audienceType, notificationId];
     if (audienceType === 'CUSTOMER' && scope.customerId) {
@@ -288,8 +419,35 @@ export const notificationIntelligenceService = {
     audienceType: NotificationAudience,
     scope: { customerId?: string; userId?: string } = {}
   ): Promise<number> {
-    const db = getDb();
     const now = new Date().toISOString();
+    if (isPostgresEnabled()) {
+      return withPostgresTransaction({ tenantContext: { organizationId, source: 'system' } }, async db => {
+        if (audienceType === 'CUSTOMER' && scope.customerId) {
+          const r = await db.query(
+            `UPDATE viyaan_notifications SET is_read = TRUE, read_at = $1::timestamptz
+             WHERE organization_id = $2::uuid AND audience_type = 'CUSTOMER' AND customer_id = $3 AND is_read = FALSE`,
+            [now, organizationId, scope.customerId]
+          );
+          return r.rowCount || 0;
+        }
+        if (scope.userId) {
+          const r = await db.query(
+            `UPDATE viyaan_notifications SET is_read = TRUE, read_at = $1::timestamptz
+             WHERE organization_id = $2::uuid AND audience_type = 'STAFF' AND (user_id IS NULL OR user_id = $3) AND is_read = FALSE`,
+            [now, organizationId, scope.userId]
+          );
+          return r.rowCount || 0;
+        }
+        const r = await db.query(
+          `UPDATE viyaan_notifications SET is_read = TRUE, read_at = $1::timestamptz
+           WHERE organization_id = $2::uuid AND audience_type = 'STAFF' AND is_read = FALSE`,
+          [now, organizationId]
+        );
+        return r.rowCount || 0;
+      });
+    }
+
+    const db = getDb();
     if (audienceType === 'CUSTOMER' && scope.customerId) {
       return db
         .prepare(

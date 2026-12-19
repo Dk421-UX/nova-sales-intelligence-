@@ -7,14 +7,16 @@ import crypto from 'crypto';
 import express, { NextFunction, Response } from 'express';
 import { z } from 'zod';
 import { getDb } from '../db/database.ts';
+import { isPostgresEnabled } from '../db/postgres/pool.ts';
 import { authenticateToken, AuthRequest } from '../middleware/auth.ts';
 import { rateLimit, validateBody } from '../middleware/security.ts';
+import { runScopedRead } from '../repositories/types.ts';
 import { ALL_API_KEY_SCOPES, commApiKeyService, CommApiKeyScope } from '../services/communications/commApiKeyService.ts';
 import { EMAIL_DNS_SETUP_GUIDANCE, testUnifiedEmailConnection } from '../services/communications/unifiedEmailAdapter.ts';
 import { universalCommEngine } from '../services/communications/universalCommEngine.ts';
 import { getRuntimeVapidKeys, webPushService } from '../services/communications/webPushService.ts';
 import { TenantContext, TenantDomainError } from '../services/tenant/types.ts';
-import { getWorkerHealthMetrics } from '../workers/commWorker.ts';
+import { getWorkerHealthMetricsAsync } from '../workers/commWorker.ts';
 import { withSaasTenant } from './saasApi.ts';
 
 function handleV1CommError(res: Response, err: unknown, fallback = 'Communication API request failed.') {
@@ -182,16 +184,29 @@ v1CommunicationRouter.get(
   authenticateCommAccess('comm:providers', 'org:read'),
   async (req: AuthRequest, res: Response) => {
     try {
-      const rows = getDb()
-        .prepare(
-          `SELECT id, channel_type, provider_name, display_label, is_enabled, is_mock, sender_identifier,
-                  sender_verified, business_account_id, api_version, endpoint_url, rate_limit_per_minute,
-                  CASE WHEN secret_encrypted IS NOT NULL AND length(secret_encrypted) > 0 THEN 1 ELSE 0 END AS has_secret,
-                  CASE WHEN webhook_secret_encrypted IS NOT NULL AND length(webhook_secret_encrypted) > 0 THEN 1 ELSE 0 END AS has_webhook_secret,
-                  updated_at
-           FROM comm_provider_configs WHERE organization_id = ? ORDER BY channel_type ASC`
-        )
-        .all(req.tenantContext!.organizationId) as any[];
+      const rows = isPostgresEnabled()
+        ? await runScopedRead(req.tenantContext!, async db => {
+            const r = await db.query<any>(
+              `SELECT id, channel_type, provider_name, display_label, is_enabled, is_mock, sender_identifier,
+                      sender_verified, business_account_id, api_version, endpoint_url, rate_limit_per_minute,
+                      (secret_encrypted IS NOT NULL AND length(secret_encrypted) > 0) AS has_secret,
+                      (webhook_secret_encrypted IS NOT NULL AND length(webhook_secret_encrypted) > 0) AS has_webhook_secret,
+                      updated_at
+               FROM comm_provider_configs WHERE organization_id = $1::uuid ORDER BY channel_type ASC`,
+              [req.tenantContext!.organizationId]
+            );
+            return r.rows;
+          })
+        : (getDb()
+            .prepare(
+              `SELECT id, channel_type, provider_name, display_label, is_enabled, is_mock, sender_identifier,
+                      sender_verified, business_account_id, api_version, endpoint_url, rate_limit_per_minute,
+                      CASE WHEN secret_encrypted IS NOT NULL AND length(secret_encrypted) > 0 THEN 1 ELSE 0 END AS has_secret,
+                      CASE WHEN webhook_secret_encrypted IS NOT NULL AND length(webhook_secret_encrypted) > 0 THEN 1 ELSE 0 END AS has_webhook_secret,
+                      updated_at
+               FROM comm_provider_configs WHERE organization_id = ? ORDER BY channel_type ASC`
+            )
+            .all(req.tenantContext!.organizationId) as any[]);
       const vapid = getRuntimeVapidKeys();
       res.json({
         success: true,
@@ -229,14 +244,25 @@ v1CommunicationRouter.get(
   authenticateCommAccess('comm:providers', 'org:read'),
   async (req: AuthRequest, res: Response) => {
     try {
-      const row = getDb()
-        .prepare(
-          `SELECT id, channel_type, provider_name, display_label, is_enabled, is_mock, sender_identifier, sender_verified,
-                  CASE WHEN secret_encrypted IS NOT NULL AND length(secret_encrypted) > 0 THEN 1 ELSE 0 END AS has_secret,
-                  updated_at
-           FROM comm_provider_configs WHERE organization_id = ? AND id = ?`
-        )
-        .get(req.tenantContext!.organizationId, String(req.params.id)) as any;
+      const row = isPostgresEnabled()
+        ? await runScopedRead(req.tenantContext!, async db => {
+            const r = await db.query<any>(
+              `SELECT id, channel_type, provider_name, display_label, is_enabled, is_mock, sender_identifier, sender_verified,
+                      (secret_encrypted IS NOT NULL AND length(secret_encrypted) > 0) AS has_secret,
+                      updated_at
+               FROM comm_provider_configs WHERE organization_id = $1::uuid AND id = $2 LIMIT 1`,
+              [req.tenantContext!.organizationId, String(req.params.id)]
+            );
+            return r.rows[0] || null;
+          })
+        : (getDb()
+            .prepare(
+              `SELECT id, channel_type, provider_name, display_label, is_enabled, is_mock, sender_identifier, sender_verified,
+                      CASE WHEN secret_encrypted IS NOT NULL AND length(secret_encrypted) > 0 THEN 1 ELSE 0 END AS has_secret,
+                      updated_at
+               FROM comm_provider_configs WHERE organization_id = ? AND id = ?`
+            )
+            .get(req.tenantContext!.organizationId, String(req.params.id)) as any);
       if (!row) return res.status(404).json({ error: { code: 'PROVIDER_NOT_FOUND', message: 'Provider configuration not found.' } });
       res.json({
         success: true,
@@ -260,13 +286,25 @@ v1CommunicationRouter.post(
   authenticateCommAccess('comm:providers', 'org:manage'),
   async (req: AuthRequest, res: Response) => {
     try {
-      const row = getDb()
-        .prepare(`SELECT * FROM comm_provider_configs WHERE organization_id = ? AND id = ?`)
-        .get(req.tenantContext!.organizationId, String(req.params.id)) as any;
+      const row = isPostgresEnabled()
+        ? await runScopedRead(req.tenantContext!, async db => {
+            const r = await db.query<any>(
+              `SELECT * FROM comm_provider_configs WHERE organization_id = $1::uuid AND id = $2 LIMIT 1`,
+              [req.tenantContext!.organizationId, String(req.params.id)]
+            );
+            return r.rows[0] || null;
+          })
+        : (getDb()
+            .prepare(`SELECT * FROM comm_provider_configs WHERE organization_id = ? AND id = ?`)
+            .get(req.tenantContext!.organizationId, String(req.params.id)) as any);
       if (!row) return res.status(404).json({ error: { code: 'PROVIDER_NOT_FOUND', message: 'Provider configuration not found.' } });
 
       if (row.channel_type === 'EMAIL_SMTP') {
-        const meta = typeof row.metadata_json === 'string' ? JSON.parse(row.metadata_json || '{}') : {};
+        const meta = row.metadata_json && typeof row.metadata_json === 'object'
+          ? row.metadata_json
+          : typeof row.metadata_json === 'string'
+          ? JSON.parse(row.metadata_json || '{}')
+          : {};
         const check = await testUnifiedEmailConnection({
           mode: row.is_mock ? 'mock' : row.endpoint_url ? 'http_relay' : 'smtp',
           fromAddress: row.sender_identifier || 'noreply@example.com',
@@ -327,9 +365,9 @@ v1CommunicationRouter.get(
   '/worker/health',
   authenticateToken,
   withSaasTenant('org:read'),
-  async (_req: AuthRequest, res: Response) => {
+  async (req: AuthRequest, res: Response) => {
     try {
-      res.json({ success: true, workerHealth: getWorkerHealthMetrics() });
+      res.json({ success: true, workerHealth: await getWorkerHealthMetricsAsync(req.tenantContext!) });
     } catch (err) {
       handleV1CommError(res, err, 'Failed to fetch worker health.');
     }

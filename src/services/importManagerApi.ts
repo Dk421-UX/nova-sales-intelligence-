@@ -1,5 +1,6 @@
 // Dedicated client API module for the Data Import Manager & Safe Cleanup UI.
 // Kept separate from src/services/api.ts so it stays inside the lazy-loaded Data Hub chunk.
+import { isExpiredAccessTokenResponse, refreshStaffAccessToken } from './authRefresh.ts';
 
 const API_BASE = '/api/crm/ingestion';
 const AUTH_TOKEN_KEY = 'nova_auth_token';
@@ -14,19 +15,27 @@ function buildHeaders(extra: Record<string, string> = {}): Record<string, string
   return headers;
 }
 
-async function fetchJson<T>(path: string, init: RequestInit = {}, fallback = 'Request failed'): Promise<T> {
+async function fetchJson<T>(path: string, init: RequestInit = {}, fallback = 'Request failed', didRefresh = false): Promise<T> {
+  const reqHeaders = buildHeaders((init.headers as Record<string, string>) || {});
   const res = await fetch(`${API_BASE}${path}`, {
     ...init,
+    credentials: init.credentials ?? 'include',
     // Import history and deletion previews must always come from the server.
     // A stale history response could otherwise reintroduce a deleted import in
     // the Data Manager immediately after a successful cleanup.
     cache: init.cache ?? 'no-store',
-    headers: buildHeaders((init.headers as Record<string, string>) || {}),
+    headers: reqHeaders,
   });
   const contentType = res.headers.get('content-type') || '';
   if (contentType.includes('application/json')) {
     const data = await res.json();
     if (!res.ok) {
+      if (reqHeaders.Authorization && !didRefresh && isExpiredAccessTokenResponse(res.status, data)) {
+        const nextToken = await refreshStaffAccessToken();
+        if (nextToken) {
+          return fetchJson<T>(path, init, fallback, true);
+        }
+      }
       const err: any = new Error(data?.error || data?.message || `${fallback} (HTTP ${res.status})`);
       err.status = res.status;
       err.code = data?.code;

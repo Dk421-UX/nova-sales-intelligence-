@@ -1,6 +1,7 @@
 import React, { useEffect, useState, useRef } from 'react';
 import { Property, LayoutPlan } from '../../types/models.ts';
 import { api } from '../../services/api.ts';
+import { sanitizeSvgForRender } from '../../utils/sanitizeSvg.ts';
 import { X, Save, CheckCircle2, Crosshair, AlertTriangle, RotateCcw } from 'lucide-react';
 
 interface LayoutMapperToolProps {
@@ -196,7 +197,7 @@ export const LayoutMapperTool: React.FC<LayoutMapperToolProps> = ({
               )}
               {!rasterUrl && layout?.svg_content && (
                 <g
-                  dangerouslySetInnerHTML={{ __html: layout.svg_content.replace(/<svg[^>]*>/, '').replace(/<\/svg>/, '') }}
+                  dangerouslySetInnerHTML={{ __html: sanitizeSvgForRender(layout.svg_content).replace(/<svg[^>]*>/, '').replace(/<\/svg>/, '') }}
                   style={{ opacity: 0.35 }}
                 />
               )}

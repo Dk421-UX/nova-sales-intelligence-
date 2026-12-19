@@ -1,4 +1,7 @@
 import { Router, Request, Response, NextFunction } from 'express';
+import { z } from 'zod';
+import { config } from '../config.ts';
+import { rateLimit, validateBody } from '../middleware/security.ts';
 import { getAllProjects, getProjectBySlug, getProjectLayout, getProjectBuildings } from '../services/projectService.ts';
 import { getProperties, getPropertyById, compareProperties } from '../services/propertyService.ts';
 import { officialWebsiteService } from '../services/officialWebsiteService.ts';
@@ -275,13 +278,27 @@ publicRouter.post('/properties/compare', async (req: PublicRequest, res: Respons
   }
 });
 
+const publicEnquirySchema = z.object({
+  projectId: z.string().trim().min(1).max(160),
+  propertyId: z.string().trim().max(160).nullable().optional(),
+  customerName: z.string().trim().min(1).max(160),
+  customerPhone: z.string().trim().min(6).max(40),
+  customerEmail: z.string().trim().email().max(254).nullable().optional().or(z.literal('')),
+  message: z.string().trim().max(2000).optional(),
+});
+
+function safePublicError(err: any, fallback: string): string {
+  const status = err?.statusCode || 500;
+  if (config.nodeEnv === 'production' && status >= 500) {
+    return fallback;
+  }
+  return err?.message || fallback;
+}
+
 // 8. Submit customer enquiry
-publicRouter.post('/enquiries', async (req: PublicRequest, res: Response) => {
+publicRouter.post('/enquiries', rateLimit('public_enquiries', 10, 15 * 60_000), validateBody(publicEnquirySchema), async (req: PublicRequest, res: Response) => {
   try {
     const { projectId, propertyId, customerName, customerPhone, customerEmail, message } = req.body;
-    if (!projectId || !customerName || !customerPhone) {
-      return res.status(400).json({ success: false, error: 'Project, Customer Name, and Phone Number are required.' });
-    }
 
     if (req.publicContext) {
       const result = await tenantDomainService.submitEnquiry(req.publicContext, {
@@ -310,7 +327,7 @@ publicRouter.post('/enquiries', async (req: PublicRequest, res: Response) => {
 
     res.json({ success: true, enquiryId: id, message: 'Thank you! Our Nova property specialist will get in touch with you shortly.' });
   } catch (err: any) {
-    res.status(err?.statusCode || 500).json({ success: false, error: err.message || 'Failed to submit enquiry.' });
+    res.status(err?.statusCode || 500).json({ success: false, error: safePublicError(err, 'Failed to submit enquiry.') });
   }
 });
 
@@ -330,7 +347,7 @@ publicRouter.get('/branding', (req: PublicRequest, res: Response) => {
     const branding = officialWebsiteService.getBranding();
     res.json({ success: true, branding });
   } catch (err: any) {
-    res.status(500).json({ success: false, error: err.message || 'Failed to fetch official branding.' });
+    res.status(500).json({ success: false, error: safePublicError(err, 'Failed to fetch official branding.') });
   }
 });
 
@@ -346,6 +363,6 @@ publicRouter.get('/projects/:slug/official-content', async (req: PublicRequest, 
     const content = officialWebsiteService.getProjectContent(slug);
     res.json({ success: true, content });
   } catch (err: any) {
-    res.status(err?.statusCode || 500).json({ success: false, error: err.message || 'Failed to fetch official project content.' });
+    res.status(err?.statusCode || 500).json({ success: false, error: safePublicError(err, 'Failed to fetch official project content.') });
   }
 });

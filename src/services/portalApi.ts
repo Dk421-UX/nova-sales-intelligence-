@@ -11,7 +11,45 @@ function refreshKey(orgSlug: string) {
   return `viyaan_portal_refresh_${orgSlug.toLowerCase()}`;
 }
 
-async function portalFetch<T = any>(orgSlug: string, subPath: string, init: RequestInit = {}): Promise<T> {
+const portalRefreshInFlight = new Map<string, Promise<string | null>>();
+
+async function refreshPortalAccessToken(orgSlug: string): Promise<string | null> {
+  const slugKey = orgSlug.toLowerCase();
+  const existing = portalRefreshInFlight.get(slugKey);
+  if (existing) return existing;
+
+  const storedRefresh = localStorage.getItem(refreshKey(orgSlug));
+  if (!storedRefresh) return null;
+
+  const task = (async () => {
+    try {
+      const res = await fetch(`${API_BASE}/${encodeURIComponent(orgSlug)}/auth/refresh`, {
+        method: 'POST',
+        credentials: 'include',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ refreshToken: storedRefresh }),
+        cache: 'no-store',
+      });
+      if (!res.ok) return null;
+      const data = await res.json().catch(() => null);
+      if (data?.token && typeof data.token === 'string') {
+        localStorage.setItem(tokenKey(orgSlug), data.token);
+        if (data.refreshToken) localStorage.setItem(refreshKey(orgSlug), data.refreshToken);
+        return data.token;
+      }
+      return null;
+    } catch {
+      return null;
+    } finally {
+      portalRefreshInFlight.delete(slugKey);
+    }
+  })();
+
+  portalRefreshInFlight.set(slugKey, task);
+  return task;
+}
+
+async function portalFetch<T = any>(orgSlug: string, subPath: string, init: RequestInit = {}, didRefresh = false): Promise<T> {
   const token = localStorage.getItem(tokenKey(orgSlug));
   const headers: Record<string, string> = {
     ...(init.headers as Record<string, string> || {}),
@@ -20,9 +58,21 @@ async function portalFetch<T = any>(orgSlug: string, subPath: string, init: Requ
   if (init.body && !(init.body instanceof FormData) && !headers['Content-Type']) {
     headers['Content-Type'] = 'application/json';
   }
-  const res = await fetch(`${API_BASE}/${encodeURIComponent(orgSlug)}${subPath}`, { ...init, headers });
+  const res = await fetch(`${API_BASE}/${encodeURIComponent(orgSlug)}${subPath}`, {
+    ...init,
+    credentials: init.credentials ?? 'include',
+    cache: init.cache ?? 'no-store',
+    headers,
+  });
   const data = await res.json().catch(() => ({}));
   if (!res.ok) {
+    const isAuthPath = subPath.startsWith('/auth/');
+    if (token && !didRefresh && !isAuthPath && (res.status === 401 || res.status === 403)) {
+      const nextToken = await refreshPortalAccessToken(orgSlug);
+      if (nextToken) {
+        return portalFetch<T>(orgSlug, subPath, init, true);
+      }
+    }
     const err: any = new Error(data?.error?.message || data?.error || `Portal request failed (${res.status})`);
     err.status = res.status;
     err.code = data?.error?.code;

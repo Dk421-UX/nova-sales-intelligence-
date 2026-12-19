@@ -11,6 +11,7 @@ import { SYSTEM_ROLE_TEMPLATES } from './rbacCatalog.ts';
 import { assertNoPrivilegeEscalation } from './permissionService.ts';
 import { seedDefaultRolesForOrganization } from './roleService.ts';
 import { listUserOrganizations } from './membershipService.ts';
+import { revokeAllUserRefreshSessions } from './sessionStore.ts';
 import {
   assertValidSlug,
   assertValidUuid,
@@ -565,7 +566,7 @@ export async function completePasswordReset(input: { token: string; newPassword:
   const nextHash = bcrypt.hashSync(newPassword, 10);
 
   if (isPostgresEnabled()) {
-    return withPostgresTransaction({}, async db => {
+    const resetUserId = await withPostgresTransaction({}, async db => {
       const res = await db.query<{ id: string }>(
         `UPDATE platform_users
          SET password_hash = $2,
@@ -580,8 +581,10 @@ export async function completePasswordReset(input: { token: string; newPassword:
       if (!res.rows[0]) {
         throw new TenantDomainError(400, 'INVALID_OR_EXPIRED_TOKEN', 'Password reset token is invalid or expired.');
       }
-      return { reset: true };
+      return res.rows[0].id;
     });
+    await revokeAllUserRefreshSessions(resetUserId).catch(() => undefined);
+    return { reset: true };
   }
 
   const db = getDb();
@@ -594,6 +597,7 @@ export async function completePasswordReset(input: { token: string; newPassword:
   db.prepare(
     `UPDATE saas_users SET password_hash = ?, password_reset_token_hash = NULL, password_reset_expires_at = NULL, updated_at = ? WHERE id = ?`
   ).run(nextHash, new Date().toISOString(), row.id);
+  await revokeAllUserRefreshSessions(row.id).catch(() => undefined);
   return { reset: true };
 }
 

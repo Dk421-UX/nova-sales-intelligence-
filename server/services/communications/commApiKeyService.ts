@@ -193,11 +193,9 @@ export const commApiKeyService = {
     let row: any = null;
     if (isPostgresEnabled()) {
       row = await withPostgresTransaction({}, async db => {
-        const r = await db.query<any>(`SELECT * FROM comm_api_keys WHERE key_hash = $1 LIMIT 1`, [keyHash]);
-        if (r.rows[0] && r.rows[0].status === 'ACTIVE') {
-          await db.query(`SELECT set_config('app.current_organization_id', $1, true)`, [r.rows[0].organization_id]);
-          await db.query(`UPDATE comm_api_keys SET last_used_at = $2::timestamptz WHERE id = $1`, [r.rows[0].id, now]);
-        }
+        // Uses narrow SECURITY DEFINER resolver (migration 0040) so restricted NOBYPASSRLS
+        // roles (nova_app / nova_worker) can resolve active API keys under FORCE RLS.
+        const r = await db.query<any>(`SELECT * FROM public.resolve_comm_api_key($1)`, [keyHash]);
         return r.rows[0] || null;
       });
     } else {

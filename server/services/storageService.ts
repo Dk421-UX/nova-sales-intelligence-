@@ -126,8 +126,9 @@ export async function checkStorageHealth(): Promise<{ configured: boolean; healt
     const hasBucket = (buckets || []).some(b => b.name === LAYOUTS_BUCKET);
     return {
       configured: true,
-      healthy: true,
-      bucket: LAYOUTS_BUCKET
+      healthy: hasBucket,
+      bucket: LAYOUTS_BUCKET,
+      ...(hasBucket ? {} : { error: `Bucket '${LAYOUTS_BUCKET}' not found in Supabase Storage.` }),
     };
   } catch (err: any) {
     return { configured: true, healthy: false, bucket: LAYOUTS_BUCKET, error: err.message };

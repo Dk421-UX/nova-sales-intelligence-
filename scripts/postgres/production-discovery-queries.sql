@@ -112,7 +112,7 @@ SELECT
     table_schema,
     table_name
 FROM information_schema.tables
-WHERE table_name IN ('schema_migrations', '_prisma_migrations', 'supabase_migrations')
+WHERE table_name IN ('app_schema_migrations', 'schema_migrations', '_prisma_migrations', 'supabase_migrations')
    OR table_schema = 'supabase_migrations';
 
 -- -----------------------------------------------------------------------------

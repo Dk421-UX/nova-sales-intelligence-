@@ -139,8 +139,8 @@ export const App: React.FC = () => {
     window.scrollTo({ top: 0, behavior: 'smooth' });
   };
 
-  const handleLogout = () => {
-    void api.logoutSaasSession();
+  const handleLogout = async () => {
+    await api.logoutSaasSession();
     go({ view: 'landing' }, true);
   };
 
@@ -154,7 +154,7 @@ export const App: React.FC = () => {
 
   if (route.view === 'landing') {
     return (
-      <LazyBoundary label="VIYAAN AI">
+      <LazyBoundary label="VIYAAN AI" resetKey="landing">
         <SaasLandingView
           onGetStarted={() => go({ view: 'auth', authMode: 'onboarding' })}
           onSignIn={() => go({ view: 'auth', authMode: 'login' })}
@@ -167,7 +167,7 @@ export const App: React.FC = () => {
 
   if (route.view === 'workspaces') {
     return (
-      <LazyBoundary label="Workspace Selector">
+      <LazyBoundary label="Workspace Selector" resetKey="workspaces">
         <SaasAuthOnboardingView
           initialMode="workspace-select"
           onAuthenticatedWorkspace={organizationId => {
@@ -192,7 +192,7 @@ export const App: React.FC = () => {
 
   if (route.view === 'auth') {
     return (
-      <LazyBoundary label="Sign In">
+      <LazyBoundary label="Sign In" resetKey={`auth:${route.authMode}`}>
         <SaasAuthOnboardingView
           initialMode={route.authMode}
           initialInviteToken={route.inviteToken || ''}
@@ -210,7 +210,7 @@ export const App: React.FC = () => {
   if (route.view === 'crm') {
     return (
       <div className="app-container">
-        <LazyBoundary label="Company Workspace">
+        <LazyBoundary label="Company Workspace" resetKey={`crm:${route.organizationId}`}>
           <CrmDashboardView
             routeOrganizationId={route.organizationId}
             routeSection={route.section}
@@ -229,7 +229,7 @@ export const App: React.FC = () => {
   if (route.view === 'portal') {
     return (
       <div className="app-container">
-        <LazyBoundary label="Customer Portal">
+        <LazyBoundary label="Customer Portal" resetKey={`portal:${route.orgSlug}`}>
           <CustomerPortalView
             orgSlug={route.orgSlug}
             onReturnHome={() => go({ view: 'landing' })}
@@ -243,7 +243,7 @@ export const App: React.FC = () => {
   if (route.view === 'relationship') {
     return (
       <div className="app-container">
-        <LazyBoundary label="Customer Relationship Space">
+        <LazyBoundary label="Customer Relationship Space" resetKey={`relationship:${route.token}`}>
           <CustomerRelationshipSpaceView
             token={route.token}
             onOpenPortal={orgSlug => go({ view: 'portal', orgSlug })}

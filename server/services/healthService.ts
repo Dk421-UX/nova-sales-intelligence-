@@ -3,6 +3,7 @@ import { getPostgresHealth, isPostgresEnabled } from '../db/postgres/index.ts';
 import { getSupabase, getSupabaseAdmin, isSupabaseConfigured } from '../db/supabaseClient.ts';
 import { checkStorageHealth } from './storageService.ts';
 import { isMasterEncryptionKeyConfigured } from './communications/providers/credentialVault.ts';
+import { getWorkerHealthMetricsAsync } from '../workers/commWorker.ts';
 import { config } from '../config.ts';
 
 export interface HealthReport {
@@ -17,6 +18,8 @@ export interface HealthReport {
     supabaseTablesReady: boolean;
     schemaHealthy: boolean;
     sqliteProductionFallback: boolean;
+    ephemeralSaasSqliteRisk?: boolean;
+    persistenceSummary?: string;
   };
   storage: {
     configured: boolean;
@@ -28,6 +31,7 @@ export interface HealthReport {
     projectCount: number;
     publishedPropertyCount: number;
     totalPropertiesInDatabase: number;
+    scope?: 'TENANT_ISOLATED_RLS' | 'GLOBAL_LEGACY';
   };
   ai: {
     provider: string;
@@ -37,7 +41,8 @@ export interface HealthReport {
   };
   communications: {
     masterEncryptionKeyConfigured: boolean;
-    executionWorkerMode: 'on_demand_tick';
+    executionWorkerMode: 'on_demand_tick' | 'in_process_durable' | 'external_durable_worker';
+    activeWorkers: number;
   };
   officialWebsite: {
     url: string;
@@ -50,7 +55,10 @@ export async function getSystemHealth(): Promise<HealthReport> {
   if (isPostgresEnabled()) {
     const pgHealth = await getPostgresHealth();
     const storageHealth = await checkStorageHealth();
+    const workerMetrics = pgHealth.healthy ? await getWorkerHealthMetricsAsync().catch(() => null) : null;
+    const activeWorkers = (workerMetrics?.workers || []).filter(w => w.status === 'RUNNING').length;
     const aiConfigured = Boolean(config.aiApiKey);
+    const inProcessWorker = process.env.ENABLE_IN_PROCESS_COMM_WORKER === 'true';
     return {
       status: pgHealth.healthy ? 'healthy' : 'error',
       timestamp: new Date().toISOString(),
@@ -63,12 +71,15 @@ export async function getSystemHealth(): Promise<HealthReport> {
         supabaseTablesReady: pgHealth.healthy,
         schemaHealthy: pgHealth.healthy,
         sqliteProductionFallback: false,
+        ephemeralSaasSqliteRisk: false,
+        persistenceSummary: 'Direct PostgreSQL with FORCE ROW LEVEL SECURITY across all tenant domains.',
       },
       storage: storageHealth,
       inventory: {
         projectCount: 0,
         publishedPropertyCount: 0,
         totalPropertiesInDatabase: 0,
+        scope: 'TENANT_ISOLATED_RLS',
       },
       ai: {
         provider: 'Groq',
@@ -78,7 +89,8 @@ export async function getSystemHealth(): Promise<HealthReport> {
       },
       communications: {
         masterEncryptionKeyConfigured: isMasterEncryptionKeyConfigured(),
-        executionWorkerMode: 'on_demand_tick',
+        executionWorkerMode: inProcessWorker ? 'in_process_durable' : activeWorkers > 0 ? 'external_durable_worker' : 'on_demand_tick',
+        activeWorkers,
       },
       officialWebsite: {
         url: config.officialWebsiteUrl,
@@ -140,6 +152,10 @@ export async function getSystemHealth(): Promise<HealthReport> {
 
   const aiConfigured = Boolean(config.aiApiKey);
 
+  const workerMetrics = await getWorkerHealthMetricsAsync().catch(() => null);
+  const activeWorkers = (workerMetrics?.workers || []).filter(w => w.status === 'RUNNING').length;
+  const inProcessWorker = process.env.ENABLE_IN_PROCESS_COMM_WORKER === 'true';
+
   return {
     status: isHealthy ? (publishedPropertyCount > 0 ? 'healthy' : 'degraded') : 'error',
     timestamp: new Date().toISOString(),
@@ -151,13 +167,18 @@ export async function getSystemHealth(): Promise<HealthReport> {
       supabaseReachable,
       supabaseTablesReady,
       schemaHealthy: supabaseTablesReady,
-      sqliteProductionFallback: sqliteFallbackInProd
+      sqliteProductionFallback: sqliteFallbackInProd,
+      ephemeralSaasSqliteRisk: isProd,
+      persistenceSummary: isProd
+        ? 'Legacy Nova tables hydrate/sync via Supabase; multi-tenant SaaS tables require approved POSTGRES_ENABLED=true cutover for durable cloud persistence.'
+        : 'Local SQLite development mode.',
     },
     storage: storageHealth,
     inventory: {
       projectCount,
       publishedPropertyCount,
-      totalPropertiesInDatabase
+      totalPropertiesInDatabase,
+      scope: 'GLOBAL_LEGACY',
     },
     ai: {
       provider: 'Groq',
@@ -167,7 +188,8 @@ export async function getSystemHealth(): Promise<HealthReport> {
     },
     communications: {
       masterEncryptionKeyConfigured: isMasterEncryptionKeyConfigured(),
-      executionWorkerMode: 'on_demand_tick',
+      executionWorkerMode: inProcessWorker ? 'in_process_durable' : activeWorkers > 0 ? 'external_durable_worker' : 'on_demand_tick',
+      activeWorkers,
     },
     officialWebsite: {
       url: config.officialWebsiteUrl,

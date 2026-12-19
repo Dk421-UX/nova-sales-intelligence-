@@ -1,6 +1,7 @@
 import path from 'path';
 import dotenv from 'dotenv';
 import { fileURLToPath } from 'url';
+import { parseConfiguredCorsOrigins } from './utils/corsPolicy.ts';
 
 dotenv.config();
 
@@ -17,11 +18,28 @@ const defaultUploadsDir = isServerless
   : path.join(rootDir, 'uploads');
 const databaseUrl = process.env.DATABASE_URL || '';
 const postgresEnabled = process.env.POSTGRES_ENABLED === 'true';
+const nodeEnv = process.env.NODE_ENV || 'development';
 const configuredPublicUrl = process.env.PUBLIC_APP_URL || process.env.PUBLIC_BASE_URL || process.env.VIYAAN_DOMAIN || '';
+const normalizedPublicAppUrl = configuredPublicUrl
+  ? (/^https?:\/\//i.test(configuredPublicUrl) ? configuredPublicUrl : `https://${configuredPublicUrl}`).replace(/\/+$/, '')
+  : '';
+const parsedCors = parseConfiguredCorsOrigins(
+  process.env.CORS_ALLOWED_ORIGINS || '',
+  normalizedPublicAppUrl,
+  nodeEnv === 'production'
+);
 const positiveInt = (value: string | undefined, fallback: number) => {
   const parsed = Number.parseInt(value || '', 10);
   return Number.isInteger(parsed) && parsed > 0 ? parsed : fallback;
 };
+const parseTrustProxyHops = (value: string | undefined): number => {
+  const raw = String(value || '').trim().toLowerCase();
+  if (!raw || raw === 'false' || raw === '0') return 0;
+  if (raw === 'true') return 1;
+  const parsed = Number.parseInt(raw, 10);
+  return Number.isInteger(parsed) && parsed > 0 ? Math.min(parsed, 5) : 0;
+};
+const trustProxyHops = parseTrustProxyHops(process.env.TRUST_PROXY);
 
 export const config = {
   port: parseInt(process.env.PORT || '3001', 10),
@@ -32,14 +50,14 @@ export const config = {
   refreshTokenTtlDays: positiveInt(process.env.REFRESH_TOKEN_TTL_DAYS, 14),
   dbPath: process.env.DB_PATH || defaultDbPath,
   uploadsDir: defaultUploadsDir,
-  nodeEnv: process.env.NODE_ENV || 'development',
+  nodeEnv,
   isServerless,
-  corsOrigins: (process.env.CORS_ALLOWED_ORIGINS || '').split(',').map(origin => origin.trim()).filter(Boolean),
-  trustProxy: process.env.TRUST_PROXY === 'true',
+  corsOrigins: parsedCors.allowedOrigins,
+  corsInvalidOrigins: parsedCors.invalidEntries,
+  trustProxy: trustProxyHops > 0,
+  trustProxyHops,
   // Customer-facing links must have an explicit public origin in production.
-  publicAppUrl: configuredPublicUrl
-    ? (/^https?:\/\//i.test(configuredPublicUrl) ? configuredPublicUrl : `https://${configuredPublicUrl}`).replace(/\/+$/, '')
-    : '',
+  publicAppUrl: normalizedPublicAppUrl,
   postgres: {
     enabled: postgresEnabled,
     databaseUrl,

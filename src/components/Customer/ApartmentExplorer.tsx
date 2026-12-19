@@ -1,5 +1,6 @@
 import React, { useState, useRef, useEffect } from 'react';
 import { Property, Building, Floor, LayoutPlan } from '../../types/models.ts';
+import { sanitizeSvgForRender } from '../../utils/sanitizeSvg.ts';
 import { 
   Building2, Layers, CheckCircle2, ArrowRight, ShieldCheck, 
   Maximize2, Minimize2, Compass, ZoomIn, ZoomOut, RotateCcw, 
@@ -302,7 +303,7 @@ export const ApartmentExplorer: React.FC<ApartmentExplorerProps> = ({
               <svg
                 viewBox={layout.viewbox || '0 0 1684 2384'}
                 style={{ width: '90%', maxHeight: isFullscreenLayout ? 'calc(100vh - 120px)' : '420px', display: 'block' }}
-                dangerouslySetInnerHTML={{ __html: layout.svg_content.replace(/<svg[^>]*>/, '').replace(/<\/svg>/, '') }}
+                dangerouslySetInnerHTML={{ __html: sanitizeSvgForRender(layout.svg_content).replace(/<svg[^>]*>/, '').replace(/<\/svg>/, '') }}
               />
             </div>
           ) : null}

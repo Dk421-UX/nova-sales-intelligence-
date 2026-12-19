@@ -3,22 +3,35 @@ import React from 'react';
 interface LazyBoundaryState {
   hasError: boolean;
   errorMessage: string | null;
+  isChunkError: boolean;
+}
+
+function isDynamicChunkLoadError(error: Error | null | undefined): boolean {
+  const msg = String(error?.message || '');
+  return /Failed to fetch dynamically imported module|Importing a module script failed|Loading chunk|ChunkLoadError/i.test(msg);
 }
 
 export class LazyBoundary extends React.Component<
-  { children: React.ReactNode; label?: string },
+  { children: React.ReactNode; label?: string; resetKey?: string },
   LazyBoundaryState
 > {
-  constructor(props: { children: React.ReactNode; label?: string }) {
+  constructor(props: { children: React.ReactNode; label?: string; resetKey?: string }) {
     super(props);
-    this.state = { hasError: false, errorMessage: null };
+    this.state = { hasError: false, errorMessage: null, isChunkError: false };
   }
 
   static getDerivedStateFromError(error: Error): LazyBoundaryState {
     return {
       hasError: true,
       errorMessage: error?.message || 'Unable to load workspace module.',
+      isChunkError: isDynamicChunkLoadError(error),
     };
+  }
+
+  componentDidUpdate(prevProps: { resetKey?: string }) {
+    if (this.state.hasError && prevProps.resetKey !== this.props.resetKey) {
+      this.setState({ hasError: false, errorMessage: null, isChunkError: false });
+    }
   }
 
   render() {
@@ -46,9 +59,15 @@ export class LazyBoundary extends React.Component<
             <button
               type="button"
               className="btn btn-secondary btn-sm"
-              onClick={() => this.setState({ hasError: false, errorMessage: null })}
+              onClick={() => {
+                if (this.state.isChunkError) {
+                  window.location.reload();
+                } else {
+                  this.setState({ hasError: false, errorMessage: null, isChunkError: false });
+                }
+              }}
             >
-              Retry Loading Section
+              {this.state.isChunkError ? 'Reload Latest Version' : 'Retry Loading Section'}
             </button>
           </div>
         </div>

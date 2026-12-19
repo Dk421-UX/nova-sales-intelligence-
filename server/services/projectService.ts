@@ -460,8 +460,11 @@ export function deleteProject(id: string, userId: string, userRole: string) {
   const existing = db.prepare('SELECT * FROM projects WHERE id = ?').get(id) as any;
   if (!existing) throw new Error(`Project ${id} not found.`);
 
+  const propertyIds = (db.prepare('SELECT id FROM properties WHERE project_id = ?').all(id) as Array<{ id: string }>).map(r => r.id);
+
   const transaction = db.transaction(() => {
     // Explicitly delete all dependent records before removing the project
+    db.prepare('DELETE FROM property_geometry WHERE property_id IN (SELECT id FROM properties WHERE project_id = ?)').run(id);
     db.prepare('DELETE FROM properties WHERE project_id = ?').run(id);
     db.prepare('DELETE FROM layouts WHERE project_id = ?').run(id);
     db.prepare('DELETE FROM buildings WHERE project_id = ?').run(id);
@@ -472,6 +475,7 @@ export function deleteProject(id: string, userId: string, userRole: string) {
     db.prepare('DELETE FROM projects WHERE id = ?').run(id);
 
     recordAuditLog({
+      organization_id: existing.organization_id || null,
       entity_type: 'PROJECT',
       entity_id: id,
       project_id: null,
@@ -481,13 +485,16 @@ export function deleteProject(id: string, userId: string, userRole: string) {
       user_role: userRole
     });
   });
+  transaction();
 
   // Cascade deletion in Supabase
   import('../db/supabaseClient.ts').then(async ({ getSupabaseAdmin }) => {
     const supa = getSupabaseAdmin();
     if (supa) {
       try {
-        await supa.from('property_geometry').delete().eq('property_id', id);
+        if (propertyIds.length > 0) {
+          await supa.from('property_geometry').delete().in('property_id', propertyIds);
+        }
         await supa.from('properties').delete().eq('project_id', id);
         await supa.from('layouts').delete().eq('project_id', id);
         await supa.from('projects').delete().eq('id', id);
