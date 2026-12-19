@@ -205,6 +205,14 @@ export function buildRelationshipShareMetadata(
     ? 'LOCAL_DEVELOPMENT'
     : 'UNCONFIGURED';
 
+  const shareWarning = normalizedPath
+    ? isProduction && validation.warning
+      ? validation.status === 'MISSING'
+        ? 'The company customer portal domain is not configured yet. Please contact your workspace administrator before sharing links with customers.'
+        : 'The configured customer portal domain requires HTTPS. Please contact your workspace administrator.'
+      : validation.warning
+    : null;
+
   return {
     shareUrl,
     localPreviewUrl,
@@ -213,6 +221,6 @@ export function buildRelationshipShareMetadata(
     publicOriginStatus: validation.status,
     externalShareSafe: Boolean(shareUrl && validation.externalShareSafe),
     diagnosticCode: validation.diagnosticCode,
-    shareWarning: normalizedPath ? validation.warning : null,
+    shareWarning,
   };
 }

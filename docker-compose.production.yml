@@ -47,6 +47,7 @@ services:
       PORT: "3001"
       POSTGRES_ENABLED: "true"
       POSTGRES_ENFORCE_RESTRICTED_ROLE: "true"
+      DATABASE_SSL: ${DATABASE_SSL:-true}
       TRUST_PROXY: "true"
     volumes:
       - viyaan_private_storage:/app/private_object_storage
@@ -85,9 +86,14 @@ services:
       NODE_ENV: production
       POSTGRES_ENABLED: "true"
       POSTGRES_ENFORCE_RESTRICTED_ROLE: "true"
+      DATABASE_SSL: ${DATABASE_SSL:-true}
       COMM_WORKER_POLL_MS: ${COMM_WORKER_POLL_MS:-2000}
       COMM_WORKER_CONCURRENCY: ${COMM_WORKER_CONCURRENCY:-4}
       COMM_WORKER_LEASE_MS: ${COMM_WORKER_LEASE_MS:-30000}
+    volumes:
+      - viyaan_private_storage:/app/private_object_storage
+    healthcheck:
+      disable: true
     networks:
       - viyaan_internal
     deploy:

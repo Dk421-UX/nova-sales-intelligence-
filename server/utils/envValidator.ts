@@ -14,6 +14,7 @@ export interface EnvValidationResult {
     supabaseServiceRoleKey: boolean;
     groqApiKey: boolean;
     commMasterEncryptionKey: boolean;
+    relationshipLinkSecret: boolean;
     officialWebsiteUrl: boolean;
     publicAppUrlValid: boolean;
     publicAppUrlStatus: string;
@@ -31,6 +32,7 @@ export function validateEnvironment(): EnvValidationResult {
   const hasSupabaseService = Boolean(config.supabaseServiceRoleKey);
   const hasGroqKey = Boolean(config.aiApiKey);
   const hasCommMasterKey = isMasterEncryptionKeyConfigured();
+  const hasRelationshipLinkSecret = Boolean(process.env.RELATIONSHIP_LINK_SECRET && process.env.RELATIONSHIP_LINK_SECRET.trim().length >= 32);
   const hasOfficialUrl = Boolean(config.officialWebsiteUrl);
   const publicOriginCheck = validatePublicOrigin(config.publicAppUrl || undefined);
 
@@ -49,6 +51,14 @@ export function validateEnvironment(): EnvValidationResult {
       warnings.push('COMM_CREDENTIAL_MASTER_KEY (minimum 16 characters) is not configured. Saving or decrypting external communication channel credentials will be blocked in production until set.');
     } else {
       warnings.push('COMM_CREDENTIAL_MASTER_KEY is not set. Local development uses an ephemeral process key (saved channel secrets will not persist across restarts).');
+    }
+  }
+
+  if (!hasRelationshipLinkSecret) {
+    if (isProduction) {
+      warnings.push('RELATIONSHIP_LINK_SECRET (minimum 32 characters) is not explicitly configured. Set a permanent random secret and NEVER rotate it silently or issued customer short links will stop resolving.');
+    } else {
+      warnings.push('RELATIONSHIP_LINK_SECRET is not set to a 32+ character value. Configure a permanent secret before moving to production.');
     }
   }
 
@@ -110,6 +120,7 @@ export function validateEnvironment(): EnvValidationResult {
       supabaseServiceRoleKey: hasSupabaseService,
       groqApiKey: hasGroqKey,
       commMasterEncryptionKey: hasCommMasterKey,
+      relationshipLinkSecret: hasRelationshipLinkSecret,
       officialWebsiteUrl: hasOfficialUrl,
       publicAppUrlValid: publicOriginCheck.externalShareSafe,
       publicAppUrlStatus: publicOriginCheck.status
@@ -133,7 +144,8 @@ export function printStartupStatus(validation: EnvValidationResult) {
   console.log(` Supabase Service Key:     ${validation.configuredItems.supabaseServiceRoleKey ? '✓ Configured' : '✗ Missing'}`);
   console.log(` Groq AI Runtime Engine:   ${validation.configuredItems.groqApiKey ? '✓ Configured (' + config.aiModel + ')' : '⚠ Fallback Deterministic'}`);
   console.log(` Credential Vault Key:     ${validation.configuredItems.commMasterEncryptionKey ? '✓ Configured (AES-256-GCM)' : '⚠ Ephemeral Dev Key'}`);
-  console.log(` Public App Origin:        ${validation.configuredItems.publicAppUrlValid ? `✓ Configured (${config.publicAppUrl})` : `⚠ ${validation.configuredItems.publicAppUrlStatus} (Local testing only)`}`);
+  console.log(` Relationship Link Secret: ${validation.configuredItems.relationshipLinkSecret ? '✓ Configured (32+ chars)' : '⚠ Not set / <32 chars'}`);
+  console.log(` Public App Origin:        ${validation.configuredItems.publicAppUrlValid ? `✓ Configured (${config.publicAppUrl})` : config.nodeEnv === 'production' ? `⚠ ${validation.configuredItems.publicAppUrlStatus} (External Relationship Space links disabled)` : `⚠ ${validation.configuredItems.publicAppUrlStatus} (Local testing only)`}`);
   console.log(` Local Storage Fallback:   ${config.dbPath}`);
 
   if (validation.warnings.length > 0) {

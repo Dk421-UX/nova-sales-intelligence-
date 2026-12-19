@@ -1138,7 +1138,7 @@ export const Customer360Panel: React.FC<Customer360PanelProps> = props => {
                 {waComposer.localPreviewUrl && (
                   <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: '0.45rem', paddingTop: '0.2rem' }}>
                     <span style={{ fontSize: '0.73rem', color: '#fde68a' }}>
-                      Local development mode: You can test link insertion with your local URL before setting <code>PUBLIC_APP_URL</code>.
+                      Preview link available for internal review before your company&apos;s live HTTPS domain is enabled.
                     </span>
                     <button
                       type="button"
@@ -1154,12 +1154,12 @@ export const Customer360Panel: React.FC<Customer360PanelProps> = props => {
                             isLocalTestUrl: true,
                             message: inserted.message,
                             inlineError: null,
-                            inlineNotice: 'Local testing link inserted. External customers cannot open localhost — configure PUBLIC_APP_URL (HTTPS) for production sharing.',
+                            inlineNotice: 'Preview link inserted for internal review. Enable your live HTTPS domain before sending to customers.',
                           };
                         });
                       }}
                     >
-                      <Link2 size={12} /> Insert Local Testing Link
+                      <Link2 size={12} /> Insert Preview Link
                     </button>
                   </div>
                 )}
@@ -1203,7 +1203,7 @@ export const Customer360Panel: React.FC<Customer360PanelProps> = props => {
                           localPreviewUrl: null,
                           inlineError:
                             res.shareWarning ||
-                            'Public domain (PUBLIC_APP_URL) is not configured. Configure an HTTPS public domain before sharing links externally.',
+                            'Customer portal links are unavailable until your workspace administrator configures the company HTTPS domain.',
                         };
                       });
                       return;
@@ -1220,7 +1220,7 @@ export const Customer360Panel: React.FC<Customer360PanelProps> = props => {
                         loadingLink: false,
                         inlineError: null,
                         inlineNotice: isLocalMode
-                          ? `Local testing link inserted (${resolvedUrl}) — opens locally for testing. External customers cannot open localhost; configure HTTPS PUBLIC_APP_URL for production.`
+                          ? `Preview link inserted (${resolvedUrl}) — internal preview only. Enable your company HTTPS domain before sending to external customers.`
                           : inserted.alreadyPresent
                           ? 'Permanent Relationship Space URL is already present in this message.'
                           : inserted.replacedExisting
@@ -1702,7 +1702,7 @@ export const Customer360Panel: React.FC<Customer360PanelProps> = props => {
                   <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '0.35rem', fontSize: '0.72rem' }}>
                     <span style={{ color: '#94a3b8' }}>Permanent Customer URL</span>
                     <span style={{ fontWeight: 700, padding: '0.1rem 0.45rem', borderRadius: 999, background: personalSpace.externalShareSafe ? 'rgba(16,185,129,0.16)' : 'rgba(251,191,36,0.16)', color: personalSpace.externalShareSafe ? '#34d399' : '#fbbf24' }}>
-                      {personalSpace.externalShareSafe ? 'Production HTTPS' : 'Local Development Mode'}
+                      {personalSpace.externalShareSafe ? 'Verified HTTPS' : personalSpace.urlMode === 'LOCAL_DEVELOPMENT' ? 'Preview Link' : 'Domain Pending'}
                     </span>
                   </div>
                   <div style={{ fontSize: '0.8rem', color: '#e2e8f0', wordBreak: 'break-all', padding: '0.6rem 0.75rem', borderRadius: 8, background: '#070b14', border: '1px solid rgba(56,189,248,0.28)' }}>
@@ -1730,8 +1730,8 @@ export const Customer360Panel: React.FC<Customer360PanelProps> = props => {
                         navigator.clipboard.writeText(toCopy);
                         props.onNotice(
                           personalSpace.externalShareSafe
-                            ? 'Permanent Relationship Space HTTPS link copied.'
-                            : 'Local testing Relationship Space link copied.'
+                            ? 'Permanent Relationship Space link copied.'
+                            : 'Preview Relationship Space link copied (internal review only).'
                         );
                       } catch {}
                       void props.onLogUrlCopied(customer.id);

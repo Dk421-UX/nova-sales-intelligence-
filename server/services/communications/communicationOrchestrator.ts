@@ -719,7 +719,10 @@ export const communicationOrchestrator = {
           if (origin) {
             spaceUrl = `${origin}${spacePath}`;
           } else if (bodyNeedsUrl && requirePublicUrl) {
-            exclusionReason = 'Public customer domain (PUBLIC_APP_URL) is not configured; localhost links cannot be sent to customers.';
+            exclusionReason =
+              config.nodeEnv === 'production'
+                ? 'Customer portal domain is not configured yet. Ask your workspace administrator to enable your live HTTPS domain before sending portal links.'
+                : 'Public customer domain (PUBLIC_APP_URL) is not configured; localhost links cannot be sent to customers.';
             exclusionSummary.revokedOrUnavailableSpace += 1;
           } else {
             spaceUrl = spacePath;

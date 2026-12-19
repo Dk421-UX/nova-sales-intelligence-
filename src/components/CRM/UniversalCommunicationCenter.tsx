@@ -558,7 +558,7 @@ export const UniversalCommunicationCenter: React.FC<UniversalCommunicationCenter
 
         <label style={{ display: 'inline-flex', alignItems: 'center', gap: '0.4rem', fontSize: '0.76rem', color: '#94a3b8', cursor: 'pointer' }}>
           <input type="checkbox" checked={allowLocalPreview} onChange={e => setAllowLocalPreview(e.target.checked)} />
-          Local testing preview mode (allow relative `/r/...` paths when `PUBLIC_APP_URL` is not configured — never for external customer sends)
+          Include relative portal paths for internal draft preview only (external sends always require a verified HTTPS domain)
         </label>
 
         <div style={{ display: 'flex', gap: '0.5rem', flexWrap: 'wrap' }}>
