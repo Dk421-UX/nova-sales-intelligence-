@@ -318,6 +318,11 @@ export const PropertyEditModal: React.FC<PropertyEditModalProps> = ({
               onChange={e => setPrice(e.target.value)}
               style={{ width: '100%' }}
             />
+            {Number(price) > 0 && Number(areaSqft) > 0 && (
+              <div style={{ fontSize: '0.75rem', color: 'var(--brand-gold)', marginTop: '0.35rem' }}>
+                Computed rate: <strong>₹{Math.round(Number(price) / Number(areaSqft)).toLocaleString('en-IN')} / sq.ft</strong>
+              </div>
+            )}
           </div>
         </div>
 

@@ -4,7 +4,15 @@ import fs from 'fs';
 import { fileURLToPath } from 'url';
 import { config } from './config.ts';
 import { closeDb, getDb } from './db/database.ts';
-import { assertRestrictedApplicationRole, closePostgresPool, getPostgresHealth, isPostgresEnabled } from './db/postgres/index.ts';
+import {
+  assertRestrictedApplicationRole,
+  classifyPostgresError,
+  closePostgresPool,
+  getPostgresHealth,
+  isPostgresEnabled,
+  isRestrictedRoleEnforced,
+  validateConfiguredAppConnection,
+} from './db/postgres/index.ts';
 import { runMigrations } from './db/migrations.ts';
 import { seedDatabase } from './db/seed.ts';
 import { validateEnvironment, printStartupStatus } from './utils/envValidator.ts';
@@ -168,12 +176,28 @@ app.use('/layouts', (_req, res) => {
 try {
   if (isPostgresEnabled()) {
     console.log('[Startup] Direct PostgreSQL tenant persistence is enabled.');
-    if (process.env.POSTGRES_ENFORCE_RESTRICTED_ROLE === 'true' || process.env.DATABASE_APP_URL) {
-      await assertRestrictedApplicationRole();
+    const connCheck = validateConfiguredAppConnection();
+    if (!connCheck.valid) {
+      throw new Error(
+        `[${connCheck.code || 'INVALID_CONNECTION_URL'}] ${connCheck.error || 'Invalid PostgreSQL connection string.'}${connCheck.hint ? ` Hint: ${connCheck.hint}` : ''}`
+      );
+    }
+    console.log('[Startup] PostgreSQL target validated:', {
+      sourceEnvVar: connCheck.metadata.sourceEnvVar,
+      host: connCheck.metadata.host,
+      port: connCheck.metadata.port,
+      database: connCheck.metadata.database,
+      username: connCheck.metadata.username,
+      sslEnabled: connCheck.metadata.sslEnabled,
+      isSupabasePooler: connCheck.metadata.isSupabasePooler,
+    });
+    if (isRestrictedRoleEnforced()) {
+      const roleStatus = await assertRestrictedApplicationRole();
+      console.log(`[Startup] Verified restricted PostgreSQL role '${roleStatus.roleName}' (NOBYPASSRLS).`);
     }
   } else if (config.nodeEnv === 'production' || isSupabaseConfigured()) {
     if (config.nodeEnv === 'production' && !isSupabaseConfigured()) {
-      const errMsg = '[Startup FATAL] Production mode requires Supabase PostgreSQL. SUPABASE_URL and Service/Anon keys are missing.';
+      const errMsg = '[Startup FATAL] Production mode requires PostgreSQL (POSTGRES_ENABLED=true) or Supabase PostgreSQL. Refusing silent SQLite fallback.';
       console.error(errMsg);
       throw new Error(errMsg);
     }
@@ -198,7 +222,11 @@ try {
     }
   }
 } catch (e: any) {
-  console.error('[Startup] Database initialization exception:', e.message);
+  const classified = isPostgresEnabled() ? classifyPostgresError(e) : null;
+  console.error('[Startup] Database initialization exception:', classified ? `${classified.code}: ${classified.message}` : e?.message || 'Unknown error');
+  if (classified?.hint) {
+    console.error('[Startup] Diagnostic hint:', classified.hint);
+  }
   if (config.nodeEnv === 'production') {
     throw e;
   }
@@ -232,17 +260,20 @@ app.get(['/api/health', '/health', '/api/liveness', '/liveness'], async (req, re
 // Explicit Database Readiness Probe (Readiness)
 app.get(['/api/ready', '/ready', '/api/readiness', '/readiness'], async (req, res) => {
   if (isPostgresEnabled()) {
-    const pgHealth = await getPostgresHealth();
+    const pgHealth = await getPostgresHealth({ bypassCache: true });
     if (pgHealth.healthy) {
       return res.json({
         status: 'ready',
         databaseProvider: 'postgresql',
+        latencyMs: pgHealth.latencyMs,
+        roleRestricted: pgHealth.role?.isRestricted ?? true,
         timestamp: new Date().toISOString(),
       });
     }
     return res.status(503).json({
       status: 'not_ready',
       databaseProvider: 'postgresql',
+      diagnosticCode: pgHealth.diagnosticCode || 'DATABASE_ERROR',
       timestamp: new Date().toISOString(),
     });
   }
@@ -265,12 +296,13 @@ app.get(['/api/ready', '/ready', '/api/readiness', '/readiness'], async (req, re
 // Startup Readiness Gate: Guarantees full data hydration before serving customer API requests
 const readinessMiddleware = async (req: express.Request, res: express.Response, next: express.NextFunction) => {
   if (isPostgresEnabled()) {
-    const pgHealth = await getPostgresHealth();
+    const pgHealth = await getPostgresHealth({ bypassCache: false });
     if (!pgHealth.healthy) {
       return res.status(503).json({
         success: false,
         error: {
           code: 'DATABASE_NOT_READY',
+          diagnosticCode: pgHealth.diagnosticCode || 'DATABASE_ERROR',
           message: 'PostgreSQL database is unavailable. Please retry shortly.'
         }
       });

@@ -15,6 +15,7 @@ const ALL_MODULES = [
   { key: 'purchases', label: 'Purchase History' },
   { key: 'projects', label: 'Projects' },
   { key: 'inventory', label: 'Property Inventory' },
+  { key: 'plot_explorer', label: 'Plot Explorer & Layouts' },
   { key: 'analytics', label: 'Analytics' },
   { key: 'ai', label: 'AI Assistant' },
   { key: 'team', label: 'Team & Invitations' },

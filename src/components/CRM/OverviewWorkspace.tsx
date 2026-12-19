@@ -136,7 +136,7 @@ export const OverviewWorkspace: React.FC<OverviewWorkspaceProps> = ({
       id: 'profile',
       label: 'Complete company profile & branding',
       detail: organizationName ? `Active workspace: ${organizationName}` : 'Add your business details and optional logo.',
-      completed: Boolean(organizationName && workspaceConfig?.organization?.businessCategory),
+      completed: Boolean(organizationName && (workspaceConfig?.settings?.businessCategory || workspaceConfig?.organization?.businessCategory)),
       actionLabel: 'Company Profile',
       targetSection: 'SETTINGS',
     },

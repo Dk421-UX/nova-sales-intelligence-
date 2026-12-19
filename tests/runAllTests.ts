@@ -961,6 +961,10 @@ async function runSuite() {
   const { runProductionCorsAndStabilizationTests } = await import('./productionCorsAndStabilizationTests.ts');
   await runProductionCorsAndStabilizationTests(assert);
 
+  // Test Group 53: VIYAAN CONNECT Production Recovery, PostgreSQL Security & Multi-Tenant Property Suite
+  const { runViyaanProductionRecoveryTests } = await import('./viyaanProductionRecoveryTests.ts');
+  await runViyaanProductionRecoveryTests(assert);
+
   // -------------------------------------------------------------
   // SUMMARY & CLEANUP
   // -------------------------------------------------------------

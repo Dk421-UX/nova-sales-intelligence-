@@ -51,6 +51,8 @@ export const SaasAuthOnboardingView: React.FC<SaasAuthOnboardingViewProps> = ({
 
   // Company Registration fields
   const [companyName, setCompanyName] = useState('');
+  const [organizationSlug, setOrganizationSlug] = useState('');
+  const [slugManuallyEdited, setSlugManuallyEdited] = useState(false);
   const [businessCategory, setBusinessCategory] = useState('real_estate');
   const [businessEmail, setBusinessEmail] = useState('');
   const [contactPhone, setContactPhone] = useState('');
@@ -220,8 +222,15 @@ export const SaasAuthOnboardingView: React.FC<SaasAuthOnboardingViewProps> = ({
     }
     setIsLoading(true);
     try {
+      const normalizedSlug = organizationSlug
+        .trim()
+        .toLowerCase()
+        .replace(/[^a-z0-9-]+/g, '-')
+        .replace(/^-+|-+$/g, '')
+        .slice(0, 63);
       const res = await api.onboardCompany({
         companyName: companyName.trim(),
+        organizationSlug: normalizedSlug || undefined,
         businessCategory,
         businessEmail: businessEmail.trim() || undefined,
         contactPhone: contactPhone.trim() || undefined,
@@ -480,7 +489,40 @@ export const SaasAuthOnboardingView: React.FC<SaasAuthOnboardingViewProps> = ({
                 </div>
                 <label style={{ display: 'flex', flexDirection: 'column', gap: '0.3rem', fontSize: '0.84rem', color: '#cbd5e1' }}>
                   Company Name *
-                  <input type="text" required value={companyName} onChange={e => setCompanyName(e.target.value)} placeholder="e.g. Horizon Realty Group" />
+                  <input
+                    type="text"
+                    required
+                    value={companyName}
+                    onChange={e => {
+                      const nextName = e.target.value;
+                      setCompanyName(nextName);
+                      if (!slugManuallyEdited) {
+                        const auto = nextName
+                          .toLowerCase()
+                          .replace(/[^a-z0-9]+/g, '-')
+                          .replace(/^-+|-+$/g, '')
+                          .slice(0, 48);
+                        setOrganizationSlug(auto);
+                      }
+                    }}
+                    placeholder="e.g. Horizon Realty Group"
+                  />
+                </label>
+
+                <label style={{ display: 'flex', flexDirection: 'column', gap: '0.3rem', fontSize: '0.84rem', color: '#cbd5e1' }}>
+                  Organization Workspace Slug (Optional — auto-generated, must be unique)
+                  <input
+                    type="text"
+                    value={organizationSlug}
+                    onChange={e => {
+                      setSlugManuallyEdited(true);
+                      setOrganizationSlug(e.target.value.toLowerCase().replace(/[^a-z0-9-]/g, ''));
+                    }}
+                    placeholder="e.g. horizon-realty-group"
+                  />
+                  <span style={{ fontSize: '0.73rem', color: '#94a3b8' }}>
+                    Public storefront &amp; portal identifier: <code>{organizationSlug || 'auto-generated'}</code>
+                  </span>
                 </label>
 
                 <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(200px, 1fr))', gap: '0.75rem' }}>

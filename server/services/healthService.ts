@@ -12,6 +12,7 @@ export interface HealthReport {
   database: {
     provider: 'POSTGRESQL' | 'SUPABASE' | 'SQLITE';
     connected: boolean;
+    diagnosticCode?: string;
     error?: string;
     supabaseConfigured: boolean;
     supabaseReachable: boolean;
@@ -53,7 +54,7 @@ export interface HealthReport {
 
 export async function getSystemHealth(): Promise<HealthReport> {
   if (isPostgresEnabled()) {
-    const pgHealth = await getPostgresHealth();
+    const pgHealth = await getPostgresHealth({ bypassCache: true });
     const storageHealth = await checkStorageHealth();
     const workerMetrics = pgHealth.healthy ? await getWorkerHealthMetricsAsync().catch(() => null) : null;
     const activeWorkers = (workerMetrics?.workers || []).filter(w => w.status === 'RUNNING').length;
@@ -65,7 +66,8 @@ export async function getSystemHealth(): Promise<HealthReport> {
       database: {
         provider: 'POSTGRESQL',
         connected: pgHealth.healthy,
-        error: pgHealth.error,
+        diagnosticCode: pgHealth.diagnosticCode,
+        error: pgHealth.healthy ? undefined : (config.nodeEnv === 'production' ? pgHealth.diagnosticCode || 'DATABASE_ERROR' : pgHealth.error),
         supabaseConfigured: isSupabaseConfigured(),
         supabaseReachable: false,
         supabaseTablesReady: pgHealth.healthy,

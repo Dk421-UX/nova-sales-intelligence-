@@ -152,7 +152,7 @@ export const CrmDashboardView: React.FC<CrmDashboardViewProps> = ({
   } | null>(null);
   const [pendingMatchCustomerId, setPendingMatchCustomerId] = useState<string | null>(null);
   const [commInitialSubTab, setCommInitialSubTab] = useState<'INBOX' | 'EXECUTION' | 'CONSENTS' | 'TEMPLATES' | 'CHANNELS'>('INBOX');
-  const [propertiesSubTab, setPropertiesSubTab] = useState<'EXPLORER' | 'DISCOVERY' | 'INVENTORY' | 'MATCHING' | 'HEALTH'>('EXPLORER');
+  const [propertiesSubTab, setPropertiesSubTab] = useState<'DISCOVERY' | 'PROJECTS' | 'EXPLORER' | 'INVENTORY' | 'MATCHING' | 'HEALTH'>('DISCOVERY');
   const loadEpochRef = useRef(0);
   // Multiple analytics reads can overlap (for example an initial load and an
   // import cleanup). Only the newest response may update sidebar/overview
@@ -240,18 +240,16 @@ export const CrmDashboardView: React.FC<CrmDashboardViewProps> = ({
     }
   }, [selectedProjectId, projects]);
 
-  // Sync sub-tab inside Properties when navigating via deep link (/plot-explorer, /inventory, /project-health)
+  // Sync sub-tab inside Properties when navigating via sidebar or deep link (/properties, /projects, /plot-explorer, /inventory, /project-health)
   useEffect(() => {
     if (activeTab === 'PLOT_EXPLORER') setPropertiesSubTab('EXPLORER');
+    else if (activeTab === 'PROJECTS') setPropertiesSubTab('PROJECTS');
     else if (activeTab === 'INVENTORY') setPropertiesSubTab('INVENTORY');
     else if (activeTab === 'HEALTH') setPropertiesSubTab('HEALTH');
     else if (activeTab === 'PROPERTIES') {
-      setPropertiesSubTab(prev => {
-        if (prev === 'MATCHING' || prev === 'DISCOVERY') return prev;
-        return workspaceConfig?.applicationProfile?.plotExplorerEnabled ? 'EXPLORER' : 'DISCOVERY';
-      });
+      setPropertiesSubTab(prev => (prev === 'MATCHING' ? prev : 'DISCOVERY'));
     }
-  }, [activeTab, workspaceConfig?.applicationProfile?.plotExplorerEnabled]);
+  }, [activeTab]);
 
   const loadWorkspaceConfig = async (orgId: string, epoch = loadEpochRef.current) => {
     if (!orgId) {
@@ -444,7 +442,7 @@ export const CrmDashboardView: React.FC<CrmDashboardViewProps> = ({
     try {
       const selectedProj = projects.find(p => p.id === projId);
       const [propsData, draftsData, buildingsData, layoutData, layoutsList, healthData, analysisData] = await Promise.all([
-        api.getCrmProperties({ projectId: projId, includeSuperseded: true }).catch(err => {
+        api.getCrmProperties({ projectId: projId, includeSuperseded: true, includeArchived: true }).catch(err => {
           console.warn('[CRM] Failed to fetch properties:', err);
           return { properties: [], total: 0 };
         }),
@@ -502,6 +500,15 @@ export const CrmDashboardView: React.FC<CrmDashboardViewProps> = ({
       await loadProjectInventory(selectedProjectId);
     } catch (err: any) {
       alert(err.message || 'Failed to archive property.');
+    }
+  };
+
+  const handleRestoreProperty = async (propertyId: string) => {
+    try {
+      await api.restoreProperty(propertyId, 'Restored by CRM staff');
+      await loadProjectInventory(selectedProjectId);
+    } catch (err: any) {
+      alert(err.message || 'Failed to restore property.');
     }
   };
 
@@ -695,8 +702,8 @@ export const CrmDashboardView: React.FC<CrmDashboardViewProps> = ({
       setLayoutUploadFile(null);
       setLayoutPreviewUrl(null);
       await loadProjectInventory(selectedProjectId);
-      alert(isDraftUpload 
-        ? 'Layout saved as DRAFT successfully. It is saved in CRM drafts and not yet visible to customers.' 
+      alert(isDraftUpload
+        ? 'Layout saved as DRAFT successfully. It is saved in CRM drafts and not yet visible to customers.'
         : 'Official project layout uploaded and published successfully.');
     } catch (err: any) {
       alert(err.message || 'Failed to upload layout.');
@@ -747,13 +754,33 @@ export const CrmDashboardView: React.FC<CrmDashboardViewProps> = ({
   const activeOrgSummary = organizations.find(o => o.organizationId === selectedOrganizationId);
   const organizationDisplayName = activeOrgSummary?.displayName || 'Company Workspace';
   const activeRoleKeys = activeOrgSummary?.roleKeys || [];
+  const activePermissions = (activeOrgSummary?.permissions || workspaceConfig?.tenantContext?.permissions || []) as string[];
   const isAdmin = activeRoleKeys.length === 0 || activeRoleKeys.includes('OWNER') || activeRoleKeys.includes('ADMIN');
-  const canViewAudit = isAdmin || activeRoleKeys.includes('ANALYST');
+  const canViewAudit = isAdmin || activeRoleKeys.includes('ANALYST') || activePermissions.includes('audit:read');
+  const canReadProperties =
+    activePermissions.length === 0 ||
+    activeRoleKeys.includes('OWNER') ||
+    activePermissions.includes('properties:read') ||
+    activePermissions.includes('projects:read');
   const isNovaTenant = Boolean(workspaceConfig?.applicationProfile?.isNovaTenant || activeOrgSummary?.slug === 'nova');
-  const propertiesEnabled = Boolean(
+  const resolvedBusinessCategory = String(
+    workspaceConfig?.settings?.businessCategory ||
+      workspaceConfig?.organization?.businessCategory ||
+      ''
+  ).toLowerCase();
+  const plotExplorerEnabled = Boolean(
     workspaceConfig?.applicationProfile?.plotExplorerEnabled ||
-      workspaceConfig?.organization?.businessCategory === 'real_estate'
+      workspaceConfig?.applicationProfile?.isRealEstateTenant ||
+      resolvedBusinessCategory === 'real_estate' ||
+      isNovaTenant
   );
+  const propertiesEnabled =
+    canReadProperties &&
+    Boolean(
+      workspaceConfig?.applicationProfile?.propertiesEnabled ||
+        plotExplorerEnabled ||
+        projects.length > 0
+    );
   const activePrimaryNav: PrimaryNavKey = mapSectionToPrimaryNav(activeTab);
 
   const PAGE_META: Record<PrimaryNavKey, { title: string; description: string }> = {
@@ -795,7 +822,33 @@ export const CrmDashboardView: React.FC<CrmDashboardViewProps> = ({
     },
   };
 
-  const currentMeta = PAGE_META[activePrimaryNav];
+  const currentMeta =
+    activeTab === 'PROJECTS'
+      ? {
+          title: 'Projects & Layouts',
+          description: `Manage real estate projects, master layouts, and readiness across ${organizationDisplayName}.`,
+        }
+      : activeTab === 'INVENTORY' || activeTab === 'PLOT_EXPLORER'
+        ? {
+            title: isNovaTenant ? 'NOVA Plot Inventory & Explorer' : 'Plot Inventory & Explorer',
+            description: 'Interactive plot layouts, unit availability, pricing, Excel imports, and coordinate mapping.',
+          }
+        : activeTab === 'PURCHASES'
+          ? {
+              title: 'Purchases & Bookings',
+              description: 'Track plot bookings, registrations, customer purchase history, and assignments.',
+            }
+          : activeTab === 'RETENTION'
+            ? {
+                title: 'Follow-ups & Retention',
+                description: 'Manage site visit follow-ups, customer engagement tasks, and retention segments.',
+              }
+            : activeTab === 'TEAM'
+              ? {
+                  title: 'Team & Permissions',
+                  description: 'Invite team members, manage roles, and govern workspace access permissions.',
+                }
+              : PAGE_META[activePrimaryNav];
 
   return (
     <>
@@ -807,6 +860,7 @@ export const CrmDashboardView: React.FC<CrmDashboardViewProps> = ({
 
       <AppShell
         activeNav={activePrimaryNav}
+        activeSection={activeTab}
         pageTitle={currentMeta.title}
         pageDescription={currentMeta.description}
         organizationName={organizationDisplayName}
@@ -814,12 +868,18 @@ export const CrmDashboardView: React.FC<CrmDashboardViewProps> = ({
         companyLogoUrl={companyLogoUrl}
         isNovaTenant={isNovaTenant}
         propertiesEnabled={propertiesEnabled}
-        propertiesLabel={isNovaTenant ? 'Properties' : 'Properties'}
+        propertiesLabel="Properties"
+        canManageTeam={isAdmin}
+        projectCount={projects.length}
         organizations={organizations}
         selectedOrganizationId={selectedOrganizationId}
         onSelectNav={nav => {
           setCommInitialSubTab('INBOX');
           handleTabChange(mapPrimaryNavToSection(nav));
+        }}
+        onSelectSection={section => {
+          setCommInitialSubTab('INBOX');
+          handleTabChange(section);
         }}
         onSelectOrganization={orgId => void handleOrganizationChange(orgId)}
         onOpenWorkspaceSelector={onOpenWorkspaceSelector}
@@ -1120,11 +1180,12 @@ export const CrmDashboardView: React.FC<CrmDashboardViewProps> = ({
             {/* Properties Sub-Tabs */}
             <div className="viyaan-subtabs" role="tablist" aria-label="Properties Workspace Sections">
               {[
-                ...(workspaceConfig?.applicationProfile?.plotExplorerEnabled
+                { key: 'DISCOVERY' as const, label: 'Property Directory' },
+                { key: 'PROJECTS' as const, label: `Projects (${projects.length})` },
+                ...(plotExplorerEnabled
                   ? [{ key: 'EXPLORER' as const, label: isNovaTenant ? 'NOVA Plot Explorer' : 'Plot Explorer' }]
                   : []),
-                { key: 'DISCOVERY' as const, label: 'Overview & Discovery' },
-                { key: 'INVENTORY' as const, label: `Inventory (${properties.length})` },
+                { key: 'INVENTORY' as const, label: `Plot Inventory (${properties.filter(p => p.is_archived === 0 && p.is_superseded === 0).length})` },
                 { key: 'MATCHING' as const, label: 'Property Matching' },
                 { key: 'HEALTH' as const, label: `Project Health (${projectHealth ? `${projectHealth.readinessScore}%` : '—'})` },
               ].map(t => (
@@ -1136,7 +1197,9 @@ export const CrmDashboardView: React.FC<CrmDashboardViewProps> = ({
                   className={`btn btn-sm ${propertiesSubTab === t.key ? 'btn-primary' : 'btn-secondary'}`}
                   onClick={() => {
                     setPropertiesSubTab(t.key);
-                    if (t.key === 'EXPLORER') handleTabChange('PLOT_EXPLORER');
+                    if (t.key === 'DISCOVERY') handleTabChange('PROPERTIES');
+                    else if (t.key === 'PROJECTS') handleTabChange('PROJECTS');
+                    else if (t.key === 'EXPLORER') handleTabChange('PLOT_EXPLORER');
                     else if (t.key === 'INVENTORY') handleTabChange('INVENTORY');
                     else if (t.key === 'HEALTH') handleTabChange('HEALTH');
                   }}
@@ -1146,13 +1209,128 @@ export const CrmDashboardView: React.FC<CrmDashboardViewProps> = ({
               ))}
             </div>
 
+            {propertiesSubTab === 'PROJECTS' && (
+              <div style={{ display: 'flex', flexDirection: 'column', gap: '1rem' }}>
+                {projects.length === 0 ? (
+                  <div style={{ background: 'var(--bg-surface)', border: '1px solid var(--border-medium)', borderRadius: 'var(--radius-md)', padding: '2.25rem 1.5rem', textAlign: 'center' }}>
+                    <h4 style={{ margin: '0 0 0.4rem', color: '#fff' }}>No Projects Created Yet</h4>
+                    <p style={{ margin: '0 auto 1rem', maxWidth: 460, fontSize: '0.86rem', color: 'var(--text-muted)' }}>
+                      Register your first plotted layout, apartment, or commercial project in {organizationDisplayName} to manage layouts, plot inventory, and availability.
+                    </p>
+                    <button type="button" className="btn btn-primary btn-sm" onClick={() => setIsCreateProjectOpen(true)}>
+                      <PlusCircle size={14} /> Create First Project
+                    </button>
+                  </div>
+                ) : (
+                  <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(300px, 1fr))', gap: '0.95rem' }}>
+                    {projects.map(p => {
+                      const isSelected = currentProject?.id === p.id;
+                      const avail = p.stats?.available ?? 0;
+                      const booked = p.stats?.booked ?? 0;
+                      const sold = (p.stats?.sold ?? 0) + (p.stats?.registered ?? 0);
+                      const total = p.stats?.total_inventory ?? 0;
+                      return (
+                        <div
+                          key={p.id}
+                          style={{
+                            background: 'var(--bg-surface)',
+                            border: `1px solid ${isSelected ? 'var(--brand-gold)' : 'var(--border-medium)'}`,
+                            borderRadius: 'var(--radius-md)',
+                            padding: '1.15rem',
+                            display: 'flex',
+                            flexDirection: 'column',
+                            gap: '0.75rem',
+                          }}
+                        >
+                          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', gap: '0.5rem' }}>
+                            <div>
+                              <h4 style={{ margin: 0, color: '#fff', fontSize: '1.05rem' }}>{p.name}</h4>
+                              <div style={{ fontSize: '0.78rem', color: 'var(--text-muted)', marginTop: '0.18rem' }}>
+                                {p.location}{p.city ? `, ${p.city}` : ''}
+                              </div>
+                            </div>
+                            <span style={{ fontSize: '0.68rem', fontWeight: 700, padding: '0.16rem 0.5rem', borderRadius: 999, background: 'rgba(212,175,55,0.14)', color: 'var(--brand-gold)' }}>
+                              {p.project_type}
+                            </span>
+                          </div>
+
+                          {p.description && (
+                            <p style={{ margin: 0, fontSize: '0.8rem', color: 'var(--text-secondary)', lineHeight: 1.45 }}>
+                              {p.description}
+                            </p>
+                          )}
+
+                          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(4, 1fr)', gap: '0.4rem', background: 'var(--bg-surface-raised)', padding: '0.65rem', borderRadius: 'var(--radius-sm)', textAlign: 'center' }}>
+                            <div>
+                              <div style={{ fontSize: '0.95rem', fontWeight: 700, color: '#fff' }}>{total}</div>
+                              <div style={{ fontSize: '0.66rem', color: 'var(--text-muted)' }}>Total</div>
+                            </div>
+                            <div>
+                              <div style={{ fontSize: '0.95rem', fontWeight: 700, color: 'var(--status-available)' }}>{avail}</div>
+                              <div style={{ fontSize: '0.66rem', color: 'var(--text-muted)' }}>Available</div>
+                            </div>
+                            <div>
+                              <div style={{ fontSize: '0.95rem', fontWeight: 700, color: 'var(--status-booked)' }}>{booked}</div>
+                              <div style={{ fontSize: '0.66rem', color: 'var(--text-muted)' }}>Booked</div>
+                            </div>
+                            <div>
+                              <div style={{ fontSize: '0.95rem', fontWeight: 700, color: '#94a3b8' }}>{sold}</div>
+                              <div style={{ fontSize: '0.66rem', color: 'var(--text-muted)' }}>Sold</div>
+                            </div>
+                          </div>
+
+                          <div style={{ display: 'flex', gap: '0.45rem', flexWrap: 'wrap', marginTop: 'auto' }}>
+                            <button
+                              type="button"
+                              className="btn btn-primary btn-sm"
+                              onClick={() => {
+                                handleProjectSelect(p.id);
+                                setPropertiesSubTab('INVENTORY');
+                                handleTabChange('INVENTORY');
+                              }}
+                            >
+                              Plot Inventory
+                            </button>
+                            {plotExplorerEnabled && (
+                              <button
+                                type="button"
+                                className="btn btn-secondary btn-sm"
+                                onClick={() => {
+                                  handleProjectSelect(p.id);
+                                  setPropertiesSubTab('EXPLORER');
+                                  handleTabChange('PLOT_EXPLORER');
+                                }}
+                              >
+                                Plot Explorer
+                              </button>
+                            )}
+                            <button
+                              type="button"
+                              className="btn btn-secondary btn-sm"
+                              onClick={() => {
+                                handleProjectSelect(p.id);
+                                setLayoutUploadName(`${p.name} Official Layout`);
+                                setIsLayoutModalOpen(true);
+                              }}
+                            >
+                              Layouts
+                            </button>
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
+            )}
+
             {propertiesSubTab === 'DISCOVERY' && (
               <LazyBoundary label="Property Discovery">
                 <PropertyDiscoveryPanel
                   key={`propdisc-${selectedOrganizationId}`}
                   organizationId={selectedOrganizationId}
                   projects={projects}
-                  plotExplorerEnabled={Boolean(workspaceConfig?.applicationProfile?.plotExplorerEnabled)}
+                  plotExplorerEnabled={plotExplorerEnabled}
                   onOpenProjectInExplorer={projectId => {
                     handleProjectSelect(projectId);
                     setPropertiesSubTab('EXPLORER');
@@ -1167,7 +1345,7 @@ export const CrmDashboardView: React.FC<CrmDashboardViewProps> = ({
               </LazyBoundary>
             )}
 
-            {propertiesSubTab === 'EXPLORER' && workspaceConfig?.applicationProfile?.plotExplorerEnabled && (
+            {propertiesSubTab === 'EXPLORER' && plotExplorerEnabled && (
               <LazyBoundary label="Plot Explorer">
                 <TenantPlotExplorerWorkspace
                   key={`explorer-${selectedOrganizationId}`}
@@ -1213,6 +1391,7 @@ export const CrmDashboardView: React.FC<CrmDashboardViewProps> = ({
                     }}
                     onStageStatus={handleStageStatus}
                     onArchiveProperty={handleArchiveProperty}
+                    onRestoreProperty={handleRestoreProperty}
                     onOpenMapper={p => {
                       setMappingProperty(p);
                       setIsMapperOpen(true);
@@ -1544,10 +1723,10 @@ export const CrmDashboardView: React.FC<CrmDashboardViewProps> = ({
                 {layoutPreviewUrl && (
                   <div style={{ padding: '0.5rem', background: 'var(--bg-surface-raised)', borderRadius: 'var(--radius-sm)', border: '1px solid var(--border-subtle)', textAlign: 'center' }}>
                     <span style={{ fontSize: '0.72rem', color: 'var(--text-muted)', display: 'block', marginBottom: '0.35rem' }}>File Preview</span>
-                    <img 
-                      src={layoutPreviewUrl} 
-                      alt="Layout Preview" 
-                      style={{ maxHeight: '140px', maxWidth: '100%', objectFit: 'contain', borderRadius: '4px' }} 
+                    <img
+                      src={layoutPreviewUrl}
+                      alt="Layout Preview"
+                      style={{ maxHeight: '140px', maxWidth: '100%', objectFit: 'contain', borderRadius: '4px' }}
                     />
                   </div>
                 )}

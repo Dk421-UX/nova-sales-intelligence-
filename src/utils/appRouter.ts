@@ -3,6 +3,7 @@ import { AuthFlowMode } from '../views/SaasAuthOnboardingView.tsx';
 export type WorkspaceSectionKey =
   | 'OVERVIEW'
   | 'PROPERTIES'
+  | 'PROJECTS'
   | 'PLOT_EXPLORER'
   | 'CAMPAIGNS'
   | 'COMMUNICATIONS'
@@ -33,6 +34,7 @@ export type PrimaryNavKey =
 export const SECTION_TO_SLUG: Record<WorkspaceSectionKey, string> = {
   OVERVIEW: 'overview',
   PROPERTIES: 'properties',
+  PROJECTS: 'projects',
   PLOT_EXPLORER: 'plot-explorer',
   CAMPAIGNS: 'campaigns',
   COMMUNICATIONS: 'communications',
@@ -59,6 +61,7 @@ export function mapSectionToPrimaryNav(section: WorkspaceSectionKey): PrimaryNav
     case 'RETENTION':
       return 'CUSTOMERS';
     case 'PROPERTIES':
+    case 'PROJECTS':
     case 'PLOT_EXPLORER':
     case 'INVENTORY':
     case 'HEALTH':

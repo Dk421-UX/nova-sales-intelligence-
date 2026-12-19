@@ -126,6 +126,7 @@ export interface OrganizationSummary {
   membershipStatus: 'INVITED' | 'ACTIVE' | 'SUSPENDED' | 'REVOKED';
   membershipVersion: number;
   roleKeys: string[];
+  permissions?: string[];
 }
 
 export interface TenantContextSummary {

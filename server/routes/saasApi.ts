@@ -386,7 +386,11 @@ function buildApplicationProfile(org: { slug: string; display_name: string }, se
   const isNova = String(org.slug || '').toLowerCase() === 'nova';
   const isRealEstateTenant = String(settings.businessCategory || '').toLowerCase() === 'real_estate';
   const enabledModules = Array.isArray(settings.enabledModules) ? settings.enabledModules : [];
-  const plotExplorerEnabled = isNova || enabledModules.includes('plot_explorer');
+  const plotExplorerEnabled = isNova || isRealEstateTenant || enabledModules.includes('plot_explorer');
+  const propertiesEnabled =
+    plotExplorerEnabled ||
+    enabledModules.includes('projects') ||
+    enabledModules.includes('inventory');
   const applicationName = isNova
     ? 'NOVA Plot Explorer'
     : plotExplorerEnabled
@@ -395,6 +399,7 @@ function buildApplicationProfile(org: { slug: string; display_name: string }, se
   return {
     isNovaTenant: isNova,
     isRealEstateTenant,
+    propertiesEnabled,
     plotExplorerEnabled,
     applicationName,
     publicStorefrontEnabled: Boolean(settings.publicCatalogEnabled),

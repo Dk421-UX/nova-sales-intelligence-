@@ -35,6 +35,14 @@ export const DEFAULT_ENABLED_MODULES = [
   'settings',
 ];
 
+export function getDefaultEnabledModulesForCategory(businessCategory?: string | null): string[] {
+  const normalized = String(businessCategory || 'real_estate').trim().toLowerCase();
+  if (normalized === 'real_estate') {
+    return [...DEFAULT_ENABLED_MODULES, 'plot_explorer'];
+  }
+  return [...DEFAULT_ENABLED_MODULES];
+}
+
 export interface PublicSaasUser {
   id: string;
   authSubject: string;
@@ -179,7 +187,7 @@ export function ensureLocalNovaPilotOrg(
       JSON.stringify(pilot.branding),
       pilot.businessCategory,
       pilot.country,
-      JSON.stringify(DEFAULT_ENABLED_MODULES),
+      JSON.stringify(getDefaultEnabledModulesForCategory(pilot.businessCategory)),
       JSON.stringify(pilot.customConfig),
       now,
       now
@@ -737,7 +745,7 @@ export async function onboardCompanyWorkspace(input: {
           businessEmail,
           contactPhone,
           country,
-          JSON.stringify(DEFAULT_ENABLED_MODULES),
+          JSON.stringify(getDefaultEnabledModulesForCategory(businessCategory)),
         ]
       );
 
@@ -820,7 +828,7 @@ export async function onboardCompanyWorkspace(input: {
       businessEmail,
       contactPhone,
       country,
-      JSON.stringify(DEFAULT_ENABLED_MODULES),
+      JSON.stringify(getDefaultEnabledModulesForCategory(businessCategory)),
       now,
       now
     );

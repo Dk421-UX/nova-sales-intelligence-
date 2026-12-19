@@ -2,10 +2,15 @@ import React, { useEffect, useMemo, useState } from 'react';
 import {
   AlertTriangle,
   Building2,
+  ChevronLeft,
+  ChevronRight,
   Clock,
   Compass,
+  Download,
   Eye,
   Info,
+  LayoutGrid,
+  List,
   RefreshCw,
   Search,
   Sparkles,
@@ -75,6 +80,10 @@ export const PropertyDiscoveryPanel: React.FC<PropertyDiscoveryPanelProps> = ({
   const [facingFilter, setFacingFilter] = useState('');
   const [minAreaFilter, setMinAreaFilter] = useState('');
   const [maxPriceFilter, setMaxPriceFilter] = useState('');
+  const [sortBy, setSortBy] = useState<'NUMBER_ASC' | 'PRICE_ASC' | 'PRICE_DESC' | 'AREA_DESC' | 'AREA_ASC' | 'STATUS'>('NUMBER_ASC');
+  const [viewMode, setViewMode] = useState<'TABLE' | 'GRID'>('TABLE');
+  const [page, setPage] = useState(1);
+  const PAGE_SIZE = 24;
 
   // Property Details state (InventoryItemAssessment + history + linkedCustomers)
   const [selectedDetail, setSelectedDetail] = useState<{ item: any; history: any[]; linkedCustomers: any[] } | null>(null);
@@ -113,7 +122,7 @@ export const PropertyDiscoveryPanel: React.FC<PropertyDiscoveryPanelProps> = ({
     const minArea = minAreaFilter.trim() ? Number(minAreaFilter) : null;
     const maxPrice = maxPriceFilter.trim() ? Number(maxPriceFilter) : null;
     const facing = facingFilter.trim().toLowerCase();
-    return items.filter(entry => {
+    const filtered = items.filter(entry => {
       const p = entry?.property || entry;
       if (facing && !String(p.facing || '').toLowerCase().includes(facing)) return false;
       const areaVal = Number(p.areaSqft ?? p.saleable_area_sqft ?? p.area_sqft ?? 0);
@@ -122,7 +131,77 @@ export const PropertyDiscoveryPanel: React.FC<PropertyDiscoveryPanelProps> = ({
       if (maxPrice !== null && !Number.isNaN(maxPrice) && (priceVal === null || priceVal > maxPrice)) return false;
       return true;
     });
-  }, [items, facingFilter, minAreaFilter, maxPriceFilter]);
+    return [...filtered].sort((a, b) => {
+      const pa = a?.property || a;
+      const pb = b?.property || b;
+      const priceA = pa.price !== null && pa.price !== undefined ? Number(pa.price) : Number.POSITIVE_INFINITY;
+      const priceB = pb.price !== null && pb.price !== undefined ? Number(pb.price) : Number.POSITIVE_INFINITY;
+      const areaA = Number(pa.areaSqft ?? pa.saleable_area_sqft ?? pa.area_sqft ?? 0);
+      const areaB = Number(pb.areaSqft ?? pb.saleable_area_sqft ?? pb.area_sqft ?? 0);
+      switch (sortBy) {
+        case 'PRICE_ASC':
+          return priceA - priceB;
+        case 'PRICE_DESC':
+          return (Number.isFinite(priceB) ? priceB : -1) - (Number.isFinite(priceA) ? priceA : -1);
+        case 'AREA_DESC':
+          return areaB - areaA;
+        case 'AREA_ASC':
+          return areaA - areaB;
+        case 'STATUS':
+          return String(pa.status || '').localeCompare(String(pb.status || ''));
+        case 'NUMBER_ASC':
+        default:
+          return String(pa.propertyNumber || '').localeCompare(String(pb.propertyNumber || ''), undefined, { numeric: true });
+      }
+    });
+  }, [items, facingFilter, minAreaFilter, maxPriceFilter, sortBy]);
+
+  useEffect(() => {
+    setPage(1);
+  }, [projectFilter, statusFilter, facingFilter, minAreaFilter, maxPriceFilter, searchQ, sortBy]);
+
+  const totalPages = Math.max(1, Math.ceil(filteredItems.length / PAGE_SIZE));
+  const safePage = Math.min(page, totalPages);
+  const pagedItems = useMemo(
+    () => filteredItems.slice((safePage - 1) * PAGE_SIZE, safePage * PAGE_SIZE),
+    [filteredItems, safePage]
+  );
+
+  const handleExportCsv = () => {
+    const safeCell = (val: unknown) => {
+      const str = String(val ?? '');
+      const neutralized = /^[=+\-@\t\r]/.test(str) ? `'${str}` : str;
+      return `"${neutralized.replace(/"/g, '""')}"`;
+    };
+    const headers = ['Property Number', 'Project', 'City', 'Type', 'Status', 'Area (sq.ft.)', 'Facing', 'Price (INR)', 'Price / sq.ft.'];
+    const lines = [
+      headers.map(safeCell).join(','),
+      ...filteredItems.map(entry => {
+        const p = entry?.property || entry;
+        const area = Number(p.areaSqft ?? p.saleable_area_sqft ?? p.area_sqft ?? 0);
+        const price = p.price !== null && p.price !== undefined ? Number(p.price) : null;
+        const ppsf = price !== null && area > 0 ? Math.round(price / area) : '';
+        return [
+          p.propertyNumber || '',
+          entry.projectName || '',
+          entry.projectCity || '',
+          p.propertyType || '',
+          p.status || '',
+          area > 0 ? area : '',
+          p.facing || '',
+          price !== null ? price : '',
+          ppsf,
+        ].map(safeCell).join(',');
+      }),
+    ];
+    const blob = new Blob([lines.join('\n')], { type: 'text/csv;charset=utf-8;' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `properties-directory-${new Date().toISOString().slice(0, 10)}.csv`;
+    a.click();
+    URL.revokeObjectURL(url);
+  };
 
   const handleOpenDetail = async (propertyId: string) => {
     setLoadingDetail(true);
@@ -185,11 +264,49 @@ export const PropertyDiscoveryPanel: React.FC<PropertyDiscoveryPanelProps> = ({
       <div className="card" style={{ padding: '1rem 1.15rem', display: 'flex', flexDirection: 'column', gap: '0.75rem' }}>
         <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '0.5rem' }}>
           <div style={{ fontWeight: 700, fontSize: '0.95rem', color: '#f8fafc', display: 'flex', alignItems: 'center', gap: '0.45rem' }}>
-            <Building2 size={16} color="var(--brand-gold)" /> Property Discovery ({filteredItems.length} of {totalItems})
+            <Building2 size={16} color="var(--brand-gold)" /> Property Directory ({filteredItems.length} of {totalItems})
           </div>
-          <button type="button" className="btn btn-secondary btn-sm" onClick={() => void loadDiscovery()} disabled={loading}>
-            <RefreshCw size={13} /> {loading ? 'Loading…' : 'Refresh'}
-          </button>
+          <div style={{ display: 'flex', alignItems: 'center', gap: '0.45rem', flexWrap: 'wrap' }}>
+            <select
+              aria-label="Sort properties"
+              value={sortBy}
+              onChange={e => setSortBy(e.target.value as any)}
+              style={{ fontSize: '0.78rem', padding: '0.32rem 0.6rem' }}
+            >
+              <option value="NUMBER_ASC">Sort: Plot / Unit #</option>
+              <option value="PRICE_ASC">Sort: Price (Low → High)</option>
+              <option value="PRICE_DESC">Sort: Price (High → Low)</option>
+              <option value="AREA_DESC">Sort: Size (Largest)</option>
+              <option value="AREA_ASC">Sort: Size (Smallest)</option>
+              <option value="STATUS">Sort: Availability</option>
+            </select>
+            <div style={{ display: 'inline-flex', border: '1px solid var(--border-medium)', borderRadius: 6, overflow: 'hidden' }} role="group" aria-label="View mode">
+              <button
+                type="button"
+                className={`btn btn-sm ${viewMode === 'TABLE' ? 'btn-primary' : 'btn-secondary'}`}
+                onClick={() => setViewMode('TABLE')}
+                style={{ borderRadius: 0, border: 'none' }}
+                title="Table View"
+              >
+                <List size={13} /> Table
+              </button>
+              <button
+                type="button"
+                className={`btn btn-sm ${viewMode === 'GRID' ? 'btn-primary' : 'btn-secondary'}`}
+                onClick={() => setViewMode('GRID')}
+                style={{ borderRadius: 0, border: 'none' }}
+                title="Grid View"
+              >
+                <LayoutGrid size={13} /> Grid
+              </button>
+            </div>
+            <button type="button" className="btn btn-secondary btn-sm" onClick={handleExportCsv} disabled={filteredItems.length === 0}>
+              <Download size={13} /> Export CSV
+            </button>
+            <button type="button" className="btn btn-secondary btn-sm" onClick={() => void loadDiscovery()} disabled={loading}>
+              <RefreshCw size={13} /> {loading ? 'Loading…' : 'Refresh'}
+            </button>
+          </div>
         </div>
 
         <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(min(165px, 100%), 1fr))', gap: '0.55rem' }}>
@@ -266,6 +383,60 @@ export const PropertyDiscoveryPanel: React.FC<PropertyDiscoveryPanelProps> = ({
             <div style={{ padding: '1.75rem', textAlign: 'center', color: 'var(--text-muted)', fontSize: '0.86rem' }}>
               No properties match the selected discovery filters.
             </div>
+          ) : viewMode === 'GRID' ? (
+            <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(220px, 1fr))', gap: '0.75rem' }}>
+              {pagedItems.map(entry => {
+                const p = entry?.property || entry;
+                const stKey = String(p.status || 'AVAILABLE').toUpperCase();
+                const badge = STATUS_BADGE[stKey] || STATUS_BADGE.BLOCKED;
+                const areaNum = Number(p.areaSqft ?? p.saleable_area_sqft ?? p.area_sqft ?? 0);
+                const priceNum = p.price !== null && p.price !== undefined ? Number(p.price) : null;
+                const ratePerSqft = priceNum !== null && areaNum > 0 ? Math.round(priceNum / areaNum) : null;
+                return (
+                  <div
+                    key={p.id}
+                    style={{
+                      background: '#0f172a',
+                      border: '1px solid var(--border-subtle)',
+                      borderRadius: 10,
+                      padding: '0.85rem',
+                      display: 'flex',
+                      flexDirection: 'column',
+                      gap: '0.45rem',
+                    }}
+                  >
+                    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '0.4rem' }}>
+                      <strong style={{ color: '#fff', fontSize: '0.92rem' }}>{p.propertyNumber}</strong>
+                      <span style={{ fontSize: '0.68rem', fontWeight: 700, padding: '0.14rem 0.45rem', borderRadius: 999, color: badge.color, background: badge.bg }}>
+                        {stKey}
+                      </span>
+                    </div>
+                    <div style={{ fontSize: '0.75rem', color: 'var(--text-muted)' }}>
+                      {entry.projectName || 'Project'}{entry.projectCity ? ` · ${entry.projectCity}` : ''}
+                    </div>
+                    <div style={{ fontSize: '0.8rem', color: '#cbd5e1' }}>
+                      {areaNum > 0 ? `${areaNum.toLocaleString()} sq.ft.` : 'Size N/A'} · {p.facing || 'Facing N/A'}
+                    </div>
+                    <div style={{ fontSize: '0.84rem', fontWeight: 700, color: 'var(--brand-gold)' }}>
+                      {priceNum !== null ? `₹${priceNum.toLocaleString('en-IN')}` : 'Price Not Listed'}
+                      {ratePerSqft ? (
+                        <span style={{ fontSize: '0.72rem', fontWeight: 500, color: 'var(--text-muted)', marginLeft: '0.35rem' }}>
+                          (₹{ratePerSqft.toLocaleString('en-IN')}/sq.ft)
+                        </span>
+                      ) : null}
+                    </div>
+                    <button
+                      type="button"
+                      className="btn btn-secondary btn-sm"
+                      onClick={() => void handleOpenDetail(p.id)}
+                      style={{ marginTop: 'auto' }}
+                    >
+                      <Eye size={13} /> View Details
+                    </button>
+                  </div>
+                );
+              })}
+            </div>
           ) : (
             <div className="saas-table-wrap">
               <table className="inventory-table" style={{ width: '100%' }}>
@@ -276,14 +447,18 @@ export const PropertyDiscoveryPanel: React.FC<PropertyDiscoveryPanelProps> = ({
                     <th>Area</th>
                     <th>Facing</th>
                     <th>Price</th>
+                    <th>Price / sq.ft.</th>
                     <th>Action</th>
                   </tr>
                 </thead>
                 <tbody>
-                  {filteredItems.slice(0, 80).map(entry => {
+                  {pagedItems.map(entry => {
                     const p = entry?.property || entry;
                     const stKey = String(p.status || 'AVAILABLE').toUpperCase();
                     const badge = STATUS_BADGE[stKey] || STATUS_BADGE.BLOCKED;
+                    const areaNum = Number(p.areaSqft ?? p.saleable_area_sqft ?? p.area_sqft ?? 0);
+                    const priceNum = p.price !== null && p.price !== undefined ? Number(p.price) : null;
+                    const ratePerSqft = priceNum !== null && areaNum > 0 ? Math.round(priceNum / areaNum) : null;
                     return (
                       <tr key={p.id}>
                         <td>
@@ -297,9 +472,10 @@ export const PropertyDiscoveryPanel: React.FC<PropertyDiscoveryPanelProps> = ({
                             {stKey}
                           </span>
                         </td>
-                        <td>{p.areaSqft ? `${Number(p.areaSqft).toLocaleString()} sq.ft.` : 'Missing'}</td>
+                        <td>{areaNum > 0 ? `${areaNum.toLocaleString()} sq.ft.` : 'Missing'}</td>
                         <td>{p.facing || 'Missing'}</td>
-                        <td>{p.price !== null && p.price !== undefined ? `₹${Number(p.price).toLocaleString()}` : 'Not Listed'}</td>
+                        <td>{priceNum !== null ? `₹${priceNum.toLocaleString('en-IN')}` : 'Not Listed'}</td>
+                        <td>{ratePerSqft ? `₹${ratePerSqft.toLocaleString('en-IN')}` : '—'}</td>
                         <td>
                           <button
                             type="button"
@@ -314,6 +490,25 @@ export const PropertyDiscoveryPanel: React.FC<PropertyDiscoveryPanelProps> = ({
                   })}
                 </tbody>
               </table>
+            </div>
+          )}
+
+          {!loading && filteredItems.length > PAGE_SIZE && (
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginTop: '0.85rem', paddingTop: '0.7rem', borderTop: '1px solid var(--border-subtle)', fontSize: '0.8rem', color: 'var(--text-muted)' }}>
+              <span>
+                Showing {(safePage - 1) * PAGE_SIZE + 1}–{Math.min(safePage * PAGE_SIZE, filteredItems.length)} of {filteredItems.length}
+              </span>
+              <div style={{ display: 'flex', alignItems: 'center', gap: '0.4rem' }}>
+                <button type="button" className="btn btn-secondary btn-sm" disabled={safePage <= 1} onClick={() => setPage(p => Math.max(1, p - 1))}>
+                  <ChevronLeft size={13} /> Prev
+                </button>
+                <span style={{ color: '#e2e8f0', fontWeight: 600 }}>
+                  Page {safePage} / {totalPages}
+                </span>
+                <button type="button" className="btn btn-secondary btn-sm" disabled={safePage >= totalPages} onClick={() => setPage(p => Math.min(totalPages, p + 1))}>
+                  Next <ChevronRight size={13} />
+                </button>
+              </div>
             </div>
           )}
         </div>

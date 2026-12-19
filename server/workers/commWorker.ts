@@ -16,7 +16,16 @@ import { fileURLToPath } from 'url';
 import { config } from '../config.ts';
 import { closeDb, getDb } from '../db/database.ts';
 import { runMigrations } from '../db/migrations.ts';
-import { assertRestrictedApplicationRole, closePostgresPool, isPostgresEnabled } from '../db/postgres/pool.ts';
+import {
+  acquirePostgresClient,
+  assertRestrictedApplicationRole,
+  classifyPostgresError,
+  closePostgresPool,
+  isPostgresEnabled,
+  isPostgresSslEnabled,
+  isRestrictedRoleEnforced,
+  validateConfiguredAppConnection,
+} from '../db/postgres/pool.ts';
 import { withPostgresTransaction } from '../db/postgres/transaction.ts';
 import { runScopedRead, ScopeContext } from '../repositories/types.ts';
 import { OutboxMessageRecord, universalCommEngine } from '../services/communications/universalCommEngine.ts';
@@ -386,22 +395,28 @@ export async function getWorkerHealthMetricsAsync(ctx?: ScopeContext) {
 // Standalone entrypoint when executed via `npm run worker:comm`
 async function startStandaloneWorker() {
   if (isPostgresEnabled()) {
-    const hasConn = Boolean(process.env.DATABASE_APP_URL || config.postgres.appDatabaseUrl || process.env.DATABASE_URL || config.postgres.databaseUrl);
-    if (!hasConn) {
-      throw new Error('DATABASE_APP_URL is required for communication worker when POSTGRES_ENABLED=true.');
+    const validation = validateConfiguredAppConnection(true);
+    if (!validation.valid) {
+      throw new Error(
+        `[${validation.code || 'INVALID_CONNECTION_URL'}] ${validation.error || 'DATABASE_WORKER_URL / DATABASE_APP_URL is invalid.'}${validation.hint ? ` Hint: ${validation.hint}` : ''}`
+      );
     }
-    if (config.nodeEnv === 'production' && !config.postgres.ssl) {
+    if (config.nodeEnv === 'production' && !isPostgresSslEnabled()) {
       throw new Error('DATABASE_SSL=true is required in production for communication worker.');
     }
-    const enforceRestricted =
-      config.nodeEnv === 'production' ||
-      process.env.POSTGRES_ENFORCE_RESTRICTED_ROLE === 'true' ||
-      Boolean(process.env.DATABASE_APP_URL || config.postgres.appDatabaseUrl);
-    if (enforceRestricted) {
-      const role = await assertRestrictedApplicationRole();
-      console.log(`[CommWorker] Verified restricted PostgreSQL role '${role.roleName}' (NOBYPASSRLS).`);
+    if (isRestrictedRoleEnforced()) {
+      const client = await acquirePostgresClient(true);
+      try {
+        const role = await assertRestrictedApplicationRole(client);
+        console.log(`[CommWorker] Verified restricted PostgreSQL role '${role.roleName}' (NOBYPASSRLS).`);
+      } finally {
+        client.release();
+      }
     }
   } else {
+    if (config.nodeEnv === 'production') {
+      throw new Error('Production communication worker requires POSTGRES_ENABLED=true.');
+    }
     runMigrations(getDb());
   }
 
@@ -443,7 +458,9 @@ async function startStandaloneWorker() {
 const isDirectMain = process.argv[1] && fileURLToPath(import.meta.url) === process.argv[1];
 if (isDirectMain) {
   startStandaloneWorker().catch(async err => {
-    console.error('[CommWorker] Fatal startup error:', err?.message || err);
+    const classified = isPostgresEnabled() ? classifyPostgresError(err) : null;
+    console.error('[CommWorker] Fatal startup error:', classified ? `${classified.code}: ${classified.message}` : err?.message || err);
+    if (classified?.hint) console.error('[CommWorker] Diagnostic hint:', classified.hint);
     try {
       if (isPostgresEnabled()) await closePostgresPool();
     } catch {}

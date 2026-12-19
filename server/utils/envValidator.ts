@@ -1,4 +1,5 @@
 import { config } from '../config.ts';
+import { validatePostgresConnectionString } from '../db/postgres/pool.ts';
 import { isMasterEncryptionKeyConfigured } from '../services/communications/providers/credentialVault.ts';
 import { validatePublicOrigin } from '../services/relationship/publicUrlPolicy.ts';
 
@@ -8,6 +9,8 @@ export interface EnvValidationResult {
   configuredItems: {
     postgresEnabled: boolean;
     postgresAppConnection: boolean;
+    postgresConnectionUrlValid: boolean;
+    postgresTargetSummary: string | null;
     postgresRestrictedRoleEnforced: boolean;
     supabaseUrl: boolean;
     supabaseAnonKey: boolean;
@@ -38,9 +41,14 @@ export function validateEnvironment(): EnvValidationResult {
 
   const isSupabaseFullyConfigured = hasSupabaseUrl && (hasSupabaseAnon || hasSupabaseService);
   const isProduction = config.nodeEnv === 'production';
-  const postgresEnabled = config.postgres.enabled;
-  const hasPostgresAppConnection = Boolean(config.postgres.appDatabaseUrl || config.postgres.databaseUrl);
+  const postgresEnabled = Boolean(config.postgres.enabled);
+  const postgresSslEnabled = Boolean(config.postgres.ssl);
+  const resolvedAppUrl = config.postgres.appDatabaseUrl || config.postgres.databaseUrl || '';
+  const resolvedSourceVar = config.postgres.appDatabaseUrl ? 'DATABASE_APP_URL' : 'DATABASE_URL';
+  const hasPostgresAppConnection = Boolean(resolvedAppUrl);
   const restrictedRoleEnforced = Boolean(config.postgres.enforceRestrictedRole || config.postgres.appDatabaseUrl);
+  let postgresConnectionUrlValid = false;
+  let postgresTargetSummary: string | null = null;
 
   if (!hasGroqKey) {
     warnings.push('GROQ_API_KEY is not configured. AI assistant will operate using verified deterministic rule-based tool execution.');
@@ -69,8 +77,24 @@ export function validateEnvironment(): EnvValidationResult {
   if (postgresEnabled) {
     if (!hasPostgresAppConnection) {
       errors.push('DATABASE_APP_URL or DATABASE_URL is required when POSTGRES_ENABLED=true.');
+    } else {
+      const connValidation = validatePostgresConnectionString(resolvedAppUrl, resolvedSourceVar, {
+        requireSsl: postgresSslEnabled,
+      });
+      postgresConnectionUrlValid = connValidation.valid;
+      if (connValidation.metadata.host) {
+        postgresTargetSummary = `${connValidation.metadata.username || '?'}@${connValidation.metadata.host}:${connValidation.metadata.port || 5432}/${connValidation.metadata.database || '?'} (SSL ${postgresSslEnabled ? 'ON' : 'OFF'}, via ${connValidation.metadata.sourceEnvVar})`;
+      }
+      if (!connValidation.valid) {
+        errors.push(
+          `${connValidation.error || 'PostgreSQL connection string is invalid.'}${connValidation.hint ? ` ${connValidation.hint}` : ''}`
+        );
+      }
+      for (const w of connValidation.warnings) {
+        warnings.push(w);
+      }
     }
-    if (isProduction && !config.postgres.ssl) {
+    if (isProduction && !postgresSslEnabled) {
       errors.push('DATABASE_SSL=true is required in production when POSTGRES_ENABLED=true.');
     }
     if (isProduction && !restrictedRoleEnforced) {
@@ -131,6 +155,8 @@ export function validateEnvironment(): EnvValidationResult {
     configuredItems: {
       postgresEnabled,
       postgresAppConnection: hasPostgresAppConnection,
+      postgresConnectionUrlValid,
+      postgresTargetSummary,
       postgresRestrictedRoleEnforced: restrictedRoleEnforced,
       supabaseUrl: hasSupabaseUrl,
       supabaseAnonKey: hasSupabaseAnon,
@@ -155,6 +181,9 @@ export function printStartupStatus(validation: EnvValidationResult) {
   console.log(` Environment:              ${config.nodeEnv}`);
   console.log(` Primary Database Target:  ${validation.databaseProvider.toUpperCase()}`);
   console.log(` Direct PostgreSQL Mode:   ${validation.configuredItems.postgresEnabled ? '✓ Enabled' : '✗ Disabled (Legacy SQLite/Supabase)'}`);
+  if (validation.configuredItems.postgresEnabled) {
+    console.log(` PostgreSQL Target:        ${validation.configuredItems.postgresTargetSummary || (validation.configuredItems.postgresConnectionUrlValid ? '✓ Valid URL' : '✗ Invalid / Missing URL')}`);
+  }
   console.log(` Restricted App Role:      ${validation.configuredItems.postgresRestrictedRoleEnforced ? '✓ Enforced' : '⚠ Not enforced'}`);
   console.log(` Supabase URL:             ${validation.configuredItems.supabaseUrl ? '✓ Configured' : '✗ Missing'}`);
   console.log(` Supabase Anon/Public Key: ${validation.configuredItems.supabaseAnonKey ? '✓ Configured' : '✗ Missing'}`);
