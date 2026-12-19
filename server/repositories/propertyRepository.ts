@@ -502,4 +502,107 @@ export const propertyRepository = {
       return deletedCount;
     }, tx);
   },
+
+  async restoreProperty(ctx: ScopeContext, propertyId: string, reason: string, tx?: DbExecutor) {
+    assertStaffContext(ctx);
+    return runScopedWrite(ctx, async db => {
+      const existing = await this.getPropertyById(ctx, propertyId, true, db);
+      if (!existing) throw new TenantDomainError(404, 'PROPERTY_NOT_FOUND', `Property ${propertyId} not found.`);
+
+      const now = new Date().toISOString();
+      await db.query(
+        `UPDATE properties
+         SET is_archived = false, superseded_reason = NULL, updated_at = $3::timestamptz
+         WHERE organization_id = $1 AND id = $2`,
+        [ctx.organizationId, propertyId, now]
+      );
+
+      await auditRepository.recordAuditLog(ctx, {
+        entityType: 'PROPERTY',
+        entityId: propertyId,
+        projectId: existing.project_id,
+        action: 'RESTORE',
+        oldValues: { is_archived: 1 },
+        newValues: { is_archived: 0, reason },
+      }, db);
+
+      return (await this.getPropertyById(ctx, propertyId, true, db))!;
+    }, tx);
+  },
+
+  async safeDeleteProperty(
+    ctx: ScopeContext,
+    propertyId: string,
+    input: { confirmation: string; reason: string },
+    tx?: DbExecutor
+  ): Promise<{ deleted: boolean; propertyId: string; propertyNumber: string }> {
+    assertStaffContext(ctx);
+    return runScopedWrite(ctx, async db => {
+      const existing = await this.getPropertyById(ctx, propertyId, true, db);
+      if (!existing) throw new TenantDomainError(404, 'PROPERTY_NOT_FOUND', `Property ${propertyId} not found.`);
+
+      const expectedConf = `DELETE ${String(existing.property_number).trim().toUpperCase()}`;
+      if (String(input.confirmation || '').trim().toUpperCase() !== expectedConf) {
+        throw new TenantDomainError(
+          400,
+          'CONFIRMATION_MISMATCH',
+          `Explicit confirmation required. Provide confirmation: '${expectedConf}'.`
+        );
+      }
+
+      const dependents: string[] = [];
+      const purchaseRes = await db.query<{ c: number }>(
+        `SELECT COUNT(*)::int AS c FROM customer_purchases WHERE organization_id = $1::uuid AND property_id = $2`,
+        [ctx.organizationId, propertyId]
+      );
+      const purchaseCnt = Number(purchaseRes.rows[0]?.c || 0);
+      if (purchaseCnt > 0) dependents.push(`${purchaseCnt} customer purchase record(s)`);
+
+      const histRes = await db.query<{ c: number }>(
+        `SELECT COUNT(*)::int AS c FROM inventory_status_history WHERE organization_id = $1::uuid AND property_id = $2`,
+        [ctx.organizationId, propertyId]
+      );
+      const statusHistCnt = Number(histRes.rows[0]?.c || 0);
+      if (statusHistCnt > 0) dependents.push(`${statusHistCnt} inventory status history entry/entries`);
+
+      const matchRes = await db.query<{ c: number }>(
+        `SELECT COUNT(*)::int AS c FROM property_matching_runs WHERE organization_id = $1::uuid AND results_snapshot::text LIKE $2`,
+        [ctx.organizationId, `%${propertyId}%`]
+      );
+      const matchCnt = Number(matchRes.rows[0]?.c || 0);
+      if (matchCnt > 0) dependents.push(`${matchCnt} property matching history run(s)`);
+
+      if (['BOOKED', 'REGISTERED', 'SOLD'].includes(String(existing.status || '').toUpperCase())) {
+        dependents.push(`current non-available business status '${existing.status}'`);
+      }
+
+      if (dependents.length > 0) {
+        throw new TenantDomainError(
+          409,
+          'DEPENDENT_RECORDS_EXIST',
+          `Cannot physically delete property '${existing.property_number}' because dependent business history exists (${dependents.join('; ')}). Archive this property instead to preserve audit & customer history.`
+        );
+      }
+
+      await db.query(
+        `DELETE FROM property_geometry WHERE organization_id = $1::uuid AND property_id = $2`,
+        [ctx.organizationId, propertyId]
+      );
+      await db.query(
+        `DELETE FROM properties WHERE organization_id = $1::uuid AND id = $2`,
+        [ctx.organizationId, propertyId]
+      );
+
+      await auditRepository.recordAuditLog(ctx, {
+        entityType: 'PROPERTY',
+        entityId: propertyId,
+        projectId: existing.project_id,
+        action: 'SAFE_DELETE',
+        oldValues: { property_number: existing.property_number, status: existing.status, is_archived: existing.is_archived },
+        newValues: { deleted: true, reason: input.reason || 'Confirmed permanent deletion of unreferenced property' },
+      }, db);
+
+      return { deleted: true, propertyId, propertyNumber: existing.property_number };
+    }, tx);
+  },
 };

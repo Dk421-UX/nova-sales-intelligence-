@@ -6,6 +6,7 @@
 import crypto from 'crypto';
 import { getDb } from '../../db/database.ts';
 import { isPostgresEnabled } from '../../db/postgres/pool.ts';
+import { withPostgresTransaction } from '../../db/postgres/transaction.ts';
 import { assertStaffContext, runScopedRead, runScopedWrite, ScopeContext } from '../../repositories/types.ts';
 import { TenantDomainError } from '../tenant/types.ts';
 import { decryptProviderSecret } from './providers/credentialVault.ts';
@@ -513,6 +514,58 @@ function loadTenantProviderConfigSqlite(organizationId: string, channel: Univers
   }
 }
 
+async function loadTenantProviderConfig(organizationId: string, channel: UniversalCommChannel): Promise<DecryptedProviderRuntimeConfig | null> {
+  if (!isPostgresEnabled()) {
+    return loadTenantProviderConfigSqlite(organizationId, channel);
+  }
+  const execCh = channelToExecutionChannel(channel);
+  if (!execCh) return null;
+  try {
+    const row = await withPostgresTransaction(
+      { readOnly: true, tenantContext: { source: 'system', organizationId } },
+      async db => {
+        const res = await db.query<any>(
+          `SELECT * FROM comm_provider_configs
+           WHERE organization_id = $1::uuid AND channel_type = $2 AND is_enabled = true
+           ORDER BY updated_at DESC LIMIT 1`,
+          [organizationId, execCh]
+        );
+        return res.rows[0] || null;
+      }
+    );
+    if (!row) return null;
+    let secretValue: string | null = null;
+    let webhookSecret: string | null = null;
+    try {
+      if (row.encrypted_secret) secretValue = decryptProviderSecret(row.encrypted_secret);
+    } catch {}
+    try {
+      if (row.encrypted_webhook_secret) webhookSecret = decryptProviderSecret(row.encrypted_webhook_secret);
+    } catch {}
+    const providerName = String(row.provider_name) as ProviderName;
+    return {
+      id: String(row.id),
+      organizationId: String(row.organization_id),
+      channelType: row.channel_type as ExecutionChannelType,
+      providerName,
+      displayLabel: String(row.display_label || providerName),
+      isEnabled: Boolean(row.is_enabled),
+      isMock: providerName.startsWith('mock_'),
+      senderIdentifier: row.sender_identifier ?? null,
+      senderVerified: Boolean(row.sender_verified),
+      businessAccountId: row.business_account_id ?? null,
+      apiVersion: row.api_version ?? null,
+      endpointUrl: row.endpoint_url ?? null,
+      rateLimitPerMinute: Number(row.rate_limit_per_minute || 60),
+      secretValue,
+      webhookSecret,
+      metadata: parseJsonSafe<Record<string, unknown>>(row.metadata_json, {}),
+    };
+  } catch {
+    return null;
+  }
+}
+
 export const universalCommEngine = {
   /**
    * Enqueues a message into the durable transactional outbox.
@@ -724,7 +777,6 @@ export const universalCommEngine = {
     msg: OutboxMessageRecord,
     opts?: { simulateFailure?: 'RETRYABLE' | 'NON_RETRYABLE' | null }
   ): Promise<{ finalStatus: OutboxMessageStatus; providerMessageId: string | null }> {
-    const db = getDb();
     const now = new Date().toISOString();
     const nextAttempt = msg.attemptCount + 1;
 
@@ -759,7 +811,7 @@ export const universalCommEngine = {
       errorCode = res.errorCode || null;
       errorMessage = res.errorMessage || null;
     } else if (msg.channel === 'EMAIL') {
-      const cfg = loadTenantProviderConfigSqlite(msg.organizationId, 'EMAIL');
+      const cfg = await loadTenantProviderConfig(msg.organizationId, 'EMAIL');
       const isMock = process.env.NODE_ENV === 'test' || msg.providerName === 'mock_email' || Boolean(cfg?.isMock);
       const emailCfg: UnifiedEmailConfig = isMock
         ? { mode: 'mock', fromAddress: cfg?.senderIdentifier || 'noreply@viyaan.ai', fromName: cfg?.displayLabel || 'VIYAAN AI' }
@@ -795,7 +847,7 @@ export const universalCommEngine = {
       errorMessage = res.errorMessage || null;
     } else {
       // WHATSAPP, SMS, TELEGRAM via existing providerRegistry adapters
-      const cfg = loadTenantProviderConfigSqlite(msg.organizationId, msg.channel);
+      const cfg = await loadTenantProviderConfig(msg.organizationId, msg.channel);
       const providerKey = (cfg?.providerName || msg.providerName || defaultProviderForChannel(msg.channel, process.env.NODE_ENV === 'test')) as ProviderName;
       const adapter = getProviderAdapter(providerKey);
       const runtimeCfg: DecryptedProviderRuntimeConfig = cfg || {
@@ -833,6 +885,154 @@ export const universalCommEngine = {
       errorCode = submitRes.errorCode || null;
       errorMessage = submitRes.errorMessage || null;
     }
+
+    if (isPostgresEnabled()) {
+      if (accepted) {
+        await withPostgresTransaction(
+          { tenantContext: { source: 'system', organizationId: msg.organizationId } },
+          async db => {
+            await db.query(
+              `UPDATE comm_outbox_messages
+               SET status = 'SENT', attempt_count = $1, provider_message_id = $2, sent_at = $3::timestamptz,
+                   lease_owner = NULL, lease_expires_at = NULL, error_class = NULL, error_code = NULL, error_message = NULL, updated_at = $3::timestamptz
+               WHERE id = $4 AND organization_id = $5::uuid`,
+              [nextAttempt, providerMessageId, now, msg.id, msg.organizationId]
+            );
+            await db.query(
+              `INSERT INTO comm_outbox_events (id, organization_id, message_id, previous_status, new_status, event_source, detail, metadata_json, created_at)
+               VALUES ($1, $2::uuid, $3, 'PROCESSING', 'SENT', 'WORKER_DISPATCH', $4, '{}'::jsonb, $5::timestamptz)`,
+              [
+                `coev_${crypto.randomUUID().slice(0, 12)}`,
+                msg.organizationId,
+                msg.id,
+                `Provider accepted submission (providerMessageId=${providerMessageId || 'n/a'}). Awaiting delivery receipt.`,
+                now,
+              ]
+            );
+
+            const delStatus = msg.channel === 'WEB_PUSH' ? 'ACCEPTED_BY_PUSH_SERVICE' : 'SENT';
+            await db.query(
+              `UPDATE business_update_deliveries
+               SET delivery_status = $1, provider_message_id = COALESCE($2, provider_message_id), error_message = NULL, updated_at = $3::timestamptz
+               WHERE organization_id = $4::uuid AND outbox_message_id = $5`,
+              [delStatus, providerMessageId, now, msg.organizationId, msg.id]
+            );
+            await db.query(
+              `UPDATE comm_distribution_items
+               SET status = 'PROVIDER_ACCEPTED', provider_message_id = COALESCE($1, provider_message_id), error_message = NULL, updated_at = $2::timestamptz
+               WHERE organization_id = $3::uuid AND outbox_message_id = $4`,
+              [providerMessageId, now, msg.organizationId, msg.id]
+            );
+            if (msg.customerId) {
+              await db.query(
+                `UPDATE customer_relationship_spaces SET last_shared_at = $1::timestamptz, updated_at = $1::timestamptz
+                 WHERE organization_id = $2::uuid AND customer_id = $3`,
+                [now, msg.organizationId, msg.customerId]
+              );
+              const label =
+                msg.channel === 'WEB_PUSH'
+                  ? 'Browser notification accepted by push service'
+                  : msg.channel === 'WHATSAPP'
+                    ? 'WhatsApp message accepted by provider'
+                    : `${msg.channel} message accepted by provider`;
+              await db.query(
+                `INSERT INTO customer_activities (
+                   id, organization_id, customer_id, activity_type, title, details, source, dedupe_key, performed_by, occurred_at, created_at
+                 ) VALUES ($1, $2::uuid, $3, $4, $5, $6::jsonb, 'COMM_WORKER', $7, NULL, $8::timestamptz, $8::timestamptz)
+                 ON CONFLICT (organization_id, dedupe_key) DO NOTHING`,
+                [
+                  `act_${crypto.randomUUID().slice(0, 12)}`,
+                  msg.organizationId,
+                  msg.customerId,
+                  msg.channel === 'WEB_PUSH' ? 'NOTIFICATION_ACCEPTED' : 'COMM_SENT',
+                  label,
+                  JSON.stringify({ outboxMessageId: msg.id, channel: msg.channel, providerMessageId, subject: msg.subject }),
+                  `outbox_sent:${msg.id}`,
+                  now,
+                ]
+              );
+            }
+          }
+        );
+        return { finalStatus: 'SENT', providerMessageId };
+      }
+
+      const canRetry = failureClass === 'RETRYABLE' && nextAttempt < msg.maxAttempts;
+      const finalStatus: OutboxMessageStatus = canRetry ? 'RETRY_WAIT' : 'FAILED';
+      const nextRetryAt = canRetry ? new Date(Date.now() + computeExponentialBackoffMs(nextAttempt)).toISOString() : null;
+      const deadLetteredAt = !canRetry ? now : null;
+
+      await withPostgresTransaction(
+        { tenantContext: { source: 'system', organizationId: msg.organizationId } },
+        async db => {
+          await db.query(
+            `UPDATE comm_outbox_messages
+             SET status = $1, attempt_count = $2, next_retry_at = $3::timestamptz, lease_owner = NULL, lease_expires_at = NULL,
+                 error_class = $4, error_code = $5, error_message = $6, dead_lettered_at = $7::timestamptz, updated_at = $8::timestamptz
+             WHERE id = $9 AND organization_id = $10::uuid`,
+            [
+              finalStatus,
+              nextAttempt,
+              nextRetryAt,
+              failureClass,
+              errorCode,
+              errorMessage,
+              deadLetteredAt,
+              now,
+              msg.id,
+              msg.organizationId,
+            ]
+          );
+          await db.query(
+            `INSERT INTO comm_outbox_events (id, organization_id, message_id, previous_status, new_status, event_source, detail, metadata_json, created_at)
+             VALUES ($1, $2::uuid, $3, 'PROCESSING', $4, 'WORKER_DISPATCH', $5, '{}'::jsonb, $6::timestamptz)`,
+            [
+              `coev_${crypto.randomUUID().slice(0, 12)}`,
+              msg.organizationId,
+              msg.id,
+              finalStatus,
+              canRetry
+                ? `Retryable failure (${errorCode}); scheduled retry #${nextAttempt} at ${nextRetryAt}`
+                : `Dead-lettered after ${nextAttempt} attempt(s): ${errorMessage}`,
+              now,
+            ]
+          );
+          const delStatus = pushExpired ? 'EXPIRED' : finalStatus === 'RETRY_WAIT' ? 'QUEUED' : 'FAILED';
+          await db.query(
+            `UPDATE business_update_deliveries
+             SET delivery_status = $1, error_message = $2, updated_at = $3::timestamptz
+             WHERE organization_id = $4::uuid AND outbox_message_id = $5`,
+            [delStatus, errorMessage || errorCode || 'Delivery failed', now, msg.organizationId, msg.id]
+          );
+          await db.query(
+            `UPDATE comm_distribution_items
+             SET status = $1, error_message = $2, updated_at = $3::timestamptz
+             WHERE organization_id = $4::uuid AND outbox_message_id = $5`,
+            [finalStatus === 'RETRY_WAIT' ? 'QUEUED' : 'FAILED', errorMessage || errorCode || 'Delivery failed', now, msg.organizationId, msg.id]
+          );
+          if (!canRetry && msg.customerId) {
+            await db.query(
+              `INSERT INTO customer_activities (
+                 id, organization_id, customer_id, activity_type, title, details, source, dedupe_key, performed_by, occurred_at, created_at
+               ) VALUES ($1, $2::uuid, $3, 'NOTIFICATION_FAILED', $4, $5::jsonb, 'COMM_WORKER', $6, NULL, $7::timestamptz, $7::timestamptz)
+               ON CONFLICT (organization_id, dedupe_key) DO NOTHING`,
+              [
+                `act_${crypto.randomUUID().slice(0, 12)}`,
+                msg.organizationId,
+                msg.customerId,
+                pushExpired ? 'Browser push subscription expired and cleaned up' : `${msg.channel} delivery failed`,
+                JSON.stringify({ outboxMessageId: msg.id, channel: msg.channel, errorCode, errorMessage }),
+                `outbox_fail:${msg.id}`,
+                now,
+              ]
+            );
+          }
+        }
+      );
+      return { finalStatus, providerMessageId: null };
+    }
+
+    const db = getDb();
 
     if (accepted) {
       db.transaction(() => {
@@ -987,6 +1187,84 @@ export const universalCommEngine = {
       detail?: string | null;
     }
   ): Promise<{ applied: boolean; duplicate: boolean; messageId: string | null }> {
+    if (isPostgresEnabled()) {
+      return withPostgresTransaction(
+        { tenantContext: { source: 'system', organizationId } },
+        async db => {
+          const dup = await db.query(
+            `SELECT id FROM comm_outbox_events WHERE organization_id = $1::uuid AND provider_event_id = $2`,
+            [organizationId, input.providerEventId]
+          );
+          if (dup.rows[0]) {
+            return { applied: false, duplicate: true, messageId: null };
+          }
+          const msgRes = await db.query<any>(
+            `SELECT * FROM comm_outbox_messages WHERE organization_id = $1::uuid AND provider_message_id = $2 LIMIT 1`,
+            [organizationId, input.providerMessageId]
+          );
+          const msg = msgRes.rows[0];
+          if (!msg) {
+            return { applied: false, duplicate: false, messageId: null };
+          }
+          const now = new Date().toISOString();
+          await db.query(
+            `UPDATE comm_outbox_messages
+             SET status = $1, delivered_at = CASE WHEN $1 = 'DELIVERED' THEN $2::timestamptz ELSE delivered_at END, updated_at = $2::timestamptz
+             WHERE id = $3 AND organization_id = $4::uuid`,
+            [input.status, now, msg.id, organizationId]
+          );
+          await db.query(
+            `INSERT INTO comm_outbox_events (id, organization_id, message_id, previous_status, new_status, event_source, provider_event_id, detail, metadata_json, created_at)
+             VALUES ($1, $2::uuid, $3, $4, $5, 'DELIVERY_WEBHOOK', $6, $7, '{}'::jsonb, $8::timestamptz)`,
+            [
+              `coev_${crypto.randomUUID().slice(0, 12)}`,
+              organizationId,
+              msg.id,
+              msg.status,
+              input.status,
+              input.providerEventId,
+              input.detail || `Provider confirmed ${input.status}`,
+              now,
+            ]
+          );
+          await db.query(
+            `UPDATE business_update_deliveries
+             SET delivery_status = $1, error_message = CASE WHEN $1 = 'FAILED' THEN $2 ELSE error_message END, updated_at = $3::timestamptz
+             WHERE organization_id = $4::uuid AND outbox_message_id = $5`,
+            [input.status, input.detail || null, now, organizationId, msg.id]
+          );
+          await db.query(
+            `UPDATE comm_distribution_items
+             SET status = $1, delivered_at = CASE WHEN $1 = 'DELIVERED' THEN $2::timestamptz ELSE delivered_at END,
+                 error_message = CASE WHEN $1 = 'FAILED' THEN $3 ELSE error_message END, updated_at = $2::timestamptz
+             WHERE organization_id = $4::uuid AND outbox_message_id = $5`,
+            [input.status, now, input.detail || null, organizationId, msg.id]
+          );
+          if (msg.customer_id) {
+            await db.query(
+              `INSERT INTO customer_activities (
+                 id, organization_id, customer_id, activity_type, title, details, source, dedupe_key, performed_by, occurred_at, created_at
+               ) VALUES ($1, $2::uuid, $3, $4, $5, $6::jsonb, 'DELIVERY_WEBHOOK', $7, NULL, $8::timestamptz, $8::timestamptz)
+               ON CONFLICT (organization_id, dedupe_key) DO NOTHING`,
+              [
+                `act_${crypto.randomUUID().slice(0, 12)}`,
+                organizationId,
+                msg.customer_id,
+                input.status === 'DELIVERED' ? 'COMM_DELIVERED' : 'NOTIFICATION_FAILED',
+                input.status === 'DELIVERED'
+                  ? `${msg.channel} delivery confirmed by provider`
+                  : `${msg.channel} delivery failed (provider webhook)`,
+                JSON.stringify({ outboxMessageId: msg.id, providerMessageId: input.providerMessageId, providerEventId: input.providerEventId, status: input.status }),
+                `webhook:${input.providerEventId}`,
+                now,
+              ]
+            );
+          }
+          return { applied: true, duplicate: false, messageId: String(msg.id) };
+        }
+      );
+    }
+
     const db = getDb();
     const dup = db
       .prepare(`SELECT id FROM comm_outbox_events WHERE organization_id = ? AND provider_event_id = ?`)

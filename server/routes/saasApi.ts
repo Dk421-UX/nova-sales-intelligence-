@@ -361,6 +361,8 @@ saasRouter.post('/onboarding', rateLimit('onboard', 15, 15 * 60_000), optionalAu
       companyName: req.body.companyName,
       organizationSlug: req.body.organizationSlug,
       businessCategory: req.body.businessCategory,
+      businessEmail: req.body.businessEmail,
+      contactPhone: req.body.contactPhone,
       country: req.body.country,
       publicCatalogEnabled: req.body.publicCatalogEnabled,
     });

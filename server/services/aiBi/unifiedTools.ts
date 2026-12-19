@@ -1,4 +1,5 @@
 import { getDb } from '../../db/database.ts';
+import { isPostgresEnabled } from '../../db/postgres/pool.ts';
 import { campaignStudioRepository } from '../../repositories/campaignStudioRepository.ts';
 import { communicationRepository } from '../../repositories/communicationRepository.ts';
 import { customerRepository } from '../../repositories/customerRepository.ts';
@@ -7,7 +8,7 @@ import { executionRepository } from '../../repositories/executionRepository.ts';
 import { intelligenceRepository } from '../../repositories/intelligenceRepository.ts';
 import { qualityRepository } from '../../repositories/qualityRepository.ts';
 import { retentionRepository } from '../../repositories/retentionRepository.ts';
-import { ScopeContext } from '../../repositories/types.ts';
+import { runScopedRead, ScopeContext } from '../../repositories/types.ts';
 import { PermissionKey } from '../tenant/types.ts';
 
 export type UnifiedAiToolName =
@@ -708,17 +709,35 @@ export async function executeUnifiedAiTool(
     }
 
     case 'notification_enabled_customers': {
-      const db = getDb();
-      const rows = db
-        .prepare(
-          `SELECT c.id, c.customer_name, c.city, COUNT(s.id) AS device_count, MAX(s.updated_at) AS last_updated
-           FROM customers c
-           JOIN customer_web_push_subscriptions s ON s.organization_id = c.organization_id AND s.customer_id = c.id
-           WHERE c.organization_id = ? AND COALESCE(c.customer_status, 'ACTIVE') <> 'MERGED' AND s.status = 'ACTIVE'
-           GROUP BY c.id, c.customer_name, c.city
-           ORDER BY last_updated DESC`
-        )
-        .all(ctx.organizationId) as Array<{ id: string; customer_name: string; city: string | null; device_count: number; last_updated: string }>;
+      const rows = isPostgresEnabled()
+        ? await runScopedRead(ctx, async db => {
+            const res = await db.query<any>(
+              `SELECT c.id, c.customer_name, c.city, COUNT(s.id)::int AS device_count, MAX(s.updated_at) AS last_updated
+               FROM customers c
+               JOIN customer_web_push_subscriptions s ON s.organization_id = c.organization_id AND s.customer_id = c.id
+               WHERE c.organization_id = $1::uuid AND COALESCE(c.customer_status, 'ACTIVE') <> 'MERGED' AND s.status = 'ACTIVE'
+               GROUP BY c.id, c.customer_name, c.city
+               ORDER BY last_updated DESC`,
+              [ctx.organizationId]
+            );
+            return res.rows.map(r => ({
+              id: String(r.id),
+              customer_name: String(r.customer_name),
+              city: r.city ?? null,
+              device_count: Number(r.device_count || 0),
+              last_updated: String(r.last_updated),
+            }));
+          })
+        : (getDb()
+            .prepare(
+              `SELECT c.id, c.customer_name, c.city, COUNT(s.id) AS device_count, MAX(s.updated_at) AS last_updated
+               FROM customers c
+               JOIN customer_web_push_subscriptions s ON s.organization_id = c.organization_id AND s.customer_id = c.id
+               WHERE c.organization_id = ? AND COALESCE(c.customer_status, 'ACTIVE') <> 'MERGED' AND s.status = 'ACTIVE'
+               GROUP BY c.id, c.customer_name, c.city
+               ORDER BY last_updated DESC`
+            )
+            .all(ctx.organizationId) as Array<{ id: string; customer_name: string; city: string | null; device_count: number; last_updated: string }>);
 
       if (rows.length === 0) {
         return {
@@ -756,25 +775,94 @@ export async function executeUnifiedAiTool(
     }
 
     case 'customer_relationship_activity_summary': {
-      const db = getDb();
       const q = String(options?.question || '');
       let customer: any = null;
+      let space: any = null;
+      let latestUpd: any = null;
+      let acts: any[] = [];
 
-      if (options?.customerId) {
-        customer = db
-          .prepare(`SELECT id, customer_name, city, customer_status FROM customers WHERE organization_id = ? AND id = ?`)
-          .get(ctx.organizationId, options.customerId);
-      }
-      if (!customer && q) {
-        const allCusts = db
-          .prepare(`SELECT id, customer_name, city, customer_status FROM customers WHERE organization_id = ? AND COALESCE(customer_status, 'ACTIVE') <> 'MERGED' LIMIT 200`)
-          .all(ctx.organizationId) as any[];
-        const qLower = q.toLowerCase();
-        customer = allCusts.find(c => {
-          const full = String(c.customer_name || '').toLowerCase();
-          const first = full.split(/\s+/)[0];
-          return (full.length >= 3 && qLower.includes(full)) || (first.length >= 3 && new RegExp(`\\b${first.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\b`, 'i').test(qLower));
+      if (isPostgresEnabled()) {
+        const pgData = await runScopedRead(ctx, async db => {
+          let found: any = null;
+          if (options?.customerId) {
+            const cRes = await db.query<any>(
+              `SELECT id, customer_name, city, customer_status FROM customers WHERE organization_id = $1::uuid AND id = $2`,
+              [ctx.organizationId, options.customerId]
+            );
+            found = cRes.rows[0] || null;
+          }
+          if (!found && q) {
+            const listRes = await db.query<any>(
+              `SELECT id, customer_name, city, customer_status FROM customers WHERE organization_id = $1::uuid AND COALESCE(customer_status, 'ACTIVE') <> 'MERGED' LIMIT 200`,
+              [ctx.organizationId]
+            );
+            const qLower = q.toLowerCase();
+            found = listRes.rows.find(c => {
+              const full = String(c.customer_name || '').toLowerCase();
+              const first = full.split(/\s+/)[0];
+              return (full.length >= 3 && qLower.includes(full)) || (first.length >= 3 && new RegExp(`\\b${first.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\b`, 'i').test(qLower));
+            }) || null;
+          }
+          if (!found) return { found: null, space: null, latestUpd: null, acts: [] };
+          const sRes = await db.query<any>(
+            `SELECT id, status, last_accessed_at FROM customer_relationship_spaces WHERE organization_id = $1::uuid AND customer_id = $2`,
+            [ctx.organizationId, found.id]
+          );
+          const uRes = await db.query<any>(
+            `SELECT rendered_title, created_at, viewed_at FROM business_update_deliveries
+             WHERE organization_id = $1::uuid AND customer_id = $2 AND channel = 'PERSONAL_SPACE'
+             ORDER BY created_at DESC LIMIT 1`,
+            [ctx.organizationId, found.id]
+          );
+          const aRes = await db.query<any>(
+            `SELECT id, activity_type, title, occurred_at FROM customer_activities
+             WHERE organization_id = $1::uuid AND customer_id = $2
+             ORDER BY occurred_at DESC LIMIT 5`,
+            [ctx.organizationId, found.id]
+          );
+          return { found, space: sRes.rows[0] || null, latestUpd: uRes.rows[0] || null, acts: aRes.rows };
         });
+        customer = pgData.found;
+        space = pgData.space;
+        latestUpd = pgData.latestUpd;
+        acts = pgData.acts;
+      } else {
+        const db = getDb();
+        if (options?.customerId) {
+          customer = db
+            .prepare(`SELECT id, customer_name, city, customer_status FROM customers WHERE organization_id = ? AND id = ?`)
+            .get(ctx.organizationId, options.customerId);
+        }
+        if (!customer && q) {
+          const allCusts = db
+            .prepare(`SELECT id, customer_name, city, customer_status FROM customers WHERE organization_id = ? AND COALESCE(customer_status, 'ACTIVE') <> 'MERGED' LIMIT 200`)
+            .all(ctx.organizationId) as any[];
+          const qLower = q.toLowerCase();
+          customer = allCusts.find(c => {
+            const full = String(c.customer_name || '').toLowerCase();
+            const first = full.split(/\s+/)[0];
+            return (full.length >= 3 && qLower.includes(full)) || (first.length >= 3 && new RegExp(`\\b${first.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\b`, 'i').test(qLower));
+          });
+        }
+        if (customer) {
+          space = db
+            .prepare(`SELECT id, status, last_accessed_at FROM customer_relationship_spaces WHERE organization_id = ? AND customer_id = ?`)
+            .get(ctx.organizationId, customer.id) as any;
+          latestUpd = db
+            .prepare(
+              `SELECT rendered_title, created_at, viewed_at FROM business_update_deliveries
+               WHERE organization_id = ? AND customer_id = ? AND channel = 'PERSONAL_SPACE'
+               ORDER BY created_at DESC LIMIT 1`
+            )
+            .get(ctx.organizationId, customer.id) as any;
+          acts = db
+            .prepare(
+              `SELECT id, activity_type, title, occurred_at FROM customer_activities
+               WHERE organization_id = ? AND customer_id = ?
+               ORDER BY occurred_at DESC LIMIT 5`
+            )
+            .all(ctx.organizationId, customer.id) as any[];
+        }
       }
 
       if (!customer) {
@@ -789,24 +877,6 @@ export async function executeUnifiedAiTool(
           suggestedNextAction: 'Select a customer in Customer Directory to inspect their complete Customer 360 profile.',
         };
       }
-
-      const space = db
-        .prepare(`SELECT id, status, last_accessed_at FROM customer_relationship_spaces WHERE organization_id = ? AND customer_id = ?`)
-        .get(ctx.organizationId, customer.id) as any;
-      const latestUpd = db
-        .prepare(
-          `SELECT rendered_title, created_at, viewed_at FROM business_update_deliveries
-           WHERE organization_id = ? AND customer_id = ? AND channel = 'PERSONAL_SPACE'
-           ORDER BY created_at DESC LIMIT 1`
-        )
-        .get(ctx.organizationId, customer.id) as any;
-      const acts = db
-        .prepare(
-          `SELECT id, activity_type, title, occurred_at FROM customer_activities
-           WHERE organization_id = ? AND customer_id = ?
-           ORDER BY occurred_at DESC LIMIT 5`
-        )
-        .all(ctx.organizationId, customer.id) as any[];
 
       const lines: string[] = [];
       const spaceText = space
@@ -847,18 +917,40 @@ export async function executeUnifiedAiTool(
     }
 
     case 'prepare_business_update_draft': {
-      const db = getDb();
       const q = String(options?.question || '');
       let matchedProject: { id: string; name: string } | null = null;
-      if (options?.projectId) {
-        const pr = db.prepare(`SELECT id, name FROM projects WHERE organization_id = ? AND id = ?`).get(ctx.organizationId, options.projectId) as any;
-        if (pr) matchedProject = { id: String(pr.id), name: String(pr.name) };
-      }
-      if (!matchedProject && q) {
-        const projs = db.prepare(`SELECT id, name FROM projects WHERE organization_id = ? LIMIT 100`).all(ctx.organizationId) as any[];
-        const qLower = q.toLowerCase();
-        const found = projs.find(p => String(p.name || '').length >= 3 && qLower.includes(String(p.name).toLowerCase()));
-        if (found) matchedProject = { id: String(found.id), name: String(found.name) };
+      if (isPostgresEnabled()) {
+        matchedProject = await runScopedRead(ctx, async db => {
+          if (options?.projectId) {
+            const pRes = await db.query<any>(
+              `SELECT id, name FROM projects WHERE organization_id = $1::uuid AND id = $2`,
+              [ctx.organizationId, options.projectId]
+            );
+            if (pRes.rows[0]) return { id: String(pRes.rows[0].id), name: String(pRes.rows[0].name) };
+          }
+          if (q) {
+            const pList = await db.query<any>(
+              `SELECT id, name FROM projects WHERE organization_id = $1::uuid LIMIT 100`,
+              [ctx.organizationId]
+            );
+            const qLower = q.toLowerCase();
+            const found = pList.rows.find(p => String(p.name || '').length >= 3 && qLower.includes(String(p.name).toLowerCase()));
+            if (found) return { id: String(found.id), name: String(found.name) };
+          }
+          return null;
+        });
+      } else {
+        const db = getDb();
+        if (options?.projectId) {
+          const pr = db.prepare(`SELECT id, name FROM projects WHERE organization_id = ? AND id = ?`).get(ctx.organizationId, options.projectId) as any;
+          if (pr) matchedProject = { id: String(pr.id), name: String(pr.name) };
+        }
+        if (!matchedProject && q) {
+          const projs = db.prepare(`SELECT id, name FROM projects WHERE organization_id = ? LIMIT 100`).all(ctx.organizationId) as any[];
+          const qLower = q.toLowerCase();
+          const found = projs.find(p => String(p.name || '').length >= 3 && qLower.includes(String(p.name).toLowerCase()));
+          if (found) matchedProject = { id: String(found.id), name: String(found.name) };
+        }
       }
 
       const { businessUpdateService } = await import('../connect/businessUpdateService.ts');

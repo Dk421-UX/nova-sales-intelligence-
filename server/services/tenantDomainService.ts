@@ -137,6 +137,27 @@ export const tenantDomainService = {
     return res;
   },
 
+  async saveLayoutCalibration(
+    ctx: ScopeContext,
+    layoutId: string,
+    calibration: Parameters<typeof projectRepository.saveLayoutCalibration>[2]
+  ) {
+    const res = await projectRepository.saveLayoutCalibration(ctx, layoutId, calibration);
+    invalidateTenantPropertyCache(ctx.organizationId);
+    return res;
+  },
+
+  async rollbackLayoutVersion(
+    ctx: ScopeContext,
+    projectId: string,
+    layoutId: string,
+    reason: string
+  ) {
+    const res = await projectRepository.rollbackLayoutVersion(ctx, projectId, layoutId, reason);
+    invalidateTenantPropertyCache(ctx.organizationId);
+    return res;
+  },
+
   async getProjectBuildings(ctx: ScopeContext, projectId: string) {
     return projectRepository.getProjectBuildings(ctx, projectId);
   },
@@ -193,6 +214,18 @@ export const tenantDomainService = {
   async archiveProperty(ctx: ScopeContext, propertyId: string, reason: string) {
     await propertyRepository.archiveProperty(ctx, propertyId, reason);
     invalidateTenantPropertyCache(ctx.organizationId);
+  },
+
+  async restoreProperty(ctx: ScopeContext, propertyId: string, reason: string) {
+    const restored = await propertyRepository.restoreProperty(ctx, propertyId, reason);
+    invalidateTenantPropertyCache(ctx.organizationId);
+    return restored;
+  },
+
+  async safeDeleteProperty(ctx: ScopeContext, propertyId: string, input: { confirmation: string; reason: string }) {
+    const result = await propertyRepository.safeDeleteProperty(ctx, propertyId, input);
+    invalidateTenantPropertyCache(ctx.organizationId);
+    return result;
   },
 
   async savePropertyGeometry(

@@ -4,7 +4,8 @@ import jwt from 'jsonwebtoken';
 import multer from 'multer';
 import { config } from '../config.ts';
 import { sanitizeSvgContent } from '../utils/svgSanitizer.ts';
-import { ensureLocalNovaPilotOrg } from '../services/tenant/saasAuthService.ts';
+import { authenticateIndividualUser, ensureLocalNovaPilotOrg } from '../services/tenant/saasAuthService.ts';
+import { buildRefreshCookieHeader, issueRefreshSession } from '../services/tenant/sessionStore.ts';
 import { getPilotTenantAdapterConfig } from '../services/tenant/adapters/pilotTenantAdapter.ts';
 import { getDb } from '../db/database.ts';
 import { isPostgresEnabled } from '../db/postgres/pool.ts';
@@ -187,7 +188,7 @@ export const crmRouter = Router();
 // AUTHENTICATION
 // ==========================================
 
-crmRouter.post('/auth/login', rateLimit('login', Number(process.env.LOGIN_RATE_LIMIT || 10), 15 * 60_000), validateBody(loginSchema), (req: Request, res: Response) => {
+crmRouter.post('/auth/login', rateLimit('login', Number(process.env.LOGIN_RATE_LIMIT || 10), 15 * 60_000), validateBody(loginSchema), async (req: Request, res: Response) => {
   try {
     const { username, password } = req.body;
     if (!username || !password) {
@@ -196,6 +197,30 @@ crmRouter.post('/auth/login', rateLimit('login', Number(process.env.LOGIN_RATE_L
 
     const cleanUsername = String(username).trim();
     const cleanPassword = String(password).trim();
+
+    if (isPostgresEnabled()) {
+      const result = await authenticateIndividualUser({ identifier: cleanUsername, password: cleanPassword });
+      const primaryOrg = result.organizations?.[0] || null;
+      const refresh = await issueRefreshSession(result.user.authSubject, primaryOrg?.organizationId || null, {
+        userAgent: req.headers['user-agent'],
+        ip: req.ip,
+      });
+      res.setHeader('Set-Cookie', buildRefreshCookieHeader(refresh.refreshToken, config.nodeEnv === 'production'));
+      return res.json({
+        success: true,
+        token: result.token,
+        refreshToken: refresh.refreshToken,
+        accessTokenExpiresIn: config.accessTokenExpiresIn,
+        user: {
+          id: result.user.authSubject,
+          username: result.user.username || result.user.email,
+          email: result.user.email,
+          role: primaryOrg?.roleKeys?.includes('OWNER') || primaryOrg?.roleKeys?.includes('ADMIN') ? 'ADMIN' : 'CRM_STAFF',
+          fullName: result.user.displayName,
+        },
+        organizations: result.organizations,
+      });
+    }
 
     const db = getDb();
     const user = db.prepare(`
@@ -235,6 +260,9 @@ crmRouter.post('/auth/login', rateLimit('login', Number(process.env.LOGIN_RATE_L
       user: payload
     });
   } catch (err: any) {
+    if (err instanceof TenantDomainError) {
+      return res.status(err.statusCode).json({ error: err.message, code: err.code });
+    }
     res.status(500).json({ error: err.message || 'Authentication error.' });
   }
 });
@@ -734,8 +762,13 @@ crmRouter.post('/properties/:id/archive', authenticateToken, withCrmTenant('prop
 crmRouter.post('/properties/:id/restore', authenticateToken, withCrmTenant('properties:write'), async (req: AuthRequest, res: Response) => {
   try {
     const propertyId = req.params.id as string;
+    const reason = req.body?.reason || 'Restored by administrator';
+    if (usePgTenant(req)) {
+      const property = await tenantDomainService.restoreProperty(req.tenantContext!, propertyId, reason);
+      return res.json({ success: true, property, message: 'Property restored cleanly.' });
+    }
     assertSqlitePropertyOwnership(propertyId, req.tenantContext?.organizationId);
-    const property = restoreProperty(propertyId, req.body?.reason || 'Restored by administrator', req.user!.id, req.user!.role);
+    const property = restoreProperty(propertyId, reason, req.user!.id, req.user!.role);
     res.json({ success: true, property, message: 'Property restored cleanly.' });
   } catch (err: any) {
     handleCrmError(res, err, 'Failed to restore property.', 400);
@@ -746,10 +779,15 @@ crmRouter.post('/properties/:id/restore', authenticateToken, withCrmTenant('prop
 crmRouter.delete('/properties/:id', authenticateToken, withCrmTenant('org:manage', ['ADMIN']), async (req: AuthRequest, res: Response) => {
   try {
     const propertyId = req.params.id as string;
+    const input = { confirmation: String(req.body?.confirmation || ''), reason: String(req.body?.reason || '') };
+    if (usePgTenant(req)) {
+      const result = await tenantDomainService.safeDeleteProperty(req.tenantContext!, propertyId, input);
+      return res.json({ success: true, ...result });
+    }
     assertSqlitePropertyOwnership(propertyId, req.tenantContext?.organizationId);
     const result = safeDeleteProperty(
       propertyId,
-      { confirmation: String(req.body?.confirmation || ''), reason: String(req.body?.reason || '') },
+      input,
       req.user!.id,
       req.user!.role
     );
@@ -763,6 +801,10 @@ crmRouter.delete('/properties/:id', authenticateToken, withCrmTenant('org:manage
 crmRouter.put('/layouts/:id/calibration', authenticateToken, withCrmTenant('properties:write'), async (req: AuthRequest, res: Response) => {
   try {
     const layoutId = String(req.params.id);
+    if (usePgTenant(req)) {
+      const result = await tenantDomainService.saveLayoutCalibration(req.tenantContext!, layoutId, req.body || {});
+      return res.json({ success: true, ...result });
+    }
     const layout = getDb().prepare(`SELECT project_id FROM layouts WHERE id = ?`).get(layoutId) as any;
     if (!layout) return res.status(404).json({ error: 'Layout not found.' });
     assertSqliteProjectOwnership(layout.project_id, req.tenantContext?.organizationId);
@@ -777,11 +819,16 @@ crmRouter.post('/projects/:projectId/layouts/:layoutId/rollback', authenticateTo
   try {
     const projectId = String(req.params.projectId);
     const layoutId = String(req.params.layoutId);
+    const reason = String(req.body?.reason || 'Restored prior layout version');
+    if (usePgTenant(req)) {
+      const result = await tenantDomainService.rollbackLayoutVersion(req.tenantContext!, projectId, layoutId, reason);
+      return res.json({ success: true, ...result });
+    }
     assertSqliteProjectOwnership(projectId, req.tenantContext?.organizationId);
     const result = rollbackLayoutVersion(
       projectId,
       layoutId,
-      String(req.body?.reason || 'Restored prior layout version'),
+      reason,
       req.user!.id,
       req.user!.role
     );

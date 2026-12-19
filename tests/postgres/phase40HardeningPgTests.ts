@@ -20,6 +20,14 @@ import { universalBusinessInsightsService } from '../../server/services/intellig
 import { operationalMonitoringService } from '../../server/services/monitoring/operationalMonitoringService.ts';
 import { customerRepository } from '../../server/repositories/customerRepository.ts';
 import { campaignStudioRepository } from '../../server/repositories/campaignStudioRepository.ts';
+import { tenantDomainService } from '../../server/services/tenantDomainService.ts';
+import { conversationalMemoryService } from '../../server/services/ai/conversationalMemoryService.ts';
+import { businessContextEngine } from '../../server/services/ai/businessContextEngine.ts';
+import {
+  deleteTransformRecipeAsync,
+  listTransformRecipesAsync,
+  saveTransformRecipeAsync,
+} from '../../server/services/ingestion/powerQueryEngine.ts';
 import { ScopeContext } from '../../server/repositories/types.ts';
 
 function assertPg(cond: boolean, msg: string) {
@@ -298,6 +306,132 @@ export async function runPhase40HardeningPgTests(): Promise<void> {
       opsA.database.engine === 'POSTGRESQL' && opsA.database.connected === true && opsA.webhooks.activeEndpoints >= 1,
       'operationalMonitoringService reports real PostgreSQL metrics under nova_app FORCE RLS'
     );
+
+    // 11. Layout Calibration & Version Rollback under restricted nova_app + FORCE RLS
+    const projA = await tenantDomainService.createProject(ctxA, {
+      name: `Phase40 Layout Proj ${slugSuffix}`,
+      project_type: 'PLOT',
+      location: 'OMR',
+      city: 'Chennai',
+    });
+    const lay1A = await tenantDomainService.uploadProjectLayout(ctxA, projA.id, {
+      name: 'Master Plan v1',
+      layoutType: 'MASTER_PLAN',
+      imageUrl: '/layouts/test_v1.png',
+      status: 'PUBLISHED',
+    });
+    const lay2A = await tenantDomainService.uploadProjectLayout(ctxA, projA.id, {
+      name: 'Master Plan v2',
+      layoutType: 'MASTER_PLAN',
+      imageUrl: '/layouts/test_v2.png',
+      status: 'PUBLISHED',
+    });
+
+    const calA = await tenantDomainService.saveLayoutCalibration(ctxA, lay2A.id, {
+      calibrationStatus: 'CALIBRATED',
+      referenceDistanceValue: 60,
+      referenceDistanceUnit: 'FEET',
+      referencePointA: [100, 100],
+      referencePointB: [400, 100],
+      orientationDegrees: 5,
+      notes: 'PG RLS survey calibration',
+    });
+    assertPg(
+      calA.layoutId === lay2A.id &&
+        calA.calibration.calibrationStatus === 'CALIBRATED' &&
+        calA.calibration.unitsPerPixel === 0.2,
+      'tenantDomainService.saveLayoutCalibration persists calibration in PostgreSQL under nova_app FORCE RLS'
+    );
+
+    let crossTenantCalBlocked = false;
+    try {
+      await tenantDomainService.saveLayoutCalibration(ctxB, lay2A.id, { calibrationStatus: 'APPROVED' });
+    } catch (err: any) {
+      crossTenantCalBlocked = err?.statusCode === 404 && err?.code === 'LAYOUT_NOT_FOUND';
+    }
+    assertPg(crossTenantCalBlocked, 'Cross-tenant layout calibration is blocked under FORCE RLS');
+
+    const rbA = await tenantDomainService.rollbackLayoutVersion(ctxA, projA.id, lay1A.id, 'Restore v1 baseline');
+    assertPg(
+      rbA.restoredLayoutId === lay1A.id && rbA.status === 'PUBLISHED',
+      'tenantDomainService.rollbackLayoutVersion restores prior layout transactionally in PostgreSQL'
+    );
+    const activeAfterRb = await tenantDomainService.getActiveLayout(ctxA, projA.id);
+    assertPg(activeAfterRb?.id === lay1A.id, 'Rolled-back layout v1 is active after rollbackLayoutVersion');
+
+    let crossTenantRbBlocked = false;
+    try {
+      await tenantDomainService.rollbackLayoutVersion(ctxB, projA.id, lay2A.id, 'Cross-tenant rollback');
+    } catch (err: any) {
+      crossTenantRbBlocked = err?.statusCode === 404 && err?.code === 'LAYOUT_NOT_FOUND';
+    }
+    assertPg(crossTenantRbBlocked, 'Cross-tenant layout rollback is blocked under FORCE RLS');
+
+    // 12. Property Restore & Safe Delete Guard + Conversational Memory + Business Context + Power Query Recipes in PG
+    const propA = await tenantDomainService.createProperty(ctxA, {
+      project_id: projA.id,
+      property_number: `P40-${slugSuffix.slice(0, 4)}`,
+      property_type: 'PLOT',
+      area_sqft: 1200,
+      status: 'AVAILABLE',
+    });
+    await tenantDomainService.archiveProperty(ctxA, propA.id, 'Archive before restore check');
+    const restoredPropA = await tenantDomainService.restoreProperty(ctxA, propA.id, 'Restore check in PG');
+    assertPg(restoredPropA.is_archived === 0, 'tenantDomainService.restoreProperty restores archived property in PG');
+    const deletedPropA = await tenantDomainService.safeDeleteProperty(ctxA, propA.id, {
+      confirmation: `DELETE ${propA.property_number}`,
+      reason: 'Cleanup disposable test plot',
+    });
+    assertPg(deletedPropA.deleted === true, 'tenantDomainService.safeDeleteProperty removes unreferenced property in PG');
+
+    const memA = await conversationalMemoryService.createMemory(ctxA, {
+      scopeType: 'ORGANIZATION',
+      memoryKind: 'VERIFIED_FACT',
+      content: 'Org A verified showroom hours 9am-6pm',
+      provenanceSource: 'staff_entry',
+    });
+    const memListA = await conversationalMemoryService.listActiveMemories(orgA, { scopeType: 'ORGANIZATION' });
+    const memListB = await conversationalMemoryService.listActiveMemories(orgB, { scopeType: 'ORGANIZATION' });
+    assertPg(
+      memListA.some(m => m.id === memA.id) && memListB.length === 0,
+      'conversationalMemoryService persists & isolates memories in PostgreSQL under FORCE RLS'
+    );
+    await conversationalMemoryService.deleteMemory(ctxA, memA.id);
+
+    const ctxSnapshotA = await businessContextEngine.buildStaffBusinessContext(ctxA, { question: 'Summary of our customers' });
+    assertPg(
+      ctxSnapshotA.organizationId === orgA && ctxSnapshotA.verifiedFacts.some(f => f.label === 'Total Customers'),
+      'businessContextEngine builds tenant-scoped PostgreSQL business context under FORCE RLS'
+    );
+
+    const recA = await saveTransformRecipeAsync(ctxA, {
+      name: `PG Recipe ${slugSuffix}`,
+      targetEntity: 'CUSTOMERS',
+      steps: [{ id: 'step_1', op: 'TRIM_WHITESPACE', params: { columns: ['customer_name'] } }],
+    });
+    const recsA = await listTransformRecipesAsync(ctxA);
+    const recsB = await listTransformRecipesAsync(ctxB);
+    assertPg(
+      recsA.some(r => r.id === recA.id) && recsB.length === 0,
+      'Power Query transform recipes persist & isolate across tenants in PostgreSQL'
+    );
+    const recDeleted = await deleteTransformRecipeAsync(ctxA, recA.id);
+    assertPg(recDeleted === true, 'deleteTransformRecipeAsync deletes tenant recipe cleanly in PostgreSQL');
+
+    // Verify worker dispatchClaimedMessage updates PostgreSQL outbox state under tenant RLS
+    const enqWorkerTest = await universalCommEngine.enqueueMessage(ctxA, {
+      channel: 'EMAIL',
+      messageCategory: 'TRANSACTIONAL',
+      recipientAddress: 'dispatch-test@example.com',
+      subject: 'PG Worker Dispatch Check',
+      bodyText: 'Testing PG dispatchClaimedMessage',
+      idempotencyKey: `p40-dispatch-${slugSuffix}`,
+    });
+    const claimedForDispatch = await worker.claimNextBatch(5);
+    const targetClaimed = claimedForDispatch.find(m => m.id === enqWorkerTest.message.id);
+    assertPg(Boolean(targetClaimed), 'Worker claimed queued PG outbox message for dispatch test');
+    const workerDispatchRes = await universalCommEngine.dispatchClaimedMessage(targetClaimed!);
+    assertPg(workerDispatchRes.finalStatus === 'SENT', 'dispatchClaimedMessage updates PG comm_outbox_messages to SENT under tenant RLS');
 
     console.log('PASS: Phase 40 PostgreSQL 16 + FORCE RLS hardening, SECURITY DEFINER resolvers, and full dual-mode service parity tests.');
   } finally {

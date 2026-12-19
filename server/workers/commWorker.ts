@@ -10,11 +10,13 @@
  *
  * Run standalone: `npm run worker:comm`
  */
+import 'dotenv/config';
 import crypto from 'crypto';
 import { fileURLToPath } from 'url';
-import { getDb } from '../db/database.ts';
+import { config } from '../config.ts';
+import { closeDb, getDb } from '../db/database.ts';
 import { runMigrations } from '../db/migrations.ts';
-import { isPostgresEnabled } from '../db/postgres/pool.ts';
+import { assertRestrictedApplicationRole, closePostgresPool, isPostgresEnabled } from '../db/postgres/pool.ts';
 import { withPostgresTransaction } from '../db/postgres/transaction.ts';
 import { runScopedRead, ScopeContext } from '../repositories/types.ts';
 import { OutboxMessageRecord, universalCommEngine } from '../services/communications/universalCommEngine.ts';
@@ -382,20 +384,69 @@ export async function getWorkerHealthMetricsAsync(ctx?: ScopeContext) {
 }
 
 // Standalone entrypoint when executed via `npm run worker:comm`
-const isDirectMain = process.argv[1] && fileURLToPath(import.meta.url) === process.argv[1];
-if (isDirectMain) {
-  if (!isPostgresEnabled()) {
+async function startStandaloneWorker() {
+  if (isPostgresEnabled()) {
+    const hasConn = Boolean(process.env.DATABASE_APP_URL || config.postgres.appDatabaseUrl || process.env.DATABASE_URL || config.postgres.databaseUrl);
+    if (!hasConn) {
+      throw new Error('DATABASE_APP_URL is required for communication worker when POSTGRES_ENABLED=true.');
+    }
+    if (config.nodeEnv === 'production' && !config.postgres.ssl) {
+      throw new Error('DATABASE_SSL=true is required in production for communication worker.');
+    }
+    const enforceRestricted =
+      config.nodeEnv === 'production' ||
+      process.env.POSTGRES_ENFORCE_RESTRICTED_ROLE === 'true' ||
+      Boolean(process.env.DATABASE_APP_URL || config.postgres.appDatabaseUrl);
+    if (enforceRestricted) {
+      const role = await assertRestrictedApplicationRole();
+      console.log(`[CommWorker] Verified restricted PostgreSQL role '${role.roleName}' (NOBYPASSRLS).`);
+    }
+  } else {
     runMigrations(getDb());
   }
+
   const worker = new DurableCommunicationWorker();
   console.log(`[CommWorker] Starting durable communication worker ${worker.workerId}...`);
   worker.start();
 
+  let shuttingDown = false;
   const shutdown = async (sig: string) => {
-    console.log(`[CommWorker] Received ${sig}; draining active jobs...`);
-    await worker.stopGracefully();
-    process.exit(0);
+    if (shuttingDown) return;
+    shuttingDown = true;
+    console.log(`[CommWorker] Received ${sig}; draining active jobs and closing database pool...`);
+    const forceTimer = setTimeout(() => {
+      console.error('[CommWorker] Forced shutdown after 20s grace window.');
+      process.exit(1);
+    }, 20_000);
+    forceTimer.unref();
+
+    try {
+      await worker.stopGracefully(15_000);
+      if (isPostgresEnabled()) {
+        await closePostgresPool();
+      } else {
+        closeDb();
+      }
+      clearTimeout(forceTimer);
+      console.log('[CommWorker] Graceful shutdown complete.');
+      process.exit(0);
+    } catch (err: any) {
+      console.error('[CommWorker] Error during shutdown:', err?.message || err);
+      clearTimeout(forceTimer);
+      process.exit(1);
+    }
   };
-  process.on('SIGINT', () => void shutdown('SIGINT'));
-  process.on('SIGTERM', () => void shutdown('SIGTERM'));
+  process.once('SIGINT', () => void shutdown('SIGINT'));
+  process.once('SIGTERM', () => void shutdown('SIGTERM'));
+}
+
+const isDirectMain = process.argv[1] && fileURLToPath(import.meta.url) === process.argv[1];
+if (isDirectMain) {
+  startStandaloneWorker().catch(async err => {
+    console.error('[CommWorker] Fatal startup error:', err?.message || err);
+    try {
+      if (isPostgresEnabled()) await closePostgresPool();
+    } catch {}
+    process.exit(1);
+  });
 }

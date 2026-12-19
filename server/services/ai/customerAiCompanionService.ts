@@ -7,10 +7,12 @@
  */
 import crypto from 'crypto';
 import { getDb } from '../../db/database.ts';
+import { isPostgresEnabled } from '../../db/postgres/pool.ts';
+import { withPostgresTransaction } from '../../db/postgres/transaction.ts';
 import { relationshipSpaceService } from '../relationship/relationshipSpaceService.ts';
 import { VerifiedRelationshipSpaceDto } from '../relationship/types.ts';
 import { TenantDomainError } from '../tenant/types.ts';
-import { retrieveTenantKnowledgeEvidence } from './businessContextEngine.ts';
+import { retrieveTenantKnowledgeEvidenceAsync } from './businessContextEngine.ts';
 import { conversationalMemoryService } from './conversationalMemoryService.ts';
 import { executeUniversalAiCompletion, sanitizeUntrustedContext } from './universalAiGateway.ts';
 import { DEFAULT_AI_SETTINGS } from '../aiBi/providerLayer.ts';
@@ -107,52 +109,114 @@ export const customerAiCompanionService = {
       input.portalAccessToken
     );
 
-    const db = getDb();
-    // Resolve exact org & customerId from the active token hash (already verified above)
     const tokenHash = crypto.createHash('sha256').update(input.rawRelationshipToken).digest('hex');
-    const tokRow = db
-      .prepare(
-        `SELECT t.organization_id, t.relationship_space_id, s.customer_id
-         FROM relationship_space_tokens t
-         JOIN customer_relationship_spaces s ON s.id = t.relationship_space_id AND s.organization_id = t.organization_id
-         WHERE t.token_hash = ? AND t.status = 'ACTIVE'`
-      )
-      .get(tokenHash) as { organization_id: string; relationship_space_id: string; customer_id: string };
+    const now = new Date().toISOString();
+
+    let tokRow: { organization_id: string; relationship_space_id: string; customer_id: string };
+    if (isPostgresEnabled()) {
+      const resolved = await withPostgresTransaction({ readOnly: true }, async db => {
+        const r = await db.query<any>(`SELECT organization_id, relationship_space_id, customer_id FROM public.resolve_relationship_token($1)`, [tokenHash]);
+        return r.rows[0] || null;
+      });
+      if (!resolved) throw new TenantDomainError(404, 'RELATIONSHIP_SPACE_NOT_FOUND', 'Relationship space link is invalid or inactive.');
+      tokRow = {
+        organization_id: String(resolved.organization_id),
+        relationship_space_id: String(resolved.relationship_space_id),
+        customer_id: String(resolved.customer_id),
+      };
+    } else {
+      tokRow = getDb()
+        .prepare(
+          `SELECT t.organization_id, t.relationship_space_id, s.customer_id
+           FROM relationship_space_tokens t
+           JOIN customer_relationship_spaces s ON s.id = t.relationship_space_id AND s.organization_id = t.organization_id
+           WHERE t.token_hash = ? AND t.status = 'ACTIVE'`
+        )
+        .get(tokenHash) as { organization_id: string; relationship_space_id: string; customer_id: string };
+    }
 
     const orgId = tokRow.organization_id;
     const customerId = tokRow.customer_id;
-    const now = new Date().toISOString();
 
-    // 2. Get or create customer conversation
+    // 2. Get or create customer conversation + recent turns + AI settings
     let conversationId = input.conversationId || '';
-    if (conversationId) {
-      const check = db
-        .prepare(`SELECT id FROM customer_ai_conversations WHERE id = ? AND organization_id = ? AND customer_id = ?`)
-        .get(conversationId, orgId, customerId);
-      if (!check) conversationId = '';
-    }
-    if (!conversationId) {
-      conversationId = `caic_${crypto.randomUUID().slice(0, 12)}`;
-      db.prepare(
-        `INSERT INTO customer_ai_conversations (id, organization_id, customer_id, relationship_space_id, title, status, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, 'ACTIVE', ?, ?)`
-      ).run(conversationId, orgId, customerId, tokRow.relationship_space_id, cleanQuestion.slice(0, 80), now, now);
+    let recentTurns: Array<{ role: string; content: string }> = [];
+    let aiCfgRow: any = null;
+
+    if (isPostgresEnabled()) {
+      const state = await withPostgresTransaction(
+        { tenantContext: { source: 'system', organizationId: orgId } },
+        async db => {
+          let convId = conversationId;
+          if (convId) {
+            const check = await db.query(
+              `SELECT id FROM customer_ai_conversations WHERE id = $1 AND organization_id = $2::uuid AND customer_id = $3`,
+              [convId, orgId, customerId]
+            );
+            if (!check.rows[0]) convId = '';
+          }
+          if (!convId) {
+            convId = `caic_${crypto.randomUUID().slice(0, 12)}`;
+            await db.query(
+              `INSERT INTO customer_ai_conversations (id, organization_id, customer_id, relationship_space_id, title, status, created_at, updated_at)
+               VALUES ($1, $2::uuid, $3, $4, $5, 'ACTIVE', $6::timestamptz, $6::timestamptz)`,
+              [convId, orgId, customerId, tokRow.relationship_space_id, cleanQuestion.slice(0, 80), now]
+            );
+          }
+          const turnsRes = await db.query<{ role: string; content: string }>(
+            `SELECT role, content FROM customer_ai_messages
+             WHERE organization_id = $1::uuid AND conversation_id = $2 AND customer_id = $3
+             ORDER BY created_at DESC LIMIT 6`,
+            [orgId, convId, customerId]
+          );
+          let cfgRow: any = null;
+          try {
+            const cfgRes = await db.query<any>(
+              `SELECT * FROM organization_ai_settings WHERE organization_id = $1::uuid`,
+              [orgId]
+            );
+            cfgRow = cfgRes.rows[0] || null;
+          } catch {}
+          return { convId, turns: turnsRes.rows, cfgRow };
+        }
+      );
+      conversationId = state.convId;
+      recentTurns = state.turns;
+      aiCfgRow = state.cfgRow;
+    } else {
+      const db = getDb();
+      if (conversationId) {
+        const check = db
+          .prepare(`SELECT id FROM customer_ai_conversations WHERE id = ? AND organization_id = ? AND customer_id = ?`)
+          .get(conversationId, orgId, customerId);
+        if (!check) conversationId = '';
+      }
+      if (!conversationId) {
+        conversationId = `caic_${crypto.randomUUID().slice(0, 12)}`;
+        db.prepare(
+          `INSERT INTO customer_ai_conversations (id, organization_id, customer_id, relationship_space_id, title, status, created_at, updated_at)
+           VALUES (?, ?, ?, ?, ?, 'ACTIVE', ?, ?)`
+        ).run(conversationId, orgId, customerId, tokRow.relationship_space_id, cleanQuestion.slice(0, 80), now, now);
+      }
+      recentTurns = db
+        .prepare(
+          `SELECT role, content FROM customer_ai_messages
+           WHERE organization_id = ? AND conversation_id = ? AND customer_id = ?
+           ORDER BY created_at DESC LIMIT 6`
+        )
+        .all(orgId, conversationId, customerId) as Array<{ role: string; content: string }>;
+      try {
+        aiCfgRow = db.prepare(`SELECT * FROM ai_organization_configs WHERE organization_id = ?`).get(orgId);
+      } catch {}
     }
 
     // 3. Gather ONLY customer-authorized context (strictly public knowledge + customer-scoped memory)
-    const knowledge = retrieveTenantKnowledgeEvidence(orgId, cleanQuestion, { publicOnly: true, limit: 3 });
+    const knowledge = await retrieveTenantKnowledgeEvidenceAsync(orgId, cleanQuestion, { publicOnly: true, limit: 3 });
     const memories = await conversationalMemoryService.listActiveMemories(orgId, {
       scopeType: 'CUSTOMER',
       customerId,
       limit: 5,
     });
-    const recentTurns = db
-      .prepare(
-        `SELECT role, content FROM customer_ai_messages
-         WHERE organization_id = ? AND conversation_id = ? AND customer_id = ?
-         ORDER BY created_at DESC LIMIT 6`
-      )
-      .all(orgId, conversationId, customerId) as Array<{ role: string; content: string }>;
 
     const deterministic = buildDeterministicCustomerReply(
       cleanQuestion,
@@ -160,11 +224,6 @@ export const customerAiCompanionService = {
       knowledge.map(k => k.title)
     );
 
-    // Load org AI settings safely (defaults to deterministic_only)
-    let aiCfgRow: any = null;
-    try {
-      aiCfgRow = db.prepare(`SELECT * FROM ai_organization_configs WHERE organization_id = ?`).get(orgId);
-    } catch {}
     const aiSettings = aiCfgRow
       ? {
           providerType: aiCfgRow.provider_type || 'deterministic_only',
@@ -212,28 +271,62 @@ export const customerAiCompanionService = {
       ...deterministic.evidence,
       ...knowledge.map(k => ({ source: `knowledge:${k.id}`, detail: k.title })),
     ];
-    db.transaction(() => {
-      db.prepare(
-        `INSERT INTO customer_ai_messages (id, organization_id, conversation_id, customer_id, role, content, evidence_json, created_at)
-         VALUES (?, ?, ?, ?, 'CUSTOMER', ?, '[]', ?)`
-      ).run(userMsgId, orgId, conversationId, customerId, cleanQuestion, now);
-
-      db.prepare(
-        `INSERT INTO customer_ai_messages (id, organization_id, conversation_id, customer_id, role, content, evidence_json, provider_type, model_name, created_at)
-         VALUES (?, ?, ?, ?, 'ASSISTANT', ?, ?, ?, ?, ?)`
-      ).run(
-        asstMsgId,
-        orgId,
-        conversationId,
-        customerId,
-        completion.text,
-        JSON.stringify(allEvidence),
-        completion.providerUsed,
-        completion.modelUsed,
-        new Date().toISOString()
+    if (isPostgresEnabled()) {
+      const doneIso = new Date().toISOString();
+      await withPostgresTransaction(
+        { tenantContext: { source: 'system', organizationId: orgId } },
+        async db => {
+          await db.query(
+            `INSERT INTO customer_ai_messages (id, organization_id, conversation_id, customer_id, role, content, evidence_json, created_at)
+             VALUES ($1, $2::uuid, $3, $4, 'CUSTOMER', $5, '[]'::jsonb, $6::timestamptz)`,
+            [userMsgId, orgId, conversationId, customerId, cleanQuestion, now]
+          );
+          await db.query(
+            `INSERT INTO customer_ai_messages (id, organization_id, conversation_id, customer_id, role, content, evidence_json, provider_type, model_name, created_at)
+             VALUES ($1, $2::uuid, $3, $4, 'ASSISTANT', $5, $6::jsonb, $7, $8, $9::timestamptz)`,
+            [
+              asstMsgId,
+              orgId,
+              conversationId,
+              customerId,
+              completion.text,
+              JSON.stringify(allEvidence),
+              completion.providerUsed,
+              completion.modelUsed,
+              doneIso,
+            ]
+          );
+          await db.query(
+            `UPDATE customer_ai_conversations SET updated_at = $1::timestamptz WHERE id = $2 AND organization_id = $3::uuid`,
+            [doneIso, conversationId, orgId]
+          );
+        }
       );
-      db.prepare(`UPDATE customer_ai_conversations SET updated_at = ? WHERE id = ?`).run(new Date().toISOString(), conversationId);
-    })();
+    } else {
+      const db = getDb();
+      db.transaction(() => {
+        db.prepare(
+          `INSERT INTO customer_ai_messages (id, organization_id, conversation_id, customer_id, role, content, evidence_json, created_at)
+           VALUES (?, ?, ?, ?, 'CUSTOMER', ?, '[]', ?)`
+        ).run(userMsgId, orgId, conversationId, customerId, cleanQuestion, now);
+
+        db.prepare(
+          `INSERT INTO customer_ai_messages (id, organization_id, conversation_id, customer_id, role, content, evidence_json, provider_type, model_name, created_at)
+           VALUES (?, ?, ?, ?, 'ASSISTANT', ?, ?, ?, ?, ?)`
+        ).run(
+          asstMsgId,
+          orgId,
+          conversationId,
+          customerId,
+          completion.text,
+          JSON.stringify(allEvidence),
+          completion.providerUsed,
+          completion.modelUsed,
+          new Date().toISOString()
+        );
+        db.prepare(`UPDATE customer_ai_conversations SET updated_at = ? WHERE id = ?`).run(new Date().toISOString(), conversationId);
+      })();
+    }
 
     return {
       conversationId,
@@ -249,8 +342,53 @@ export const customerAiCompanionService = {
   async listConversationMessages(input: { rawRelationshipToken: string; portalAccessToken: string }) {
     // Enforce identical verification check
     await relationshipSpaceService.resolveVerifiedSpaceByToken(input.rawRelationshipToken, input.portalAccessToken);
-    const db = getDb();
     const tokenHash = crypto.createHash('sha256').update(input.rawRelationshipToken).digest('hex');
+
+    if (isPostgresEnabled()) {
+      const resolved = await withPostgresTransaction({ readOnly: true }, async db => {
+        const r = await db.query<any>(`SELECT organization_id, customer_id FROM public.resolve_relationship_token($1)`, [tokenHash]);
+        return r.rows[0] || null;
+      });
+      if (!resolved) return { conversationId: null, messages: [] };
+      const orgId = String(resolved.organization_id);
+      const custId = String(resolved.customer_id);
+      return withPostgresTransaction(
+        { readOnly: true, tenantContext: { source: 'system', organizationId: orgId } },
+        async db => {
+          const convRes = await db.query<any>(
+            `SELECT * FROM customer_ai_conversations
+             WHERE organization_id = $1::uuid AND customer_id = $2
+             ORDER BY updated_at DESC LIMIT 1`,
+            [orgId, custId]
+          );
+          const conv = convRes.rows[0];
+          if (!conv) return { conversationId: null, messages: [] };
+          const msgsRes = await db.query<any>(
+            `SELECT id, role, content, evidence_json, provider_type, model_name, created_at
+             FROM customer_ai_messages
+             WHERE organization_id = $1::uuid AND conversation_id = $2 AND customer_id = $3
+             ORDER BY created_at ASC LIMIT 50`,
+            [orgId, conv.id, custId]
+          );
+          return {
+            conversationId: String(conv.id),
+            messages: msgsRes.rows.map(m => ({
+              id: String(m.id),
+              role: m.role,
+              content: String(m.content),
+              evidence: Array.isArray(m.evidence_json)
+                ? m.evidence_json
+                : typeof m.evidence_json === 'string'
+                  ? JSON.parse(m.evidence_json || '[]')
+                  : [],
+              createdAt: String(m.created_at),
+            })),
+          };
+        }
+      );
+    }
+
+    const db = getDb();
     const tokRow = db
       .prepare(
         `SELECT t.organization_id, s.customer_id

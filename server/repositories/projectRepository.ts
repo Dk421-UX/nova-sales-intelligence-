@@ -484,6 +484,131 @@ export const projectRepository = {
     }, tx);
   },
 
+  async saveLayoutCalibration(
+    ctx: ScopeContext,
+    layoutId: string,
+    calibration: {
+      calibrationStatus?: 'UNCALIBRATED' | 'CALIBRATED' | 'APPROVED';
+      referenceDistanceValue?: number | null;
+      referenceDistanceUnit?: 'FEET' | 'METERS';
+      referencePointA?: [number, number] | null;
+      referencePointB?: [number, number] | null;
+      orientationDegrees?: number;
+      notes?: string | null;
+    },
+    tx?: DbExecutor
+  ) {
+    assertStaffContext(ctx);
+    return runScopedWrite(ctx, async db => {
+      const check = await db.query<any>(
+        `SELECT id, project_id FROM layouts WHERE organization_id = $1 AND id = $2`,
+        [ctx.organizationId, layoutId]
+      );
+      const layout = check.rows[0];
+      if (!layout) {
+        throw new TenantDomainError(404, 'LAYOUT_NOT_FOUND', 'Layout not found.');
+      }
+
+      let unitsPerPixel: number | null = null;
+      if (
+        calibration.referencePointA &&
+        calibration.referencePointB &&
+        calibration.referenceDistanceValue &&
+        calibration.referenceDistanceValue > 0
+      ) {
+        const pxDist = Math.hypot(
+          calibration.referencePointB[0] - calibration.referencePointA[0],
+          calibration.referencePointB[1] - calibration.referencePointA[1]
+        );
+        if (pxDist > 0) {
+          unitsPerPixel = Number((calibration.referenceDistanceValue / pxDist).toFixed(4));
+        }
+      }
+
+      const now = new Date().toISOString();
+      const payload = {
+        calibrationStatus: calibration.calibrationStatus || 'UNCALIBRATED',
+        referenceDistanceValue: calibration.referenceDistanceValue ?? null,
+        referenceDistanceUnit: calibration.referenceDistanceUnit || 'FEET',
+        referencePointA: calibration.referencePointA || null,
+        referencePointB: calibration.referencePointB || null,
+        unitsPerPixel,
+        orientationDegrees: Number(calibration.orientationDegrees || 0),
+        notes: typeof calibration.notes === 'string' ? calibration.notes.trim() || null : null,
+        calibratedBy: ctx.userId,
+        calibratedAt: now,
+      };
+
+      await db.query(
+        `UPDATE layouts
+         SET calibration_json = $3::jsonb, updated_at = $4::timestamptz
+         WHERE organization_id = $1 AND id = $2`,
+        [ctx.organizationId, layoutId, JSON.stringify(payload), now]
+      );
+
+      await auditRepository.recordAuditLog(ctx, {
+        entityType: 'LAYOUT',
+        entityId: layoutId,
+        projectId: layout.project_id,
+        action: 'CALIBRATE_LAYOUT',
+        newValues: payload,
+      }, db);
+
+      return { layoutId, calibration: payload };
+    }, tx);
+  },
+
+  async rollbackLayoutVersion(
+    ctx: ScopeContext,
+    projectId: string,
+    targetLayoutId: string,
+    reason: string,
+    tx?: DbExecutor
+  ) {
+    assertStaffContext(ctx);
+    return runScopedWrite(ctx, async db => {
+      const check = await db.query<any>(
+        `SELECT id, project_id, name, version, status, is_active
+         FROM layouts
+         WHERE organization_id = $1 AND project_id = $2 AND id = $3`,
+        [ctx.organizationId, projectId, targetLayoutId]
+      );
+      const target = check.rows[0];
+      if (!target) {
+        throw new TenantDomainError(404, 'LAYOUT_NOT_FOUND', 'Target layout version not found for this project.');
+      }
+
+      const now = new Date().toISOString();
+      await db.query(
+        `UPDATE layouts
+         SET is_active = false, status = 'ARCHIVED', updated_at = $4::timestamptz
+         WHERE organization_id = $1 AND project_id = $2 AND id <> $3`,
+        [ctx.organizationId, projectId, targetLayoutId, now]
+      );
+      await db.query(
+        `UPDATE layouts
+         SET is_active = true, status = 'PUBLISHED', updated_at = $4::timestamptz
+         WHERE organization_id = $1 AND project_id = $2 AND id = $3`,
+        [ctx.organizationId, projectId, targetLayoutId, now]
+      );
+
+      await auditRepository.recordAuditLog(ctx, {
+        entityType: 'LAYOUT',
+        entityId: targetLayoutId,
+        projectId,
+        action: 'ROLLBACK_LAYOUT_VERSION',
+        newValues: { restoredVersion: target.version, layoutName: target.name, reason },
+      }, db);
+
+      return {
+        restoredLayoutId: targetLayoutId,
+        version: target.version,
+        name: target.name,
+        status: 'PUBLISHED',
+      };
+    }, tx);
+  },
+
   async getProjectBuildings(ctx: ScopeContext, projectId: string, tx?: DbExecutor) {
     return runScopedRead(ctx, async db => {
       const buildingsRes = await db.query<any>(

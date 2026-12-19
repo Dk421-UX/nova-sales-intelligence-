@@ -7,7 +7,9 @@
  */
 import crypto from 'crypto';
 import { getDb } from '../../db/database.ts';
-import { assertStaffContext, ScopeContext } from '../../repositories/types.ts';
+import { isPostgresEnabled } from '../../db/postgres/pool.ts';
+import { withPostgresTransaction } from '../../db/postgres/transaction.ts';
+import { assertStaffContext, runScopedWrite, ScopeContext } from '../../repositories/types.ts';
 import { TenantDomainError } from '../tenant/types.ts';
 import { sanitizeUntrustedContext } from './universalAiGateway.ts';
 
@@ -98,6 +100,36 @@ export const conversationalMemoryService = {
         ? new Date(Date.now() + input.retentionDays * 86_400_000).toISOString()
         : null;
 
+    if (isPostgresEnabled()) {
+      return runScopedWrite(ctx, async db => {
+        const res = await db.query<any>(
+          `INSERT INTO ai_memory_items (
+             id, organization_id, scope_type, customer_id, user_id, memory_kind, content,
+             provenance_source, provenance_ref, confidence, verified_at, retention_expires_at,
+             status, created_by, created_at, updated_at
+           ) VALUES ($1, $2::uuid, $3, $4, $5, $6, $7, $8, $9, $10, $11::timestamptz, $12::timestamptz, 'ACTIVE', $13, $14::timestamptz, $14::timestamptz)
+           RETURNING *`,
+          [
+            id,
+            ctx.organizationId,
+            input.scopeType,
+            input.customerId ?? null,
+            input.userId ?? null,
+            effectiveKind,
+            cleanContent,
+            input.provenanceSource.trim().slice(0, 120),
+            input.provenanceRef ?? null,
+            confidence,
+            verifiedAt,
+            retentionExpiresAt,
+            actor,
+            now,
+          ]
+        );
+        return mapMemoryRow(res.rows[0]);
+      });
+    }
+
     const db = getDb();
     db.prepare(
       `INSERT INTO ai_memory_items (
@@ -130,8 +162,42 @@ export const conversationalMemoryService = {
     organizationId: string,
     filters: { scopeType?: MemoryScopeType; customerId?: string; userId?: string; limit?: number } = {}
   ): Promise<AiMemoryItemRecord[]> {
-    const db = getDb();
     const now = new Date().toISOString();
+    const limit = Math.max(1, Math.min(100, filters.limit || 25));
+
+    if (isPostgresEnabled()) {
+      return withPostgresTransaction(
+        { readOnly: true, tenantContext: { source: 'system', organizationId } },
+        async db => {
+          const clauses = [
+            'organization_id = $1::uuid',
+            `status IN ('ACTIVE', 'CORRECTED')`,
+            '(retention_expires_at IS NULL OR retention_expires_at > $2::timestamptz)',
+          ];
+          const params: unknown[] = [organizationId, now];
+          if (filters.scopeType) {
+            params.push(filters.scopeType);
+            clauses.push(`scope_type = $${params.length}`);
+          }
+          if (filters.customerId) {
+            params.push(filters.customerId);
+            clauses.push(`customer_id = $${params.length}`);
+          }
+          if (filters.userId) {
+            params.push(filters.userId);
+            clauses.push(`user_id = $${params.length}`);
+          }
+          params.push(limit);
+          const res = await db.query<any>(
+            `SELECT * FROM ai_memory_items WHERE ${clauses.join(' AND ')} ORDER BY updated_at DESC LIMIT $${params.length}`,
+            params
+          );
+          return res.rows.map(mapMemoryRow);
+        }
+      );
+    }
+
+    const db = getDb();
     const clauses = [
       'organization_id = ?',
       `status IN ('ACTIVE', 'CORRECTED')`,
@@ -150,7 +216,7 @@ export const conversationalMemoryService = {
       clauses.push('user_id = ?');
       params.push(filters.userId);
     }
-    params.push(Math.max(1, Math.min(100, filters.limit || 25)));
+    params.push(limit);
 
     const rows = db
       .prepare(`SELECT * FROM ai_memory_items WHERE ${clauses.join(' AND ')} ORDER BY updated_at DESC LIMIT ?`)
@@ -164,6 +230,33 @@ export const conversationalMemoryService = {
     input: { content: string; memoryKind?: MemoryKind; markVerified?: boolean }
   ): Promise<AiMemoryItemRecord> {
     assertStaffContext(ctx);
+    const now = new Date().toISOString();
+    const actor = 'userId' in ctx && ctx.userId ? ctx.userId : 'system';
+    const nextContent = sanitizeUntrustedContext(input.content).trim().slice(0, 1000);
+
+    if (isPostgresEnabled()) {
+      return runScopedWrite(ctx, async db => {
+        const existingRes = await db.query<any>(
+          `SELECT * FROM ai_memory_items WHERE organization_id = $1::uuid AND id = $2 AND status <> 'DELETED'`,
+          [ctx.organizationId, memoryId]
+        );
+        const existing = existingRes.rows[0];
+        if (!existing) {
+          throw new TenantDomainError(404, 'MEMORY_NOT_FOUND', 'Memory item not found in this organization.');
+        }
+        const nextKind = input.memoryKind || existing.memory_kind;
+        const nextVerifiedAt = input.markVerified ? now : existing.verified_at;
+        const upd = await db.query<any>(
+          `UPDATE ai_memory_items
+           SET content = $1, memory_kind = $2, status = 'CORRECTED', verified_at = $3::timestamptz, corrected_by = $4, updated_at = $5::timestamptz
+           WHERE organization_id = $6::uuid AND id = $7
+           RETURNING *`,
+          [nextContent, nextKind, nextVerifiedAt, actor, now, ctx.organizationId, memoryId]
+        );
+        return mapMemoryRow(upd.rows[0]);
+      });
+    }
+
     const db = getDb();
     const existing = db
       .prepare(`SELECT * FROM ai_memory_items WHERE organization_id = ? AND id = ? AND status != 'DELETED'`)
@@ -171,9 +264,6 @@ export const conversationalMemoryService = {
     if (!existing) {
       throw new TenantDomainError(404, 'MEMORY_NOT_FOUND', 'Memory item not found in this organization.');
     }
-    const now = new Date().toISOString();
-    const actor = 'userId' in ctx && ctx.userId ? ctx.userId : 'system';
-    const nextContent = sanitizeUntrustedContext(input.content).trim().slice(0, 1000);
     const nextKind = input.memoryKind || existing.memory_kind;
     const nextVerifiedAt = input.markVerified ? now : existing.verified_at;
 
@@ -189,6 +279,18 @@ export const conversationalMemoryService = {
   async deleteMemory(ctx: ScopeContext, memoryId: string): Promise<void> {
     assertStaffContext(ctx);
     const now = new Date().toISOString();
+    if (isPostgresEnabled()) {
+      await runScopedWrite(ctx, async db => {
+        const res = await db.query(
+          `UPDATE ai_memory_items SET status = 'DELETED', updated_at = $1::timestamptz WHERE organization_id = $2::uuid AND id = $3`,
+          [now, ctx.organizationId, memoryId]
+        );
+        if ((res.rowCount || 0) === 0) {
+          throw new TenantDomainError(404, 'MEMORY_NOT_FOUND', 'Memory item not found in this organization.');
+        }
+      });
+      return;
+    }
     const info = getDb()
       .prepare(`UPDATE ai_memory_items SET status = 'DELETED', updated_at = ? WHERE organization_id = ? AND id = ?`)
       .run(now, ctx.organizationId, memoryId);

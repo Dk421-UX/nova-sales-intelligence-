@@ -11,6 +11,8 @@ import {
 } from '../server/services/campaigns/campaignIntelligenceEngine.ts';
 import { validatePlotPolygon } from '../server/services/plotGeometryValidator.ts';
 import { customerRepository } from '../server/repositories/customerRepository.ts';
+import { projectRepository } from '../server/repositories/projectRepository.ts';
+import { propertyRepository } from '../server/repositories/propertyRepository.ts';
 import { campaignStudioRepository } from '../server/repositories/campaignStudioRepository.ts';
 import { campaignIntelligenceRepository } from '../server/repositories/campaignIntelligenceRepository.ts';
 import {
@@ -406,6 +408,163 @@ export async function runStage67Tests(
 
   const rb = rollbackLayoutVersion(plotProj.id, lay1.id, 'Reverting to v1 baseline', qaUserId, 'ADMIN');
   assert(rb.restoredLayoutId === lay1.id && rb.status === 'PUBLISHED', 'Stage 6.7 F7 Integration: rollbackLayoutVersion restores Layout v1 transactionally');
+
+  // Phase F PostgreSQL Repository Unit Verification (mock DbExecutor — validates PG SQL, JSONB calibration, transactional rollback, audit logging, and 404 tenant isolation)
+  {
+    const executedQueries: Array<{ text: string; values: readonly unknown[] | undefined }> = [];
+    const mockDb = {
+      query: async (text: string, values?: readonly unknown[]) => {
+        executedQueries.push({ text, values });
+        if (/SELECT id, project_id FROM layouts WHERE organization_id = \$1 AND id = \$2/i.test(text)) {
+          if (values?.[1] === 'lay_pg_1') {
+            return { rows: [{ id: 'lay_pg_1', project_id: 'proj_pg_1' }] };
+          }
+          return { rows: [] };
+        }
+        if (/SELECT id, project_id, name, version, status, is_active/i.test(text)) {
+          if (values?.[1] === 'proj_pg_1' && values?.[2] === 'lay_pg_1') {
+            return { rows: [{ id: 'lay_pg_1', project_id: 'proj_pg_1', name: 'Master Plan v1', version: '1.0', status: 'ARCHIVED', is_active: false }] };
+          }
+          return { rows: [] };
+        }
+        if (/SELECT 1 FROM projects WHERE organization_id = \$1 AND id = \$2/i.test(text)) {
+          return { rows: [{ '?column?': 1 }] };
+        }
+        if (/INSERT INTO audit_logs/i.test(text)) {
+          return { rows: [{ id: values?.[0], created_at: new Date().toISOString() }] };
+        }
+        return { rows: [] };
+      },
+    };
+
+    const pgCal = await projectRepository.saveLayoutCalibration(
+      qaCtx,
+      'lay_pg_1',
+      {
+        calibrationStatus: 'CALIBRATED',
+        referenceDistanceValue: 80,
+        referenceDistanceUnit: 'FEET',
+        referencePointA: [0, 0],
+        referencePointB: [400, 0],
+        orientationDegrees: 15,
+        notes: 'Verified survey baseline',
+      },
+      mockDb as any
+    );
+    assert(
+      pgCal.layoutId === 'lay_pg_1' &&
+        pgCal.calibration.calibrationStatus === 'CALIBRATED' &&
+        pgCal.calibration.unitsPerPixel === 0.2 &&
+        pgCal.calibration.orientationDegrees === 15 &&
+        pgCal.calibration.notes === 'Verified survey baseline',
+      'Stage 6.7 F2 PG Unit: projectRepository.saveLayoutCalibration computes unitsPerPixel and returns parity calibration payload'
+    );
+    assert(
+      executedQueries.some(q => /UPDATE layouts[\s\S]*calibration_json = \$3::jsonb[\s\S]*WHERE organization_id = \$1 AND id = \$2/i.test(q.text)) &&
+        executedQueries.some(q => /INSERT INTO audit_logs/i.test(q.text) && q.values?.[7] === 'CALIBRATE_LAYOUT'),
+      'Stage 6.7 F2 PG Unit: projectRepository.saveLayoutCalibration updates tenant-scoped layouts JSONB and writes CALIBRATE_LAYOUT audit log'
+    );
+
+    let pgCal404 = false;
+    try {
+      await projectRepository.saveLayoutCalibration(qaCtx, 'lay_other_org', { calibrationStatus: 'CALIBRATED' }, mockDb as any);
+    } catch (e: any) {
+      pgCal404 = e?.statusCode === 404 && e?.code === 'LAYOUT_NOT_FOUND';
+    }
+    assert(pgCal404, 'Stage 6.7 F2 PG Unit: projectRepository.saveLayoutCalibration rejects missing/cross-tenant layout with 404 LAYOUT_NOT_FOUND');
+
+    executedQueries.length = 0;
+    const pgRb = await projectRepository.rollbackLayoutVersion(qaCtx, 'proj_pg_1', 'lay_pg_1', 'Restore v1 baseline', mockDb as any);
+    assert(
+      pgRb.restoredLayoutId === 'lay_pg_1' && pgRb.version === '1.0' && pgRb.name === 'Master Plan v1' && pgRb.status === 'PUBLISHED',
+      'Stage 6.7 F7 PG Unit: projectRepository.rollbackLayoutVersion returns parity rollback payload'
+    );
+    assert(
+      executedQueries.some(q => /UPDATE layouts[\s\S]*is_active = false, status = 'ARCHIVED'[\s\S]*WHERE organization_id = \$1 AND project_id = \$2 AND id <> \$3/i.test(q.text)) &&
+        executedQueries.some(q => /UPDATE layouts[\s\S]*is_active = true, status = 'PUBLISHED'[\s\S]*WHERE organization_id = \$1 AND project_id = \$2 AND id = \$3/i.test(q.text)) &&
+        executedQueries.some(q => /INSERT INTO audit_logs/i.test(q.text) && q.values?.[7] === 'ROLLBACK_LAYOUT_VERSION'),
+      'Stage 6.7 F7 PG Unit: projectRepository.rollbackLayoutVersion archives sibling layouts, activates target layout, and writes ROLLBACK_LAYOUT_VERSION audit log'
+    );
+
+    let pgRb404 = false;
+    try {
+      await projectRepository.rollbackLayoutVersion(qaCtx, 'proj_pg_1', 'lay_other_org', 'Unauthorized rollback', mockDb as any);
+    } catch (e: any) {
+      pgRb404 = e?.statusCode === 404 && e?.code === 'LAYOUT_NOT_FOUND';
+    }
+    assert(pgRb404, 'Stage 6.7 F7 PG Unit: projectRepository.rollbackLayoutVersion rejects missing/cross-tenant layout with 404 LAYOUT_NOT_FOUND');
+
+    // Verify propertyRepository.restoreProperty & safeDeleteProperty PG SQL + dependency guard
+    const propQueries: Array<{ text: string; values: readonly unknown[] | undefined }> = [];
+    const mockPropDb = {
+      query: async (text: string, values?: readonly unknown[]) => {
+        propQueries.push({ text, values });
+        if (/FROM properties p[\s\S]*WHERE p\.organization_id = \$1 AND p\.id = \$2/i.test(text)) {
+          const ts = new Date().toISOString();
+          if (values?.[1] === 'prop_pg_free') {
+            return {
+              rows: [{
+                id: 'prop_pg_free', organization_id: qaCtx.organizationId, project_id: 'proj_pg_1',
+                property_number: 'PG-101', property_type: 'PLOT', status: 'AVAILABLE',
+                is_archived: true, is_superseded: false, is_published: true,
+                last_verified_at: ts, created_at: ts, updated_at: ts, published_at: ts,
+              }],
+            };
+          }
+          if (values?.[1] === 'prop_pg_sold') {
+            return {
+              rows: [{
+                id: 'prop_pg_sold', organization_id: qaCtx.organizationId, project_id: 'proj_pg_1',
+                property_number: 'PG-102', property_type: 'PLOT', status: 'SOLD',
+                is_archived: false, is_superseded: false, is_published: true,
+                last_verified_at: ts, created_at: ts, updated_at: ts, published_at: ts,
+              }],
+            };
+          }
+          return { rows: [] };
+        }
+        if (/SELECT COUNT\(\*\)::int AS c FROM customer_purchases/i.test(text)) {
+          return { rows: [{ c: values?.[1] === 'prop_pg_sold' ? 1 : 0 }] };
+        }
+        if (/SELECT COUNT\(\*\)::int AS c FROM (inventory_status_history|property_matching_runs)/i.test(text)) {
+          return { rows: [{ c: 0 }] };
+        }
+        if (/SELECT 1 FROM projects WHERE organization_id = \$1 AND id = \$2/i.test(text)) {
+          return { rows: [{ '?column?': 1 }] };
+        }
+        if (/INSERT INTO audit_logs/i.test(text)) {
+          return { rows: [{ id: values?.[0], created_at: new Date().toISOString() }] };
+        }
+        return { rows: [] };
+      },
+    };
+
+    const pgRestored = await propertyRepository.restoreProperty(qaCtx, 'prop_pg_free', 'PG restore check', mockPropDb as any);
+    assert(
+      pgRestored.id === 'prop_pg_free' &&
+        propQueries.some(q => /UPDATE properties[\s\S]*is_archived = false[\s\S]*WHERE organization_id = \$1 AND id = \$2/i.test(q.text)) &&
+        propQueries.some(q => /INSERT INTO audit_logs/i.test(q.text) && q.values?.[7] === 'RESTORE'),
+      'Stage 6.7 F5 PG Unit: propertyRepository.restoreProperty updates tenant-scoped PG row and logs RESTORE audit event'
+    );
+
+    let pgDeleteBlocked = false;
+    try {
+      await propertyRepository.safeDeleteProperty(qaCtx, 'prop_pg_sold', { confirmation: 'DELETE PG-102', reason: 'Attempt unsafe delete' }, mockPropDb as any);
+    } catch (e: any) {
+      pgDeleteBlocked = e?.statusCode === 409 && e?.code === 'DEPENDENT_RECORDS_EXIST';
+    }
+    assert(pgDeleteBlocked, 'Stage 6.7 F6 PG Unit: propertyRepository.safeDeleteProperty blocks deletion when purchases or SOLD status exist (409 DEPENDENT_RECORDS_EXIST)');
+
+    propQueries.length = 0;
+    const pgDeleted = await propertyRepository.safeDeleteProperty(qaCtx, 'prop_pg_free', { confirmation: 'DELETE PG-101', reason: 'Cleanup unreferenced plot' }, mockPropDb as any);
+    assert(
+      pgDeleted.deleted === true &&
+        propQueries.some(q => /DELETE FROM property_geometry WHERE organization_id = \$1::uuid AND property_id = \$2/i.test(q.text)) &&
+        propQueries.some(q => /DELETE FROM properties WHERE organization_id = \$1::uuid AND id = \$2/i.test(q.text)) &&
+        propQueries.some(q => /INSERT INTO audit_logs/i.test(q.text) && q.values?.[7] === 'SAFE_DELETE'),
+      'Stage 6.7 F6 PG Unit: propertyRepository.safeDeleteProperty deletes geometry + property transactionally and logs SAFE_DELETE audit event'
+    );
+  }
 
   // Phase G Integration: Bulk Admin Preview + Snapshot Checkpoint + Transactional Execution
   const pC = createProperty({ project_id: plotProj.id, property_number: 'S67-C', property_type: 'PLOT', area_sqft: 1500, status: 'AVAILABLE' }, qaUserId, 'ADMIN', qaOrgId);

@@ -258,8 +258,8 @@ ingestionRouter.get(
   async (req: AuthRequest, res: Response) => {
     try {
       const ctx = getScopeContext(req);
-      const { listTransformRecipes } = await import('../services/ingestion/powerQueryEngine.ts');
-      const recipes = listTransformRecipes(ctx);
+      const { listTransformRecipesAsync } = await import('../services/ingestion/powerQueryEngine.ts');
+      const recipes = await listTransformRecipesAsync(ctx);
       res.json({ success: true, recipes });
     } catch (err) {
       handleIngestionError(res, err, 'Unable to load saved transformation recipes.');
@@ -274,8 +274,8 @@ ingestionRouter.post(
   async (req: AuthRequest, res: Response) => {
     try {
       const ctx = getScopeContext(req);
-      const { saveTransformRecipe } = await import('../services/ingestion/powerQueryEngine.ts');
-      const recipe = saveTransformRecipe(ctx, {
+      const { saveTransformRecipeAsync } = await import('../services/ingestion/powerQueryEngine.ts');
+      const recipe = await saveTransformRecipeAsync(ctx, {
         name: String(req.body?.name || ''),
         description: typeof req.body?.description === 'string' ? req.body.description : null,
         targetEntity: typeof req.body?.targetEntity === 'string' ? req.body.targetEntity : 'CUSTOMERS',
@@ -296,8 +296,8 @@ ingestionRouter.delete(
   async (req: AuthRequest, res: Response) => {
     try {
       const ctx = getScopeContext(req);
-      const { deleteTransformRecipe } = await import('../services/ingestion/powerQueryEngine.ts');
-      const deleted = deleteTransformRecipe(ctx, String(req.params.recipeId));
+      const { deleteTransformRecipeAsync } = await import('../services/ingestion/powerQueryEngine.ts');
+      const deleted = await deleteTransformRecipeAsync(ctx, String(req.params.recipeId));
       res.json({ success: true, deleted });
     } catch (err) {
       handleIngestionError(res, err, 'Unable to delete transformation recipe.');

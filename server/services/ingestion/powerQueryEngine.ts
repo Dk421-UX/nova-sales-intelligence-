@@ -7,7 +7,8 @@
  */
 import crypto from 'crypto';
 import { getDb } from '../../db/database.ts';
-import { assertStaffContext, ScopeContext } from '../../repositories/types.ts';
+import { isPostgresEnabled } from '../../db/postgres/pool.ts';
+import { assertStaffContext, runScopedRead, runScopedWrite, ScopeContext } from '../../repositories/types.ts';
 
 export type PowerDataType =
   | 'TEXT'
@@ -1382,4 +1383,97 @@ export function deleteTransformRecipe(ctx: ScopeContext, recipeId: string): bool
     .prepare(`DELETE FROM data_transform_recipes WHERE organization_id = ? AND id = ?`)
     .run(ctx.organizationId, recipeId);
   return info.changes > 0;
+}
+
+export async function saveTransformRecipeAsync(
+  ctx: ScopeContext,
+  input: {
+    name: string;
+    description?: string | null;
+    targetEntity?: string;
+    steps: TransformationStep[];
+    dateLocalePreference?: DateFormatPreference;
+  }
+): Promise<TransformRecipeRecord> {
+  if (!isPostgresEnabled()) {
+    return saveTransformRecipe(ctx, input);
+  }
+  assertStaffContext(ctx);
+  const cleanName = String(input.name || '').trim();
+  if (cleanName.length < 2) {
+    throw new Error('Recipe name must be at least 2 characters.');
+  }
+  const id = `rcp_${crypto.randomUUID().slice(0, 12)}`;
+  const now = new Date().toISOString();
+  const actor = 'userId' in ctx && ctx.userId ? ctx.userId : 'system';
+  const targetEntity = String(input.targetEntity || 'CUSTOMERS').trim().toUpperCase().slice(0, 60);
+  const dateLocale: DateFormatPreference =
+    input.dateLocalePreference === 'MDY' || input.dateLocalePreference === 'AUTO' ? input.dateLocalePreference : 'DMY';
+  const desc = input.description ? String(input.description).trim().slice(0, 400) : null;
+  const steps = Array.isArray(input.steps) ? input.steps : [];
+
+  await runScopedWrite(ctx, async db => {
+    await db.query(
+      `INSERT INTO data_transform_recipes (
+         id, organization_id, name, description, target_entity, steps_json, date_locale_preference, created_by, created_at, updated_at
+       ) VALUES ($1, $2::uuid, $3, $4, $5, $6::jsonb, $7, $8, $9::timestamptz, $9::timestamptz)`,
+      [id, ctx.organizationId, cleanName.slice(0, 140), desc, targetEntity, JSON.stringify(steps), dateLocale, actor, now]
+    );
+  });
+
+  return {
+    id,
+    organizationId: ctx.organizationId,
+    name: cleanName.slice(0, 140),
+    description: desc,
+    targetEntity,
+    steps,
+    dateLocalePreference: dateLocale,
+    createdBy: actor,
+    createdAt: now,
+    updatedAt: now,
+  };
+}
+
+export async function listTransformRecipesAsync(ctx: ScopeContext): Promise<TransformRecipeRecord[]> {
+  if (!isPostgresEnabled()) {
+    return listTransformRecipes(ctx);
+  }
+  assertStaffContext(ctx);
+  return runScopedRead(ctx, async db => {
+    const res = await db.query<any>(
+      `SELECT * FROM data_transform_recipes WHERE organization_id = $1::uuid ORDER BY updated_at DESC LIMIT 50`,
+      [ctx.organizationId]
+    );
+    return res.rows.map(r => ({
+      id: String(r.id),
+      organizationId: String(r.organization_id),
+      name: String(r.name),
+      description: r.description ?? null,
+      targetEntity: String(r.target_entity || 'CUSTOMERS'),
+      steps: Array.isArray(r.steps_json)
+        ? r.steps_json
+        : typeof r.steps_json === 'string'
+          ? JSON.parse(r.steps_json || '[]')
+          : [],
+      dateLocalePreference: (r.date_locale_preference as DateFormatPreference) || 'DMY',
+      createdBy: String(r.created_by || 'system'),
+      createdAt: String(r.created_at),
+      updatedAt: String(r.updated_at),
+    }));
+  });
+}
+
+export async function deleteTransformRecipeAsync(ctx: ScopeContext, recipeId: string): Promise<boolean> {
+  if (!isPostgresEnabled()) {
+    return deleteTransformRecipe(ctx, recipeId);
+  }
+  assertStaffContext(ctx);
+  return runScopedWrite(ctx, async db => {
+    const res = await db.query(
+      `DELETE FROM data_transform_recipes WHERE organization_id = $1::uuid AND id = $2`,
+      [ctx.organizationId, recipeId]
+    );
+    return (res.rowCount || 0) > 0;
+  });
 }

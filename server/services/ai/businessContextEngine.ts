@@ -9,8 +9,10 @@
  * 6. Unknown information (explicitly declared so AI never fabricates answers)
  */
 import { getDb } from '../../db/database.ts';
+import { isPostgresEnabled } from '../../db/postgres/pool.ts';
+import { withPostgresTransaction } from '../../db/postgres/transaction.ts';
 import { customerRepository } from '../../repositories/customerRepository.ts';
-import { assertStaffContext, ScopeContext } from '../../repositories/types.ts';
+import { assertStaffContext, runScopedRead, ScopeContext } from '../../repositories/types.ts';
 import { universalMatchingService } from '../matching/universalMatchingService.ts';
 import { conversationalMemoryService } from './conversationalMemoryService.ts';
 
@@ -82,6 +84,62 @@ export function retrieveTenantKnowledgeEvidence(
   }
 }
 
+export async function retrieveTenantKnowledgeEvidenceAsync(
+  organizationId: string,
+  queryText: string,
+  opts: { publicOnly?: boolean; limit?: number } = {}
+): Promise<KnowledgeEvidenceChunk[]> {
+  if (!isPostgresEnabled()) {
+    return retrieveTenantKnowledgeEvidence(organizationId, queryText, opts);
+  }
+  const limit = Math.max(1, Math.min(10, opts.limit || 5));
+  const tokens = String(queryText || '')
+    .toLowerCase()
+    .split(/[^a-z0-9]+/)
+    .filter(t => t.length >= 3)
+    .slice(0, 6);
+
+  try {
+    const allowedTypes = opts.publicOnly ? ['POLICY', 'FAQ', 'COMPANY_DOC'] : ['POLICY', 'FAQ', 'COMPANY_DOC', 'PROJECT_NOTE'];
+    const rows = await withPostgresTransaction(
+      { readOnly: true, tenantContext: { source: 'system', organizationId } },
+      async db => {
+        const res = await db.query<any>(
+          `SELECT id, title, source_type, content_text AS content, updated_at
+           FROM ai_knowledge_documents
+           WHERE organization_id = $1::uuid AND source_type = ANY($2::text[])
+           ORDER BY updated_at DESC LIMIT 40`,
+          [organizationId, allowedTypes]
+        );
+        return res.rows;
+      }
+    );
+
+    const scored = rows.map(r => {
+      const hay = `${r.title || ''} ${r.content || ''}`.toLowerCase();
+      let hits = 0;
+      for (const tok of tokens) {
+        if (hay.includes(tok)) hits++;
+      }
+      return { row: r, hits };
+    });
+    scored.sort((a, b) => b.hits - a.hits);
+
+    return scored
+      .filter(s => s.hits > 0 || tokens.length === 0)
+      .slice(0, limit)
+      .map(s => ({
+        id: String(s.row.id),
+        title: String(s.row.title || 'Company Knowledge'),
+        sourceType: String(s.row.source_type || 'COMPANY_DOC'),
+        excerpt: String(s.row.content || '').slice(0, 500),
+        updatedAt: s.row.updated_at ? String(s.row.updated_at) : null,
+      }));
+  } catch {
+    return [];
+  }
+}
+
 export const businessContextEngine = {
   /**
    * Builds controlled, permission-filtered business context for Staff Business AI Assistant.
@@ -100,24 +158,58 @@ export const businessContextEngine = {
     const perms = new Set('permissions' in ctx ? ctx.permissions || [] : []);
     const canReadProps = perms.has('properties:read') && perms.has('projects:read');
 
-    const db = getDb();
-    const orgRow = db.prepare(`SELECT display_name, status FROM saas_organizations WHERE id = ?`).get(ctx.organizationId) as any;
-    if (orgRow) {
-      verifiedFacts.push({ label: 'Organization', value: `${orgRow.display_name} (${orgRow.status})`, source: 'saas_organizations' });
-    }
-
-    const custCount = db.prepare(`SELECT COUNT(*) AS c FROM customers WHERE organization_id = ?`).get(ctx.organizationId) as { c: number };
-    verifiedFacts.push({ label: 'Total Customers', value: String(custCount?.c || 0), source: 'customers' });
-
-    if (canReadProps) {
-      const projCount = db.prepare(`SELECT COUNT(*) AS c FROM projects WHERE organization_id = ?`).get(ctx.organizationId) as { c: number };
-      const availCount = db
-        .prepare(`SELECT COUNT(*) AS c FROM properties WHERE organization_id = ? AND status = 'AVAILABLE' AND is_archived = 0`)
-        .get(ctx.organizationId) as { c: number };
-      verifiedFacts.push({ label: 'Projects', value: String(projCount?.c || 0), source: 'projects' });
-      verifiedFacts.push({ label: 'Confirmed Available Inventory', value: String(availCount?.c || 0), source: 'properties' });
+    if (isPostgresEnabled()) {
+      const pgSummary = await runScopedRead(ctx, async db => {
+        const orgRes = await db.query<any>(`SELECT display_name, status FROM organizations WHERE id = $1::uuid`, [ctx.organizationId]);
+        const custRes = await db.query<{ c: number }>(`SELECT COUNT(*)::int AS c FROM customers WHERE organization_id = $1::uuid`, [ctx.organizationId]);
+        let projCount = 0;
+        let availCount = 0;
+        if (canReadProps) {
+          const pRes = await db.query<{ c: number }>(`SELECT COUNT(*)::int AS c FROM projects WHERE organization_id = $1::uuid`, [ctx.organizationId]);
+          const aRes = await db.query<{ c: number }>(
+            `SELECT COUNT(*)::int AS c FROM properties WHERE organization_id = $1::uuid AND status = 'AVAILABLE' AND is_archived = false`,
+            [ctx.organizationId]
+          );
+          projCount = Number(pRes.rows[0]?.c || 0);
+          availCount = Number(aRes.rows[0]?.c || 0);
+        }
+        return {
+          orgRow: orgRes.rows[0] || null,
+          custCount: Number(custRes.rows[0]?.c || 0),
+          projCount,
+          availCount,
+        };
+      });
+      if (pgSummary.orgRow) {
+        verifiedFacts.push({ label: 'Organization', value: `${pgSummary.orgRow.display_name} (${pgSummary.orgRow.status})`, source: 'organizations' });
+      }
+      verifiedFacts.push({ label: 'Total Customers', value: String(pgSummary.custCount), source: 'customers' });
+      if (canReadProps) {
+        verifiedFacts.push({ label: 'Projects', value: String(pgSummary.projCount), source: 'projects' });
+        verifiedFacts.push({ label: 'Confirmed Available Inventory', value: String(pgSummary.availCount), source: 'properties' });
+      } else {
+        unknownInformation.push('Inventory and project counts omitted (employee lacks properties:read / projects:read permission).');
+      }
     } else {
-      unknownInformation.push('Inventory and project counts omitted (employee lacks properties:read / projects:read permission).');
+      const db = getDb();
+      const orgRow = db.prepare(`SELECT display_name, status FROM saas_organizations WHERE id = ?`).get(ctx.organizationId) as any;
+      if (orgRow) {
+        verifiedFacts.push({ label: 'Organization', value: `${orgRow.display_name} (${orgRow.status})`, source: 'saas_organizations' });
+      }
+
+      const custCount = db.prepare(`SELECT COUNT(*) AS c FROM customers WHERE organization_id = ?`).get(ctx.organizationId) as { c: number };
+      verifiedFacts.push({ label: 'Total Customers', value: String(custCount?.c || 0), source: 'customers' });
+
+      if (canReadProps) {
+        const projCount = db.prepare(`SELECT COUNT(*) AS c FROM projects WHERE organization_id = ?`).get(ctx.organizationId) as { c: number };
+        const availCount = db
+          .prepare(`SELECT COUNT(*) AS c FROM properties WHERE organization_id = ? AND status = 'AVAILABLE' AND is_archived = 0`)
+          .get(ctx.organizationId) as { c: number };
+        verifiedFacts.push({ label: 'Projects', value: String(projCount?.c || 0), source: 'projects' });
+        verifiedFacts.push({ label: 'Confirmed Available Inventory', value: String(availCount?.c || 0), source: 'properties' });
+      } else {
+        unknownInformation.push('Inventory and project counts omitted (employee lacks properties:read / projects:read permission).');
+      }
     }
 
     if (input.customerId) {
@@ -186,7 +278,7 @@ export const businessContextEngine = {
       }
     }
 
-    const knowledgeEvidence = retrieveTenantKnowledgeEvidence(ctx.organizationId, input.question, { publicOnly: false, limit: 4 });
+    const knowledgeEvidence = await retrieveTenantKnowledgeEvidenceAsync(ctx.organizationId, input.question, { publicOnly: false, limit: 4 });
     return {
       organizationId: ctx.organizationId,
       retrievedAt: new Date().toISOString(),
