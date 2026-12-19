@@ -44,6 +44,7 @@ import {
 import { config } from '../config.ts';
 import {
   assertNoPrivilegeEscalation,
+  invalidateTenantContextCache,
   listOrganizationMembers,
   revokeMembership,
   suspendMembership,
@@ -628,6 +629,7 @@ saasRouter.post('/invitations/accept', authenticateToken, validateBody(acceptInv
       rawToken: req.body.token,
       acceptingAuthSubject: req.user!.id,
     });
+    if (result?.organizationId) invalidateTenantContextCache(result.organizationId);
     res.json({ success: true, ...result });
   } catch (err) {
     handleSaasError(res, err, 'Failed to accept invitation.');

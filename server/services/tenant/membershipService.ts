@@ -4,6 +4,7 @@ import { withPostgresTransaction } from '../../db/postgres/transaction.ts';
 import { assertNoPrivilegeEscalation } from './permissionService.ts';
 import { ensurePlatformUser, resolvePlatformUserById } from './platformUserService.ts';
 import { assertNotRemovingLastActiveOwner } from './roleService.ts';
+import { invalidateTenantContextCache } from './tenantContextService.ts';
 import {
   assertValidUuid,
   MembershipStatus,
@@ -207,7 +208,9 @@ export async function activateMembership(
     }
     return mapMembership(res.rows[0]);
   };
-  return executor ? run(executor) : withPostgresTransaction({}, run);
+  const updated = await (executor ? run(executor) : withPostgresTransaction({}, run));
+  invalidateTenantContextCache(orgId);
+  return updated;
 }
 
 async function assertActorCanManageTargetMembership(
@@ -261,7 +264,9 @@ export async function suspendMembership(
     }
     return mapMembership(res.rows[0]);
   };
-  return executor ? run(executor) : withPostgresTransaction({}, run);
+  const updated = await (executor ? run(executor) : withPostgresTransaction({}, run));
+  invalidateTenantContextCache(orgId);
+  return updated;
 }
 
 export async function revokeMembership(
@@ -290,7 +295,9 @@ export async function revokeMembership(
     }
     return mapMembership(res.rows[0]);
   };
-  return executor ? run(executor) : withPostgresTransaction({}, run);
+  const updated = await (executor ? run(executor) : withPostgresTransaction({}, run));
+  invalidateTenantContextCache(orgId);
+  return updated;
 }
 
 export async function listOrganizationMembers(

@@ -63,8 +63,8 @@ export const config = {
     databaseUrl,
     appDatabaseUrl: process.env.DATABASE_APP_URL || '',
     enforceRestrictedRole: process.env.POSTGRES_ENFORCE_RESTRICTED_ROLE === 'true',
-    poolMax: positiveInt(process.env.DATABASE_POOL_MAX, 5),
-    connectionTimeoutMs: positiveInt(process.env.DATABASE_CONNECTION_TIMEOUT, 5000),
+    poolMax: positiveInt(process.env.DATABASE_POOL_MAX, 10),
+    connectionTimeoutMs: positiveInt(process.env.DATABASE_CONNECTION_TIMEOUT, 10000),
     idleTimeoutMs: positiveInt(process.env.DATABASE_IDLE_TIMEOUT, 10000),
     statementTimeoutMs: positiveInt(process.env.DATABASE_STATEMENT_TIMEOUT, 15000),
     ssl: process.env.DATABASE_SSL === 'true'

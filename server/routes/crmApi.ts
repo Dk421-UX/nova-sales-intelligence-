@@ -33,7 +33,15 @@ import {
   previewAdminBulkOperation, executeAdminBulkOperation, listAdminBulkCheckpoints
 } from '../services/adminBulkService.ts';
 import { getPendingDrafts, publishProjectDrafts, discardDraftChanges } from '../services/publishService.ts';
-import { parseExcelSheets, generateImportPreview, applyImport, inspectSheetStructure } from '../services/excelService.ts';
+import {
+  applyImport,
+  buildPropertyImportErrorReportCsv,
+  buildPropertyImportTemplateBuffer,
+  generateImportPreview,
+  inspectSheetStructure,
+  listSqlitePropertyImportHistory,
+  parseExcelSheets,
+} from '../services/excelService.ts';
 import { getAuditLogs, recordAuditLog } from '../services/auditService.ts';
 import { extractLayoutFilenameFromUrl, resolveSafeFilePath } from '../services/storage/fileSecurity.ts';
 import { officialWebsiteService } from '../services/officialWebsiteService.ts';
@@ -44,7 +52,23 @@ import { listUserOrganizations, PermissionKey, TenantDomainError } from '../serv
 import { z } from 'zod';
 import { rateLimit, validateBody } from '../middleware/security.ts';
 
-const excelUpload = multer({ storage: multer.memoryStorage(), limits: { fileSize: 15 * 1024 * 1024, files: 1 }, fileFilter: (_req, file, cb) => cb(null, /\.(xlsx|xls)$/i.test(file.originalname) && ['application/vnd.openxmlformats-officedocument.spreadsheetml.sheet', 'application/vnd.ms-excel', 'application/octet-stream'].includes(file.mimetype)) });
+const excelUpload = multer({
+  storage: multer.memoryStorage(),
+  limits: { fileSize: 15 * 1024 * 1024, files: 1 },
+  fileFilter: (_req, file, cb) =>
+    cb(
+      null,
+      /\.(xlsx|xls|csv)$/i.test(file.originalname) &&
+        [
+          'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+          'application/vnd.ms-excel',
+          'text/csv',
+          'application/csv',
+          'text/plain',
+          'application/octet-stream',
+        ].includes(file.mimetype)
+    ),
+});
 const layoutUpload = multer({ storage: multer.memoryStorage(), limits: { fileSize: 10 * 1024 * 1024, files: 1 }, fileFilter: (_req, file, cb) => cb(null, /\.(pdf|png|jpe?g|svg)$/i.test(file.originalname)) });
 const idSchema = z.string().trim().min(1).max(160);
 const loginSchema = z.object({ username: z.string().trim().min(1).max(254), password: z.string().min(1).max(256) }).strict();
@@ -935,16 +959,64 @@ crmRouter.post('/discard-drafts', authenticateToken, withCrmTenant('drafts:publi
 });
 
 // ==========================================
-// EXCEL IMPORT PIPELINE
+// EXCEL / CSV PROPERTY IMPORT PIPELINE
 // ==========================================
+
+crmRouter.get('/excel/template', authenticateToken, withCrmTenant('imports:apply'), (_req: AuthRequest, res: Response) => {
+  try {
+    const buf = buildPropertyImportTemplateBuffer();
+    res.setHeader('Content-Type', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
+    res.setHeader('Content-Disposition', 'attachment; filename="viyaan-property-import-template.xlsx"');
+    res.send(buf);
+  } catch (err: any) {
+    handleCrmError(res, err, 'Failed to build property import template.');
+  }
+});
+
+crmRouter.get('/excel/history', authenticateToken, withCrmTenant('properties:read'), async (req: AuthRequest, res: Response) => {
+  try {
+    const projectId = req.query.projectId ? String(req.query.projectId) : undefined;
+    const limit = req.query.limit ? parseInt(String(req.query.limit), 10) : 25;
+    if (!usePgTenant(req) && projectId) assertSqliteProjectOwnership(projectId, req.tenantContext?.organizationId);
+    const history = usePgTenant(req)
+      ? await tenantDomainService.listPropertyImportHistory(req.tenantContext!, projectId, limit)
+      : listSqlitePropertyImportHistory(req.tenantContext?.organizationId, projectId, limit);
+    res.json({ success: true, imports: history });
+  } catch (err: any) {
+    handleCrmError(res, err, 'Failed to fetch property import history.');
+  }
+});
+
+crmRouter.get('/excel/imports/:importId/errors.csv', authenticateToken, withCrmTenant('properties:read'), async (req: AuthRequest, res: Response) => {
+  try {
+    const importId = String(req.params.importId || '');
+    let rows: any[] = [];
+    if (usePgTenant(req)) {
+      const data = await tenantDomainService.getPropertyImportWithRows(req.tenantContext!, importId);
+      if (!data) return res.status(404).json({ error: 'Import batch not found.' });
+      rows = data.rows || [];
+    } else {
+      const imp = getDb().prepare('SELECT detected_project_id FROM imports WHERE id = ?').get(importId) as any;
+      if (!imp) return res.status(404).json({ error: 'Import batch not found.' });
+      if (imp.detected_project_id) assertSqliteProjectOwnership(imp.detected_project_id, req.tenantContext?.organizationId);
+      rows = getDb().prepare('SELECT * FROM import_rows WHERE import_id = ? ORDER BY row_index ASC').all(importId) as any[];
+    }
+    const csv = buildPropertyImportErrorReportCsv(rows);
+    res.setHeader('Content-Type', 'text/csv; charset=utf-8');
+    res.setHeader('Content-Disposition', `attachment; filename="property-import-errors-${importId}.csv"`);
+    res.send(csv);
+  } catch (err: any) {
+    handleCrmError(res, err, 'Failed to generate import error report.');
+  }
+});
 
 crmRouter.post('/excel/sheets', rateLimit('upload', Number(process.env.UPLOAD_RATE_LIMIT || 20), 60_000), authenticateToken, withCrmTenant('imports:apply'), excelUpload.single('file'), (req: AuthRequest, res: Response) => {
   try {
-    if (!req.file) return res.status(400).json({ error: 'No Excel file uploaded.' });
-    const sheets = parseExcelSheets(req.file.buffer);
+    if (!req.file) return res.status(400).json({ error: 'No Excel or CSV file uploaded.' });
+    const sheets = parseExcelSheets(req.file.buffer, req.file.originalname);
     res.json({ success: true, sheets, filename: req.file.originalname });
   } catch (err: any) {
-    handleCrmError(res, err, 'Failed to parse Excel workbook.', 400);
+    handleCrmError(res, err, 'Failed to parse spreadsheet.', 400);
   }
 });
 
@@ -981,7 +1053,8 @@ crmRouter.post('/excel/preview', rateLimit('upload', Number(process.env.UPLOAD_R
         const inspected = inspectSheetStructure(
           req.file.buffer,
           req.body.sheetName,
-          req.tenantContext ? undefined : req.body.projectId
+          req.tenantContext ? undefined : req.body.projectId,
+          req.file.originalname
         );
         availableHeaders = inspected.headers;
         identifierCandidates = inspected.candidates;
@@ -1003,8 +1076,11 @@ crmRouter.post('/excel/preview', rateLimit('upload', Number(process.env.UPLOAD_R
 
 crmRouter.post('/excel/apply', authenticateToken, withCrmTenant('imports:apply'), async (req: AuthRequest, res: Response) => {
   try {
-    const { importId, skipInvalid, rowActions } = req.body;
+    const { importId, skipInvalid, duplicatePolicy, rowActions } = req.body;
     if (!importId) return res.status(400).json({ error: 'importId is required.' });
+    const cleanDupPolicy = duplicatePolicy === 'SKIP' || duplicatePolicy === 'IMPORT_NEW_ONLY' || duplicatePolicy === 'UPDATE'
+      ? duplicatePolicy
+      : undefined;
     if (!usePgTenant(req) && req.tenantContext?.organizationId) {
       const imp = getDb().prepare('SELECT detected_project_id FROM imports WHERE id = ?').get(importId) as any;
       if (!imp) return res.status(404).json({ error: 'Import batch not found.' });
@@ -1015,10 +1091,12 @@ crmRouter.post('/excel/apply', authenticateToken, withCrmTenant('imports:apply')
     const result = usePgTenant(req)
       ? await tenantDomainService.applyImport(req.tenantContext!, importId, {
           skipInvalid: Boolean(skipInvalid),
+          duplicatePolicy: cleanDupPolicy,
           rowActions: rowActions || undefined,
         })
       : await applyImport(importId, req.user!.id, req.user!.role, {
           skipInvalid: Boolean(skipInvalid),
+          duplicatePolicy: cleanDupPolicy,
           rowActions: rowActions || undefined
         });
     res.json(result);

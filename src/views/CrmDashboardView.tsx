@@ -10,7 +10,7 @@ import {
   PrimaryNavKey,
   WorkspaceSectionKey,
 } from '../utils/appRouter.ts';
-import { Layers, FileSpreadsheet, RefreshCw, LogOut, CheckCircle2, AlertTriangle, ShieldCheck, Settings, PlusCircle, Trash2 } from 'lucide-react';
+import { Layers, FileSpreadsheet, RefreshCw, LogOut, AlertTriangle, Settings, PlusCircle, Trash2 } from 'lucide-react';
 
 // Route-level code splitting for heavy CRM workspaces (Stage 6.1)
 const OverviewWorkspace = lazy(() =>
@@ -49,6 +49,9 @@ const RealEstateMatchingPanel = lazy(() =>
 );
 const PropertyDiscoveryPanel = lazy(() =>
   import('../components/CRM/PropertyDiscoveryPanel.tsx').then(m => ({ default: m.PropertyDiscoveryPanel }))
+);
+const PropertyAnalyticsPanel = lazy(() =>
+  import('../components/CRM/PropertyAnalyticsPanel.tsx').then(m => ({ default: m.PropertyAnalyticsPanel }))
 );
 const PropertyEditModal = lazy(() =>
   import('../components/CRM/PropertyEditModal.tsx').then(m => ({ default: m.PropertyEditModal }))
@@ -152,7 +155,9 @@ export const CrmDashboardView: React.FC<CrmDashboardViewProps> = ({
   } | null>(null);
   const [pendingMatchCustomerId, setPendingMatchCustomerId] = useState<string | null>(null);
   const [commInitialSubTab, setCommInitialSubTab] = useState<'INBOX' | 'EXECUTION' | 'CONSENTS' | 'TEMPLATES' | 'CHANNELS'>('INBOX');
-  const [propertiesSubTab, setPropertiesSubTab] = useState<'DISCOVERY' | 'PROJECTS' | 'EXPLORER' | 'INVENTORY' | 'MATCHING' | 'HEALTH'>('DISCOVERY');
+  const [propertiesSubTab, setPropertiesSubTab] = useState<
+    'DISCOVERY' | 'PROJECTS' | 'EXPLORER' | 'INVENTORY' | 'IMPORT' | 'MATCHING' | 'ANALYTICS'
+  >('DISCOVERY');
   const loadEpochRef = useRef(0);
   // Multiple analytics reads can overlap (for example an initial load and an
   // import cleanup). Only the newest response may update sidebar/overview
@@ -240,14 +245,16 @@ export const CrmDashboardView: React.FC<CrmDashboardViewProps> = ({
     }
   }, [selectedProjectId, projects]);
 
-  // Sync sub-tab inside Properties when navigating via sidebar or deep link (/properties, /projects, /plot-explorer, /inventory, /project-health)
+  // Sync sub-tab inside unified Properties workspace when navigating via sidebar or deep link (/properties, /projects, /plot-explorer, /inventory, /project-health)
   useEffect(() => {
     if (activeTab === 'PLOT_EXPLORER') setPropertiesSubTab('EXPLORER');
     else if (activeTab === 'PROJECTS') setPropertiesSubTab('PROJECTS');
     else if (activeTab === 'INVENTORY') setPropertiesSubTab('INVENTORY');
-    else if (activeTab === 'HEALTH') setPropertiesSubTab('HEALTH');
+    else if (activeTab === 'HEALTH') setPropertiesSubTab('ANALYTICS');
     else if (activeTab === 'PROPERTIES') {
-      setPropertiesSubTab(prev => (prev === 'MATCHING' ? prev : 'DISCOVERY'));
+      setPropertiesSubTab(prev =>
+        prev === 'MATCHING' || prev === 'IMPORT' || prev === 'ANALYTICS' ? prev : 'DISCOVERY'
+      );
     }
   }, [activeTab]);
 
@@ -485,19 +492,27 @@ export const CrmDashboardView: React.FC<CrmDashboardViewProps> = ({
     }
   };
 
+  const refreshAfterPropertyMutation = async () => {
+    await Promise.all([loadProjects(), loadAnalytics()]);
+    if (selectedProjectId) {
+      await loadProjectInventory(selectedProjectId);
+    }
+    setWorkspaceDataVersion(v => v + 1);
+  };
+
   const handleSaveProperty = async (data: any, isDraft: boolean) => {
     if (editingProperty) {
       await api.updateProperty(editingProperty.id, data, isDraft);
     } else {
       await api.createProperty(data);
     }
-    await loadProjectInventory(selectedProjectId);
+    await refreshAfterPropertyMutation();
   };
 
   const handleArchiveProperty = async (propertyId: string) => {
     try {
       await api.archiveProperty(propertyId, 'Archived by CRM staff');
-      await loadProjectInventory(selectedProjectId);
+      await refreshAfterPropertyMutation();
     } catch (err: any) {
       alert(err.message || 'Failed to archive property.');
     }
@@ -506,7 +521,7 @@ export const CrmDashboardView: React.FC<CrmDashboardViewProps> = ({
   const handleRestoreProperty = async (propertyId: string) => {
     try {
       await api.restoreProperty(propertyId, 'Restored by CRM staff');
-      await loadProjectInventory(selectedProjectId);
+      await refreshAfterPropertyMutation();
     } catch (err: any) {
       alert(err.message || 'Failed to restore property.');
     }
@@ -615,8 +630,9 @@ export const CrmDashboardView: React.FC<CrmDashboardViewProps> = ({
       setIsClearInventoryOpen(false);
       setClearInventoryInput('');
       alert(res.message || `Inventory cleared for ${currentProject.name}.`);
-      await loadProjects();
+      await Promise.all([loadProjects(), loadAnalytics()]);
       await loadProjectInventory(currentProject.id);
+      setWorkspaceDataVersion(v => v + 1);
     } catch (err: any) {
       alert(err.message || 'Failed to clear project inventory.');
     } finally {
@@ -1129,65 +1145,77 @@ export const CrmDashboardView: React.FC<CrmDashboardViewProps> = ({
                 </button>
               </div>
 
-              {currentProject && (
-                <div style={{ display: 'flex', alignItems: 'center', gap: '0.45rem', flexWrap: 'wrap' }}>
-                  <button type="button" className="btn btn-secondary btn-sm" onClick={() => setIsImportWizardOpen(true)}>
-                    <FileSpreadsheet size={14} /> Import Excel
-                  </button>
-                  <button
-                    type="button"
-                    className="btn btn-secondary btn-sm"
-                    onClick={() => {
-                      setLayoutUploadName(`${currentProject.name} Official Layout`);
-                      setIsLayoutModalOpen(true);
-                    }}
-                  >
-                    <Layers size={14} /> Upload Layout
-                  </button>
-                  <button
-                    type="button"
-                    className="btn btn-secondary btn-sm"
-                    onClick={() => {
-                      setReconfigType(currentProject.project_type === 'PLOT' ? 'APARTMENT' : 'PLOT');
-                      setIsReconfigOpen(true);
-                    }}
-                  >
-                    <Settings size={14} /> Project Settings
-                  </button>
-                  <button
-                    type="button"
-                    className="btn btn-secondary btn-sm"
-                    onClick={() => {
-                      setClearInventoryInput('');
-                      setIsClearInventoryOpen(true);
-                    }}
-                    style={{ color: '#f59e0b' }}
-                  >
-                    <Trash2 size={14} /> Clear Inventory
-                  </button>
-                  <button
-                    type="button"
-                    className="btn btn-secondary btn-sm"
-                    onClick={() => setIsDeleteProjectOpen(true)}
-                    style={{ color: '#ef4444' }}
-                  >
-                    <Trash2 size={14} /> Delete Project
-                  </button>
-                </div>
-              )}
+              <div style={{ display: 'flex', alignItems: 'center', gap: '0.45rem', flexWrap: 'wrap' }}>
+                <button
+                  type="button"
+                  className="btn btn-primary btn-sm"
+                  onClick={() => {
+                    if (currentProject) {
+                      setIsImportWizardOpen(true);
+                    } else {
+                      setIsCreateProjectOpen(true);
+                    }
+                  }}
+                  style={{ display: 'inline-flex', alignItems: 'center', gap: '0.4rem', fontWeight: 700, letterSpacing: '0.02em' }}
+                >
+                  <FileSpreadsheet size={15} /> IMPORT PROPERTIES FROM EXCEL
+                </button>
+                {currentProject && (
+                  <>
+                    <button
+                      type="button"
+                      className="btn btn-secondary btn-sm"
+                      onClick={() => {
+                        setLayoutUploadName(`${currentProject.name} Official Layout`);
+                        setIsLayoutModalOpen(true);
+                      }}
+                    >
+                      <Layers size={14} /> Upload Layout
+                    </button>
+                    <button
+                      type="button"
+                      className="btn btn-secondary btn-sm"
+                      onClick={() => {
+                        setReconfigType(currentProject.project_type === 'PLOT' ? 'APARTMENT' : 'PLOT');
+                        setIsReconfigOpen(true);
+                      }}
+                    >
+                      <Settings size={14} /> Project Settings
+                    </button>
+                    <button
+                      type="button"
+                      className="btn btn-secondary btn-sm"
+                      onClick={() => {
+                        setClearInventoryInput('');
+                        setIsClearInventoryOpen(true);
+                      }}
+                      style={{ color: '#f59e0b' }}
+                    >
+                      <Trash2 size={14} /> Clear Inventory
+                    </button>
+                    <button
+                      type="button"
+                      className="btn btn-secondary btn-sm"
+                      onClick={() => setIsDeleteProjectOpen(true)}
+                      style={{ color: '#ef4444' }}
+                    >
+                      <Trash2 size={14} /> Delete Project
+                    </button>
+                  </>
+                )}
+              </div>
             </div>
 
-            {/* Properties Sub-Tabs */}
+            {/* Unified Properties Workspace 7-Section Internal Navigation */}
             <div className="viyaan-subtabs" role="tablist" aria-label="Properties Workspace Sections">
               {[
                 { key: 'DISCOVERY' as const, label: 'Property Directory' },
-                { key: 'PROJECTS' as const, label: `Projects (${projects.length})` },
-                ...(plotExplorerEnabled
-                  ? [{ key: 'EXPLORER' as const, label: isNovaTenant ? 'NOVA Plot Explorer' : 'Plot Explorer' }]
-                  : []),
+                { key: 'PROJECTS' as const, label: `Projects & Layouts (${projects.length})` },
+                { key: 'EXPLORER' as const, label: isNovaTenant ? 'Plot Explorer' : 'Plot Explorer' },
                 { key: 'INVENTORY' as const, label: `Plot Inventory (${properties.filter(p => p.is_archived === 0 && p.is_superseded === 0).length})` },
+                { key: 'IMPORT' as const, label: 'Excel Import' },
                 { key: 'MATCHING' as const, label: 'Property Matching' },
-                { key: 'HEALTH' as const, label: `Project Health (${projectHealth ? `${projectHealth.readinessScore}%` : '—'})` },
+                { key: 'ANALYTICS' as const, label: 'Property Analytics' },
               ].map(t => (
                 <button
                   key={t.key}
@@ -1201,7 +1229,8 @@ export const CrmDashboardView: React.FC<CrmDashboardViewProps> = ({
                     else if (t.key === 'PROJECTS') handleTabChange('PROJECTS');
                     else if (t.key === 'EXPLORER') handleTabChange('PLOT_EXPLORER');
                     else if (t.key === 'INVENTORY') handleTabChange('INVENTORY');
-                    else if (t.key === 'HEALTH') handleTabChange('HEALTH');
+                    else if (t.key === 'ANALYTICS') handleTabChange('HEALTH');
+                    else handleTabChange('PROPERTIES');
                   }}
                 >
                   {t.label}
@@ -1325,11 +1354,12 @@ export const CrmDashboardView: React.FC<CrmDashboardViewProps> = ({
             )}
 
             {propertiesSubTab === 'DISCOVERY' && (
-              <LazyBoundary label="Property Discovery">
+              <LazyBoundary label="Property Directory">
                 <PropertyDiscoveryPanel
                   key={`propdisc-${selectedOrganizationId}`}
                   organizationId={selectedOrganizationId}
                   projects={projects}
+                  dataVersion={workspaceDataVersion}
                   plotExplorerEnabled={plotExplorerEnabled}
                   onOpenProjectInExplorer={projectId => {
                     handleProjectSelect(projectId);
@@ -1345,7 +1375,7 @@ export const CrmDashboardView: React.FC<CrmDashboardViewProps> = ({
               </LazyBoundary>
             )}
 
-            {propertiesSubTab === 'EXPLORER' && plotExplorerEnabled && (
+            {propertiesSubTab === 'EXPLORER' && (
               <LazyBoundary label="Plot Explorer">
                 <TenantPlotExplorerWorkspace
                   key={`explorer-${selectedOrganizationId}`}
@@ -1356,6 +1386,7 @@ export const CrmDashboardView: React.FC<CrmDashboardViewProps> = ({
                   properties={properties}
                   layout={layout}
                   buildings={buildings}
+                  layoutAnalysis={layoutAnalysis}
                   publicStorefrontSlug={activeOrgSummary?.slug}
                   publicStorefrontEnabled={workspaceConfig?.settings?.publicCatalogEnabled !== false}
                   onSelectProject={handleProjectSelect}
@@ -1369,6 +1400,21 @@ export const CrmDashboardView: React.FC<CrmDashboardViewProps> = ({
                       setLayoutUploadName(`${currentProject.name} Official Layout`);
                       setIsLayoutModalOpen(true);
                     }
+                  }}
+                  onOpenExcelImport={() => {
+                    if (currentProject) {
+                      setPropertiesSubTab('IMPORT');
+                    } else {
+                      setIsCreateProjectOpen(true);
+                    }
+                  }}
+                  onEditProperty={p => {
+                    setEditingProperty(p);
+                    setIsEditModalOpen(true);
+                  }}
+                  onOpenMapper={p => {
+                    setMappingProperty(p);
+                    setIsMapperOpen(true);
                   }}
                   onOpenPublicStorefront={onOpenPublicShowcase}
                 />
@@ -1399,7 +1445,34 @@ export const CrmDashboardView: React.FC<CrmDashboardViewProps> = ({
                   />
                 ) : (
                   <div style={{ background: 'var(--bg-surface)', border: '1px solid var(--border-medium)', borderRadius: 'var(--radius-md)', padding: '1.5rem', color: 'var(--text-muted)' }}>
-                    No projects created in this organization yet. Create a project above or import records in Data Hub.
+                    No projects created in this organization yet. Create a project above or use the Excel Import tab.
+                  </div>
+                )}
+              </LazyBoundary>
+            )}
+
+            {propertiesSubTab === 'IMPORT' && (
+              <LazyBoundary label="Excel Property Import">
+                {currentProject ? (
+                  <ExcelImportWizard
+                    key={`inline-import-${currentProject.id}`}
+                    project={currentProject}
+                    embedded
+                    onClose={() => {
+                      setPropertiesSubTab('DISCOVERY');
+                      handleTabChange('PROPERTIES');
+                    }}
+                    onImportComplete={refreshAfterPropertyMutation}
+                  />
+                ) : (
+                  <div style={{ background: 'var(--bg-surface)', border: '1px solid var(--border-medium)', borderRadius: 'var(--radius-md)', padding: '2rem 1.5rem', textAlign: 'center' }}>
+                    <h4 style={{ margin: '0 0 0.45rem', color: '#fff' }}>Create a Project Before Importing Plots</h4>
+                    <p style={{ margin: '0 auto 1rem', maxWidth: 480, fontSize: '0.86rem', color: 'var(--text-muted)' }}>
+                      Property Excel &amp; CSV imports attach plots directly to a tenant-scoped project. Create your first project to start importing.
+                    </p>
+                    <button type="button" className="btn btn-primary btn-sm" onClick={() => setIsCreateProjectOpen(true)}>
+                      <PlusCircle size={14} /> Create First Project
+                    </button>
                   </div>
                 )}
               </LazyBoundary>
@@ -1421,110 +1494,23 @@ export const CrmDashboardView: React.FC<CrmDashboardViewProps> = ({
               </LazyBoundary>
             )}
 
-            {propertiesSubTab === 'HEALTH' && (
-              currentProject ? (
-                <div style={{ display: 'flex', flexDirection: 'column', gap: '1.5rem' }}>
-                  <div style={{ background: 'var(--bg-surface)', padding: '1.5rem', borderRadius: 'var(--radius-md)', border: '1px solid var(--border-medium)' }}>
-                    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', flexWrap: 'wrap', gap: '1rem', marginBottom: '1.25rem' }}>
-                      <div>
-                        <span style={{ fontSize: '0.75rem', color: 'var(--brand-gold)', fontWeight: 700, textTransform: 'uppercase', letterSpacing: '0.05em' }}>
-                          Deterministic Quality Standard
-                        </span>
-                        <h3 style={{ fontSize: '1.3rem', color: '#fff', margin: '0.25rem 0 0' }}>
-                          {currentProject.name} • Readiness Assessment
-                        </h3>
-                      </div>
-                      <div style={{ textAlign: 'right' }}>
-                        <div style={{ fontSize: '1.85rem', fontWeight: 800, color: projectHealth?.readinessScore >= 90 ? 'var(--status-available)' : (projectHealth?.readinessScore >= 60 ? 'var(--brand-gold)' : '#ef4444') }}>
-                          {projectHealth?.readinessScore ?? 100}%
-                        </div>
-                        <span className={`badge ${projectHealth?.readinessStatus === 'READY' ? 'badge-available' : (projectHealth?.readinessStatus === 'NEEDS_ATTENTION' ? 'badge-draft' : 'badge-sold')}`}>
-                          {projectHealth?.readinessStatus ?? 'READY'}
-                        </span>
-                      </div>
-                    </div>
-
-                    <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(210px, 1fr))', gap: '0.9rem', background: 'var(--bg-surface-raised)', padding: '1.1rem', borderRadius: 'var(--radius-sm)' }}>
-                      <div style={{ display: 'flex', alignItems: 'center', gap: '0.6rem' }}>
-                        <CheckCircle2 size={18} color={projectHealth?.checklist?.projectInfo ? 'var(--status-available)' : '#ef4444'} />
-                        <div>
-                          <div style={{ fontSize: '0.85rem', fontWeight: 600, color: '#fff' }}>Master Metadata</div>
-                          <div style={{ fontSize: '0.72rem', color: 'var(--text-muted)' }}>Name, Location, Highlights</div>
-                        </div>
-                      </div>
-                      <div style={{ display: 'flex', alignItems: 'center', gap: '0.6rem' }}>
-                        <CheckCircle2 size={18} color={projectHealth?.checklist?.layoutPublished ? 'var(--status-available)' : '#ef4444'} />
-                        <div>
-                          <div style={{ fontSize: '0.85rem', fontWeight: 600, color: '#fff' }}>Official CAD Layout</div>
-                          <div style={{ fontSize: '0.72rem', color: 'var(--text-muted)' }}>{projectHealth?.layoutStatus}</div>
-                        </div>
-                      </div>
-                      <div style={{ display: 'flex', alignItems: 'center', gap: '0.6rem' }}>
-                        <CheckCircle2 size={18} color={projectHealth?.checklist?.layoutAnalysisVerified ? 'var(--status-available)' : 'var(--brand-gold)'} />
-                        <div>
-                          <div style={{ fontSize: '0.85rem', fontWeight: 600, color: '#fff' }}>Layout Intelligence</div>
-                          <div style={{ fontSize: '0.72rem', color: 'var(--text-muted)' }}>{projectHealth?.layoutAnalysisStatus}</div>
-                        </div>
-                      </div>
-                      <div style={{ display: 'flex', alignItems: 'center', gap: '0.6rem' }}>
-                        <CheckCircle2 size={18} color={projectHealth?.checklist?.cleanDataQuality ? 'var(--status-available)' : '#ef4444'} />
-                        <div>
-                          <div style={{ fontSize: '0.85rem', fontWeight: 600, color: '#fff' }}>Clean Data Quality</div>
-                          <div style={{ fontSize: '0.72rem', color: 'var(--text-muted)' }}>0 Duplicates • 0 Missing Extents</div>
-                        </div>
-                      </div>
-                    </div>
-                  </div>
-
-                  {layoutAnalysis && (
-                    <div style={{ background: 'var(--bg-surface)', padding: '1.5rem', borderRadius: 'var(--radius-md)', border: '1px solid var(--border-subtle)' }}>
-                      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '1rem', flexWrap: 'wrap', gap: '0.5rem' }}>
-                        <div>
-                          <span style={{ fontSize: '0.72rem', color: 'var(--brand-gold)', fontWeight: 700, textTransform: 'uppercase' }}>
-                            Official Visual Grounding
-                          </span>
-                          <h4 style={{ fontSize: '1.1rem', color: '#fff', margin: 0 }}>
-                            Layout Intelligence Observations ({layoutAnalysis.projectName})
-                          </h4>
-                        </div>
-                        <span className="badge badge-available" style={{ fontSize: '0.72rem' }}>
-                          Confidence: {(layoutAnalysis.confidence?.overall * 100).toFixed(0)}%
-                        </span>
-                      </div>
-                      <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(260px, 1fr))', gap: '1rem' }}>
-                        <div style={{ background: 'var(--bg-surface-raised)', padding: '1rem', borderRadius: 'var(--radius-sm)' }}>
-                          <div style={{ fontSize: '0.82rem', fontWeight: 700, color: 'var(--brand-gold)', marginBottom: '0.5rem' }}>
-                            Roads &amp; Corridors ({layoutAnalysis.roads?.length || 0})
-                          </div>
-                          <ul style={{ margin: 0, paddingLeft: '1.2rem', fontSize: '0.82rem', color: 'var(--text-secondary)' }}>
-                            {layoutAnalysis.roads?.map((r: string, idx: number) => <li key={idx}>{r}</li>)}
-                          </ul>
-                        </div>
-                        <div style={{ background: 'var(--bg-surface-raised)', padding: '1rem', borderRadius: 'var(--radius-sm)' }}>
-                          <div style={{ fontSize: '0.82rem', fontWeight: 700, color: 'var(--brand-gold)', marginBottom: '0.5rem' }}>
-                            Parks &amp; OSR Reserves ({layoutAnalysis.parks?.length || 0})
-                          </div>
-                          <ul style={{ margin: 0, paddingLeft: '1.2rem', fontSize: '0.82rem', color: 'var(--text-secondary)' }}>
-                            {layoutAnalysis.parks?.map((p: string, idx: number) => <li key={idx}>{p}</li>)}
-                          </ul>
-                        </div>
-                        <div style={{ background: 'var(--bg-surface-raised)', padding: '1rem', borderRadius: 'var(--radius-sm)' }}>
-                          <div style={{ fontSize: '0.82rem', fontWeight: 700, color: 'var(--brand-gold)', marginBottom: '0.5rem' }}>
-                            Approved Utilities &amp; Infrastructure
-                          </div>
-                          <ul style={{ margin: 0, paddingLeft: '1.2rem', fontSize: '0.82rem', color: 'var(--text-secondary)' }}>
-                            {layoutAnalysis.amenities?.map((a: string, idx: number) => <li key={idx}>{a}</li>)}
-                          </ul>
-                        </div>
-                      </div>
-                    </div>
-                  )}
-                </div>
-              ) : (
-                <div style={{ background: 'var(--bg-surface)', border: '1px solid var(--border-medium)', borderRadius: 'var(--radius-md)', padding: '1.5rem', color: 'var(--text-muted)' }}>
-                  No projects exist in this organization yet. Create a project to inspect Project Health readiness metrics.
-                </div>
-              )
+            {propertiesSubTab === 'ANALYTICS' && (
+              <LazyBoundary label="Property Analytics">
+                <PropertyAnalyticsPanel
+                  organizationDisplayName={organizationDisplayName}
+                  projects={projects}
+                  currentProject={currentProject}
+                  properties={properties}
+                  projectHealth={projectHealth}
+                  layoutAnalysis={layoutAnalysis}
+                  onSelectProject={handleProjectSelect}
+                  onOpenExplorer={() => {
+                    setPropertiesSubTab('EXPLORER');
+                    handleTabChange('PLOT_EXPLORER');
+                  }}
+                  onOpenImport={() => setPropertiesSubTab('IMPORT')}
+                />
+              </LazyBoundary>
             )}
           </div>
         )}
@@ -1549,10 +1535,7 @@ export const CrmDashboardView: React.FC<CrmDashboardViewProps> = ({
           <ExcelImportWizard
             project={currentProject}
             onClose={() => setIsImportWizardOpen(false)}
-            onImportComplete={async () => {
-              await loadProjects();
-              await loadProjectInventory(selectedProjectId);
-            }}
+            onImportComplete={refreshAfterPropertyMutation}
           />
         </LazyBoundary>
       )}

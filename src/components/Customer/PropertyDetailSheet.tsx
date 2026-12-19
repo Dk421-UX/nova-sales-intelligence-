@@ -1,6 +1,6 @@
 import React from 'react';
 import { Property } from '../../types/models.ts';
-import { X, ShieldCheck, Compass, Maximize, Building, Scale, PhoneCall, Check } from 'lucide-react';
+import { X, ShieldCheck, Compass, Maximize, Building, Scale, PhoneCall, Check, Edit3, MapPin } from 'lucide-react';
 
 interface PropertyDetailSheetProps {
   property: Property | null;
@@ -8,6 +8,9 @@ interface PropertyDetailSheetProps {
   onEnquire: (property: Property) => void;
   onToggleCompare: (propertyId: string) => void;
   isComparing: boolean;
+  enquireLabel?: string;
+  onEditProperty?: (property: Property) => void;
+  onMapCoordinates?: (property: Property) => void;
 }
 
 export const PropertyDetailSheet: React.FC<PropertyDetailSheetProps> = ({
@@ -15,11 +18,20 @@ export const PropertyDetailSheet: React.FC<PropertyDetailSheetProps> = ({
   onClose,
   onEnquire,
   onToggleCompare,
-  isComparing
+  isComparing,
+  enquireLabel,
+  onEditProperty,
+  onMapCoordinates,
 }) => {
   if (!property) return null;
 
   const isApartment = property.property_type === 'APARTMENT';
+  const areaVal = Number(property.saleable_area_sqft || property.area_sqft || 0);
+  const priceVal = property.price !== null && property.price !== undefined ? Number(property.price) : null;
+  const pricePerSqft = priceVal && areaVal > 0 ? Math.round(priceVal / areaVal) : null;
+  const formattedPrice =
+    property.price_display ||
+    (priceVal && priceVal > 0 ? `₹${priceVal.toLocaleString('en-IN')}` : null);
 
   return (
     <div className="property-sheet">
@@ -127,14 +139,19 @@ export const PropertyDetailSheet: React.FC<PropertyDetailSheetProps> = ({
         )}
 
         {/* Estimated Price */}
-        {property.price_display && (
+        {formattedPrice && (
           <div style={{ background: 'rgba(212, 175, 55, 0.08)', border: '1px solid rgba(212, 175, 55, 0.25)', padding: '1rem', borderRadius: 'var(--radius-sm)' }}>
             <div style={{ fontSize: '0.75rem', color: 'var(--brand-gold)', textTransform: 'uppercase', fontWeight: 600 }}>
               Estimated Price
             </div>
             <div style={{ fontSize: '1.4rem', fontWeight: 800, color: '#fff', marginTop: '0.2rem' }}>
-              {property.price_display}
+              {formattedPrice}
             </div>
+            {pricePerSqft && (
+              <div style={{ fontSize: '0.78rem', color: 'var(--brand-gold)', marginTop: '0.2rem' }}>
+                ₹{pricePerSqft.toLocaleString('en-IN')} / sq.ft
+              </div>
+            )}
           </div>
         )}
 
@@ -147,15 +164,40 @@ export const PropertyDetailSheet: React.FC<PropertyDetailSheetProps> = ({
 
       {/* Footer Actions */}
       <div style={{ padding: '1.25rem 1.5rem', borderTop: '1px solid var(--border-subtle)', display: 'flex', flexDirection: 'column', gap: '0.65rem' }}>
+        {onEditProperty && (
+          <div style={{ display: 'flex', gap: '0.5rem' }}>
+            <button
+              type="button"
+              className="btn btn-primary"
+              onClick={() => onEditProperty(property)}
+              style={{ flex: 1 }}
+            >
+              <Edit3 size={15} /> Edit Plot
+            </button>
+            {onMapCoordinates && (
+              <button
+                type="button"
+                className="btn btn-outline-gold"
+                onClick={() => onMapCoordinates(property)}
+                style={{ flex: 1 }}
+              >
+                <MapPin size={15} /> Map Pin
+              </button>
+            )}
+          </div>
+        )}
+
         <button
-          className="btn btn-primary"
+          type="button"
+          className={onEditProperty ? 'btn btn-secondary' : 'btn btn-primary'}
           onClick={() => onEnquire(property)}
           style={{ width: '100%' }}
         >
-          <PhoneCall size={16} /> Enquire About This Property
+          <PhoneCall size={16} /> {enquireLabel || 'Enquire About This Property'}
         </button>
 
         <button
+          type="button"
           className={`btn ${isComparing ? 'btn-primary' : 'btn-secondary'}`}
           onClick={() => onToggleCompare(property.id)}
           style={{ width: '100%' }}

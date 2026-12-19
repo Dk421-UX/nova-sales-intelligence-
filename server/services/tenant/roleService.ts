@@ -3,6 +3,7 @@ import type { DbExecutor } from '../../db/postgres/types.ts';
 import { withPostgresTransaction } from '../../db/postgres/transaction.ts';
 import { assertKnownPermissions, SYSTEM_ROLE_TEMPLATES } from './rbacCatalog.ts';
 import { assertNoPrivilegeEscalation } from './permissionService.ts';
+import { invalidateTenantContextCache } from './tenantContextService.ts';
 import { assertValidRoleKey, assertValidUuid, OrganizationRole, TenantDomainError } from './types.ts';
 
 interface RoleRow {
@@ -253,7 +254,8 @@ export async function assignRoleToMembership(
       );
     }
   };
-  return executor ? run(executor) : withPostgresTransaction({}, run);
+  await (executor ? run(executor) : withPostgresTransaction({}, run));
+  invalidateTenantContextCache(orgId);
 }
 
 export async function assertNotRemovingLastActiveOwner(
@@ -340,5 +342,6 @@ export async function removeRoleFromMembership(
       );
     }
   };
-  return executor ? run(executor) : withPostgresTransaction({}, run);
+  await (executor ? run(executor) : withPostgresTransaction({}, run));
+  invalidateTenantContextCache(orgId);
 }

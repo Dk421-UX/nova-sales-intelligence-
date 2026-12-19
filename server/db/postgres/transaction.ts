@@ -40,7 +40,7 @@ function validateTenantContext(context: TenantTransactionContext, requireStaffId
   return { organizationId, userId, membershipId, requestId, tenantMode };
 }
 
-async function setLocalContext(executor: DbExecutor, context?: TenantTransactionContext, requireStaffIds = false) {
+export async function setLocalContext(executor: DbExecutor, context?: TenantTransactionContext, requireStaffIds = false) {
   if (!context) return;
   const validated = validateTenantContext(context, requireStaffIds);
   const settings: Array<[string, string]> = [
@@ -52,9 +52,15 @@ async function setLocalContext(executor: DbExecutor, context?: TenantTransaction
   if (validated.userId) settings.push(['app.user_id', validated.userId]);
   if (validated.membershipId) settings.push(['app.membership_id', validated.membershipId]);
 
-  for (const [settingName, settingValue] of settings) {
-    await executor.query('SELECT set_config($1, $2, true)', [settingName, settingValue]);
-  }
+  // Apply all transaction-local RLS GUCs in ONE single round-trip query instead of N sequential queries
+  const values: string[] = [];
+  const exprs = settings.map(([settingName, settingValue]) => {
+    values.push(settingName, settingValue);
+    const nameIdx = values.length - 1;
+    const valIdx = values.length;
+    return `set_config($${nameIdx}, $${valIdx}, true)`;
+  });
+  await executor.query(`SELECT ${exprs.join(', ')}`, values);
 }
 
 export async function withPostgresTransaction<T>(options: TransactionOptions, callback: TransactionCallback<T>): Promise<T> {

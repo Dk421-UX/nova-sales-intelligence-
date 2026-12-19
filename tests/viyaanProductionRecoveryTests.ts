@@ -14,6 +14,8 @@ import {
   verifyApplicationDatabaseRole,
   withTenantTransaction,
 } from '../server/db/postgres/index.ts';
+import { setLocalContext } from '../server/db/postgres/transaction.ts';
+import { resolveTenantContextForSubject } from '../server/services/tenant/tenantContextService.ts';
 import { validateEnvironment } from '../server/utils/envValidator.ts';
 import { saasRouter } from '../server/routes/saasApi.ts';
 import { crmRouter } from '../server/routes/crmApi.ts';
@@ -236,8 +238,72 @@ export async function runViyaanProductionRecoveryTests(
   }
   assert(invalidTxRejected, 'withTenantTransaction rejects invalid/non-UUID tenant context before acquiring connection');
 
+  // Verify PostgreSQL round-trip optimizations (1 batched set_config query & 1 joined tenantContext query)
+  const gucCalls: Array<{ sql: string; values: readonly unknown[] }> = [];
+  await setLocalContext(
+    {
+      query: async (sql: string, values?: readonly unknown[]) => {
+        gucCalls.push({ sql, values: values || [] });
+        return { rows: [], rowCount: 1 };
+      },
+    } as any,
+    {
+      organizationId: '11111111-1111-4111-8111-111111111111',
+      userId: '22222222-2222-4222-8222-222222222222',
+      membershipId: '33333333-3333-4333-8333-333333333333',
+      requestId: '44444444-4444-4444-8444-444444444444',
+    }
+  );
+  assert(
+    gucCalls.length === 1 &&
+      gucCalls[0].values.includes('app.organization_id') &&
+      gucCalls[0].values.includes('app.current_organization_id') &&
+      gucCalls[0].values.includes('app.request_id'),
+    `setLocalContext batches all 6 RLS session GUCs into 1 single SQL round trip (executed=${gucCalls.length})`
+  );
+
+  const tcQueries: string[] = [];
+  const mockOrgUuid = '11111111-1111-4111-8111-111111111111';
+  const mockUserUuid = '22222222-2222-4222-8222-222222222222';
+  const mockMemUuid = '33333333-3333-4333-8333-333333333333';
+  const resolvedPgCtx = await resolveTenantContextForSubject(
+    {
+      authSubject: 'owner@test.local',
+      organizationId: mockOrgUuid,
+      requestId: '44444444-4444-4444-8444-444444444444',
+    },
+    {
+      query: async (sql: string) => {
+        tcQueries.push(sql);
+        return {
+          rows: [
+            {
+              user_id: mockUserUuid,
+              user_active: true,
+              organization_id: mockOrgUuid,
+              org_status: 'ACTIVE',
+              membership_id: mockMemUuid,
+              mem_status: 'ACTIVE',
+              mem_version: 2,
+              role_keys: ['OWNER'],
+              permissions: ['projects:read', 'properties:read', 'properties:write'],
+            },
+          ],
+          rowCount: 1,
+        };
+      },
+    } as any
+  );
+  assert(
+    tcQueries.length === 1 &&
+      resolvedPgCtx.organizationId === mockOrgUuid &&
+      resolvedPgCtx.roleKeys.includes('OWNER') &&
+      resolvedPgCtx.permissions.includes('properties:write'),
+    `resolveTenantContextForSubject resolves user + org + membership + permissions in 1 single SQL query (executed=${tcQueries.length})`
+  );
+
   // =========================================================================
-  // 3. Navigation Permissions & Grouped Sidebar Verification
+  // 3. Navigation Permissions, Unified 12-Item Sidebar & 7-Tab Properties Verification
   // =========================================================================
   const realEstateAdminNav = buildSidebarNavGroups({
     propertiesEnabled: true,
@@ -246,9 +312,11 @@ export async function runViyaanProductionRecoveryTests(
   });
   const realEstateAdminLabels = realEstateAdminNav.flatMap(g => g.items.map(i => i.label));
   assert(
-    realEstateAdminLabels.includes('Properties') &&
-      realEstateAdminLabels.includes('Projects') &&
-      realEstateAdminLabels.includes('Plot Inventory') &&
+    realEstateAdminLabels.length === 12 &&
+      realEstateAdminLabels.includes('Home') &&
+      realEstateAdminLabels.includes('Properties') &&
+      !realEstateAdminLabels.includes('Projects') &&
+      !realEstateAdminLabels.includes('Plot Inventory') &&
       realEstateAdminLabels.includes('Customers') &&
       realEstateAdminLabels.includes('Purchases') &&
       realEstateAdminLabels.includes('Communication Center') &&
@@ -259,7 +327,7 @@ export async function runViyaanProductionRecoveryTests(
       realEstateAdminLabels.includes('Insights & Analytics') &&
       realEstateAdminLabels.includes('Team & Permissions') &&
       realEstateAdminLabels.includes('Organization Settings'),
-    'Real-estate admin sees complete grouped VIYAAN CONNECT navigation including Properties, Projects, and Plot Inventory'
+    `Real-estate admin sees unified 12-item sidebar (Properties only; standalone Projects & Plot Inventory removed, got ${realEstateAdminLabels.length})`
   );
 
   const nonAdminLabels = buildSidebarNavGroups({ propertiesEnabled: true, canManageTeam: false }).flatMap(g =>
@@ -278,6 +346,28 @@ export async function runViyaanProductionRecoveryTests(
       !nonRealEstateLabels.includes('Projects') &&
       !nonRealEstateLabels.includes('Plot Inventory'),
     'Non-real-estate tenant does not see real-estate property entries when propertiesEnabled=false'
+  );
+
+  const crmDashSrc = fs.readFileSync(path.resolve(process.cwd(), 'src/views/CrmDashboardView.tsx'), 'utf8');
+  const explorerSrc = fs.readFileSync(path.resolve(process.cwd(), 'src/components/CRM/TenantPlotExplorerWorkspace.tsx'), 'utf8');
+  assert(
+    crmDashSrc.includes('IMPORT PROPERTIES FROM EXCEL') &&
+      crmDashSrc.includes('Property Directory') &&
+      crmDashSrc.includes('Projects & Layouts') &&
+      crmDashSrc.includes('Plot Explorer') &&
+      crmDashSrc.includes('Plot Inventory') &&
+      crmDashSrc.includes('Excel Import') &&
+      crmDashSrc.includes('Property Matching') &&
+      crmDashSrc.includes('Property Analytics'),
+    'Unified Properties workspace exposes prominent IMPORT PROPERTIES FROM EXCEL CTA and all 7 internal sections'
+  );
+  assert(
+    explorerSrc.includes('PropertyComparisonModal') &&
+      explorerSrc.includes('sectionFilter') &&
+      explorerSrc.includes('minArea') &&
+      explorerSrc.includes('maxArea') &&
+      explorerSrc.includes('layoutAnalysis'),
+    'Restored TenantPlotExplorerWorkspace preserves comparison modal, section filter, area range filters, and layout intelligence'
   );
 
   // =========================================================================
@@ -482,15 +572,22 @@ export async function runViyaanProductionRecoveryTests(
     ).json()) as any;
     assert(afterRestore.properties?.length === 1, 'Restored property reappears in active inventory');
 
-    // 4e. Excel Bulk Property Import (Preview + Duplicate Detection + Apply) for Org A
+    // 4e. Excel Template Download + CSV & XLSX Property Import (Mapping, Pricing, Duplicate Policy, Rollback, History & Error Report)
+    const tmplRes = await fetch(`${base}/api/crm/excel/template`, { headers: headersA });
+    const tmplBuf = Buffer.from(await tmplRes.arrayBuffer());
+    assert(
+      tmplRes.status === 200 && tmplBuf.length > 200 && tmplBuf[0] === 0x50 && tmplBuf[1] === 0x4b,
+      'GET /api/crm/excel/template returns downloadable .xlsx template workbook'
+    );
+
     const xlsxBuf = buildXlsxBufferSync([
       {
         name: 'Plots',
         rows: [
-          ['Plot No', 'Sq.Ft', 'Facing', 'Status'],
-          ['A-102', 1800, 'East', 'AVAILABLE'],
-          ['A-102', 1800, 'East', 'AVAILABLE'], // duplicate in file
-          ['A-103', 1600, 'West', 'BOOKED'],
+          ['Plot No', 'Layout Name', 'Length', 'Width', 'Facing', 'Price Per Sq.ft', 'Availability'],
+          ['A-102', 'Phase 1', 60, 30, 'East', 3000, 'AVAILABLE'],
+          ['A-102', 'Phase 1', 60, 30, 'East', 3000, 'AVAILABLE'], // duplicate in file
+          ['A-103', 'Phase 2', 40, 40, 'West', 2800, 'BOOKED'],
         ],
       },
     ]);
@@ -504,19 +601,120 @@ export async function runViyaanProductionRecoveryTests(
       body: form,
     });
     const prevData = (await prevRes.json()) as any;
+    const rowA102 = (prevData.preview?.rows || []).find((r: any) => r.propertyNumber === 'A-102' && r.changeType === 'NEW');
     assert(
       prevRes.ok &&
         prevData.preview?.summary?.newCount === 2 &&
-        prevData.preview?.summary?.duplicateCount >= 1,
-      'Property Excel import preview detects new plots and duplicate rows for non-Nova tenant'
+        prevData.preview?.summary?.duplicateCount >= 1 &&
+        rowA102?.areaSqft === 1800 &&
+        rowA102?.price === 5400000 &&
+        rowA102?.sectionOrPhase === 'Phase 1',
+      'Excel import preview auto-maps Length x Width -> Area (1800), Price/Sq.ft -> Price (5400000), Layout Name, and detects duplicates'
     );
     const applyRes = await fetch(`${base}/api/crm/excel/apply`, {
       method: 'POST',
       headers: headersA,
-      body: JSON.stringify({ importId: prevData.preview.importId, skipInvalid: true }),
+      body: JSON.stringify({ importId: prevData.preview.importId, skipInvalid: true, duplicatePolicy: 'IMPORT_NEW_ONLY' }),
     });
     const applyData = (await applyRes.json()) as any;
-    assert(applyRes.ok && applyData.appliedCount >= 2, 'Property Excel import applies new plots cleanly for Organization A');
+    assert(
+      applyRes.ok && applyData.createdCount === 2 && applyData.appliedCount === 2,
+      'Property Excel import persists 2 new plots cleanly with structured createdCount/updatedCount/skippedCount'
+    );
+
+    // CSV upload + Duplicate Policy SKIP (existing A-102 must NOT be overwritten) + CSV new plot A-104
+    const csvContent = [
+      'Plot Number,Layout Name,Area Sq.ft,Facing,Price,Availability',
+      'A-102,Phase 1,1800,East,9999999,SOLD',
+      'A-104,Phase 2,1500,North,4200000,AVAILABLE',
+    ].join('\n');
+    const csvSheetsForm = new FormData();
+    csvSheetsForm.append('file', new Blob([csvContent], { type: 'text/csv' }), 'horizon_plots.csv');
+    const csvSheetsRes = (await (
+      await fetch(`${base}/api/crm/excel/sheets`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${tokenA}`, 'X-Organization-Id': orgAId },
+        body: csvSheetsForm,
+      })
+    ).json()) as any;
+    assert(
+      Array.isArray(csvSheetsRes.sheets) && csvSheetsRes.sheets.length === 1,
+      'POST /api/crm/excel/sheets accepts .csv files seamlessly'
+    );
+
+    const csvPrevForm = new FormData();
+    csvPrevForm.append('file', new Blob([csvContent], { type: 'text/csv' }), 'horizon_plots.csv');
+    csvPrevForm.append('projectId', projAId);
+    csvPrevForm.append('sheetName', csvSheetsRes.sheets[0]);
+    const csvPrevData = (await (
+      await fetch(`${base}/api/crm/excel/preview`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${tokenA}`, 'X-Organization-Id': orgAId },
+        body: csvPrevForm,
+      })
+    ).json()) as any;
+    const csvApplySkip = (await (
+      await fetch(`${base}/api/crm/excel/apply`, {
+        method: 'POST',
+        headers: headersA,
+        body: JSON.stringify({ importId: csvPrevData.preview.importId, duplicatePolicy: 'SKIP' }),
+      })
+    ).json()) as any;
+    const afterCsvSkip = (await (
+      await fetch(`${base}/api/crm/properties?projectId=${projAId}`, { headers: headersA })
+    ).json()) as any;
+    const plotA102AfterSkip = (afterCsvSkip.properties || []).find((p: any) => p.property_number === 'A-102');
+    const plotA104AfterSkip = (afterCsvSkip.properties || []).find((p: any) => p.property_number === 'A-104');
+    assert(
+      csvApplySkip.createdCount === 1 &&
+        csvApplySkip.skippedCount >= 1 &&
+        plotA102AfterSkip?.status === 'AVAILABLE' &&
+        plotA104AfterSkip?.price === 4200000,
+      'CSV import with duplicatePolicy=SKIP creates new plot A-104 (₹42L) while preserving existing plot A-102 untouched'
+    );
+
+    // Import Rollback on invalid row when skipInvalid=false
+    const badCsv = 'Plot Number,Area Sq.ft,Availability\nA-901,1200,AVAILABLE\nA-902,1200,Clubhouse\n';
+    const badForm = new FormData();
+    badForm.append('file', new Blob([badCsv], { type: 'text/csv' }), 'bad_batch.csv');
+    badForm.append('projectId', projAId);
+    badForm.append('sheetName', 'CSV');
+    const badPrev = (await (
+      await fetch(`${base}/api/crm/excel/preview`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${tokenA}`, 'X-Organization-Id': orgAId },
+        body: badForm,
+      })
+    ).json()) as any;
+    const badApplyRes = await fetch(`${base}/api/crm/excel/apply`, {
+      method: 'POST',
+      headers: headersA,
+      body: JSON.stringify({ importId: badPrev.preview.importId, skipInvalid: false }),
+    });
+    const afterBadApply = (await (
+      await fetch(`${base}/api/crm/properties?projectId=${projAId}`, { headers: headersA })
+    ).json()) as any;
+    assert(
+      badApplyRes.status === 400 && !(afterBadApply.properties || []).some((p: any) => p.property_number === 'A-901'),
+      'Import aborts & rolls back atomically on invalid status row when skipInvalid=false (A-901 not persisted)'
+    );
+
+    // Import history + downloadable error report CSV + tenant isolation
+    const histA = (await (await fetch(`${base}/api/crm/excel/history?projectId=${projAId}`, { headers: headersA })).json()) as any;
+    const histB = (await (await fetch(`${base}/api/crm/excel/history`, { headers: headersB })).json()) as any;
+    const errCsvA = await fetch(`${base}/api/crm/excel/imports/${badPrev.preview.importId}/errors.csv`, { headers: headersA });
+    const errCsvAText = await errCsvA.text();
+    const errCsvB = await fetch(`${base}/api/crm/excel/imports/${badPrev.preview.importId}/errors.csv`, { headers: headersB });
+    assert(
+      Array.isArray(histA.imports) &&
+        histA.imports.length >= 2 &&
+        Array.isArray(histB.imports) &&
+        histB.imports.length === 0 &&
+        errCsvA.status === 200 &&
+        errCsvAText.includes('A-902') &&
+        errCsvB.status === 404,
+      'Property import history & error report CSV work for Org A and are strictly isolated from Org B (404)'
+    );
 
     // 4f. Customer-Property Relationships (Customer + Preferences + Purchase linked to Plot A-101)
     const custARes = (await (
@@ -570,6 +768,27 @@ export async function runViyaanProductionRecoveryTests(
     assert(
       Array.isArray(detailARes.linkedCustomers) && detailARes.linkedCustomers.length >= 1,
       'Property detail endpoint surfaces linked customer relationship records'
+    );
+
+    // Customer 360 full profile + Session restoration + Cross-tenant Customer 360 isolation
+    const custListA = (await (await fetch(`${base}/api/crm/customers?limit=25`, { headers: headersA })).json()) as any;
+    const c360A = (await (await fetch(`${base}/api/crm/customers/${custAId}`, { headers: headersA })).json()) as any;
+    const c360Cross = await fetch(`${base}/api/crm/customers/${custAId}`, { headers: headersB });
+    const meRestoreA = (await (await fetch(`${base}/api/saas/auth/me`, { headers: headersA })).json()) as any;
+    assert(
+      Array.isArray(custListA.customers) &&
+        custListA.customers.some((c: any) => c.id === custAId) &&
+        c360A.customer?.id === custAId &&
+        Array.isArray(c360A.contacts) &&
+        c360A.contacts.length >= 2 &&
+        Array.isArray(c360A.purchases) &&
+        c360A.purchases.length >= 1 &&
+        c360A.preferences?.budget_max === 5500000 &&
+        c360Cross.status === 404 &&
+        meRestoreA.success === true &&
+        Array.isArray(meRestoreA.organizations) &&
+        meRestoreA.organizations.some((o: any) => o.organizationId === orgAId),
+      'Customer listing, full Customer 360 profile, session restoration, and cross-tenant Customer 360 isolation (404) succeed'
     );
 
     // 4g. STRICT TWO-TENANT ISOLATION VERIFICATION (Org A <-> Org B)

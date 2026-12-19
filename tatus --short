@@ -1,0 +1,39 @@
+[1mdiff --git a/src/views/CrmDashboardView.tsx b/src/views/CrmDashboardView.tsx[m
+[1mindex dae8e0d..c72d8c3 100644[m
+[1m--- a/src/views/CrmDashboardView.tsx[m
+[1m+++ b/src/views/CrmDashboardView.tsx[m
+[36m@@ -695,8 +695,8 @@[m [mexport const CrmDashboardView: React.FC<CrmDashboardViewProps> = ({[m
+       setLayoutUploadFile(null);[m
+       setLayoutPreviewUrl(null);[m
+       await loadProjectInventory(selectedProjectId);[m
+[31m-      alert(isDraftUpload [m
+[31m-        ? 'Layout saved as DRAFT successfully. It is saved in CRM drafts and not yet visible to customers.' [m
+[32m+[m[32m      alert(isDraftUpload[m
+[32m+[m[32m        ? 'Layout saved as DRAFT successfully. It is saved in CRM drafts and not yet visible to customers.'[m
+         : 'Official project layout uploaded and published successfully.');[m
+     } catch (err: any) {[m
+       alert(err.message || 'Failed to upload layout.');[m
+[36m@@ -752,7 +752,7 @@[m [mexport const CrmDashboardView: React.FC<CrmDashboardViewProps> = ({[m
+   const isNovaTenant = Boolean(workspaceConfig?.applicationProfile?.isNovaTenant || activeOrgSummary?.slug === 'nova');[m
+   const propertiesEnabled = Boolean([m
+     workspaceConfig?.applicationProfile?.plotExplorerEnabled ||[m
+[31m-      workspaceConfig?.organization?.businessCategory === 'real_estate'[m
+[32m+[m[32m    workspaceConfig?.organization?.businessCategory === 'real_estate'[m
+   );[m
+   const activePrimaryNav: PrimaryNavKey = mapSectionToPrimaryNav(activeTab);[m
+ [m
+[36m@@ -1544,10 +1544,10 @@[m [mexport const CrmDashboardView: React.FC<CrmDashboardViewProps> = ({[m
+                 {layoutPreviewUrl && ([m
+                   <div style={{ padding: '0.5rem', background: 'var(--bg-surface-raised)', borderRadius: 'var(--radius-sm)', border: '1px solid var(--border-subtle)', textAlign: 'center' }}>[m
+                     <span style={{ fontSize: '0.72rem', color: 'var(--text-muted)', display: 'block', marginBottom: '0.35rem' }}>File Preview</span>[m
+[31m-                    <img [m
+[31m-                      src={layoutPreviewUrl} [m
+[31m-                      alt="Layout Preview" [m
+[31m-                      style={{ maxHeight: '140px', maxWidth: '100%', objectFit: 'contain', borderRadius: '4px' }} [m
+[32m+[m[32m                    <img[m
+[32m+[m[32m                      src={layoutPreviewUrl}[m
+[32m+[m[32m                      alt="Layout Preview"[m
+[32m+[m[32m                      style={{ maxHeight: '140px', maxWidth: '100%', objectFit: 'contain', borderRadius: '4px' }}[m
+                     />[m
+                   </div>[m
+                 )}[m

@@ -276,17 +276,20 @@ export async function runPhase9CompleteTransformationTests(assert: AssertFn) {
   assert(
     appShellSrc.includes("label: 'Home'") &&
       appShellSrc.includes("label: 'Business Management'") &&
-      appShellSrc.includes("label: 'Projects'") &&
-      appShellSrc.includes("label: 'Plot Inventory'") &&
+      appShellSrc.includes("label: propertiesLabel") &&
+      !appShellSrc.includes("label: 'Projects'") &&
+      !appShellSrc.includes("label: 'Plot Inventory'") &&
       appShellSrc.includes("label: 'Customers'") &&
       appShellSrc.includes("label: 'Purchases'") &&
       appShellSrc.includes("label: 'Communication Center'") &&
+      appShellSrc.includes("label: 'Follow-ups'") &&
       appShellSrc.includes("label: 'Campaigns'") &&
       appShellSrc.includes("label: 'Data Hub'") &&
       appShellSrc.includes("label: 'AI Assistant'") &&
       appShellSrc.includes("label: 'Insights & Analytics'") &&
+      appShellSrc.includes("label: 'Team & Permissions'") &&
       appShellSrc.includes("label: 'Organization Settings'"),
-    'Mission B: Grouped VIYAAN CONNECT sidebar navigation exposes Properties, Projects, Plot Inventory, Customers, Relationships, Intelligence, and Administration'
+    'Mission B: Unified 12-item VIYAAN CONNECT sidebar navigation exposes Properties (unifying Projects & Plot Inventory), Customers, Purchases, Relationships, Intelligence, and Administration'
   );
 
   const orgBCustomers = await customerRepository.countCustomers(ctxB);

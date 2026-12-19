@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
   Building2,
@@ -22,6 +22,7 @@ import { Project } from '../../types/models.ts';
 interface PropertyDiscoveryPanelProps {
   organizationId: string;
   projects: Project[];
+  dataVersion?: number;
   plotExplorerEnabled?: boolean;
   onOpenProjectInExplorer?: (projectId: string) => void;
   onAskAi?: (
@@ -63,6 +64,7 @@ function assessFreshness(updatedAt?: string | null): { tier: string; label: stri
 export const PropertyDiscoveryPanel: React.FC<PropertyDiscoveryPanelProps> = ({
   organizationId,
   projects,
+  dataVersion = 0,
   plotExplorerEnabled = false,
   onOpenProjectInExplorer,
   onAskAi,
@@ -116,7 +118,19 @@ export const PropertyDiscoveryPanel: React.FC<PropertyDiscoveryPanelProps> = ({
   useEffect(() => {
     setSelectedDetail(null);
     void loadDiscovery();
-  }, [organizationId, projectFilter, statusFilter]);
+  }, [organizationId, projectFilter, statusFilter, dataVersion]);
+
+  const searchMountedRef = useRef(false);
+  useEffect(() => {
+    if (!searchMountedRef.current) {
+      searchMountedRef.current = true;
+      return;
+    }
+    const timer = window.setTimeout(() => {
+      void loadDiscovery();
+    }, 300);
+    return () => window.clearTimeout(timer);
+  }, [searchQ]);
 
   const filteredItems = useMemo(() => {
     const minArea = minAreaFilter.trim() ? Number(minAreaFilter) : null;

@@ -15,10 +15,13 @@ import {
   CustomColumnMapping,
   detectColumnMappings,
   detectHeaderRowIndex,
+  DuplicateImportPolicy,
   ImportPreviewRow,
+  mapAndValidateStatus,
   normalizePropertyIdentifier,
+  parseNumericCell,
+  readSpreadsheetRows,
   sanitizeCellValue,
-  SUPPORTED_STATUSES,
 } from './excelService.ts';
 import { OFFICIAL_BRANDING, OFFICIAL_PROJECT_PROFILES } from './officialWebsiteService.ts';
 import { TenantDomainError } from './tenant/types.ts';
@@ -315,16 +318,12 @@ export const tenantDomainService = {
     const project = await projectRepository.getProjectById(ctx, projectId, true);
     if (!project) throw new TenantDomainError(404, 'PROJECT_NOT_FOUND', `Project '${projectId}' not found.`);
 
-    const wb = await readXlsxStreamAsync(buffer, { sheetName });
-    const sheet = wb.sheets[sheetName] || wb.sheets[wb.sheetNames[0]];
-    if (!sheet) throw new TenantDomainError(400, 'SHEET_NOT_FOUND', `Sheet '${sheetName}' not found in Excel workbook.`);
-
-    const rawRows = sheet.rows as any[][];
+    const { rows: rawRows, activeSheet } = readSpreadsheetRows(buffer, filename, sheetName);
     if (rawRows.length < 2) throw new TenantDomainError(400, 'INSUFFICIENT_ROWS', 'Sheet does not contain sufficient header and data rows.');
 
     const headerRowIdx = detectHeaderRowIndex(rawRows, project.project_type);
     const headers = (rawRows[headerRowIdx] || []).map(h => String(h || '').trim());
-    const { columnMap, detectedMapping } = detectColumnMappings(headers, project.project_type, customMapping);
+    const { columnMap, candidates, hasMultipleCandidates, detectedMapping } = detectColumnMappings(headers, project.project_type, customMapping);
 
     if (columnMap.propNumberIdx === -1) {
       throw new TenantDomainError(400, 'MAPPING_REQUIRED', 'Could not identify the property identifier column.');
@@ -333,7 +332,10 @@ export const tenantDomainService = {
     const existingPropsRes = await propertyRepository.listProperties(ctx, { projectId, includeDrafts: true, limit: 1000 });
     const existingMap = new Map<string, any>();
     for (const p of existingPropsRes.properties) {
-      existingMap.set(normalizePropertyIdentifier(p.property_number), p);
+      const clean = normalizePropertyIdentifier(p.property_number);
+      const sec = String(p.section_or_phase || '').trim().toLowerCase();
+      if (sec) existingMap.set(`${clean}::${sec}`, p);
+      if (!existingMap.has(clean)) existingMap.set(clean, p);
     }
 
     const previewRows: ImportPreviewRow[] = [];
@@ -342,8 +344,11 @@ export const tenantDomainService = {
 
     let newCount = 0;
     let statusChangeCount = 0;
+    let updatedCount = 0;
+    let unchangedCount = 0;
     let invalidCount = 0;
     let duplicateCount = 0;
+    let conflictCount = 0;
 
     for (let rIdx = headerRowIdx + 1; rIdx < rawRows.length; rIdx++) {
       const row = rawRows[rIdx];
@@ -351,23 +356,55 @@ export const tenantDomainService = {
 
       const rawPropNum = sanitizeCellValue(row[columnMap.propNumberIdx]);
       const propNum = rawPropNum !== undefined && rawPropNum !== null ? String(rawPropNum).trim() : '';
-      if (!propNum) continue;
+      if (!propNum || propNum.toLowerCase() === 'total' || propNum.toLowerCase() === 'grand total') continue;
 
-      const rawStatus = columnMap.statusIdx >= 0 ? String(sanitizeCellValue(row[columnMap.statusIdx]) || 'AVAILABLE').trim().toUpperCase() : 'AVAILABLE';
+      const statusRaw = columnMap.statusIdx >= 0 ? String(sanitizeCellValue(row[columnMap.statusIdx]) || 'AVAILABLE').trim() : 'AVAILABLE';
+      const statusCheck = mapAndValidateStatus(statusRaw);
       const facing = columnMap.facingIdx >= 0 && row[columnMap.facingIdx] ? String(sanitizeCellValue(row[columnMap.facingIdx])).trim() : null;
-      const areaRaw = columnMap.areaIdx >= 0 ? Number(row[columnMap.areaIdx]) : NaN;
-      const areaSqft = Number.isFinite(areaRaw) && areaRaw > 0 ? areaRaw : null;
+      const lengthVal = columnMap.lengthIdx >= 0 ? parseNumericCell(row[columnMap.lengthIdx]) : null;
+      const widthVal = columnMap.widthIdx >= 0 ? parseNumericCell(row[columnMap.widthIdx]) : null;
+      let areaSqft = columnMap.areaIdx >= 0 ? parseNumericCell(row[columnMap.areaIdx]) : null;
+      if (areaSqft === null && lengthVal && widthVal) areaSqft = Math.round(lengthVal * widthVal * 100) / 100;
+      const pricePerSqftVal = columnMap.pricePerSqftIdx >= 0 ? parseNumericCell(row[columnMap.pricePerSqftIdx]) : null;
+      let priceVal = columnMap.priceIdx >= 0 ? parseNumericCell(row[columnMap.priceIdx]) : null;
+      if (priceVal === null && pricePerSqftVal && areaSqft) priceVal = Math.round(pricePerSqftVal * areaSqft);
+      const effectivePricePerSqft = pricePerSqftVal || (priceVal && areaSqft ? Math.round(priceVal / areaSqft) : null);
       const sectionOrPhase = columnMap.sectionIdx >= 0 && row[columnMap.sectionIdx] ? String(sanitizeCellValue(row[columnMap.sectionIdx])).trim() : null;
+      const unitType = columnMap.unitTypeIdx >= 0 && row[columnMap.unitTypeIdx] ? String(sanitizeCellValue(row[columnMap.unitTypeIdx])).trim() : null;
+      const plinthArea = columnMap.plinthIdx >= 0 ? parseNumericCell(row[columnMap.plinthIdx]) : null;
+      const commonArea = columnMap.commonIdx >= 0 ? parseNumericCell(row[columnMap.commonIdx]) : null;
+      const uds = columnMap.udsIdx >= 0 ? parseNumericCell(row[columnMap.udsIdx]) : null;
+      const rowProjectName = columnMap.projectNameIdx >= 0 && row[columnMap.projectNameIdx] ? String(sanitizeCellValue(row[columnMap.projectNameIdx])).trim() : null;
+      const rowLocation = columnMap.locationIdx >= 0 && row[columnMap.locationIdx] ? String(sanitizeCellValue(row[columnMap.locationIdx])).trim() : null;
+      const rowDescription = columnMap.descriptionIdx >= 0 && row[columnMap.descriptionIdx] ? String(sanitizeCellValue(row[columnMap.descriptionIdx])).trim() : null;
+      const rowTypeRaw = columnMap.propertyTypeIdx >= 0 && row[columnMap.propertyTypeIdx]
+        ? String(sanitizeCellValue(row[columnMap.propertyTypeIdx])).trim().toUpperCase()
+        : '';
+      const resolvedPropType: ImportPreviewRow['propertyType'] =
+        rowTypeRaw.includes('APART') || rowTypeRaw.includes('FLAT')
+          ? 'APARTMENT'
+          : rowTypeRaw.includes('COMM') || rowTypeRaw.includes('SHOP')
+            ? 'COMMERCIAL_SHOP'
+            : rowTypeRaw.includes('PLOT') || rowTypeRaw.includes('LAND')
+              ? 'PLOT'
+              : project.project_type === 'APARTMENT'
+                ? 'APARTMENT'
+                : project.project_type === 'COMMERCIAL'
+                  ? 'COMMERCIAL_SHOP'
+                  : 'PLOT';
 
-      const dedupeKey = `${normalizePropertyIdentifier(propNum)}::${(sectionOrPhase || '').toLowerCase()}`;
+      const cleanId = normalizePropertyIdentifier(propNum);
+      const secKey = (sectionOrPhase || '').toLowerCase();
+      const dedupeKey = `${cleanId}::${secKey}`;
       let changeType: ImportPreviewRow['changeType'] = 'NEW';
       let validationStatus: ImportRowInput['validationStatus'] = 'VALID';
       let validationError: string | undefined;
+      let existingData: any = undefined;
 
-      if (!SUPPORTED_STATUSES.includes(rawStatus as any)) {
+      if (!statusCheck.isValid) {
         changeType = 'INVALID';
         validationStatus = 'INVALID';
-        validationError = `Unsupported status: '${rawStatus}'`;
+        validationError = statusCheck.error;
         invalidCount++;
       } else if (seen.has(dedupeKey)) {
         changeType = 'DUPLICATE';
@@ -376,35 +413,58 @@ export const tenantDomainService = {
         duplicateCount++;
       } else {
         seen.add(dedupeKey);
-        const existing = existingMap.get(normalizePropertyIdentifier(propNum));
+        const existing = (secKey ? existingMap.get(dedupeKey) : undefined) || existingMap.get(cleanId);
         if (existing) {
-          changeType = existing.status !== rawStatus ? 'STATUS_CHANGE' : 'UNCHANGED';
-          if (changeType === 'STATUS_CHANGE') statusChangeCount++;
+          existingData = existing;
+          const isStatusChanged = existing.status !== statusCheck.status;
+          const isAreaChanged = areaSqft !== null && existing.area_sqft !== areaSqft;
+          const isFacingChanged = facing !== null && existing.facing !== facing;
+          const isPriceChanged = priceVal !== null && existing.price !== priceVal;
+          if (isStatusChanged && (existing.status === 'BOOKED' || existing.status === 'REGISTERED') && statusCheck.status === 'AVAILABLE') {
+            changeType = 'CONFLICT';
+            validationStatus = 'CONFLICT';
+            validationError = `Conflict: Database record is '${existing.status}' but file indicates '${statusCheck.status}'.`;
+            conflictCount++;
+          } else if (isStatusChanged && !isAreaChanged && !isFacingChanged && !isPriceChanged) {
+            changeType = 'STATUS_CHANGE';
+            statusChangeCount++;
+          } else if (isStatusChanged || isAreaChanged || isFacingChanged || isPriceChanged) {
+            changeType = 'UPDATED';
+            updatedCount++;
+          } else {
+            changeType = 'UNCHANGED';
+            unchangedCount++;
+          }
         } else {
           newCount++;
         }
       }
 
-      const normalized = {
-        propertyNumber: propNum,
-        status: rawStatus,
-        facing,
-        areaSqft,
-        sectionOrPhase,
-      };
-
-      previewRows.push({
+      const normalized: ImportPreviewRow = {
         rowIndex: rIdx + 1,
         propertyNumber: propNum,
-        propertyType: project.project_type === 'APARTMENT' ? 'APARTMENT' : project.project_type === 'COMMERCIAL' ? 'COMMERCIAL_SHOP' : 'PLOT',
-        status: rawStatus,
+        propertyType: resolvedPropType,
+        status: statusCheck.status,
         facing,
         areaSqft,
+        length: lengthVal,
+        width: widthVal,
+        price: priceVal,
+        pricePerSqft: effectivePricePerSqft,
         sectionOrPhase,
+        projectName: rowProjectName,
+        location: rowLocation,
+        description: rowDescription,
+        unitType,
+        plinthArea,
+        commonArea,
+        uds,
         changeType,
+        existingData,
         validationError,
-      });
+      };
 
+      previewRows.push(normalized);
       dbRows.push({
         rowIndex: rIdx + 1,
         rawData: row,
@@ -419,29 +479,61 @@ export const tenantDomainService = {
       validCount: previewRows.length - invalidCount - duplicateCount,
       newCount,
       statusChangeCount,
+      updatedCount,
+      unchangedCount,
       invalidCount,
       duplicateCount,
+      conflictCount,
+      missingCount: 0,
     };
 
     const importId = await importRepository.createImportPreview(ctx, {
       filename,
       detectedProjectId: projectId,
-      detectedSheetName: sheetName,
+      detectedSheetName: activeSheet,
       totalRows: previewRows.length,
       validRows: summary.validCount,
-      conflictRows: 0,
+      conflictRows: invalidCount + duplicateCount + conflictCount,
       missingRows: 0,
       changeSummary: summary,
       rows: dbRows,
     });
 
-    return { importId, projectId, sheetName, detectedMapping, summary, rows: previewRows };
+    const unrecognizedColumns = detectedMapping.filter(m => m.targetField === 'unmapped').map(m => m.excelHeader);
+    const warnings: string[] = [];
+    if (hasMultipleCandidates) warnings.push('Multiple property identifier columns detected — verify identifier mapping.');
+    if (unrecognizedColumns.length > 0) warnings.push(`${unrecognizedColumns.length} unmapped column(s): ${unrecognizedColumns.slice(0, 4).join(', ')}`);
+
+    return {
+      importId,
+      projectId,
+      projectName: project.name,
+      sheetName: activeSheet,
+      headerRowIndex: headerRowIdx + 1,
+      availableHeaders: headers.map((h, idx) => ({ header: h || `Column ${idx + 1}`, colIndex: idx })),
+      detectedMapping,
+      unrecognizedColumns,
+      warnings,
+      identifierCandidates: candidates,
+      isIdentifierConfident: candidates.length > 0 && !hasMultipleCandidates,
+      hasMultipleCandidates,
+      summary,
+      rows: previewRows,
+    };
   },
 
-  async applyImport(ctx: ScopeContext, importId: string, options?: { skipInvalid?: boolean; rowActions?: Record<number, any> }) {
+  async applyImport(ctx: ScopeContext, importId: string, options?: { skipInvalid?: boolean; duplicatePolicy?: DuplicateImportPolicy; rowActions?: Record<number, any> }) {
     const result = await importRepository.applyImportBatch(ctx, importId, options);
     invalidateTenantPropertyCache(ctx.organizationId);
     return result;
+  },
+
+  async listPropertyImportHistory(ctx: ScopeContext, projectId?: string, limit = 25) {
+    return importRepository.listImportHistory(ctx, projectId, limit);
+  },
+
+  async getPropertyImportWithRows(ctx: ScopeContext, importId: string) {
+    return importRepository.getImportWithRows(ctx, importId);
   },
 
   async listAuditLogs(ctx: ScopeContext, projectId?: string, limit = 50, offset = 0) {

@@ -3,9 +3,7 @@ import {
   BarChart3,
   Building2,
   CalendarClock,
-  Compass,
   Database,
-  FolderKanban,
   LayoutDashboard,
   LogOut,
   Megaphone,
@@ -81,23 +79,9 @@ export function buildSidebarNavGroups(opts: {
             key: 'PROPERTIES' as WorkspaceSectionKey,
             legacyNavKey: 'PROPERTIES' as PrimaryNavKey,
             label: propertiesLabel,
-            description: 'Property directory, grid/table views, search, filters, and details',
+            description: 'Unified property directory, projects & layouts, Plot Explorer, plot inventory, Excel import, matching, and analytics',
             icon: Building2,
-          },
-          {
-            key: 'PROJECTS' as WorkspaceSectionKey,
-            legacyNavKey: 'PROPERTIES' as PrimaryNavKey,
-            label: 'Projects',
-            description: 'Projects portfolio, layouts, and project health readiness',
-            icon: FolderKanban,
             badge: typeof projectCount === 'number' && projectCount > 0 ? projectCount : null,
-          },
-          {
-            key: 'INVENTORY' as WorkspaceSectionKey,
-            legacyNavKey: 'PROPERTIES' as PrimaryNavKey,
-            label: 'Plot Inventory',
-            description: 'Plot Explorer, unit inventory management, imports, and mapping',
-            icon: Compass,
           },
         ]
       : []),
@@ -284,8 +268,15 @@ export const AppShell: React.FC<AppShellProps> = ({
   const isNavItemActive = (item: AppShellNavItem): boolean => {
     if (activeSection) {
       if (item.key === activeSection) return true;
-      if (item.key === 'INVENTORY' && activeSection === 'PLOT_EXPLORER') return true;
-      if (item.key === 'PROJECTS' && activeSection === 'HEALTH') return true;
+      if (
+        item.key === 'PROPERTIES' &&
+        (activeSection === 'PROJECTS' ||
+          activeSection === 'PLOT_EXPLORER' ||
+          activeSection === 'INVENTORY' ||
+          activeSection === 'HEALTH')
+      ) {
+        return true;
+      }
       if (item.key === 'INGESTION' && activeSection === 'QUALITY') return true;
       if (item.key === 'SETTINGS' && activeSection === 'AUDIT') return true;
       return false;

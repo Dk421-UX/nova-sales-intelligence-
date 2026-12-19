@@ -25,6 +25,24 @@ function getPublicWorkspaceHeaders(extra: Record<string, string> = {}): Record<s
   return slug ? { 'X-Organization-Slug': slug, ...extra } : extra;
 }
 
+// Tenant-scoped in-flight GET deduplication map.
+// Coalesces identical simultaneous GET requests (e.g. StrictMode double-effects or concurrent sub-panels)
+// keyed strictly by active organization + public workspace slug + URL, and evicted immediately on settle.
+const inFlightGetRequests = new Map<string, Promise<any>>();
+
+function buildInFlightGetKey(url: string, options: RequestInit): string | null {
+  const method = (options.method || 'GET').toUpperCase();
+  if (method !== 'GET') return null;
+  const headersObj =
+    options.headers && !(options.headers instanceof Headers) && !Array.isArray(options.headers)
+      ? (options.headers as Record<string, string>)
+      : {};
+  const orgKey = headersObj['X-Organization-Id'] || localStorage.getItem(ACTIVE_ORG_KEY) || '';
+  const slugKey = headersObj['X-Organization-Slug'] || localStorage.getItem(PUBLIC_WORKSPACE_KEY) || '';
+  const hasAuth = headersObj.Authorization || headersObj.authorization ? '1' : '0';
+  return `${hasAuth}|${orgKey}|${slugKey}|${url}`;
+}
+
 // Safe central request handler that guarantees proper JSON parsing, transparent single-flight 15m token refresh, and graceful error messages
 async function request<T = any>(
   endpoint: string, 
@@ -37,84 +55,104 @@ async function request<T = any>(
     ? endpoint 
     : `${API_BASE}${endpoint.startsWith('/') ? '' : '/'}${endpoint}`;
 
-  let res: Response;
-  try {
-    // Workspace data is private and mutable. In particular, an import cleanup
-    // must be reflected by the next directory/analytics request rather than a
-    // browser cache entry from before the cleanup transaction committed.
-    res = await fetch(url, {
-      ...options,
-      credentials: options.credentials ?? 'include',
-      cache: options.cache ?? 'no-store',
-    });
-  } catch (netErr: any) {
-    // Polite bounded single retry for GET requests during server cold-wake
-    const method = (options.method || 'GET').toUpperCase();
-    if (method === 'GET' && retryCount < 1) {
-      await new Promise(r => setTimeout(r, 1000));
-      return request<T>(endpoint, options, fallbackMessage, retryCount + 1, didRefreshAuth);
+  const dedupeKey = retryCount === 0 && !didRefreshAuth ? buildInFlightGetKey(url, options) : null;
+  if (dedupeKey) {
+    const existing = inFlightGetRequests.get(dedupeKey);
+    if (existing) {
+      return existing as Promise<T>;
     }
-    console.error(`[API Network Error] ${options.method || 'GET'} ${url}:`, netErr);
-    throw new Error('Unable to connect to the server. Please check your network connection.');
   }
 
-  const contentType = res.headers.get('content-type') || '';
-
-  if (contentType.includes('application/json')) {
-    let data: any;
+  const execute = async (): Promise<T> => {
+    let res: Response;
     try {
-      data = await res.json();
-    } catch (parseErr) {
-      throw new Error(`Failed to parse server response from ${endpoint}.`);
+      // Workspace data is private and mutable. In particular, an import cleanup
+      // must be reflected by the next directory/analytics request rather than a
+      // browser cache entry from before the cleanup transaction committed.
+      res = await fetch(url, {
+        ...options,
+        credentials: options.credentials ?? 'include',
+        cache: options.cache ?? 'no-store',
+      });
+    } catch (netErr: any) {
+      // Polite bounded single retry for GET requests during server cold-wake
+      const method = (options.method || 'GET').toUpperCase();
+      if (method === 'GET' && retryCount < 1) {
+        await new Promise(r => setTimeout(r, 1000));
+        return request<T>(endpoint, options, fallbackMessage, retryCount + 1, didRefreshAuth);
+      }
+      console.error(`[API Network Error] ${options.method || 'GET'} ${url}:`, netErr);
+      throw new Error('Unable to connect to the server. Please check your network connection.');
     }
 
-    if (!res.ok) {
-      // Transparent single-flight refresh when an authenticated request hits an expired 15m access JWT
-      const headersObj = (options.headers && !(options.headers instanceof Headers) && !Array.isArray(options.headers))
-        ? (options.headers as Record<string, string>)
-        : null;
-      const hadAuthHeader = Boolean(headersObj?.Authorization || headersObj?.authorization);
-      const isAuthEndpoint = endpoint.startsWith('/saas/auth/') || endpoint.startsWith('/crm/auth/');
-      if (hadAuthHeader && !didRefreshAuth && !isAuthEndpoint && isExpiredAccessTokenResponse(res.status, data)) {
-        const refreshedToken = await refreshStaffAccessToken();
-        if (refreshedToken) {
-          const nextHeaders = { ...(headersObj || {}), Authorization: `Bearer ${refreshedToken}` };
-          return request<T>(endpoint, { ...options, headers: nextHeaders }, fallbackMessage, retryCount, true);
-        }
+    const contentType = res.headers.get('content-type') || '';
+
+    if (contentType.includes('application/json')) {
+      let data: any;
+      try {
+        data = await res.json();
+      } catch (parseErr) {
+        throw new Error(`Failed to parse server response from ${endpoint}.`);
       }
 
-      const errorMsg = typeof data?.error === 'string' 
-        ? data.error 
-        : (data?.error?.message || data?.message || `${fallbackMessage} (HTTP ${res.status})`);
-      const err: any = new Error(errorMsg);
-      err.status = res.status;
-      err.data = data;
-      err.code = data?.code || data?.error?.code;
-      err.requiresMapping = data?.requiresMapping;
-      err.availableHeaders = data?.availableHeaders;
-      err.identifierCandidates = data?.identifierCandidates;
-      throw err;
+      if (!res.ok) {
+        // Transparent single-flight refresh when an authenticated request hits an expired 15m access JWT
+        const headersObj = (options.headers && !(options.headers instanceof Headers) && !Array.isArray(options.headers))
+          ? (options.headers as Record<string, string>)
+          : null;
+        const hadAuthHeader = Boolean(headersObj?.Authorization || headersObj?.authorization);
+        const isAuthEndpoint = endpoint.startsWith('/saas/auth/') || endpoint.startsWith('/crm/auth/');
+        if (hadAuthHeader && !didRefreshAuth && !isAuthEndpoint && isExpiredAccessTokenResponse(res.status, data)) {
+          const refreshedToken = await refreshStaffAccessToken();
+          if (refreshedToken) {
+            const nextHeaders = { ...(headersObj || {}), Authorization: `Bearer ${refreshedToken}` };
+            return request<T>(endpoint, { ...options, headers: nextHeaders }, fallbackMessage, retryCount, true);
+          }
+        }
+
+        const errorMsg = typeof data?.error === 'string' 
+          ? data.error 
+          : (data?.error?.message || data?.message || `${fallbackMessage} (HTTP ${res.status})`);
+        const err: any = new Error(errorMsg);
+        err.status = res.status;
+        err.data = data;
+        err.code = data?.code || data?.error?.code;
+        err.requiresMapping = data?.requiresMapping;
+        err.availableHeaders = data?.availableHeaders;
+        err.identifierCandidates = data?.identifierCandidates;
+        throw err;
+      }
+      return data as T;
     }
-    return data as T;
-  }
 
-  // Non-JSON response (e.g. 500 HTML error page, 502 Bad Gateway text, 404 HTML)
-  const rawText = await res.text().catch(() => '');
-  console.error(`[API Error] Non-JSON response from ${url} [Status ${res.status}]:`, rawText.slice(0, 200));
+    // Non-JSON response (e.g. 500 HTML error page, 502 Bad Gateway text, 404 HTML)
+    const rawText = await res.text().catch(() => '');
+    console.error(`[API Error] Non-JSON response from ${url} [Status ${res.status}]:`, rawText.slice(0, 200));
 
-  if (res.status === 404) {
-    throw new Error(`API endpoint '${endpoint}' not found (HTTP 404).`);
-  }
-  if (res.status >= 500) {
-    const method = (options.method || 'GET').toUpperCase();
-    if (method === 'GET' && retryCount < 1) {
-      await new Promise(r => setTimeout(r, 1000));
-      return request<T>(endpoint, options, fallbackMessage, retryCount + 1);
+    if (res.status === 404) {
+      throw new Error(`API endpoint '${endpoint}' not found (HTTP 404).`);
     }
-    throw new Error(`Server encountered an issue (HTTP ${res.status}). Please try again shortly.`);
+    if (res.status >= 500) {
+      const method = (options.method || 'GET').toUpperCase();
+      if (method === 'GET' && retryCount < 1) {
+        await new Promise(r => setTimeout(r, 1000));
+        return request<T>(endpoint, options, fallbackMessage, retryCount + 1);
+      }
+      throw new Error(`Server encountered an issue (HTTP ${res.status}). Please try again shortly.`);
+    }
+
+    throw new Error(`${fallbackMessage} (HTTP ${res.status}).`);
+  };
+
+  if (!dedupeKey) {
+    return execute();
   }
 
-  throw new Error(`${fallbackMessage} (HTTP ${res.status}).`);
+  const inflight = execute().finally(() => {
+    inFlightGetRequests.delete(dedupeKey);
+  });
+  inFlightGetRequests.set(dedupeKey, inflight);
+  return inflight;
 }
 
 export const api = {
@@ -616,7 +654,11 @@ export const api = {
 
   async applyExcelImport(
     importId: string,
-    options?: { skipInvalid?: boolean; rowActions?: Record<number, any> }
+    options?: {
+      skipInvalid?: boolean;
+      rowActions?: Record<number, any>;
+      duplicatePolicy?: 'SKIP' | 'UPDATE' | 'IMPORT_NEW_ONLY';
+    }
   ) {
     return request(
       '/crm/excel/apply',
@@ -626,11 +668,49 @@ export const api = {
         body: JSON.stringify({
           importId,
           skipInvalid: options?.skipInvalid,
-          rowActions: options?.rowActions
+          rowActions: options?.rowActions,
+          duplicatePolicy: options?.duplicatePolicy,
         })
       },
       'Failed to apply import'
     );
+  },
+
+  async downloadPropertyImportTemplate(): Promise<Blob> {
+    const res = await fetch(`${API_BASE}/crm/excel/template`, {
+      headers: getCrmHeaders(),
+      credentials: 'include',
+      cache: 'no-store',
+    });
+    if (!res.ok) {
+      throw new Error(`Failed to download Excel template (HTTP ${res.status}).`);
+    }
+    return res.blob();
+  },
+
+  async getPropertyImportHistory(projectId?: string, limit = 25): Promise<any[]> {
+    const params = new URLSearchParams();
+    if (projectId) params.set('projectId', projectId);
+    if (limit) params.set('limit', String(limit));
+    const qs = params.toString();
+    const data = await request<{ imports: any[] }>(
+      `/crm/excel/history${qs ? `?${qs}` : ''}`,
+      { headers: getCrmHeaders() },
+      'Failed to load property import history'
+    );
+    return data.imports || [];
+  },
+
+  async downloadPropertyImportErrorsCsv(importId: string): Promise<string> {
+    const res = await fetch(`${API_BASE}/crm/excel/imports/${encodeURIComponent(importId)}/errors.csv`, {
+      headers: getCrmHeaders(),
+      credentials: 'include',
+      cache: 'no-store',
+    });
+    if (!res.ok) {
+      throw new Error(`Failed to download import error report (HTTP ${res.status}).`);
+    }
+    return res.text();
   },
 
   async clearProjectInventory(projectId: string, confirmation: string) {

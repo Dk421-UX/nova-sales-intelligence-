@@ -10,6 +10,7 @@ import {
   persistRevokedAccessToken,
 } from '../services/tenant/sessionStore.ts';
 import {
+  clearTenantContextCacheForTests,
   isValidUuid,
   PermissionKey,
   resolveTenantContextForSubject,
@@ -77,6 +78,7 @@ export function isSessionTokenRevoked(token: string): boolean {
 export function clearAuthRevocationMemoryForTests(): void {
   revokedTokenHashes.clear();
   clearSessionMemoryCacheForTests();
+  clearTenantContextCacheForTests();
 }
 
 function verifyAndAttachJwt(token: string, req: AuthRequest, res: Response, next: NextFunction) {

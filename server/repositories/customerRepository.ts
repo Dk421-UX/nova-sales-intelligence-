@@ -1,6 +1,29 @@
 import crypto from 'crypto';
 import { getDb } from '../db/database.ts';
 import { isPostgresEnabled } from '../db/postgres/pool.ts';
+import type { DbExecutor } from '../db/postgres/types.ts';
+
+async function queryOptionalPg<T extends Record<string, any> = any>(
+  db: DbExecutor,
+  savepointName: string,
+  sql: string,
+  params: unknown[]
+): Promise<{ rows: T[] }> {
+  // Always guard optional queries inside an active PG transaction with a SAVEPOINT
+  // so a missing/incompatible optional table never puts the outer transaction into 25P02 aborted state.
+  try {
+    await db.query(`SAVEPOINT ${savepointName}`);
+    const res = await db.query<T>(sql, params);
+    await db.query(`RELEASE SAVEPOINT ${savepointName}`);
+    return res;
+  } catch {
+    try {
+      await db.query(`ROLLBACK TO SAVEPOINT ${savepointName}`);
+      await db.query(`RELEASE SAVEPOINT ${savepointName}`);
+    } catch {}
+    return { rows: [] };
+  }
+}
 import {
   normalizeEmailField,
   normalizePhoneField,
@@ -257,23 +280,98 @@ export const customerRepository = {
       return runScopedRead(ctx, async db => {
         const { whereSql, params } = buildCustomerWhereSql(ctx, filters, 'pg');
         params.push(limit, offset);
+        const limitIdx = params.length - 1;
+        const offsetIdx = params.length;
+
+        // Avoid 3N correlated subqueries: page first (or sort with grouped purchase counts),
+        // then batch-aggregate contacts and purchases strictly for the returned page.
+        if (sortBy === 'PURCHASES_DESC') {
+          const res = await db.query<any>(
+            `WITH ranked AS (
+               SELECT c.*,
+                      COALESCE(pa.cnt, 0)::int AS purchase_count,
+                      COALESCE(pa.total, 0)::float8 AS total_purchase_amount
+               FROM customers c
+               LEFT JOIN (
+                 SELECT customer_id, COUNT(*)::int AS cnt, COALESCE(SUM(amount), 0)::float8 AS total
+                 FROM customer_purchases
+                 WHERE organization_id = $1
+                 GROUP BY customer_id
+               ) pa ON pa.customer_id = c.id
+               WHERE ${whereSql}
+               ORDER BY COALESCE(pa.cnt, 0) DESC, c.created_at DESC
+               LIMIT $${limitIdx} OFFSET $${offsetIdx}
+             ),
+             contacts_agg AS (
+               SELECT cc.customer_id,
+                      json_agg(json_build_object(
+                        'id', cc.id,
+                        'contactType', cc.contact_type,
+                        'rawValue', cc.raw_value,
+                        'normalizedValue', cc.normalized_value,
+                        'isPrimary', cc.is_primary,
+                        'verificationStatus', cc.verification_status
+                      ) ORDER BY cc.is_primary DESC, cc.created_at ASC) AS contacts
+               FROM customer_contacts cc
+               WHERE cc.organization_id = $1 AND cc.customer_id IN (SELECT id FROM ranked)
+               GROUP BY cc.customer_id
+             )
+             SELECT r.*, COALESCE(ca.contacts, '[]'::json) AS contacts
+             FROM ranked r
+             LEFT JOIN contacts_agg ca ON ca.customer_id = r.id
+             ORDER BY r.purchase_count DESC, r.created_at DESC`,
+            params
+          );
+          return res.rows.map(r => ({ ...r, contacts: Array.isArray(r.contacts) ? r.contacts : [] }));
+        }
+
         const orderSql =
           sortBy === 'NAME_ASC'
             ? `LOWER(c.customer_name) ASC, c.created_at DESC`
-            : sortBy === 'PURCHASES_DESC'
-            ? `purchase_count DESC, c.created_at DESC`
             : `c.created_at DESC`;
+        const outerOrderSql =
+          sortBy === 'NAME_ASC'
+            ? `LOWER(p.customer_name) ASC, p.created_at DESC`
+            : `p.created_at DESC`;
 
         const res = await db.query<any>(
-          `SELECT c.*,
-                  (SELECT json_agg(json_build_object('id', cc.id, 'contactType', cc.contact_type, 'rawValue', cc.raw_value, 'normalizedValue', cc.normalized_value, 'isPrimary', cc.is_primary, 'verificationStatus', cc.verification_status))
-                   FROM customer_contacts cc WHERE cc.organization_id = c.organization_id AND cc.customer_id = c.id) AS contacts,
-                  (SELECT COUNT(*)::int FROM customer_purchases cp WHERE cp.organization_id = c.organization_id AND cp.customer_id = c.id) AS purchase_count,
-                  (SELECT COALESCE(SUM(cp.amount), 0)::float8 FROM customer_purchases cp WHERE cp.organization_id = c.organization_id AND cp.customer_id = c.id) AS total_purchase_amount
-           FROM customers c
-           WHERE ${whereSql}
-           ORDER BY ${orderSql}
-           LIMIT $${params.length - 1} OFFSET $${params.length}`,
+          `WITH paged AS (
+             SELECT c.*
+             FROM customers c
+             WHERE ${whereSql}
+             ORDER BY ${orderSql}
+             LIMIT $${limitIdx} OFFSET $${offsetIdx}
+           ),
+           contacts_agg AS (
+             SELECT cc.customer_id,
+                    json_agg(json_build_object(
+                      'id', cc.id,
+                      'contactType', cc.contact_type,
+                      'rawValue', cc.raw_value,
+                      'normalizedValue', cc.normalized_value,
+                      'isPrimary', cc.is_primary,
+                      'verificationStatus', cc.verification_status
+                    ) ORDER BY cc.is_primary DESC, cc.created_at ASC) AS contacts
+             FROM customer_contacts cc
+             WHERE cc.organization_id = $1 AND cc.customer_id IN (SELECT id FROM paged)
+             GROUP BY cc.customer_id
+           ),
+           purch_agg AS (
+             SELECT cp.customer_id,
+                    COUNT(*)::int AS purchase_count,
+                    COALESCE(SUM(cp.amount), 0)::float8 AS total_purchase_amount
+             FROM customer_purchases cp
+             WHERE cp.organization_id = $1 AND cp.customer_id IN (SELECT id FROM paged)
+             GROUP BY cp.customer_id
+           )
+           SELECT p.*,
+                  COALESCE(ca.contacts, '[]'::json) AS contacts,
+                  COALESCE(pa.purchase_count, 0)::int AS purchase_count,
+                  COALESCE(pa.total_purchase_amount, 0)::float8 AS total_purchase_amount
+           FROM paged p
+           LEFT JOIN contacts_agg ca ON ca.customer_id = p.id
+           LEFT JOIN purch_agg pa ON pa.customer_id = p.id
+           ORDER BY ${outerOrderSql}`,
           params
         );
         return res.rows.map(r => ({
@@ -364,129 +462,143 @@ export const customerRepository = {
         );
         if (!cRes.rows[0]) return null;
 
-        const [
-          contactsRes,
-          purchasesRes,
-          provRes,
-          aliasRes,
-          mergeRes,
-          issuesRes,
-          lifecycleRes,
-          actRes,
-          fupRes,
-          recRes,
-          prefRes,
-          consentsRes,
-          commRes,
-          execItemsRes,
-          inboundRes,
-          enqRes,
-          matchRunsRes,
-          campaignSnapsRes,
-        ] = await Promise.all([
-          db.query<any>(
-            `SELECT * FROM customer_contacts WHERE organization_id = $1 AND customer_id = $2 ORDER BY is_primary DESC, created_at ASC`,
-            [ctx.organizationId, customerId]
-          ),
-          db.query<any>(
-            `SELECT cp.*, p.name AS project_name, p.slug AS project_slug, pr.property_number, pr.status AS property_current_status
-             FROM customer_purchases cp
-             LEFT JOIN projects p ON p.organization_id = cp.organization_id AND p.id = cp.project_id
-             LEFT JOIN properties pr ON pr.organization_id = cp.organization_id AND pr.id = cp.property_id
-             WHERE cp.organization_id = $1 AND cp.customer_id = $2
-             ORDER BY cp.purchase_date DESC NULLS LAST, cp.created_at DESC`,
-            [ctx.organizationId, customerId]
-          ),
-          db.query<any>(
-            `SELECT * FROM source_provenance
-             WHERE organization_id = $1 AND ((entity_type = 'CUSTOMER' AND entity_id = $2) OR (entity_type = 'PURCHASE' AND entity_id IN (SELECT id FROM customer_purchases WHERE organization_id = $1 AND customer_id = $2)))
-             ORDER BY created_at DESC`,
-            [ctx.organizationId, customerId]
-          ),
-          db.query<any>(
-            `SELECT * FROM customer_aliases WHERE organization_id = $1 AND customer_id = $2 ORDER BY created_at DESC`,
-            [ctx.organizationId, customerId]
-          ),
-          db.query<any>(
-            `SELECT * FROM entity_merge_history WHERE organization_id = $1 AND (surviving_customer_id = $2 OR merged_customer_id = $2) ORDER BY merged_at DESC`,
-            [ctx.organizationId, customerId]
-          ),
-          db.query<any>(
-            `SELECT * FROM data_quality_issues WHERE organization_id = $1 AND entity_id = $2 ORDER BY created_at DESC`,
-            [ctx.organizationId, customerId]
-          ),
-          db.query<any>(
-            `SELECT * FROM customer_lifecycle_events WHERE organization_id = $1 AND customer_id = $2 ORDER BY occurred_at DESC LIMIT 30`,
-            [ctx.organizationId, customerId]
-          ),
-          db.query<any>(
-            `SELECT * FROM customer_activities WHERE organization_id = $1 AND customer_id = $2 ORDER BY occurred_at DESC LIMIT 50`,
-            [ctx.organizationId, customerId]
-          ),
-          db.query<any>(
-            `SELECT * FROM customer_followups WHERE organization_id = $1 AND customer_id = $2 ORDER BY due_at ASC LIMIT 30`,
-            [ctx.organizationId, customerId]
-          ),
-          db.query<any>(
-            `SELECT * FROM retention_recommendations WHERE organization_id = $1 AND customer_id = $2 ORDER BY created_at DESC LIMIT 20`,
-            [ctx.organizationId, customerId]
-          ),
-          db.query<any>(
-            `SELECT * FROM customer_preferences WHERE organization_id = $1 AND customer_id = $2 LIMIT 1`,
-            [ctx.organizationId, customerId]
-          ),
-          db.query<any>(
-            `SELECT * FROM customer_comm_consents WHERE organization_id = $1 AND customer_id = $2 ORDER BY channel_type ASC`,
-            [ctx.organizationId, customerId]
-          ),
-          db.query<any>(
-            `SELECT * FROM comm_messages WHERE organization_id = $1 AND customer_id = $2 ORDER BY created_at DESC LIMIT 30`,
-            [ctx.organizationId, customerId]
-          ),
-          db.query<any>(
-            `SELECT id, execution_id AS campaign_id, customer_id, channel_type, masked_recipient AS recipient_address,
-                    rendered_subject AS subject_text, rendered_body AS personalized_body, dispatch_state AS delivery_status,
-                    provider_message_id, submitted_at AS sent_at, created_at
-             FROM comm_execution_items WHERE organization_id = $1 AND customer_id = $2 ORDER BY created_at DESC LIMIT 30`,
-            [ctx.organizationId, customerId]
-          ).catch(() => ({ rows: [] })),
-          db.query<any>(
-            `SELECT id, NULL AS campaign_id, customer_id, channel_type, masked_sender AS recipient_address,
-                    CASE WHEN is_opt_out THEN 'Inbound Opt-Out' ELSE 'Inbound Reply' END AS subject_text,
-                    message_text AS personalized_body, 'DELIVERED' AS delivery_status,
-                    provider_message_id, message_text AS reply_text, received_at AS replied_at, received_at AS created_at
-             FROM comm_inbound_messages WHERE organization_id = $1 AND customer_id = $2 ORDER BY received_at DESC LIMIT 30`,
-            [ctx.organizationId, customerId]
-          ).catch(() => ({ rows: [] })),
-          db.query<any>(
-            `SELECT e.*, p.name AS project_name
-             FROM enquiries e
-             LEFT JOIN projects p ON p.organization_id = e.organization_id AND p.id = e.project_id
-             WHERE e.organization_id = $1
-               AND (
-                 LOWER(COALESCE(e.customer_email, '')) IN (SELECT LOWER(COALESCE(normalized_value, raw_value)) FROM customer_contacts WHERE organization_id = $1 AND customer_id = $2)
-                 OR LOWER(COALESCE(e.customer_phone, '')) IN (SELECT LOWER(COALESCE(normalized_value, raw_value)) FROM customer_contacts WHERE organization_id = $1 AND customer_id = $2)
-               )
-             ORDER BY e.created_at DESC LIMIT 25`,
-            [ctx.organizationId, customerId]
-          ),
-          db.query<any>(
-            `SELECT id, project_scope_id, algorithm_version, config_version, candidate_count, matched_count, excluded_count, results_snapshot, created_at
-             FROM property_matching_runs
-             WHERE organization_id = $1 AND customer_id = $2
-             ORDER BY created_at DESC LIMIT 15`,
-            [ctx.organizationId, customerId]
-          ).catch(() => ({ rows: [] })),
-          db.query<any>(
-            `SELECT s.id AS snapshot_id, s.campaign_id, s.channel_type, s.members_snapshot, s.created_at AS snapshot_created_at,
-                    c.name AS campaign_name, c.campaign_type, c.status AS campaign_status
-             FROM campaign_audience_snapshots s
-             JOIN campaign_studio_campaigns c ON c.organization_id = s.organization_id AND c.id = s.campaign_id
-             WHERE s.organization_id = $1
-             ORDER BY s.created_at DESC LIMIT 40`,
-            [ctx.organizationId]
-          ).catch(() => ({ rows: [] })),
-        ]);
+        // Run core guaranteed-schema queries first (all on the single scoped transaction client),
+        // then guard optional module queries with SAVEPOINT so no optional error can ever abort the PG transaction.
+        const contactsRes = await db.query<any>(
+          `SELECT * FROM customer_contacts WHERE organization_id = $1 AND customer_id = $2 ORDER BY is_primary DESC, created_at ASC`,
+          [ctx.organizationId, customerId]
+        );
+        const purchasesRes = await db.query<any>(
+          `SELECT cp.*, p.name AS project_name, p.slug AS project_slug, pr.property_number, pr.status AS property_current_status
+           FROM customer_purchases cp
+           LEFT JOIN projects p ON p.organization_id = cp.organization_id AND p.id = cp.project_id
+           LEFT JOIN properties pr ON pr.organization_id = cp.organization_id AND pr.id = cp.property_id
+           WHERE cp.organization_id = $1 AND cp.customer_id = $2
+           ORDER BY cp.purchase_date DESC NULLS LAST, cp.created_at DESC`,
+          [ctx.organizationId, customerId]
+        );
+        const provRes = await queryOptionalPg(
+          db,
+          'sp_c360_prov',
+          `SELECT * FROM source_provenance
+           WHERE organization_id = $1 AND ((entity_type = 'CUSTOMER' AND entity_id = $2) OR (entity_type = 'PURCHASE' AND entity_id IN (SELECT id FROM customer_purchases WHERE organization_id = $1 AND customer_id = $2)))
+           ORDER BY created_at DESC LIMIT 40`,
+          [ctx.organizationId, customerId]
+        );
+        const aliasRes = await queryOptionalPg(
+          db,
+          'sp_c360_alias',
+          `SELECT * FROM customer_aliases WHERE organization_id = $1 AND customer_id = $2 ORDER BY created_at DESC`,
+          [ctx.organizationId, customerId]
+        );
+        const mergeRes = await queryOptionalPg(
+          db,
+          'sp_c360_merge',
+          `SELECT * FROM entity_merge_history WHERE organization_id = $1 AND (surviving_customer_id = $2 OR merged_customer_id = $2) ORDER BY merged_at DESC LIMIT 20`,
+          [ctx.organizationId, customerId]
+        );
+        const issuesRes = await queryOptionalPg(
+          db,
+          'sp_c360_issues',
+          `SELECT * FROM data_quality_issues WHERE organization_id = $1 AND entity_id = $2 ORDER BY created_at DESC LIMIT 25`,
+          [ctx.organizationId, customerId]
+        );
+        const lifecycleRes = await queryOptionalPg(
+          db,
+          'sp_c360_life',
+          `SELECT * FROM customer_lifecycle_events WHERE organization_id = $1 AND customer_id = $2 ORDER BY occurred_at DESC LIMIT 30`,
+          [ctx.organizationId, customerId]
+        );
+        const actRes = await queryOptionalPg(
+          db,
+          'sp_c360_act',
+          `SELECT * FROM customer_activities WHERE organization_id = $1 AND customer_id = $2 ORDER BY occurred_at DESC LIMIT 50`,
+          [ctx.organizationId, customerId]
+        );
+        const fupRes = await queryOptionalPg(
+          db,
+          'sp_c360_fup',
+          `SELECT * FROM customer_followups WHERE organization_id = $1 AND customer_id = $2 ORDER BY due_at ASC LIMIT 30`,
+          [ctx.organizationId, customerId]
+        );
+        const recRes = await queryOptionalPg(
+          db,
+          'sp_c360_rec',
+          `SELECT * FROM retention_recommendations WHERE organization_id = $1 AND customer_id = $2 ORDER BY created_at DESC LIMIT 20`,
+          [ctx.organizationId, customerId]
+        );
+        const prefRes = await queryOptionalPg(
+          db,
+          'sp_c360_pref',
+          `SELECT * FROM customer_preferences WHERE organization_id = $1 AND customer_id = $2 LIMIT 1`,
+          [ctx.organizationId, customerId]
+        );
+        const consentsRes = await queryOptionalPg(
+          db,
+          'sp_c360_consent',
+          `SELECT * FROM customer_comm_consents WHERE organization_id = $1 AND customer_id = $2 ORDER BY channel_type ASC`,
+          [ctx.organizationId, customerId]
+        );
+        const commRes = await queryOptionalPg(
+          db,
+          'sp_c360_comm',
+          `SELECT * FROM comm_messages WHERE organization_id = $1 AND customer_id = $2 ORDER BY created_at DESC LIMIT 30`,
+          [ctx.organizationId, customerId]
+        );
+        const execItemsRes = await queryOptionalPg(
+          db,
+          'sp_c360_exec',
+          `SELECT id, execution_id AS campaign_id, customer_id, channel_type, masked_recipient AS recipient_address,
+                  rendered_subject AS subject_text, rendered_body AS personalized_body, dispatch_state AS delivery_status,
+                  provider_message_id, submitted_at AS sent_at, created_at
+           FROM comm_execution_items WHERE organization_id = $1 AND customer_id = $2 ORDER BY created_at DESC LIMIT 30`,
+          [ctx.organizationId, customerId]
+        );
+        const inboundRes = await queryOptionalPg(
+          db,
+          'sp_c360_inb',
+          `SELECT id, NULL AS campaign_id, customer_id, channel_type, masked_sender AS recipient_address,
+                  CASE WHEN is_opt_out THEN 'Inbound Opt-Out' ELSE 'Inbound Reply' END AS subject_text,
+                  message_text AS personalized_body, 'DELIVERED' AS delivery_status,
+                  provider_message_id, message_text AS reply_text, received_at AS replied_at, received_at AS created_at
+           FROM comm_inbound_messages WHERE organization_id = $1 AND customer_id = $2 ORDER BY received_at DESC LIMIT 30`,
+          [ctx.organizationId, customerId]
+        );
+        const enqRes = await queryOptionalPg(
+          db,
+          'sp_c360_enq',
+          `SELECT e.*, p.name AS project_name
+           FROM enquiries e
+           LEFT JOIN projects p ON p.organization_id = e.organization_id AND p.id = e.project_id
+           WHERE e.organization_id = $1
+             AND (
+               LOWER(COALESCE(e.customer_email, '')) IN (SELECT LOWER(COALESCE(normalized_value, raw_value)) FROM customer_contacts WHERE organization_id = $1 AND customer_id = $2)
+               OR LOWER(COALESCE(e.customer_phone, '')) IN (SELECT LOWER(COALESCE(normalized_value, raw_value)) FROM customer_contacts WHERE organization_id = $1 AND customer_id = $2)
+             )
+           ORDER BY e.created_at DESC LIMIT 25`,
+          [ctx.organizationId, customerId]
+        );
+        const matchRunsRes = await queryOptionalPg(
+          db,
+          'sp_c360_match',
+          `SELECT id, project_scope_id, algorithm_version, config_version, candidate_count, matched_count, excluded_count, results_snapshot, created_at
+           FROM property_matching_runs
+           WHERE organization_id = $1 AND customer_id = $2
+           ORDER BY created_at DESC LIMIT 15`,
+          [ctx.organizationId, customerId]
+        );
+        const campaignSnapsRes = await queryOptionalPg(
+          db,
+          'sp_c360_camp',
+          `SELECT s.id AS snapshot_id, s.campaign_id, s.channel_type, s.members_snapshot, s.created_at AS snapshot_created_at,
+                  c.name AS campaign_name, c.campaign_type, c.status AS campaign_status
+           FROM campaign_audience_snapshots s
+           JOIN campaign_studio_campaigns c ON c.organization_id = s.organization_id AND c.id = s.campaign_id
+           WHERE s.organization_id = $1
+             AND s.members_snapshot::text LIKE $2
+           ORDER BY s.created_at DESC LIMIT 15`,
+          [ctx.organizationId, `%${customerId}%`]
+        );
 
         const matchingHistory = (matchRunsRes.rows || []).map((r: any) => {
           const parsedResults = parseJsonSafe<any[]>(r.results_snapshot, []);
@@ -536,21 +648,18 @@ export const customerRepository = {
           qualityIssues: issuesRes.rows,
           preferences,
         });
-        let connectInteractions: any[] = [];
-        try {
-          const connRes = await db.query<any>(
-            `SELECT m.id, m.body_text, m.sender_type, m.sender_id, m.visibility, m.created_at,
-                    c.channel_type, c.subject
-             FROM connect_messages m
-             JOIN connect_conversations c ON c.id = m.conversation_id
-             WHERE c.organization_id = $1 AND c.customer_id = $2 AND m.visibility <> 'INTERNAL_NOTE'
-             ORDER BY m.created_at DESC LIMIT 50`,
-            [ctx.organizationId, customerId]
-          );
-          connectInteractions = connRes.rows || [];
-        } catch {
-          connectInteractions = [];
-        }
+        const connRes = await queryOptionalPg(
+          db,
+          'sp_c360_connect',
+          `SELECT m.id, m.body_text, m.sender_type, m.sender_id, m.visibility, m.created_at,
+                  c.channel_type, c.subject
+           FROM connect_messages m
+           JOIN connect_conversations c ON c.id = m.conversation_id
+           WHERE c.organization_id = $1 AND c.customer_id = $2 AND m.visibility <> 'INTERNAL_NOTE'
+           ORDER BY m.created_at DESC LIMIT 50`,
+          [ctx.organizationId, customerId]
+        );
+        const connectInteractions = connRes.rows || [];
 
         const relationshipTimeline = buildUnifiedRelationshipTimeline(
           {
@@ -579,7 +688,8 @@ export const customerRepository = {
           reliability: dataReliability,
         });
 
-        const intelCfg = await customerRepository.getCustomerIntelligenceConfig(ctx).catch(() => DEFAULT_CUSTOMER_INTELLIGENCE_CONFIG);
+        // Reuse active transaction client `db` directly — NEVER open a nested pool checkout inside runScopedRead!
+        const intelCfg = await customerRepository.getCustomerIntelligenceConfig(ctx, db);
         const purchaseCohort = classifyPurchaseCohort(
           purchasesRes.rows.map((p: any) => ({
             id: p.id,
@@ -2046,14 +2156,15 @@ export const customerRepository = {
     };
   },
 
-  async getCustomerIntelligenceConfig(ctx: ScopeContext): Promise<CustomerIntelligenceConfig> {
+  async getCustomerIntelligenceConfig(ctx: ScopeContext, tx?: DbExecutor): Promise<CustomerIntelligenceConfig> {
     assertStaffContext(ctx);
     if (isPostgresEnabled()) {
-      return runScopedRead(ctx, async db => {
-        const res = await db.query<any>(
-          `SELECT * FROM org_customer_intelligence_config WHERE organization_id = $1`,
-          [ctx.organizationId]
-        );
+      const readCfg = async (db: DbExecutor): Promise<CustomerIntelligenceConfig> => {
+        const res = tx
+          ? await queryOptionalPg(db, 'sp_intel_cfg', `SELECT * FROM org_customer_intelligence_config WHERE organization_id = $1`, [ctx.organizationId])
+          : await db
+              .query<any>(`SELECT * FROM org_customer_intelligence_config WHERE organization_id = $1`, [ctx.organizationId])
+              .catch(() => ({ rows: [] as any[] }));
         const row = res.rows[0];
         if (!row) return { ...DEFAULT_CUSTOMER_INTELLIGENCE_CONFIG };
         const cohorts = parseJsonSafe(row.cohorts_json, DEFAULT_CUSTOMER_INTELLIGENCE_CONFIG.cohorts);
@@ -2064,7 +2175,8 @@ export const customerRepository = {
           timezone: row.timezone || 'Asia/Kolkata',
           priorityWeights: { ...DEFAULT_CUSTOMER_INTELLIGENCE_CONFIG.priorityWeights, ...weights },
         };
-      });
+      };
+      return tx ? readCfg(tx) : runScopedRead(ctx, readCfg);
     }
 
     const db = getDb();
@@ -2157,14 +2269,12 @@ export const customerRepository = {
 
     if (isPostgresEnabled()) {
       await runScopedRead(ctx, async db => {
-        const [cR, pR, aR, fR, prefR, inbR] = await Promise.all([
-          db.query<any>(`SELECT id, customer_name, external_customer_code, city, customer_status, verification_status, created_at FROM customers WHERE organization_id = $1 AND customer_status NOT IN ('MERGED', 'DELETED') AND deleted_at IS NULL ORDER BY created_at DESC`, [ctx.organizationId]),
-          db.query<any>(`SELECT id, customer_id, project_id, project_name_raw, property_id, property_number_raw, purchase_date, purchase_date_raw, purchase_date_precision, purchase_year, purchase_month, amount, transaction_status FROM customer_purchases WHERE organization_id = $1`, [ctx.organizationId]),
-          db.query<any>(`SELECT customer_id, MAX(occurred_at) AS last_at, COUNT(*)::int AS cnt FROM customer_activities WHERE organization_id = $1 GROUP BY customer_id`, [ctx.organizationId]),
-          db.query<any>(`SELECT customer_id, COUNT(*)::int AS total_cnt, SUM(CASE WHEN status = 'PENDING' THEN 1 ELSE 0 END)::int AS open_cnt FROM customer_followups WHERE organization_id = $1 GROUP BY customer_id`, [ctx.organizationId]),
-          db.query<any>(`SELECT customer_id FROM customer_preferences WHERE organization_id = $1`, [ctx.organizationId]),
-          db.query<any>(`SELECT customer_id, COUNT(*)::int AS cnt FROM comm_inbound_messages WHERE organization_id = $1 AND customer_id IS NOT NULL GROUP BY customer_id`, [ctx.organizationId]).catch(() => ({ rows: [] })),
-        ]);
+        const cR = await db.query<any>(`SELECT id, customer_name, external_customer_code, city, customer_status, verification_status, created_at FROM customers WHERE organization_id = $1 AND customer_status NOT IN ('MERGED', 'DELETED') AND deleted_at IS NULL ORDER BY created_at DESC`, [ctx.organizationId]);
+        const pR = await db.query<any>(`SELECT id, customer_id, project_id, project_name_raw, property_id, property_number_raw, purchase_date, purchase_date_raw, purchase_date_precision, purchase_year, purchase_month, amount, transaction_status FROM customer_purchases WHERE organization_id = $1`, [ctx.organizationId]);
+        const aR = await queryOptionalPg(db, 'sp_isum_act', `SELECT customer_id, MAX(occurred_at) AS last_at, COUNT(*)::int AS cnt FROM customer_activities WHERE organization_id = $1 GROUP BY customer_id`, [ctx.organizationId]);
+        const fR = await queryOptionalPg(db, 'sp_isum_fup', `SELECT customer_id, COUNT(*)::int AS total_cnt, SUM(CASE WHEN status = 'PENDING' THEN 1 ELSE 0 END)::int AS open_cnt FROM customer_followups WHERE organization_id = $1 GROUP BY customer_id`, [ctx.organizationId]);
+        const prefR = await queryOptionalPg(db, 'sp_isum_pref', `SELECT customer_id FROM customer_preferences WHERE organization_id = $1`, [ctx.organizationId]);
+        const inbR = await queryOptionalPg(db, 'sp_isum_inb', `SELECT customer_id, COUNT(*)::int AS cnt FROM comm_inbound_messages WHERE organization_id = $1 AND customer_id IS NOT NULL GROUP BY customer_id`, [ctx.organizationId]);
         customers = cR.rows;
         purchases = pR.rows;
         activities = aR.rows;

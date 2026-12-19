@@ -1,8 +1,8 @@
 import crypto from 'crypto';
+import { config } from '../../config.ts';
+import { getPostgresPool } from '../../db/postgres/pool.ts';
 import type { DbExecutor } from '../../db/postgres/types.ts';
-import { withPostgresTransaction } from '../../db/postgres/transaction.ts';
-import { resolveEffectivePermissions } from './permissionService.ts';
-import { resolvePlatformUserBySubject } from './platformUserService.ts';
+import { isKnownPermission } from './rbacCatalog.ts';
 import {
   assertValidSlug,
   assertValidUuid,
@@ -11,6 +11,37 @@ import {
   TenantContextSource,
   TenantDomainError,
 } from './types.ts';
+
+interface CachedTenantResolution {
+  organizationId: string;
+  membershipId: string;
+  userId: string;
+  roleKeys: readonly string[];
+  permissions: readonly string[];
+  membershipVersion: number;
+  expiresAt: number;
+}
+
+const TENANT_CTX_CACHE_TTL_MS = 15_000;
+const MAX_TENANT_CTX_CACHE = 4000;
+const tenantContextCache = new Map<string, CachedTenantResolution>();
+
+export function invalidateTenantContextCache(organizationId?: string): void {
+  if (!organizationId) {
+    tenantContextCache.clear();
+    return;
+  }
+  const lowerOrg = organizationId.toLowerCase();
+  for (const [key, entry] of tenantContextCache.entries()) {
+    if (entry.organizationId.toLowerCase() === lowerOrg || key.endsWith(`:${lowerOrg}`)) {
+      tenantContextCache.delete(key);
+    }
+  }
+}
+
+export function clearTenantContextCacheForTests(): void {
+  tenantContextCache.clear();
+}
 
 export function buildImmutableTenantContext(input: {
   organizationId: string;
@@ -56,52 +87,110 @@ export async function resolveTenantContextForSubject(input: {
     throw new TenantDomainError(400, 'ORGANIZATION_REQUIRED', 'An organization identifier is required.');
   }
 
+  const subject = input.authSubject.trim();
   const targetOrgId = input.organizationId ? assertValidUuid(input.organizationId, 'organizationId') : null;
   const targetSlug = !targetOrgId && input.organizationSlug ? assertValidSlug(input.organizationSlug) : null;
+  const cacheKey = `${subject}:${(targetOrgId || targetSlug || '').toLowerCase()}`;
+  const useCache = !executor && config.nodeEnv !== 'test';
 
-  const run = async (db: DbExecutor) => {
-    const user = await resolvePlatformUserBySubject(input.authSubject, db);
-    if (!user || !user.isActive) {
-      throw new TenantDomainError(403, 'ORGANIZATION_ACCESS_DENIED', 'Access to this organization workspace is denied.');
+  if (useCache) {
+    const now = Date.now();
+    const cached = tenantContextCache.get(cacheKey);
+    if (cached && cached.expiresAt > now) {
+      return buildImmutableTenantContext({
+        organizationId: cached.organizationId,
+        membershipId: cached.membershipId,
+        userId: cached.userId,
+        roleKeys: cached.roleKeys,
+        permissions: cached.permissions,
+        membershipVersion: cached.membershipVersion,
+        requestId: input.requestId,
+        source: input.source || 'staff',
+      });
     }
+    if (cached) tenantContextCache.delete(cacheKey);
+  }
 
-    const orgRes = targetOrgId
-      ? await db.query<{ id: string; status: string }>(
-          `SELECT id, status FROM organizations WHERE id = $1`,
-          [targetOrgId]
-        )
-      : await db.query<{ id: string; status: string }>(
-          `SELECT id, status FROM organizations WHERE slug = $1`,
-          [targetSlug]
-        );
-    const org = orgRes.rows[0];
-    if (!org || org.status !== 'ACTIVE') {
-      throw new TenantDomainError(403, 'ORGANIZATION_ACCESS_DENIED', 'Access to this organization workspace is denied.');
+  // Collapse user + organization + active membership + effective roles + permissions into ONE query
+  // (reduces 8 round trips per request to 1 round trip, preventing pool starvation over WAN)
+  const querySql = `
+    SELECT
+      u.id AS user_id,
+      u.is_active AS user_active,
+      o.id AS organization_id,
+      o.status AS org_status,
+      m.id AS membership_id,
+      m.status AS mem_status,
+      m.version AS mem_version,
+      COALESCE(
+        ARRAY_AGG(DISTINCT r.key) FILTER (WHERE r.key IS NOT NULL),
+        ARRAY[]::text[]
+      ) AS role_keys,
+      COALESCE(
+        ARRAY_AGG(DISTINCT rp.permission_key) FILTER (WHERE rp.permission_key IS NOT NULL),
+        ARRAY[]::text[]
+      ) AS permissions
+    FROM platform_users u
+    JOIN organizations o
+      ON ($2::uuid IS NOT NULL AND o.id = $2::uuid)
+      OR ($3::text IS NOT NULL AND o.slug = $3::text)
+    JOIN organization_memberships m
+      ON m.organization_id = o.id AND m.user_id = u.id
+    LEFT JOIN membership_roles mr
+      ON mr.organization_id = m.organization_id AND mr.membership_id = m.id
+    LEFT JOIN organization_roles r
+      ON r.organization_id = mr.organization_id AND r.id = mr.role_id
+    LEFT JOIN role_permissions rp
+      ON rp.organization_id = r.organization_id AND rp.role_id = r.id
+    LEFT JOIN permissions p
+      ON p.key = rp.permission_key
+    WHERE u.auth_subject = $1
+    GROUP BY u.id, u.is_active, o.id, o.status, m.id, m.status, m.version
+    LIMIT 1
+  `;
+
+  const res = executor
+    ? await executor.query<any>(querySql, [subject, targetOrgId, targetSlug])
+    : await getPostgresPool().query<any>(querySql, [subject, targetOrgId, targetSlug]);
+
+  const row = res.rows[0];
+  if (!row || !row.user_active || row.org_status !== 'ACTIVE' || row.mem_status !== 'ACTIVE') {
+    throw new TenantDomainError(403, 'ORGANIZATION_ACCESS_DENIED', 'Access to this organization workspace is denied.');
+  }
+
+  const roleKeys: string[] = Array.isArray(row.role_keys) ? row.role_keys.map(String) : [];
+  const permissions: string[] = Array.isArray(row.permissions)
+    ? row.permissions.map(String).filter(isKnownPermission)
+    : [];
+  const membershipVersion = Number(row.mem_version || 1);
+
+  if (useCache) {
+    const now = Date.now();
+    if (tenantContextCache.size >= MAX_TENANT_CTX_CACHE) {
+      for (const [k, v] of tenantContextCache.entries()) {
+        if (v.expiresAt <= now) tenantContextCache.delete(k);
+      }
+      if (tenantContextCache.size >= MAX_TENANT_CTX_CACHE) tenantContextCache.clear();
     }
-
-    const memRes = await db.query<{ id: string; status: string; version: number }>(
-      `SELECT id, status, version
-       FROM organization_memberships
-       WHERE organization_id = $1 AND user_id = $2`,
-      [org.id, user.id]
-    );
-    const membership = memRes.rows[0];
-    if (!membership || membership.status !== 'ACTIVE') {
-      throw new TenantDomainError(403, 'ORGANIZATION_ACCESS_DENIED', 'Access to this organization workspace is denied.');
-    }
-
-    const { roleKeys, permissions } = await resolveEffectivePermissions(org.id, membership.id, db);
-    return buildImmutableTenantContext({
-      organizationId: org.id,
-      membershipId: membership.id,
-      userId: user.id,
-      roleKeys,
-      permissions,
-      membershipVersion: membership.version,
-      requestId: input.requestId,
-      source: input.source || 'staff',
+    tenantContextCache.set(cacheKey, {
+      organizationId: row.organization_id,
+      membershipId: row.membership_id,
+      userId: row.user_id,
+      roleKeys: Object.freeze([...new Set(roleKeys)].sort()),
+      permissions: Object.freeze([...new Set(permissions)].sort()),
+      membershipVersion,
+      expiresAt: now + TENANT_CTX_CACHE_TTL_MS,
     });
-  };
+  }
 
-  return executor ? run(executor) : withPostgresTransaction({ readOnly: true }, run);
+  return buildImmutableTenantContext({
+    organizationId: row.organization_id,
+    membershipId: row.membership_id,
+    userId: row.user_id,
+    roleKeys,
+    permissions,
+    membershipVersion,
+    requestId: input.requestId,
+    source: input.source || 'staff',
+  });
 }

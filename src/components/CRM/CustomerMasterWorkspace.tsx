@@ -203,7 +203,7 @@ export const CustomerMasterWorkspace: React.FC<CustomerMasterWorkspaceProps> = (
 
   const loadData = async (
     epoch = loadEpochRef.current,
-    overrides?: { page?: number; q?: string; status?: string; segmentId?: string; sortBy?: 'NAME_ASC' | 'PURCHASES_DESC' | 'RECENT' }
+    overrides?: { page?: number; q?: string; status?: string; segmentId?: string; sortBy?: 'NAME_ASC' | 'PURCHASES_DESC' | 'RECENT'; targetSubTab?: 'CUSTOMERS' | 'PURCHASES' }
   ) => {
     setIsLoading(true);
     setErrorMsg(null);
@@ -212,23 +212,26 @@ export const CustomerMasterWorkspace: React.FC<CustomerMasterWorkspaceProps> = (
     const activeStatus = overrides?.status !== undefined ? overrides.status : statusFilter;
     const activeSegment = overrides?.segmentId !== undefined ? overrides.segmentId : segmentFilter;
     const activeSort = overrides?.sortBy ?? sortBy;
+    const activeSubTab = overrides?.targetSubTab ?? subTab;
     try {
-      const [cRes, pRes] = await Promise.all([
-        api.listCustomers({
+      if (activeSubTab === 'PURCHASES') {
+        const pRes = await api.listPurchases();
+        if (epoch !== loadEpochRef.current) return;
+        setPurchases(pRes.purchases || []);
+      } else {
+        const cRes = await api.listCustomers({
           q: activeQ || undefined,
           status: activeStatus || undefined,
           segmentId: activeSegment || undefined,
           sortBy: activeSort,
           limit: pageSize,
           offset: activePage * pageSize,
-        }),
-        api.listPurchases(),
-      ]);
-      if (epoch !== loadEpochRef.current) return;
-      const list = cRes.customers || [];
-      setCustomers(list);
-      setTotalCount(typeof cRes.totalCount === 'number' ? cRes.totalCount : list.length);
-      setPurchases(pRes.purchases || []);
+        });
+        if (epoch !== loadEpochRef.current) return;
+        const list = cRes.customers || [];
+        setCustomers(list);
+        setTotalCount(typeof cRes.totalCount === 'number' ? cRes.totalCount : list.length);
+      }
     } catch (err: any) {
       if (epoch !== loadEpochRef.current) return;
       setErrorMsg(err?.message || 'Failed to load customer master records.');
@@ -236,6 +239,28 @@ export const CustomerMasterWorkspace: React.FC<CustomerMasterWorkspaceProps> = (
       if (epoch === loadEpochRef.current) setIsLoading(false);
     }
   };
+
+  // Lazy-load purchases only when switching to the Purchases sub-tab
+  useEffect(() => {
+    if (subTab === 'PURCHASES' && purchases.length === 0) {
+      void loadData(loadEpochRef.current, { targetSubTab: 'PURCHASES' });
+    }
+  }, [subTab]);
+
+  // Debounced live search when typing in the directory search box
+  const searchMountedRef = useRef(false);
+  useEffect(() => {
+    if (!searchMountedRef.current) {
+      searchMountedRef.current = true;
+      return;
+    }
+    if (subTab !== 'CUSTOMERS') return;
+    const timer = window.setTimeout(() => {
+      setPage(0);
+      void loadData(loadEpochRef.current, { page: 0, q: searchQ, targetSubTab: 'CUSTOMERS' });
+    }, 300);
+    return () => window.clearTimeout(timer);
+  }, [searchQ]);
 
   useEffect(() => {
     api
@@ -288,7 +313,8 @@ export const CustomerMasterWorkspace: React.FC<CustomerMasterWorkspaceProps> = (
       if (!rotateIfExists) {
         const existing = await api.getCustomerRelationshipSpace(customerId).catch(() => null);
         if (expectedEpoch !== profileEpochRef.current || activeCustomerIdRef.current !== customerId) return;
-        if (existing?.relationshipSpace?.space?.status === 'REVOKED') {
+        const existingSpace = existing?.relationshipSpace?.space;
+        if (existing && existingSpace?.status === 'REVOKED') {
           setPersonalSpace({
             customerId,
             status: 'REVOKED',
@@ -301,8 +327,38 @@ export const CustomerMasterWorkspace: React.FC<CustomerMasterWorkspaceProps> = (
             externalShareSafe: false,
             diagnosticCode: 'RELATIONSHIP_SPACE_REVOKED',
             shareWarning: 'Access to this customer space has been revoked.',
-            lastAccessedAt: existing.relationshipSpace.space.lastAccessedAt || null,
-            lastSharedAt: existing.relationshipSpace.space.lastSharedAt || null,
+            lastAccessedAt: existingSpace.lastAccessedAt || null,
+            lastSharedAt: existingSpace.lastSharedAt || null,
+            loading: false,
+          });
+          return;
+        }
+        // Reuse an already-active Relationship Space with an issued short path instead of
+        // issuing a redundant POST /issue-short-link write on every Customer 360 open.
+        if (
+          existingSpace?.status === 'ACTIVE' &&
+          (existing?.canonicalSharePath || existing?.shareUrl || existing?.effectiveUrl)
+        ) {
+          const shortPath = existing.canonicalSharePath || null;
+          const resolvedLocal =
+            existing.localPreviewUrl || (shortPath ? `${window.location.origin}${shortPath}` : null);
+          const resolvedEffective = existing.effectiveUrl || existing.shareUrl || resolvedLocal;
+          setPersonalSpace({
+            customerId,
+            status: 'ACTIVE',
+            shortRelationshipPath: shortPath,
+            shareUrl: existing.shareUrl || null,
+            localPreviewUrl: resolvedLocal,
+            effectiveUrl: resolvedEffective,
+            urlMode:
+              existing.urlMode ||
+              (existing.shareUrl ? 'PUBLIC_HTTPS' : resolvedLocal ? 'LOCAL_DEVELOPMENT' : 'UNCONFIGURED'),
+            publicOriginStatus: existing.publicOriginStatus || (existing.shareUrl ? 'VALID_HTTPS' : 'MISSING'),
+            externalShareSafe: Boolean(existing.externalShareSafe && existing.shareUrl),
+            diagnosticCode: existing.diagnosticCode || null,
+            shareWarning: existing.shareWarning || null,
+            lastAccessedAt: existingSpace.lastAccessedAt || null,
+            lastSharedAt: existingSpace.lastSharedAt || null,
             loading: false,
           });
           return;

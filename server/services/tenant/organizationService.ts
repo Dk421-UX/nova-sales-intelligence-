@@ -3,6 +3,7 @@ import type { DbExecutor } from '../../db/postgres/types.ts';
 import { withPostgresTransaction } from '../../db/postgres/transaction.ts';
 import { ensurePlatformUser } from './platformUserService.ts';
 import { seedDefaultRolesForOrganization } from './roleService.ts';
+import { invalidateTenantContextCache } from './tenantContextService.ts';
 import {
   assertValidSlug,
   assertValidUuid,
@@ -286,7 +287,9 @@ export async function updateOrganizationSettings(
     return { organization: org, settings: mapSettings(settingsRes.rows[0]) };
   };
 
-  return executor ? run(executor) : withPostgresTransaction({}, run);
+  const updated = await (executor ? run(executor) : withPostgresTransaction({}, run));
+  invalidateTenantContextCache(orgId);
+  return updated;
 }
 
 async function setOrganizationStatus(
@@ -308,7 +311,9 @@ async function setOrganizationStatus(
     }
     return mapOrganization(res.rows[0]);
   };
-  return executor ? run(executor) : withPostgresTransaction({}, run);
+  const updated = await (executor ? run(executor) : withPostgresTransaction({}, run));
+  invalidateTenantContextCache(orgId);
+  return updated;
 }
 
 export function suspendOrganization(organizationId: string, executor?: DbExecutor) {

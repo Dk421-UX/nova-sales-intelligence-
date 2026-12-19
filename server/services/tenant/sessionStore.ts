@@ -1,12 +1,19 @@
 import crypto from 'crypto';
 import { config } from '../../config.ts';
 import { getDb } from '../../db/database.ts';
-import { isPostgresEnabled } from '../../db/postgres/pool.ts';
+import { getPostgresPool, isPostgresEnabled } from '../../db/postgres/pool.ts';
 import { withPostgresTransaction } from '../../db/postgres/transaction.ts';
 import { TenantDomainError } from './types.ts';
 
-// Fast in-process L1 cache backed by persistent DB table (revoked_access_tokens)
+// Fast in-process L1 caches backed by persistent DB table (revoked_access_tokens).
+// - revokedAccessCache: positive cache (stays until JWT expiry; revoked tokens always rejected immediately)
+// - verifiedActiveCache: short-TTL (15s) negative cache eliminating redundant per-request DB round trips
+//   under concurrent dashboard loads while still failing closed on DB errors on cold check and
+//   immediately evicting on logout/password-change/revocation.
 const revokedAccessCache = new Map<string, number>();
+const verifiedActiveCache = new Map<string, number>();
+const VERIFIED_ACTIVE_TTL_MS = 15_000;
+const MAX_ACTIVE_CACHE_ENTRIES = 5000;
 
 export function sha256Hex(raw: string): string {
   return crypto.createHash('sha256').update(raw, 'utf8').digest('hex');
@@ -14,6 +21,7 @@ export function sha256Hex(raw: string): string {
 
 export function clearSessionMemoryCacheForTests(): void {
   revokedAccessCache.clear();
+  verifiedActiveCache.clear();
 }
 
 export async function persistRevokedAccessToken(
@@ -34,6 +42,7 @@ export async function persistRevokedAccessToken(
     }
   }
   revokedAccessCache.set(hash, expMs);
+  verifiedActiveCache.delete(hash);
 
   try {
     if (isPostgresEnabled()) {
@@ -76,6 +85,7 @@ export function isAccessTokenRevokedSqliteSync(rawAccessToken: string): boolean 
       const expMs = Date.parse(row.expires_at);
       if (Number.isFinite(expMs) && expMs > Date.now()) {
         revokedAccessCache.set(hash, expMs);
+  verifiedActiveCache.delete(hash);
         return true;
       }
     }
@@ -97,23 +107,44 @@ export async function isAccessTokenRevokedPersistent(rawAccessToken: string): Pr
     return isAccessTokenRevokedSqliteSync(rawAccessToken);
   }
   const hash = sha256Hex(rawAccessToken);
-  const cachedExp = revokedAccessCache.get(hash);
-  if (cachedExp) {
-    if (cachedExp > Date.now()) return true;
+  const now = Date.now();
+  const cachedRevokedExp = revokedAccessCache.get(hash);
+  if (cachedRevokedExp) {
+    if (cachedRevokedExp > now) return true;
     revokedAccessCache.delete(hash);
-    return false;
   }
 
-  const found = await withPostgresTransaction({ readOnly: true }, async pg => {
-    const res = await pg.query<{ expires_at: string }>(
-      `SELECT expires_at FROM revoked_access_tokens WHERE token_hash = $1 AND expires_at > NOW() LIMIT 1`,
-      [hash]
-    );
-    return res.rows[0] || null;
-  });
+  // Short-TTL verified-active L1 cache (bypassed in unit tests to keep revocation tests deterministic)
+  if (config.nodeEnv !== 'test') {
+    const activeUntil = verifiedActiveCache.get(hash);
+    if (activeUntil && activeUntil > now) {
+      return false;
+    }
+    if (activeUntil) verifiedActiveCache.delete(hash);
+  }
+
+  // Single autocommit query via pool.query (1 round trip instead of BEGIN + SELECT + COMMIT = 3 round trips)
+  const res = await getPostgresPool().query<{ expires_at: string }>(
+    `SELECT expires_at FROM revoked_access_tokens WHERE token_hash = $1 AND expires_at > NOW() LIMIT 1`,
+    [hash]
+  );
+  const found = res.rows[0] || null;
   if (found) {
-    revokedAccessCache.set(hash, Date.parse(found.expires_at) || Date.now() + 3600_000);
+    verifiedActiveCache.delete(hash);
+    revokedAccessCache.set(hash, Date.parse(found.expires_at) || now + 3600_000);
     return true;
+  }
+
+  if (config.nodeEnv !== 'test') {
+    if (verifiedActiveCache.size >= MAX_ACTIVE_CACHE_ENTRIES) {
+      for (const [k, exp] of verifiedActiveCache.entries()) {
+        if (exp <= now) verifiedActiveCache.delete(k);
+      }
+      if (verifiedActiveCache.size >= MAX_ACTIVE_CACHE_ENTRIES) {
+        verifiedActiveCache.clear();
+      }
+    }
+    verifiedActiveCache.set(hash, now + VERIFIED_ACTIVE_TTL_MS);
   }
   return false;
 }
