@@ -1099,8 +1099,39 @@ crmRouter.post('/excel/apply', authenticateToken, withCrmTenant('imports:apply')
           duplicatePolicy: cleanDupPolicy,
           rowActions: rowActions || undefined
         });
+    if (req.tenantContext?.organizationId) {
+      import('../services/intelligence/universalBusinessInsightsService.ts')
+        .then(m => m.invalidateBusinessPulseCache(req.tenantContext!.organizationId))
+        .catch(() => {});
+      import('../services/notifications/notificationIntelligenceService.ts')
+        .then(m =>
+          m.notificationIntelligenceService.emitNotification(req.tenantContext!, {
+            audienceType: 'STAFF',
+            eventType: 'IMPORT_COMPLETED',
+            priority: 'RELEVANT',
+            title: `Property Excel Import Completed`,
+            body: `Applied ${result.appliedCount ?? 0} property record(s) (${result.createdCount ?? 0} new, ${result.updatedCount ?? 0} updated).`,
+            deepLink: `/workspaces/${req.tenantContext!.organizationId}/properties`,
+          })
+        )
+        .catch(() => {});
+    }
     res.json(result);
   } catch (err: any) {
+    if (req.tenantContext?.organizationId) {
+      import('../services/notifications/notificationIntelligenceService.ts')
+        .then(m =>
+          m.notificationIntelligenceService.emitNotification(req.tenantContext!, {
+            audienceType: 'STAFF',
+            eventType: 'IMPORT_FAILED',
+            priority: 'IMPORTANT',
+            title: `Property Excel Import Failed`,
+            body: err?.message || 'An error occurred while applying the Excel property import.',
+            deepLink: `/workspaces/${req.tenantContext!.organizationId}/properties`,
+          })
+        )
+        .catch(() => {});
+    }
     handleCrmError(res, err, 'Failed to apply import.', 400);
   }
 });

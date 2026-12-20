@@ -1,11 +1,18 @@
 /**
- * Standards-Based Web Push (VAPID, RFC 8292) Service — Zero External Dependencies.
- * Uses native Node.js ECDSA P-256 (`prime256v1`) keys + ES256 VAPID JWT signing.
- * Supports multi-device subscriptions per customer, opt-in/opt-out, and invalid subscription cleanup.
+ * Standards-Based Web Push (RFC 8291 aes128gcm Payload Encryption + RFC 8292 VAPID ES256)
+ * Uses native Node.js crypto (ECDH prime256v1, HKDF-SHA256, AES-128-GCM, ECDSA ES256).
+ *
+ * Security & Reliability Guarantees:
+ * - ALWAYS encrypts push payloads with RFC 8291 `Content-Encoding: aes128gcm` (NEVER sends plaintext).
+ * - Persistent VAPID keys required in production (`VAPID_PUBLIC_KEY`, `VAPID_PRIVATE_KEY_PEM`, `VAPID_SUBJECT`).
+ * - Strict tenant & user/customer subscription ownership checks (blocks endpoint hijacking with HTTP 409).
+ * - Proper PostgreSQL RLS context on expired (404/410) subscription cleanup.
+ * - Supports both Customer Relationship Space subscriptions and Staff CRM multi-device subscriptions.
  */
 import crypto from 'crypto';
 import { getDb } from '../../db/database.ts';
 import { isPostgresEnabled } from '../../db/postgres/pool.ts';
+import { withPostgresTransaction } from '../../db/postgres/transaction.ts';
 import { assertStaffContext, runScopedRead, runScopedWrite, ScopeContext } from '../../repositories/types.ts';
 import { TenantDomainError } from '../tenant/types.ts';
 import { assertSsrfSafeOutboundUrl, validateOutboundUrlSyntax } from '../../utils/ssrfGuard.ts';
@@ -31,6 +38,58 @@ export interface WebPushSubscriptionRecord {
   updatedAt: string;
 }
 
+export interface StaffWebPushSubscriptionRecord {
+  id: string;
+  organizationId: string;
+  userId: string;
+  endpoint: string;
+  p256dh: string;
+  authSecret: string;
+  deviceLabel: string | null;
+  userAgent: string | null;
+  status: 'ACTIVE' | 'INVALID' | 'OPTED_OUT';
+  lastDeliveredAt: string | null;
+  lastError: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface StaffNotificationCategories {
+  newCustomer: boolean;
+  newInquiry: boolean;
+  followup: boolean;
+  campaignCompleted: boolean;
+  campaignFailed: boolean;
+  deliveryFailure: boolean;
+  integrationDisconnected: boolean;
+  importCompleted: boolean;
+  importFailed: boolean;
+  systemAlert: boolean;
+}
+
+export const DEFAULT_STAFF_NOTIFICATION_CATEGORIES: StaffNotificationCategories = {
+  newCustomer: true,
+  newInquiry: true,
+  followup: true,
+  campaignCompleted: true,
+  campaignFailed: true,
+  deliveryFailure: true,
+  integrationDisconnected: true,
+  importCompleted: true,
+  importFailed: true,
+  systemAlert: true,
+};
+
+export interface StaffNotificationPreferences {
+  organizationId: string;
+  userId: string;
+  inAppEnabled: boolean;
+  pushEnabled: boolean;
+  soundEnabled: boolean;
+  categories: StaffNotificationCategories;
+  updatedAt: string | null;
+}
+
 /**
  * Generates an RFC 8292 compliant VAPID P-256 key pair using native Node.js crypto.
  */
@@ -38,7 +97,6 @@ export function generateVapidKeyPair(): VapidKeyPair {
   const { publicKey, privateKey } = crypto.generateKeyPairSync('ec', {
     namedCurve: 'prime256v1',
   });
-  // Extract uncompressed 65-byte EC public key point from SPKI DER (last 65 bytes for P-256)
   const spkiDer = publicKey.export({ type: 'spki', format: 'der' }) as Buffer;
   const rawUncompressedPoint = spkiDer.subarray(spkiDer.length - 65);
   return {
@@ -47,22 +105,152 @@ export function generateVapidKeyPair(): VapidKeyPair {
   };
 }
 
-let cachedDefaultVapid: VapidKeyPair | null = null;
+let cachedDevVapid: VapidKeyPair | null = null;
 
-export function getRuntimeVapidKeys(): { publicKey: string; privateKeyPem: string | null; configuredViaEnv: boolean } {
+export function getRuntimeVapidKeys(): {
+  publicKey: string;
+  privateKeyPem: string | null;
+  subject: string;
+  configuredViaEnv: boolean;
+  productionReady: boolean;
+  diagnosticMessage?: string;
+} {
   const envPub = (process.env.VAPID_PUBLIC_KEY || '').trim();
-  const envPriv = (process.env.VAPID_PRIVATE_KEY_PEM || '').trim();
+  const envPrivRaw = (process.env.VAPID_PRIVATE_KEY_PEM || '').trim();
+  const envPriv = envPrivRaw ? envPrivRaw.replace(/\\n/g, '\n') : '';
+  const subject = (process.env.VAPID_SUBJECT || 'mailto:notifications@viyaan.ai').trim();
+
   if (envPub && envPriv) {
-    return { publicKey: envPub, privateKeyPem: envPriv, configuredViaEnv: true };
+    return {
+      publicKey: envPub,
+      privateKeyPem: envPriv,
+      subject,
+      configuredViaEnv: true,
+      productionReady: true,
+    };
   }
-  if (!cachedDefaultVapid) {
-    cachedDefaultVapid = generateVapidKeyPair();
+
+  // NEVER silently generate ephemeral VAPID keys in production — restarts would break all browser subscriptions
+  if (process.env.NODE_ENV === 'production') {
+    return {
+      publicKey: '',
+      privateKeyPem: null,
+      subject,
+      configuredViaEnv: false,
+      productionReady: false,
+      diagnosticMessage:
+        'VAPID_PUBLIC_KEY and VAPID_PRIVATE_KEY_PEM must be configured persistently in production environment variables.',
+    };
+  }
+
+  if (!cachedDevVapid) {
+    cachedDevVapid = generateVapidKeyPair();
   }
   return {
-    publicKey: cachedDefaultVapid.publicKeyBase64Url,
-    privateKeyPem: cachedDefaultVapid.privateKeyPem,
+    publicKey: cachedDevVapid.publicKeyBase64Url,
+    privateKeyPem: cachedDevVapid.privateKeyPem,
+    subject,
     configuredViaEnv: false,
+    productionReady: false,
+    diagnosticMessage: 'Using local development VAPID keypair (set VAPID_PUBLIC_KEY & VAPID_PRIVATE_KEY_PEM for persistence).',
   };
+}
+
+/**
+ * Standards-compliant RFC 8291 (`aes128gcm`) Web Push payload encryption.
+ * Returns the exact binary HTTP request body to send with `Content-Encoding: aes128gcm`.
+ */
+export function encryptWebPushPayloadAes128Gcm(input: {
+  plaintext: Buffer | string;
+  p256dhBase64Url: string;
+  authSecretBase64Url: string;
+}): { body: Buffer; salt: Buffer; serverPublicKey: Buffer } {
+  const uaPublic = Buffer.from(input.p256dhBase64Url.trim(), 'base64url');
+  const authSecret = Buffer.from(input.authSecretBase64Url.trim(), 'base64url');
+
+  if (uaPublic.length !== 65 || uaPublic[0] !== 0x04) {
+    throw new Error('Invalid Web Push p256dh client public key (expected 65-byte uncompressed P-256 point).');
+  }
+  if (authSecret.length < 16) {
+    throw new Error('Invalid Web Push auth secret (expected at least 16 bytes).');
+  }
+
+  // 1. Ephemeral application-server ECDH keypair on P-256
+  const asEcdh = crypto.createECDH('prime256v1');
+  asEcdh.generateKeys();
+  const asPublic = asEcdh.getPublicKey(); // 65-byte uncompressed point
+  const ecdhSecret = asEcdh.computeSecret(uaPublic);
+
+  // 2. RFC 8291 §3.3 IKM derivation: HKDF(salt=auth_secret, ikm=ecdh_secret, info="WebPush: info\0" || ua_pub || as_pub, L=32)
+  const keyInfo = Buffer.concat([Buffer.from('WebPush: info\0', 'utf8'), uaPublic, asPublic]);
+  const ikm = Buffer.from(crypto.hkdfSync('sha256', ecdhSecret, authSecret, keyInfo, 32));
+
+  // 3. RFC 8291 §3.4 CEK (16 bytes) and Nonce (12 bytes) with random 16-byte salt
+  const salt = crypto.randomBytes(16);
+  const cek = Buffer.from(
+    crypto.hkdfSync('sha256', ikm, salt, Buffer.from('Content-Encoding: aes128gcm\0', 'utf8'), 16)
+  );
+  const nonce = Buffer.from(
+    crypto.hkdfSync('sha256', ikm, salt, Buffer.from('Content-Encoding: nonce\0', 'utf8'), 12)
+  );
+
+  // 4. RFC 8188 final record delimiter 0x02 + AES-128-GCM encryption
+  const plainBuf = Buffer.isBuffer(input.plaintext) ? input.plaintext : Buffer.from(input.plaintext, 'utf8');
+  const padded = Buffer.concat([plainBuf, Buffer.from([0x02])]);
+  const cipher = crypto.createCipheriv('aes-128-gcm', cek, nonce);
+  const ciphertext = Buffer.concat([cipher.update(padded), cipher.final(), cipher.getAuthTag()]);
+
+  // 5. RFC 8188 header: salt(16) || rs(4, big-endian uint32 = 4096) || idlen(1 = 65) || keyid(65) || ciphertext
+  const rsBuf = Buffer.alloc(4);
+  rsBuf.writeUInt32BE(4096, 0);
+  const idLenBuf = Buffer.from([asPublic.length]);
+  const body = Buffer.concat([salt, rsBuf, idLenBuf, asPublic, ciphertext]);
+
+  return { body, salt, serverPublicKey: asPublic };
+}
+
+/**
+ * RFC 8291 `aes128gcm` decryption helper (used for cryptographic round-trip verification in tests).
+ */
+export function decryptWebPushPayloadAes128Gcm(input: {
+  encryptedBody: Buffer;
+  uaPrivateKeyEcdh: crypto.ECDH;
+  authSecretBase64Url: string;
+}): Buffer {
+  const buf = input.encryptedBody;
+  if (buf.length < 16 + 4 + 1 + 65 + 17) {
+    throw new Error('Encrypted aes128gcm payload is truncated.');
+  }
+  const salt = buf.subarray(0, 16);
+  const idLen = buf[20];
+  const asPublic = buf.subarray(21, 21 + idLen);
+  const cipherAndTag = buf.subarray(21 + idLen);
+  const ciphertext = cipherAndTag.subarray(0, cipherAndTag.length - 16);
+  const authTag = cipherAndTag.subarray(cipherAndTag.length - 16);
+
+  const uaPublic = input.uaPrivateKeyEcdh.getPublicKey();
+  const authSecret = Buffer.from(input.authSecretBase64Url.trim(), 'base64url');
+  const ecdhSecret = input.uaPrivateKeyEcdh.computeSecret(asPublic);
+  const keyInfo = Buffer.concat([Buffer.from('WebPush: info\0', 'utf8'), uaPublic, asPublic]);
+  const ikm = Buffer.from(crypto.hkdfSync('sha256', ecdhSecret, authSecret, keyInfo, 32));
+  const cek = Buffer.from(
+    crypto.hkdfSync('sha256', ikm, salt, Buffer.from('Content-Encoding: aes128gcm\0', 'utf8'), 16)
+  );
+  const nonce = Buffer.from(
+    crypto.hkdfSync('sha256', ikm, salt, Buffer.from('Content-Encoding: nonce\0', 'utf8'), 12)
+  );
+
+  const decipher = crypto.createDecipheriv('aes-128-gcm', cek, nonce);
+  decipher.setAuthTag(authTag);
+  const decrypted = Buffer.concat([decipher.update(ciphertext), decipher.final()]);
+
+  // Strip trailing 0x00 padding and final 0x02 delimiter
+  let end = decrypted.length - 1;
+  while (end >= 0 && decrypted[end] === 0x00) end--;
+  if (end < 0 || decrypted[end] !== 0x02) {
+    throw new Error('Invalid RFC 8188 record delimiter.');
+  }
+  return decrypted.subarray(0, end);
 }
 
 /**
@@ -105,7 +293,43 @@ function mapSubRow(r: any): WebPushSubscriptionRecord {
   };
 }
 
+function mapStaffSubRow(r: any): StaffWebPushSubscriptionRecord {
+  return {
+    id: String(r.id),
+    organizationId: String(r.organization_id),
+    userId: String(r.user_id),
+    endpoint: String(r.endpoint),
+    p256dh: String(r.p256dh),
+    authSecret: String(r.auth_secret),
+    deviceLabel: r.device_label ?? null,
+    userAgent: r.user_agent ?? null,
+    status: r.status,
+    lastDeliveredAt: r.last_delivered_at ? String(r.last_delivered_at) : null,
+    lastError: r.last_error ?? null,
+    createdAt: String(r.created_at),
+    updatedAt: String(r.updated_at),
+  };
+}
+
+export function mapEventTypeToStaffCategory(eventType: string): keyof StaffNotificationCategories {
+  const t = String(eventType || '').toUpperCase();
+  if (t.includes('NEW_CUSTOMER') || t.includes('CUSTOMER_ADDED')) return 'newCustomer';
+  if (t.includes('INQUIRY') || t.includes('ENQUIRY')) return 'newInquiry';
+  if (t.includes('FOLLOWUP') || t.includes('FOLLOW_UP')) return 'followup';
+  if (t.includes('CAMPAIGN_COMPLETE')) return 'campaignCompleted';
+  if (t.includes('CAMPAIGN_FAIL')) return 'campaignFailed';
+  if (t.includes('DELIVERY_FAIL') || t.includes('COMMUNICATION_FAILURE')) return 'deliveryFailure';
+  if (t.includes('INTEGRATION_DISCONNECT')) return 'integrationDisconnected';
+  if (t.includes('IMPORT_COMPLETE')) return 'importCompleted';
+  if (t.includes('IMPORT_FAIL')) return 'importFailed';
+  return 'systemAlert';
+}
+
 export const webPushService = {
+  // =========================================================================
+  // CUSTOMER RELATIONSHIP SPACE WEB PUSH SUBSCRIPTIONS
+  // =========================================================================
+
   async registerSubscription(
     ctx: ScopeContext,
     input: {
@@ -128,15 +352,28 @@ export const webPushService = {
 
     if (isPostgresEnabled()) {
       return runScopedWrite(ctx, async db => {
+        const existingOwner = await db.query<{ customer_id: string; status: string }>(
+          `SELECT customer_id, status FROM customer_web_push_subscriptions WHERE organization_id = $1::uuid AND endpoint = $2 LIMIT 1`,
+          [ctx.organizationId, validatedEndpoint]
+        );
+        const ownerRow = existingOwner.rows[0];
+        if (ownerRow && String(ownerRow.customer_id) !== String(input.customerId) && ownerRow.status === 'ACTIVE') {
+          throw new TenantDomainError(
+            409,
+            'SUBSCRIPTION_OWNED_BY_OTHER_CUSTOMER',
+            'This browser push subscription is already bound to another customer account.'
+          );
+        }
         const res = await db.query<any>(
           `INSERT INTO customer_web_push_subscriptions (
              id, organization_id, customer_id, endpoint, p256dh, auth_secret, device_label, user_agent, status, created_at, updated_at
-           ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'ACTIVE', $9::timestamptz, $9::timestamptz)
+           ) VALUES ($1, $2::uuid, $3, $4, $5, $6, $7, $8, 'ACTIVE', $9::timestamptz, $9::timestamptz)
            ON CONFLICT (organization_id, endpoint) DO UPDATE SET
              customer_id = EXCLUDED.customer_id,
              p256dh = EXCLUDED.p256dh,
              auth_secret = EXCLUDED.auth_secret,
              device_label = EXCLUDED.device_label,
+             user_agent = EXCLUDED.user_agent,
              status = 'ACTIVE',
              last_error = NULL,
              updated_at = EXCLUDED.updated_at
@@ -167,14 +404,15 @@ export const webPushService = {
          p256dh = excluded.p256dh,
          auth_secret = excluded.auth_secret,
          device_label = excluded.device_label,
+         user_agent = excluded.user_agent,
          status = 'ACTIVE',
          last_error = NULL,
          updated_at = excluded.updated_at`
-    ).run(id, ctx.organizationId, input.customerId, input.endpoint, input.p256dh, input.authSecret, input.deviceLabel ?? null, input.userAgent ?? null, now, now);
+    ).run(id, ctx.organizationId, input.customerId, validatedEndpoint, input.p256dh, input.authSecret, input.deviceLabel ?? null, input.userAgent ?? null, now, now);
 
     const row = db
       .prepare(`SELECT * FROM customer_web_push_subscriptions WHERE organization_id = ? AND endpoint = ?`)
-      .get(ctx.organizationId, input.endpoint);
+      .get(ctx.organizationId, validatedEndpoint);
     return mapSubRow(row);
   },
 
@@ -186,13 +424,13 @@ export const webPushService = {
         if (input.endpoint) {
           await db.query(
             `UPDATE customer_web_push_subscriptions SET status = 'OPTED_OUT', updated_at = $3::timestamptz
-             WHERE organization_id = $1 AND customer_id = $2 AND endpoint = $4`,
+             WHERE organization_id = $1::uuid AND customer_id = $2 AND endpoint = $4`,
             [ctx.organizationId, input.customerId, now, input.endpoint]
           );
         } else {
           await db.query(
             `UPDATE customer_web_push_subscriptions SET status = 'OPTED_OUT', updated_at = $3::timestamptz
-             WHERE organization_id = $1 AND customer_id = $2`,
+             WHERE organization_id = $1::uuid AND customer_id = $2`,
             [ctx.organizationId, input.customerId, now]
           );
         }
@@ -218,7 +456,7 @@ export const webPushService = {
       return runScopedRead(ctx, async db => {
         const res = await db.query<any>(
           `SELECT * FROM customer_web_push_subscriptions
-           WHERE organization_id = $1 AND customer_id = $2 AND status = 'ACTIVE'
+           WHERE organization_id = $1::uuid AND customer_id = $2 AND status = 'ACTIVE'
            ORDER BY updated_at DESC`,
           [ctx.organizationId, customerId]
         );
@@ -235,39 +473,405 @@ export const webPushService = {
     return rows.map(mapSubRow);
   },
 
+  async findActiveSubscriptionByEndpoint(
+    organizationId: string,
+    endpoint: string
+  ): Promise<{ p256dh: string; authSecret: string; audience: 'CUSTOMER' | 'STAFF' } | null> {
+    if (isPostgresEnabled()) {
+      return withPostgresTransaction({ tenantContext: { organizationId, source: 'system' }, readOnly: true }, async db => {
+        const c = await db.query<{ p256dh: string; auth_secret: string }>(
+          `SELECT p256dh, auth_secret FROM customer_web_push_subscriptions WHERE organization_id = $1::uuid AND endpoint = $2 AND status = 'ACTIVE' LIMIT 1`,
+          [organizationId, endpoint]
+        );
+        if (c.rows[0]) return { p256dh: c.rows[0].p256dh, authSecret: c.rows[0].auth_secret, audience: 'CUSTOMER' };
+        try {
+          const s = await db.query<{ p256dh: string; auth_secret: string }>(
+            `SELECT p256dh, auth_secret FROM staff_web_push_subscriptions WHERE organization_id = $1::uuid AND endpoint = $2 AND status = 'ACTIVE' LIMIT 1`,
+            [organizationId, endpoint]
+          );
+          if (s.rows[0]) return { p256dh: s.rows[0].p256dh, authSecret: s.rows[0].auth_secret, audience: 'STAFF' };
+        } catch {}
+        return null;
+      });
+    }
+    const db = getDb();
+    const c = db
+      .prepare(`SELECT p256dh, auth_secret FROM customer_web_push_subscriptions WHERE organization_id = ? AND endpoint = ? AND status = 'ACTIVE' LIMIT 1`)
+      .get(organizationId, endpoint) as any;
+    if (c) return { p256dh: String(c.p256dh), authSecret: String(c.auth_secret), audience: 'CUSTOMER' };
+    try {
+      const s = db
+        .prepare(`SELECT p256dh, auth_secret FROM staff_web_push_subscriptions WHERE organization_id = ? AND endpoint = ? AND status = 'ACTIVE' LIMIT 1`)
+        .get(organizationId, endpoint) as any;
+      if (s) return { p256dh: String(s.p256dh), authSecret: String(s.auth_secret), audience: 'STAFF' };
+    } catch {}
+    return null;
+  },
+
   async markSubscriptionInvalid(organizationId: string, endpoint: string, errorMessage: string) {
     const now = new Date().toISOString();
+    const safeErr = errorMessage.slice(0, 240);
     if (isPostgresEnabled()) {
       try {
-        const { withPostgresTransaction } = await import('../../db/postgres/transaction.ts');
-        await withPostgresTransaction({}, async db => {
-          await db.query(`SELECT set_config('app.current_organization_id', $1, true)`, [organizationId]);
+        await withPostgresTransaction({ tenantContext: { organizationId, source: 'system' } }, async db => {
           await db.query(
             `UPDATE customer_web_push_subscriptions SET status = 'INVALID', last_error = $3, updated_at = $4::timestamptz
-             WHERE organization_id = $1 AND endpoint = $2`,
-            [organizationId, endpoint, errorMessage.slice(0, 240), now]
+             WHERE organization_id = $1::uuid AND endpoint = $2`,
+            [organizationId, endpoint, safeErr, now]
           );
+          try {
+            await db.query(`SAVEPOINT sp_staff_push_inv`);
+            await db.query(
+              `UPDATE staff_web_push_subscriptions SET status = 'INVALID', last_error = $3, updated_at = $4::timestamptz
+               WHERE organization_id = $1::uuid AND endpoint = $2`,
+              [organizationId, endpoint, safeErr, now]
+            );
+            await db.query(`RELEASE SAVEPOINT sp_staff_push_inv`);
+          } catch {
+            try { await db.query(`ROLLBACK TO SAVEPOINT sp_staff_push_inv`); } catch {}
+          }
         });
-      } catch {}
+      } catch (err: any) {
+        console.error('[WebPush] Failed to mark subscription invalid on PostgreSQL:', err?.message || err);
+      }
       return;
     }
-    getDb()
-      .prepare(
-        `UPDATE customer_web_push_subscriptions SET status = 'INVALID', last_error = ?, updated_at = ?
+    const db = getDb();
+    db.prepare(
+      `UPDATE customer_web_push_subscriptions SET status = 'INVALID', last_error = ?, updated_at = ?
+       WHERE organization_id = ? AND endpoint = ?`
+    ).run(safeErr, now, organizationId, endpoint);
+    try {
+      db.prepare(
+        `UPDATE staff_web_push_subscriptions SET status = 'INVALID', last_error = ?, updated_at = ?
          WHERE organization_id = ? AND endpoint = ?`
-      )
-      .run(errorMessage.slice(0, 240), now, organizationId, endpoint);
+      ).run(safeErr, now, organizationId, endpoint);
+    } catch {}
   },
+
+  // =========================================================================
+  // STAFF CRM WEB PUSH SUBSCRIPTIONS & NOTIFICATION PREFERENCES (MIGRATION 0041)
+  // =========================================================================
+
+  async registerStaffSubscription(
+    ctx: ScopeContext,
+    input: {
+      endpoint: string;
+      p256dh: string;
+      authSecret: string;
+      deviceLabel?: string | null;
+      userAgent?: string | null;
+    }
+  ): Promise<StaffWebPushSubscriptionRecord> {
+    assertStaffContext(ctx);
+    const userId = 'userId' in ctx && ctx.userId ? ctx.userId : null;
+    if (!userId) {
+      throw new TenantDomainError(401, 'STAFF_USER_REQUIRED', 'Authenticated staff user is required for browser push subscription.');
+    }
+    const validatedEndpoint = validateOutboundUrlSyntax(input.endpoint, {
+      requireHttpsAlways: true,
+      errorCode: 'INVALID_PUSH_ENDPOINT',
+      label: 'Web Push subscription endpoint',
+    });
+    const id = `swpush_${crypto.randomUUID().slice(0, 12)}`;
+    const now = new Date().toISOString();
+
+    if (isPostgresEnabled()) {
+      return runScopedWrite(ctx, async db => {
+        const ownerRes = await db.query<{ user_id: string; status: string }>(
+          `SELECT user_id, status FROM staff_web_push_subscriptions WHERE organization_id = $1::uuid AND endpoint = $2 LIMIT 1`,
+          [ctx.organizationId, validatedEndpoint]
+        );
+        const owner = ownerRes.rows[0];
+        if (owner && String(owner.user_id) !== String(userId) && owner.status === 'ACTIVE') {
+          throw new TenantDomainError(
+            409,
+            'SUBSCRIPTION_OWNED_BY_OTHER_USER',
+            'This browser push subscription is already bound to another staff account in this workspace.'
+          );
+        }
+        const res = await db.query<any>(
+          `INSERT INTO staff_web_push_subscriptions (
+             id, organization_id, user_id, endpoint, p256dh, auth_secret, device_label, user_agent, status, created_at, updated_at
+           ) VALUES ($1, $2::uuid, $3::uuid, $4, $5, $6, $7, $8, 'ACTIVE', $9::timestamptz, $9::timestamptz)
+           ON CONFLICT (organization_id, endpoint) DO UPDATE SET
+             user_id = EXCLUDED.user_id,
+             p256dh = EXCLUDED.p256dh,
+             auth_secret = EXCLUDED.auth_secret,
+             device_label = EXCLUDED.device_label,
+             user_agent = EXCLUDED.user_agent,
+             status = 'ACTIVE',
+             last_error = NULL,
+             updated_at = EXCLUDED.updated_at
+           RETURNING *`,
+          [id, ctx.organizationId, userId, validatedEndpoint, input.p256dh, input.authSecret, input.deviceLabel ?? null, input.userAgent ?? null, now]
+        );
+        return mapStaffSubRow(res.rows[0]);
+      });
+    }
+
+    const db = getDb();
+    const owner = db
+      .prepare(`SELECT user_id, status FROM staff_web_push_subscriptions WHERE organization_id = ? AND endpoint = ?`)
+      .get(ctx.organizationId, validatedEndpoint) as { user_id: string; status: string } | undefined;
+    if (owner && owner.user_id !== userId && owner.status === 'ACTIVE') {
+      throw new TenantDomainError(
+        409,
+        'SUBSCRIPTION_OWNED_BY_OTHER_USER',
+        'This browser push subscription is already bound to another staff account in this workspace.'
+      );
+    }
+    db.prepare(
+      `INSERT INTO staff_web_push_subscriptions (
+         id, organization_id, user_id, endpoint, p256dh, auth_secret, device_label, user_agent, status, created_at, updated_at
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'ACTIVE', ?, ?)
+       ON CONFLICT(organization_id, endpoint) DO UPDATE SET
+         user_id = excluded.user_id,
+         p256dh = excluded.p256dh,
+         auth_secret = excluded.auth_secret,
+         device_label = excluded.device_label,
+         user_agent = excluded.user_agent,
+         status = 'ACTIVE',
+         last_error = NULL,
+         updated_at = excluded.updated_at`
+    ).run(id, ctx.organizationId, userId, validatedEndpoint, input.p256dh, input.authSecret, input.deviceLabel ?? null, input.userAgent ?? null, now, now);
+
+    const row = db
+      .prepare(`SELECT * FROM staff_web_push_subscriptions WHERE organization_id = ? AND endpoint = ?`)
+      .get(ctx.organizationId, validatedEndpoint);
+    return mapStaffSubRow(row);
+  },
+
+  async unsubscribeStaff(ctx: ScopeContext, endpoint?: string): Promise<number> {
+    assertStaffContext(ctx);
+    const userId = 'userId' in ctx && ctx.userId ? ctx.userId : null;
+    if (!userId) return 0;
+    const now = new Date().toISOString();
+    if (isPostgresEnabled()) {
+      return runScopedWrite(ctx, async db => {
+        const res = endpoint
+          ? await db.query(
+              `UPDATE staff_web_push_subscriptions SET status = 'OPTED_OUT', updated_at = $4::timestamptz
+               WHERE organization_id = $1::uuid AND user_id = $2::uuid AND endpoint = $3`,
+              [ctx.organizationId, userId, endpoint, now]
+            )
+          : await db.query(
+              `UPDATE staff_web_push_subscriptions SET status = 'OPTED_OUT', updated_at = $3::timestamptz
+               WHERE organization_id = $1::uuid AND user_id = $2::uuid`,
+              [ctx.organizationId, userId, now]
+            );
+        return res.rowCount || 0;
+      });
+    }
+    const db = getDb();
+    const info = endpoint
+      ? db
+          .prepare(
+            `UPDATE staff_web_push_subscriptions SET status = 'OPTED_OUT', updated_at = ?
+             WHERE organization_id = ? AND user_id = ? AND endpoint = ?`
+          )
+          .run(now, ctx.organizationId, userId, endpoint)
+      : db
+          .prepare(
+            `UPDATE staff_web_push_subscriptions SET status = 'OPTED_OUT', updated_at = ?
+             WHERE organization_id = ? AND user_id = ?`
+          )
+          .run(now, ctx.organizationId, userId);
+    return info.changes;
+  },
+
+  async listActiveStaffSubscriptions(ctx: ScopeContext, targetUserId?: string | null): Promise<StaffWebPushSubscriptionRecord[]> {
+    assertStaffContext(ctx);
+    if (isPostgresEnabled()) {
+      return runScopedRead(ctx, async db => {
+        try {
+          await db.query(`SAVEPOINT sp_list_staff_subs`);
+          const res = targetUserId
+            ? await db.query<any>(
+                `SELECT * FROM staff_web_push_subscriptions
+                 WHERE organization_id = $1::uuid AND user_id = $2::uuid AND status = 'ACTIVE'
+                 ORDER BY updated_at DESC LIMIT 20`,
+                [ctx.organizationId, targetUserId]
+              )
+            : await db.query<any>(
+                `SELECT * FROM staff_web_push_subscriptions
+                 WHERE organization_id = $1::uuid AND status = 'ACTIVE'
+                 ORDER BY updated_at DESC LIMIT 50`,
+                [ctx.organizationId]
+              );
+          await db.query(`RELEASE SAVEPOINT sp_list_staff_subs`);
+          return res.rows.map(mapStaffSubRow);
+        } catch {
+          try { await db.query(`ROLLBACK TO SAVEPOINT sp_list_staff_subs`); } catch {}
+          return [];
+        }
+      });
+    }
+    try {
+      const db = getDb();
+      const rows = targetUserId
+        ? (db
+            .prepare(
+              `SELECT * FROM staff_web_push_subscriptions
+               WHERE organization_id = ? AND user_id = ? AND status = 'ACTIVE'
+               ORDER BY updated_at DESC LIMIT 20`
+            )
+            .all(ctx.organizationId, targetUserId) as any[])
+        : (db
+            .prepare(
+              `SELECT * FROM staff_web_push_subscriptions
+               WHERE organization_id = ? AND status = 'ACTIVE'
+               ORDER BY updated_at DESC LIMIT 50`
+            )
+            .all(ctx.organizationId) as any[]);
+      return rows.map(mapStaffSubRow);
+    } catch {
+      return [];
+    }
+  },
+
+  async getStaffPreferences(ctx: ScopeContext, targetUserId?: string): Promise<StaffNotificationPreferences> {
+    assertStaffContext(ctx);
+    const userId = targetUserId || ('userId' in ctx && ctx.userId ? ctx.userId : '');
+    const fallback: StaffNotificationPreferences = {
+      organizationId: ctx.organizationId,
+      userId,
+      inAppEnabled: true,
+      pushEnabled: true,
+      soundEnabled: false,
+      categories: { ...DEFAULT_STAFF_NOTIFICATION_CATEGORIES },
+      updatedAt: null,
+    };
+    if (!userId) return fallback;
+
+    let row: any = null;
+    if (isPostgresEnabled()) {
+      row = await runScopedRead(ctx, async db => {
+        try {
+          await db.query(`SAVEPOINT sp_staff_prefs`);
+          const r = await db.query<any>(
+            `SELECT * FROM staff_notification_preferences WHERE organization_id = $1::uuid AND user_id = $2::uuid LIMIT 1`,
+            [ctx.organizationId, userId]
+          );
+          await db.query(`RELEASE SAVEPOINT sp_staff_prefs`);
+          return r.rows[0] || null;
+        } catch {
+          try { await db.query(`ROLLBACK TO SAVEPOINT sp_staff_prefs`); } catch {}
+          return null;
+        }
+      });
+    } else {
+      try {
+        row = getDb()
+          .prepare(`SELECT * FROM staff_notification_preferences WHERE organization_id = ? AND user_id = ?`)
+          .get(ctx.organizationId, userId);
+      } catch {
+        row = null;
+      }
+    }
+    if (!row) return fallback;
+    const parsedCats =
+      row.categories_json && typeof row.categories_json === 'object'
+        ? row.categories_json
+        : typeof row.categories_json === 'string'
+        ? (() => {
+            try { return JSON.parse(row.categories_json); } catch { return {}; }
+          })()
+        : {};
+    return {
+      organizationId: ctx.organizationId,
+      userId,
+      inAppEnabled: Boolean(row.in_app_enabled),
+      pushEnabled: Boolean(row.push_enabled),
+      soundEnabled: Boolean(row.sound_enabled),
+      categories: { ...DEFAULT_STAFF_NOTIFICATION_CATEGORIES, ...parsedCats },
+      updatedAt: row.updated_at ? String(row.updated_at) : null,
+    };
+  },
+
+  async updateStaffPreferences(
+    ctx: ScopeContext,
+    patch: {
+      inAppEnabled?: boolean;
+      pushEnabled?: boolean;
+      soundEnabled?: boolean;
+      categories?: Partial<StaffNotificationCategories>;
+    }
+  ): Promise<StaffNotificationPreferences> {
+    assertStaffContext(ctx);
+    const userId = 'userId' in ctx && ctx.userId ? ctx.userId : null;
+    if (!userId) {
+      throw new TenantDomainError(401, 'STAFF_USER_REQUIRED', 'Authenticated staff user is required.');
+    }
+    const current = await this.getStaffPreferences(ctx, userId);
+    const next: StaffNotificationPreferences = {
+      organizationId: ctx.organizationId,
+      userId,
+      inAppEnabled: patch.inAppEnabled !== undefined ? Boolean(patch.inAppEnabled) : current.inAppEnabled,
+      pushEnabled: patch.pushEnabled !== undefined ? Boolean(patch.pushEnabled) : current.pushEnabled,
+      soundEnabled: patch.soundEnabled !== undefined ? Boolean(patch.soundEnabled) : current.soundEnabled,
+      categories: { ...current.categories, ...(patch.categories || {}) },
+      updatedAt: new Date().toISOString(),
+    };
+
+    if (isPostgresEnabled()) {
+      await runScopedWrite(ctx, async db => {
+        await db.query(
+          `INSERT INTO staff_notification_preferences (
+             organization_id, user_id, in_app_enabled, push_enabled, sound_enabled, categories_json, updated_at
+           ) VALUES ($1::uuid, $2::uuid, $3, $4, $5, $6::jsonb, $7::timestamptz)
+           ON CONFLICT (organization_id, user_id) DO UPDATE SET
+             in_app_enabled = EXCLUDED.in_app_enabled,
+             push_enabled = EXCLUDED.push_enabled,
+             sound_enabled = EXCLUDED.sound_enabled,
+             categories_json = EXCLUDED.categories_json,
+             updated_at = EXCLUDED.updated_at`,
+          [ctx.organizationId, userId, next.inAppEnabled, next.pushEnabled, next.soundEnabled, JSON.stringify(next.categories), next.updatedAt]
+        );
+      });
+    } else {
+      getDb()
+        .prepare(
+          `INSERT INTO staff_notification_preferences (
+             organization_id, user_id, in_app_enabled, push_enabled, sound_enabled, categories_json, updated_at
+           ) VALUES (?, ?, ?, ?, ?, ?, ?)
+           ON CONFLICT(organization_id, user_id) DO UPDATE SET
+             in_app_enabled = excluded.in_app_enabled,
+             push_enabled = excluded.push_enabled,
+             sound_enabled = excluded.sound_enabled,
+             categories_json = excluded.categories_json,
+             updated_at = excluded.updated_at`
+        )
+        .run(
+          ctx.organizationId,
+          userId,
+          next.inAppEnabled ? 1 : 0,
+          next.pushEnabled ? 1 : 0,
+          next.soundEnabled ? 1 : 0,
+          JSON.stringify(next.categories),
+          next.updatedAt
+        );
+    }
+    return next;
+  },
+
+  // =========================================================================
+  // ENCRYPTED RFC 8291 + VAPID WEB PUSH DISPATCH
+  // =========================================================================
 
   async dispatchWebPush(input: {
     organizationId: string;
     endpoint: string;
-    subject: string;
+    p256dh?: string | null;
+    authSecret?: string | null;
+    subject?: string;
     title: string;
     body: string;
     url?: string | null;
     tag?: string | null;
     icon?: string | null;
+    category?: string | null;
+    playSound?: boolean;
     isMock?: boolean;
     fetchImpl?: typeof fetch;
   }): Promise<{
@@ -279,7 +883,7 @@ export const webPushService = {
     errorCode?: string;
     errorMessage?: string;
   }> {
-    if (input.isMock || process.env.NODE_ENV === 'test') {
+    if (input.isMock || (process.env.NODE_ENV === 'test' && !input.fetchImpl)) {
       if (input.endpoint.includes('expired.invalid')) {
         await this.markSubscriptionInvalid(input.organizationId, input.endpoint, 'Push subscription expired (410 Gone)');
         return {
@@ -300,20 +904,71 @@ export const webPushService = {
     }
 
     const vapid = getRuntimeVapidKeys();
-    if (!vapid.privateKeyPem) {
+    if (!vapid.privateKeyPem || !vapid.publicKey) {
       return {
         accepted: false,
         pushDeliveryStatus: 'FAILED',
         providerMessageId: null,
         failureClass: 'NON_RETRYABLE',
         errorCode: 'VAPID_NOT_CONFIGURED',
-        errorMessage: 'VAPID keys are not configured.',
+        errorMessage: vapid.diagnosticMessage || 'Persistent VAPID_PUBLIC_KEY and VAPID_PRIVATE_KEY_PEM are not configured.',
+      };
+    }
+
+    // Resolve client encryption keys (p256dh + authSecret) if caller didn't pass them directly
+    let p256dh = input.p256dh || null;
+    let authSecret = input.authSecret || null;
+    if (!p256dh || !authSecret) {
+      const subKeys = await this.findActiveSubscriptionByEndpoint(input.organizationId, input.endpoint);
+      if (subKeys) {
+        p256dh = subKeys.p256dh;
+        authSecret = subKeys.authSecret;
+      }
+    }
+
+    if (!p256dh || !authSecret) {
+      return {
+        accepted: false,
+        pushDeliveryStatus: 'FAILED',
+        providerMessageId: null,
+        failureClass: 'NON_RETRYABLE',
+        errorCode: 'PUSH_ENCRYPTION_KEYS_MISSING',
+        errorMessage: 'Browser subscription encryption keys (p256dh/auth) are missing; refusing plaintext push transmission.',
+      };
+    }
+
+    const payloadJson = JSON.stringify({
+      title: input.title,
+      body: input.body,
+      url: input.url || '/',
+      tag: input.tag || undefined,
+      icon: input.icon || '/viyaan-ai-logo.png',
+      category: input.category || 'systemAlert',
+      playSound: Boolean(input.playSound),
+      sentAt: new Date().toISOString(),
+    });
+
+    let encryptedBody: Buffer;
+    try {
+      encryptedBody = encryptWebPushPayloadAes128Gcm({
+        plaintext: payloadJson,
+        p256dhBase64Url: p256dh,
+        authSecretBase64Url: authSecret,
+      }).body;
+    } catch (encErr: any) {
+      return {
+        accepted: false,
+        pushDeliveryStatus: 'FAILED',
+        providerMessageId: null,
+        failureClass: 'NON_RETRYABLE',
+        errorCode: 'PUSH_ENCRYPTION_ERROR',
+        errorMessage: String(encErr?.message || 'Failed to encrypt Web Push payload.').slice(0, 180),
       };
     }
 
     const authHeader = buildVapidAuthHeader({
       endpoint: input.endpoint,
-      subject: input.subject || 'mailto:notifications@viyaan.ai',
+      subject: input.subject || vapid.subject || 'mailto:notifications@viyaan.ai',
       publicKeyBase64Url: vapid.publicKey,
       privateKeyPem: vapid.privateKeyPem,
     });
@@ -331,16 +986,13 @@ export const webPushService = {
         signal: AbortSignal.timeout(8000),
         headers: {
           TTL: '86400',
+          Urgency: 'normal',
           Authorization: authHeader,
+          'Content-Encoding': 'aes128gcm',
           'Content-Type': 'application/octet-stream',
+          'Content-Length': String(encryptedBody.length),
         },
-        body: JSON.stringify({
-          title: input.title,
-          body: input.body,
-          url: input.url || '/',
-          tag: input.tag || undefined,
-          icon: input.icon || undefined,
-        }),
+        body: new Uint8Array(encryptedBody),
       });
 
       if (res.status === 404 || res.status === 410) {

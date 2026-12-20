@@ -47,9 +47,10 @@ import { aiRouter } from './routes/aiApi.ts';
 import { organizationRouter } from './routes/organizationApi.ts';
 import { saasRouter } from './routes/saasApi.ts';
 import { applySecurityHeaders, rateLimit } from './middleware/security.ts';
+import { createCompressionMiddleware } from './middleware/compression.ts';
 import { resolveSafeFilePath } from './services/storage/fileSecurity.ts';
 import { createCorsMiddleware } from './utils/corsPolicy.ts';
-import { DurableCommunicationWorker } from './workers/commWorker.ts';
+import { DurableCommunicationWorker, registerInProcessCommWorker } from './workers/commWorker.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -89,6 +90,7 @@ app.use('/webhooks/communications', webhookRouter);
 
 app.use(express.json({ limit: '1mb' }));
 app.use(express.urlencoded({ extended: true, limit: '1mb' }));
+app.use(createCompressionMiddleware());
 
 // Static uploads & layouts directory
 const persistentUploadsDir = config.uploadsDir;
@@ -444,10 +446,30 @@ if (!process.env.VERCEL) {
   const indexHtmlPath = path.join(distPath, 'index.html');
 
   if (fs.existsSync(indexHtmlPath)) {
-    app.use(express.static(distPath));
+    // Content-hashed Vite JS/CSS bundles are immutable for 1 year; sw.js and index.html always revalidate
+    app.use(
+      '/assets',
+      express.static(path.join(distPath, 'assets'), {
+        maxAge: '365d',
+        immutable: true,
+        etag: true,
+      })
+    );
+    app.use(
+      express.static(distPath, {
+        maxAge: '1h',
+        etag: true,
+        setHeaders: (res, filePath) => {
+          if (filePath.endsWith('sw.js') || filePath.endsWith('index.html')) {
+            res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
+          }
+        },
+      })
+    );
     // Universal SPA fallback for GET requests that didn't match static files or API
     app.use((req, res, next) => {
       if (req.method === 'GET' && !req.path.startsWith('/api') && !req.path.startsWith('/uploads') && !req.path.startsWith('/layouts')) {
+        res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
         return res.sendFile(indexHtmlPath);
       }
       next();
@@ -476,8 +498,9 @@ if (process.env.NODE_ENV !== 'test' && !process.env.VERCEL) {
   attachConnectWebSocketServer(httpServer);
 
   let inProcessCommWorker: DurableCommunicationWorker | null = null;
-  if (process.env.ENABLE_IN_PROCESS_COMM_WORKER === 'true') {
+  if (process.env.ENABLE_IN_PROCESS_COMM_WORKER !== 'false') {
     inProcessCommWorker = new DurableCommunicationWorker();
+    registerInProcessCommWorker(inProcessCommWorker);
     inProcessCommWorker.start();
     console.log(`[Server] In-process durable communication worker started (${inProcessCommWorker.workerId}).`);
   }
@@ -496,6 +519,7 @@ if (process.env.NODE_ENV !== 'test' && !process.env.VERCEL) {
     httpServer.close(async () => {
       try {
         if (inProcessCommWorker) {
+          registerInProcessCommWorker(null);
           await inProcessCommWorker.stopGracefully(5000);
         }
         await closeConnectWebSocketServer();

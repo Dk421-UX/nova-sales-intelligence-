@@ -274,22 +274,26 @@ export async function runPhase9CompleteTransformationTests(assert: AssertFn) {
   // =========================================================================
   const appShellSrc = fs.readFileSync(path.resolve(process.cwd(), 'src/components/CRM/AppShell.tsx'), 'utf8');
   assert(
-    appShellSrc.includes("label: 'Home'") &&
+    appShellSrc.includes("label: 'Overview'") &&
       appShellSrc.includes("label: 'Business Management'") &&
       appShellSrc.includes("label: propertiesLabel") &&
       !appShellSrc.includes("label: 'Projects'") &&
       !appShellSrc.includes("label: 'Plot Inventory'") &&
       appShellSrc.includes("label: 'Customers'") &&
+      appShellSrc.includes("label: 'Customer Intelligence'") &&
       appShellSrc.includes("label: 'Purchases'") &&
       appShellSrc.includes("label: 'Communication Center'") &&
       appShellSrc.includes("label: 'Follow-ups'") &&
       appShellSrc.includes("label: 'Campaigns'") &&
+      appShellSrc.includes("label: 'Notifications'") &&
       appShellSrc.includes("label: 'Data Hub'") &&
       appShellSrc.includes("label: 'AI Assistant'") &&
-      appShellSrc.includes("label: 'Insights & Analytics'") &&
+      appShellSrc.includes("label: 'Analytics'") &&
+      appShellSrc.includes("label: 'Integrations'") &&
+      appShellSrc.includes("label: 'Documentation'") &&
       appShellSrc.includes("label: 'Team & Permissions'") &&
-      appShellSrc.includes("label: 'Organization Settings'"),
-    'Mission B: Unified 12-item VIYAAN CONNECT sidebar navigation exposes Properties (unifying Projects & Plot Inventory), Customers, Purchases, Relationships, Intelligence, and Administration'
+      appShellSrc.includes("label: 'Settings'"),
+    'Mission B: Unified enterprise VIYAAN AI sidebar navigation exposes all 10 top-level destinations + preserved modules (Properties unifies Projects & Plot Inventory)'
   );
 
   const orgBCustomers = await customerRepository.countCustomers(ctxB);

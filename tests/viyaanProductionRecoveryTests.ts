@@ -312,22 +312,26 @@ export async function runViyaanProductionRecoveryTests(
   });
   const realEstateAdminLabels = realEstateAdminNav.flatMap(g => g.items.map(i => i.label));
   assert(
-    realEstateAdminLabels.length === 12 &&
-      realEstateAdminLabels.includes('Home') &&
+    realEstateAdminLabels.length === 16 &&
+      realEstateAdminLabels.includes('Overview') &&
       realEstateAdminLabels.includes('Properties') &&
       !realEstateAdminLabels.includes('Projects') &&
       !realEstateAdminLabels.includes('Plot Inventory') &&
       realEstateAdminLabels.includes('Customers') &&
+      realEstateAdminLabels.includes('Customer Intelligence') &&
       realEstateAdminLabels.includes('Purchases') &&
       realEstateAdminLabels.includes('Communication Center') &&
       realEstateAdminLabels.includes('Follow-ups') &&
       realEstateAdminLabels.includes('Campaigns') &&
+      realEstateAdminLabels.includes('Notifications') &&
       realEstateAdminLabels.includes('Data Hub') &&
       realEstateAdminLabels.includes('AI Assistant') &&
-      realEstateAdminLabels.includes('Insights & Analytics') &&
+      realEstateAdminLabels.includes('Analytics') &&
+      realEstateAdminLabels.includes('Integrations') &&
+      realEstateAdminLabels.includes('Documentation') &&
       realEstateAdminLabels.includes('Team & Permissions') &&
-      realEstateAdminLabels.includes('Organization Settings'),
-    `Real-estate admin sees unified 12-item sidebar (Properties only; standalone Projects & Plot Inventory removed, got ${realEstateAdminLabels.length})`
+      realEstateAdminLabels.includes('Settings'),
+    `Real-estate admin sees unified 16-item enterprise sidebar (all 10 top-level destinations + preserved modules; standalone Projects & Plot Inventory removed, got ${realEstateAdminLabels.length})`
   );
 
   const nonAdminLabels = buildSidebarNavGroups({ propertiesEnabled: true, canManageTeam: false }).flatMap(g =>

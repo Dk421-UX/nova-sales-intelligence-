@@ -24,6 +24,8 @@ services:
         sync: false
       - key: DATABASE_SSL
         sync: false
+      - key: DATABASE_CA_CERT_PATH
+        sync: false # e.g. /etc/secrets/prod-ca-2021.crt (Render Secret File) — or set DATABASE_CA_CERT / DATABASE_CA_CERT_BASE64
       - key: POSTGRES_ENFORCE_RESTRICTED_ROLE
         sync: false
       - key: DATABASE_APP_URL
@@ -42,8 +44,14 @@ services:
         sync: false
       - key: GROQ_API_KEY
         sync: false
+      - key: VAPID_PUBLIC_KEY
+        sync: false
+      - key: VAPID_PRIVATE_KEY_PEM
+        sync: false
+      - key: VAPID_SUBJECT
+        sync: false
       - key: ENABLE_IN_PROCESS_COMM_WORKER
-        value: "false"
+        value: "true"
 
   # Recommended dedicated background worker service (activate AFTER approved PostgreSQL cutover):
   # - type: worker

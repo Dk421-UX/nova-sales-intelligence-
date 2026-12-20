@@ -2797,4 +2797,50 @@ export function runMigrations(db: DatabaseType = getDb()) {
     applyM43();
     console.log('[Migration] Applied: 043_customer_soft_delete_and_comm_skip');
   }
+
+  // Migration 44: Staff Web Push Subscriptions & Notification Preferences (Categories + Sound)
+  const m44Exists = db.prepare('SELECT version FROM schema_migrations WHERE version = 44').get();
+  if (!m44Exists) {
+    const applyM44 = db.transaction(() => {
+      db.exec(`
+        CREATE TABLE IF NOT EXISTS staff_web_push_subscriptions (
+          id TEXT PRIMARY KEY,
+          organization_id TEXT NOT NULL,
+          user_id TEXT NOT NULL,
+          endpoint TEXT NOT NULL,
+          p256dh TEXT NOT NULL,
+          auth_secret TEXT NOT NULL,
+          device_label TEXT,
+          user_agent TEXT,
+          status TEXT NOT NULL DEFAULT 'ACTIVE',
+          last_delivered_at TEXT,
+          last_error TEXT,
+          created_at TEXT NOT NULL,
+          updated_at TEXT NOT NULL,
+          UNIQUE (organization_id, endpoint)
+        );
+
+        CREATE TABLE IF NOT EXISTS staff_notification_preferences (
+          organization_id TEXT NOT NULL,
+          user_id TEXT NOT NULL,
+          in_app_enabled INTEGER NOT NULL DEFAULT 1,
+          push_enabled INTEGER NOT NULL DEFAULT 1,
+          sound_enabled INTEGER NOT NULL DEFAULT 0,
+          categories_json TEXT NOT NULL DEFAULT '{"newCustomer":true,"newInquiry":true,"followup":true,"campaignCompleted":true,"campaignFailed":true,"deliveryFailure":true,"integrationDisconnected":true,"importCompleted":true,"importFailed":true,"systemAlert":true}',
+          updated_at TEXT NOT NULL,
+          PRIMARY KEY (organization_id, user_id)
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_sq_staff_push_org_user ON staff_web_push_subscriptions (organization_id, user_id, status);
+        CREATE INDEX IF NOT EXISTS idx_sq_staff_push_org_status ON staff_web_push_subscriptions (organization_id, status, updated_at DESC);
+      `);
+      db.prepare('INSERT INTO schema_migrations (version, name, applied_at) VALUES (?, ?, ?)').run(
+        44,
+        '044_staff_web_push_and_notif_prefs',
+        new Date().toISOString()
+      );
+    });
+    applyM44();
+    console.log('[Migration] Applied: 044_staff_web_push_and_notif_prefs');
+  }
 }

@@ -272,6 +272,25 @@ export class DurableCommunicationWorker {
     return { recovered, claimed: batch.length, sent, retried, failed };
   }
 
+  private drainRequested = false;
+
+  /**
+   * Triggers an immediate bounded cycle when new jobs are enqueued (vital for Render Free single-instance responsiveness).
+   */
+  triggerImmediateDrain() {
+    if (!this.running || this.drainRequested) return;
+    this.drainRequested = true;
+    setImmediate(async () => {
+      this.drainRequested = false;
+      if (!this.running) return;
+      try {
+        await this.runOnce();
+      } catch (err: any) {
+        console.error(`[CommWorker ${this.workerId}] Immediate drain error:`, err?.message || err);
+      }
+    });
+  }
+
   start() {
     if (this.running) return;
     this.running = true;
@@ -302,6 +321,16 @@ export class DurableCommunicationWorker {
     }
     await this.recordHeartbeat('STOPPED');
   }
+}
+
+let activeInProcessWorker: DurableCommunicationWorker | null = null;
+
+export function registerInProcessCommWorker(worker: DurableCommunicationWorker | null): void {
+  activeInProcessWorker = worker;
+}
+
+export function triggerInProcessCommWorkerDrain(): void {
+  activeInProcessWorker?.triggerImmediateDrain();
 }
 
 export function getWorkerHealthMetrics() {

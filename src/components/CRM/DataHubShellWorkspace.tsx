@@ -1,11 +1,23 @@
-import React, { useEffect, useState } from 'react';
+import React, { lazy, useEffect, useState } from 'react';
 import { Database, History, ShieldCheck, UploadCloud, Wand2 } from 'lucide-react';
 import { Project } from '../../types/models.ts';
-import { GuidedDataHubWizard } from './GuidedDataHubWizard.tsx';
-import { DataTransformStudioPanel } from './DataTransformStudioPanel.tsx';
-import { DataHubHistoryPanel } from './DataHubHistoryPanel.tsx';
-import { RecordQualityWorkspace } from './RecordQualityWorkspace.tsx';
-import { UniversalIngestionWorkspace } from './UniversalIngestionWorkspace.tsx';
+import { LazyBoundary } from './LazyBoundary.tsx';
+
+const GuidedDataHubWizard = lazy(() =>
+  import('./GuidedDataHubWizard.tsx').then(m => ({ default: m.GuidedDataHubWizard }))
+);
+const DataTransformStudioPanel = lazy(() =>
+  import('./DataTransformStudioPanel.tsx').then(m => ({ default: m.DataTransformStudioPanel }))
+);
+const DataHubHistoryPanel = lazy(() =>
+  import('./DataHubHistoryPanel.tsx').then(m => ({ default: m.DataHubHistoryPanel }))
+);
+const RecordQualityWorkspace = lazy(() =>
+  import('./RecordQualityWorkspace.tsx').then(m => ({ default: m.RecordQualityWorkspace }))
+);
+const UniversalIngestionWorkspace = lazy(() =>
+  import('./UniversalIngestionWorkspace.tsx').then(m => ({ default: m.UniversalIngestionWorkspace }))
+);
 
 export type DataHubTab = 'IMPORT' | 'TRANSFORM' | 'QUALITY' | 'HISTORY' | 'ADVANCED';
 
@@ -68,40 +80,54 @@ export const DataHubShellWorkspace: React.FC<DataHubShellWorkspaceProps> = ({
       </div>
 
       {tab === 'IMPORT' && (
-        <GuidedDataHubWizard
-          key={`dh-wiz-${organizationId}`}
-          organizationId={organizationId}
-          projects={projects}
-          currentProjectId={currentProjectId}
-          propertiesEnabled={propertiesEnabled}
-          onDataChanged={onDataChanged}
-          onOpenDuplicatesReview={() => setTab('QUALITY')}
-          onOpenHistoryTab={() => setTab('HISTORY')}
-          onAskAi={onAskAi}
-        />
+        <LazyBoundary label="Guided Import">
+          <GuidedDataHubWizard
+            key={`dh-wiz-${organizationId}`}
+            organizationId={organizationId}
+            projects={projects}
+            currentProjectId={currentProjectId}
+            propertiesEnabled={propertiesEnabled}
+            onDataChanged={onDataChanged}
+            onOpenDuplicatesReview={() => setTab('QUALITY')}
+            onOpenHistoryTab={() => setTab('HISTORY')}
+            onAskAi={onAskAi}
+          />
+        </LazyBoundary>
       )}
 
-      {tab === 'TRANSFORM' && <DataTransformStudioPanel key={`dh-tr-${organizationId}`} organizationId={organizationId} />}
+      {tab === 'TRANSFORM' && (
+        <LazyBoundary label="Transform Studio">
+          <DataTransformStudioPanel key={`dh-tr-${organizationId}`} organizationId={organizationId} />
+        </LazyBoundary>
+      )}
 
-      {tab === 'QUALITY' && <RecordQualityWorkspace key={`dh-qual-${organizationId}`} />}
+      {tab === 'QUALITY' && (
+        <LazyBoundary label="Duplicates & Conflicts">
+          <RecordQualityWorkspace key={`dh-qual-${organizationId}`} />
+        </LazyBoundary>
+      )}
 
       {tab === 'HISTORY' && (
-        <DataHubHistoryPanel
-          key={`dh-hist-${organizationId}`}
-          organizationId={organizationId}
-          isAdmin={isAdmin}
-          onDataChanged={onDataChanged}
-        />
+        <LazyBoundary label="Import Manager">
+          <DataHubHistoryPanel
+            key={`dh-hist-${organizationId}`}
+            organizationId={organizationId}
+            isAdmin={isAdmin}
+            onDataChanged={onDataChanged}
+          />
+        </LazyBoundary>
       )}
 
       {tab === 'ADVANCED' && isAdmin && (
-        <UniversalIngestionWorkspace
-          key={`dh-adv-${organizationId}`}
-          organizationId={organizationId}
-          projects={projects}
-          currentProjectId={currentProjectId}
-          onDataChanged={onDataChanged}
-        />
+        <LazyBoundary label="Advanced Catalog">
+          <UniversalIngestionWorkspace
+            key={`dh-adv-${organizationId}`}
+            organizationId={organizationId}
+            projects={projects}
+            currentProjectId={currentProjectId}
+            onDataChanged={onDataChanged}
+          />
+        </LazyBoundary>
       )}
     </div>
   );

@@ -197,6 +197,19 @@ customerRouter.get('/', authenticateToken, withSaasTenant('properties:read'), as
 customerRouter.post('/', authenticateToken, withSaasTenant('properties:write'), validateBody(createCustomerSchema), async (req: AuthRequest, res: Response) => {
   try {
     const created = await customerRepository.createCustomer(req.tenantContext!, req.body);
+    try {
+      const { notificationIntelligenceService } = await import('../services/notifications/notificationIntelligenceService.ts');
+      const { invalidateBusinessPulseCache } = await import('../services/intelligence/universalBusinessInsightsService.ts');
+      invalidateBusinessPulseCache(req.tenantContext!.organizationId);
+      void notificationIntelligenceService.emitNotification(req.tenantContext!, {
+        audienceType: 'STAFF',
+        eventType: 'NEW_CUSTOMER',
+        priority: 'RELEVANT',
+        title: `New Customer Added: ${created.customer?.customer_name || req.body.customerName}`,
+        body: `${created.customer?.customer_name || req.body.customerName} was added to your customer directory.`,
+        deepLink: `/workspaces/${req.tenantContext!.organizationId}/customers`,
+      }).catch(() => {});
+    } catch {}
     res.status(201).json({ success: true, ...created });
   } catch (err) {
     handleCustomerError(res, err, 'Failed to create customer.');

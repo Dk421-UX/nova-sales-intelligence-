@@ -1,11 +1,19 @@
-import React, { useEffect, useState } from 'react';
+import React, { lazy, useEffect, useState } from 'react';
 import { CalendarClock, Receipt, Send, TrendingUp, Users } from 'lucide-react';
 import { Project } from '../../types/models.ts';
 import { api } from '../../services/api.ts';
+import { LazyBoundary } from './LazyBoundary.tsx';
 import { CustomerMasterWorkspace } from './CustomerMasterWorkspace.tsx';
-import { CustomerFollowupsPanel } from './CustomerFollowupsPanel.tsx';
-import { CustomerRetentionWorkspace } from './CustomerRetentionWorkspace.tsx';
-import { UniversalCommunicationCenter } from './UniversalCommunicationCenter.tsx';
+
+const CustomerFollowupsPanel = lazy(() =>
+  import('./CustomerFollowupsPanel.tsx').then(m => ({ default: m.CustomerFollowupsPanel }))
+);
+const CustomerRetentionWorkspace = lazy(() =>
+  import('./CustomerRetentionWorkspace.tsx').then(m => ({ default: m.CustomerRetentionWorkspace }))
+);
+const UniversalCommunicationCenter = lazy(() =>
+  import('./UniversalCommunicationCenter.tsx').then(m => ({ default: m.UniversalCommunicationCenter }))
+);
 
 export type CustomersHubTab = 'DIRECTORY' | 'COMMUNICATION_CENTER' | 'FOLLOWUPS' | 'PURCHASES' | 'SEGMENTS';
 
@@ -160,27 +168,31 @@ export const CustomersHubWorkspace: React.FC<CustomersHubWorkspaceProps> = ({
       )}
 
       {tab === 'COMMUNICATION_CENTER' && (
-        <UniversalCommunicationCenter
-          key={`cust-comm-${organizationId}`}
-          organizationId={organizationId}
-          projects={projects}
-          preselectedCustomerIds={commCustomerIds}
-          preselectedChannel={commChannel}
-          onClearPreselection={() => setCommCustomerIds([])}
-        />
+        <LazyBoundary label="Communication Center">
+          <UniversalCommunicationCenter
+            key={`cust-comm-${organizationId}`}
+            organizationId={organizationId}
+            projects={projects}
+            preselectedCustomerIds={commCustomerIds}
+            preselectedChannel={commChannel}
+            onClearPreselection={() => setCommCustomerIds([])}
+          />
+        </LazyBoundary>
       )}
 
       {tab === 'FOLLOWUPS' && (
-        <CustomerFollowupsPanel
-          key={`cust-fup-${organizationId}`}
-          organizationId={organizationId}
-          dataVersion={dataVersion}
-          onOpenCustomer360={cid => {
-            setPendingCustomerId(cid);
-            setTab('DIRECTORY');
-          }}
-          onAskAi={onAskAi}
-        />
+        <LazyBoundary label="Follow-ups">
+          <CustomerFollowupsPanel
+            key={`cust-fup-${organizationId}`}
+            organizationId={organizationId}
+            dataVersion={dataVersion}
+            onOpenCustomer360={cid => {
+              setPendingCustomerId(cid);
+              setTab('DIRECTORY');
+            }}
+            onAskAi={onAskAi}
+          />
+        </LazyBoundary>
       )}
 
       {tab === 'PURCHASES' && (
@@ -196,11 +208,13 @@ export const CustomersHubWorkspace: React.FC<CustomersHubWorkspaceProps> = ({
       )}
 
       {tab === 'SEGMENTS' && (
-        <CustomerRetentionWorkspace
-          key={`cust-ret-${organizationId}`}
-          organizationId={organizationId}
-          dataVersion={dataVersion}
-        />
+        <LazyBoundary label="Segments & Retention">
+          <CustomerRetentionWorkspace
+            key={`cust-ret-${organizationId}`}
+            organizationId={organizationId}
+            dataVersion={dataVersion}
+          />
+        </LazyBoundary>
       )}
     </div>
   );

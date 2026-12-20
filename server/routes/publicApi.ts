@@ -309,6 +309,27 @@ publicRouter.post('/enquiries', rateLimit('public_enquiries', 10, 15 * 60_000), 
         customerEmail: customerEmail || null,
         message: message || '',
       });
+      import('../services/notifications/notificationIntelligenceService.ts')
+        .then(m =>
+          m.notificationIntelligenceService.emitNotification(
+            {
+              organizationId: req.publicContext!.organizationId,
+              userId: 'system_public_inquiry',
+              roleKeys: ['SYSTEM'],
+              permissions: ['org:manage'],
+              source: 'system',
+            } as any,
+            {
+              audienceType: 'STAFF',
+              eventType: 'NEW_INQUIRY',
+              priority: 'IMPORTANT',
+              title: `New Customer Inquiry: ${customerName}`,
+              body: `${customerName} (${customerPhone}) submitted an inquiry${propertyId ? ` for property ${propertyId}` : ''}.`,
+              deepLink: `/workspaces/${req.publicContext!.organizationId}/customers`,
+            }
+          )
+        )
+        .catch(() => {});
       return res.json({
         success: true,
         enquiryId: result.enquiryId,
@@ -324,6 +345,30 @@ publicRouter.post('/enquiries', rateLimit('public_enquiries', 10, 15 * 60_000), 
       INSERT INTO enquiries (id, project_id, property_id, customer_name, customer_phone, customer_email, message, status, created_at)
       VALUES (?, ?, ?, ?, ?, ?, ?, 'NEW', ?)
     `).run(id, projectId, propertyId || null, customerName, customerPhone, customerEmail || null, message || '', now);
+
+    if (req.sqlitePublicOrgId) {
+      import('../services/notifications/notificationIntelligenceService.ts')
+        .then(m =>
+          m.notificationIntelligenceService.emitNotification(
+            {
+              organizationId: req.sqlitePublicOrgId!,
+              userId: 'system_public_inquiry',
+              roleKeys: ['SYSTEM'],
+              permissions: ['org:manage'],
+              source: 'system',
+            } as any,
+            {
+              audienceType: 'STAFF',
+              eventType: 'NEW_INQUIRY',
+              priority: 'IMPORTANT',
+              title: `New Customer Inquiry: ${customerName}`,
+              body: `${customerName} (${customerPhone}) submitted an inquiry${propertyId ? ` for property ${propertyId}` : ''}.`,
+              deepLink: `/workspaces/${req.sqlitePublicOrgId!}/customers`,
+            }
+          )
+        )
+        .catch(() => {});
+    }
 
     res.json({ success: true, enquiryId: id, message: 'Thank you! Our Nova property specialist will get in touch with you shortly.' });
   } catch (err: any) {

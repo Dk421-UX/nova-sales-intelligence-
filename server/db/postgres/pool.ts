@@ -1,4 +1,6 @@
 import fs from 'fs';
+import path from 'path';
+import tls from 'tls';
 import { Pool, type PoolClient, type PoolConfig } from 'pg';
 import { config } from '../../config.ts';
 
@@ -161,29 +163,145 @@ function resolveMigrationConnectionSource(): { value: string; sourceEnvVar: stri
   return { value: '', sourceEnvVar: 'DATABASE_URL' };
 }
 
-function loadOptionalCustomCa(): { ca?: string; error?: string } {
+export interface ResolvedPostgresTlsCa {
+  certificates: string[];
+  source: string | null;
+  warning?: string;
+  error?: string;
+}
+
+function extractPemCertificates(rawText: string): string[] {
+  const unquoted = rawText.trim().replace(/^["']([\s\S]*)["']$/, '$1');
+  const normalized = unquoted.replace(/\\r\\n/g, '\n').replace(/\\n/g, '\n').replace(/\r\n/g, '\n').trim();
+  const matches = normalized.match(/-----BEGIN CERTIFICATE-----[\s\S]*?-----END CERTIFICATE-----/g);
+  return matches ? matches.map(m => m.trim()) : [];
+}
+
+/**
+ * Resolves PostgreSQL TLS Root CA certificates cleanly WITHOUT ever weakening TLS verification.
+ * - Supports DATABASE_CA_CERT / DATABASE_SSL_CA (inline or \n-escaped PEM),
+ *   DATABASE_CA_CERT_BASE64 (base64-encoded PEM), DATABASE_CA_CERT_PATH / PGSSLROOTCERT,
+ *   and NODE_EXTRA_CA_CERTS (which Node itself ignores when injected late via dotenv).
+ * - Preserves Node's built-in root CA bundle alongside any custom Root CA (e.g. Supabase prod-ca-2021.crt).
+ */
+export function resolvePostgresTlsCaConfig(options?: { isSupabaseHost?: boolean }): ResolvedPostgresTlsCa {
+  // 1. Explicit inline PEM
   const inlinePem = process.env.DATABASE_CA_CERT || process.env.DATABASE_SSL_CA || '';
   if (inlinePem.trim()) {
-    const normalized = inlinePem.replace(/\\n/g, '\n').trim();
-    if (!normalized.includes('BEGIN CERTIFICATE')) {
-      return { error: 'DATABASE_CA_CERT does not contain a valid PEM certificate block.' };
+    const certs = extractPemCertificates(inlinePem);
+    if (certs.length === 0) {
+      return {
+        certificates: [],
+        source: 'DATABASE_CA_CERT',
+        error: 'DATABASE_CA_CERT does not contain a valid PEM certificate block (-----BEGIN CERTIFICATE-----).',
+      };
     }
-    return { ca: normalized };
+    return { certificates: certs, source: process.env.DATABASE_CA_CERT ? 'DATABASE_CA_CERT' : 'DATABASE_SSL_CA' };
   }
 
-  const caPath = process.env.DATABASE_CA_CERT_PATH || process.env.PGSSLROOTCERT || '';
-  if (caPath.trim()) {
+  // 2. Explicit Base64-encoded PEM (prevents newline mangling in cloud dashboards)
+  const b64Pem = process.env.DATABASE_CA_CERT_BASE64 || '';
+  if (b64Pem.trim()) {
     try {
-      const content = fs.readFileSync(caPath.trim(), 'utf8').trim();
-      if (!content.includes('BEGIN CERTIFICATE')) {
-        return { error: 'Configured PostgreSQL CA certificate file does not contain a valid PEM certificate.' };
+      const decoded = Buffer.from(b64Pem.trim(), 'base64').toString('utf8');
+      const certs = extractPemCertificates(decoded);
+      if (certs.length === 0) {
+        return {
+          certificates: [],
+          source: 'DATABASE_CA_CERT_BASE64',
+          error: 'DATABASE_CA_CERT_BASE64 did not decode to a valid PEM certificate block.',
+        };
       }
-      return { ca: content };
+      return { certificates: certs, source: 'DATABASE_CA_CERT_BASE64' };
     } catch {
-      return { error: 'Configured PostgreSQL CA certificate path could not be read.' };
+      return {
+        certificates: [],
+        source: 'DATABASE_CA_CERT_BASE64',
+        error: 'DATABASE_CA_CERT_BASE64 is not valid base64.',
+      };
     }
   }
-  return {};
+
+  // 3. Explicit PostgreSQL CA file path (fail closed if explicitly set and unreadable)
+  const explicitCaPath = (process.env.DATABASE_CA_CERT_PATH || process.env.PGSSLROOTCERT || '').trim();
+  if (explicitCaPath) {
+    try {
+      const content = fs.readFileSync(explicitCaPath, 'utf8');
+      const certs = extractPemCertificates(content);
+      if (certs.length === 0) {
+        return {
+          certificates: [],
+          source: explicitCaPath,
+          error: 'Configured PostgreSQL CA certificate file does not contain a valid PEM certificate.',
+        };
+      }
+      return { certificates: certs, source: explicitCaPath };
+    } catch {
+      return {
+        certificates: [],
+        source: explicitCaPath,
+        error: `Configured PostgreSQL CA certificate path could not be read (${explicitCaPath}).`,
+      };
+    }
+  }
+
+  // 4. NODE_EXTRA_CA_CERTS fallback (Node ignores NODE_EXTRA_CA_CERTS when loaded from .env via dotenv;
+  // reading it explicitly here passes the CA straight into pg.Pool's ssl.ca chain safely).
+  const extraCaPath = (process.env.NODE_EXTRA_CA_CERTS || '').trim();
+  let missingExtraCaWarning: string | undefined;
+  if (extraCaPath) {
+    if (fs.existsSync(extraCaPath)) {
+      try {
+        const content = fs.readFileSync(extraCaPath, 'utf8');
+        const certs = extractPemCertificates(content);
+        if (certs.length > 0) {
+          return { certificates: certs, source: `NODE_EXTRA_CA_CERTS (${extraCaPath})` };
+        }
+        return {
+          certificates: [],
+          source: extraCaPath,
+          error: `NODE_EXTRA_CA_CERTS file (${extraCaPath}) does not contain a valid PEM certificate.`,
+        };
+      } catch {
+        return {
+          certificates: [],
+          source: extraCaPath,
+          error: `NODE_EXTRA_CA_CERTS file could not be read (${extraCaPath}).`,
+        };
+      }
+    } else {
+      missingExtraCaWarning =
+        `NODE_EXTRA_CA_CERTS points to '${extraCaPath}', which does not exist on this machine. ` +
+        `Download Supabase's prod-ca-2021.crt and place it at ./prod-ca-2021.crt (or set DATABASE_CA_CERT_PATH / DATABASE_CA_CERT / DATABASE_CA_CERT_BASE64).`;
+    }
+  }
+
+  // 5. Standard secret-file / local fallback locations for Supabase prod-ca-2021.crt
+  if (options?.isSupabaseHost || extraCaPath) {
+    const candidatePaths = [
+      '/etc/secrets/prod-ca-2021.crt',
+      path.resolve(process.cwd(), 'prod-ca-2021.crt'),
+      path.resolve(process.cwd(), 'certs', 'prod-ca-2021.crt'),
+    ];
+    for (const cand of candidatePaths) {
+      if (cand !== extraCaPath && fs.existsSync(cand)) {
+        try {
+          const certs = extractPemCertificates(fs.readFileSync(cand, 'utf8'));
+          if (certs.length > 0) {
+            return { certificates: certs, source: cand };
+          }
+        } catch {
+          // Continue scanning candidates
+        }
+      }
+    }
+  }
+
+  return {
+    certificates: [],
+    source: null,
+    warning: missingExtraCaWarning,
+  };
 }
 
 export function validatePostgresConnectionString(
@@ -195,8 +313,10 @@ export function validatePostgresConnectionString(
   const hasCustomCa = Boolean(
     process.env.DATABASE_CA_CERT ||
       process.env.DATABASE_SSL_CA ||
+      process.env.DATABASE_CA_CERT_BASE64 ||
       process.env.DATABASE_CA_CERT_PATH ||
-      process.env.PGSSLROOTCERT
+      process.env.PGSSLROOTCERT ||
+      (process.env.NODE_EXTRA_CA_CERTS && fs.existsSync(process.env.NODE_EXTRA_CA_CERTS.trim()))
   );
 
   const emptyMeta: SafeConnectionMetadata = {
@@ -466,11 +586,14 @@ export function classifyPostgresError(error: unknown): ClassifiedPostgresError {
       `${pgCode || ''} ${safeMsg}`
     )
   ) {
+    const isSelfSignedChain = /SELF_SIGNED_CERT_IN_CHAIN/i.test(`${pgCode || ''} ${safeMsg}`);
     return {
       code: 'TLS_CERTIFICATE_ERROR',
       pgCode,
       message: `PostgreSQL TLS certificate validation failed: ${safeMsg}`,
-      hint: 'Keep DATABASE_SSL=true and verify the PostgreSQL host certificate chain (or provide the root CA PEM via DATABASE_CA_CERT / PGSSLROOTCERT).',
+      hint: isSelfSignedChain
+        ? 'Supabase Session Pooler uses the Supabase Root CA (prod-ca-2021.crt). Keep DATABASE_SSL=true and mount/provide prod-ca-2021.crt via DATABASE_CA_CERT_PATH (e.g. /etc/secrets/prod-ca-2021.crt on Render or ./prod-ca-2021.crt locally), DATABASE_CA_CERT, or DATABASE_CA_CERT_BASE64. Note: NODE_EXTRA_CA_CERTS in .env is ignored by Node.js unless the file exists locally.'
+        : 'Keep DATABASE_SSL=true and verify the PostgreSQL host certificate chain (provide the root CA PEM via DATABASE_CA_CERT, DATABASE_CA_CERT_BASE64, DATABASE_CA_CERT_PATH, or PGSSLROOTCERT).',
     };
   }
 
@@ -554,18 +677,25 @@ function buildPoolConfig(
 
   let sslConfig: PoolConfig['ssl'] = undefined;
   if (sslEnabled) {
-    const customCa = loadOptionalCustomCa();
+    const isSupabaseHost = validation.metadata.isSupabasePooler || /\.supabase\.co$/i.test(validation.parsed.host);
+    const customCa = resolvePostgresTlsCaConfig({ isSupabaseHost });
     if (customCa.error) {
       throw new PostgresConfigError(
         'INVALID_TLS_CA_CONFIG',
         customCa.error,
-        'Provide a valid PEM certificate in DATABASE_CA_CERT or PGSSLROOTCERT.',
+        'Provide a valid PEM certificate in DATABASE_CA_CERT, DATABASE_CA_CERT_BASE64, DATABASE_CA_CERT_PATH, or PGSSLROOTCERT.',
         validation.metadata
       );
     }
-    sslConfig = customCa.ca
-      ? { rejectUnauthorized: true, ca: customCa.ca }
-      : { rejectUnauthorized: true };
+    if (customCa.warning) {
+      console.warn(`[Postgres TLS] ${customCa.warning}`);
+    }
+    // Preserve Node's full built-in root CA bundle alongside any custom CA (e.g. Supabase prod-ca-2021.crt)
+    // while strictly enforcing rejectUnauthorized: true (never weakens TLS verification).
+    sslConfig =
+      customCa.certificates.length > 0
+        ? { rejectUnauthorized: true, ca: [...tls.rootCertificates, ...customCa.certificates] }
+        : { rejectUnauthorized: true };
   }
 
   for (const warning of validation.warnings) {

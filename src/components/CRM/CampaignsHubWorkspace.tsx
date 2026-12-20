@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { lazy, useEffect, useState } from 'react';
 import {
   Activity,
   ArrowRight,
@@ -15,15 +15,34 @@ import {
 } from 'lucide-react';
 import { api } from '../../services/api.ts';
 import { Project } from '../../types/models.ts';
-import { CampaignStudioWorkspace } from './CampaignStudioWorkspace.tsx';
-import { CommunicationExecutionWorkspace } from './CommunicationExecutionWorkspace.tsx';
-import { CampaignAudienceConsentPanel } from './CampaignAudienceConsentPanel.tsx';
-import { CampaignPerformancePanel } from './CampaignPerformancePanel.tsx';
-import { CampaignManagerPanel } from './CampaignManagerPanel.tsx';
-import { BusinessUpdatesPublisherPanel } from './BusinessUpdatesPublisherPanel.tsx';
-import { UniversalCommunicationCenter } from './UniversalCommunicationCenter.tsx';
+import { LazyBoundary } from './LazyBoundary.tsx';
 
-export type CampaignsHubTab = 'OVERVIEW' | 'COMM_CENTER' | 'UPDATES' | 'STUDIO' | 'AUDIENCE' | 'APPROVALS' | 'DELIVERY' | 'PERFORMANCE';
+const CampaignStudioWorkspace = lazy(() =>
+  import('./CampaignStudioWorkspace.tsx').then(m => ({ default: m.CampaignStudioWorkspace }))
+);
+const CommunicationExecutionWorkspace = lazy(() =>
+  import('./CommunicationExecutionWorkspace.tsx').then(m => ({ default: m.CommunicationExecutionWorkspace }))
+);
+const CampaignAudienceConsentPanel = lazy(() =>
+  import('./CampaignAudienceConsentPanel.tsx').then(m => ({ default: m.CampaignAudienceConsentPanel }))
+);
+const CampaignPerformancePanel = lazy(() =>
+  import('./CampaignPerformancePanel.tsx').then(m => ({ default: m.CampaignPerformancePanel }))
+);
+const CampaignManagerPanel = lazy(() =>
+  import('./CampaignManagerPanel.tsx').then(m => ({ default: m.CampaignManagerPanel }))
+);
+const BusinessUpdatesPublisherPanel = lazy(() =>
+  import('./BusinessUpdatesPublisherPanel.tsx').then(m => ({ default: m.BusinessUpdatesPublisherPanel }))
+);
+const UniversalCommunicationCenter = lazy(() =>
+  import('./UniversalCommunicationCenter.tsx').then(m => ({ default: m.UniversalCommunicationCenter }))
+);
+const CampaignWizardPanel = lazy(() =>
+  import('./CampaignWizardPanel.tsx').then(m => ({ default: m.CampaignWizardPanel }))
+);
+
+export type CampaignsHubTab = 'OVERVIEW' | 'WIZARD' | 'COMM_CENTER' | 'UPDATES' | 'STUDIO' | 'AUDIENCE' | 'APPROVALS' | 'DELIVERY' | 'PERFORMANCE';
 
 interface CampaignsHubWorkspaceProps {
   organizationId: string;
@@ -31,6 +50,7 @@ interface CampaignsHubWorkspaceProps {
   propertiesEnabled?: boolean;
   isAdmin?: boolean;
   initialTab?: CampaignsHubTab;
+  initialSegmentPreset?: string | null;
   onOpenChannelSettings?: () => void;
   onAskAi?: (prompt: string, context?: { contextLabel?: string | null }) => void;
 }
@@ -82,10 +102,11 @@ export const CampaignsHubWorkspace: React.FC<CampaignsHubWorkspaceProps> = ({
   propertiesEnabled = false,
   isAdmin = true,
   initialTab = 'OVERVIEW',
+  initialSegmentPreset = null,
   onOpenChannelSettings,
   onAskAi,
 }) => {
-  const [tab, setTab] = useState<CampaignsHubTab>(initialTab);
+  const [tab, setTab] = useState<CampaignsHubTab>(initialSegmentPreset ? 'WIZARD' : initialTab);
   const [studioOverview, setStudioOverview] = useState<any | null>(null);
   const [execAnalytics, setExecAnalytics] = useState<any | null>(null);
   const [providers, setProviders] = useState<any[]>([]);
@@ -93,6 +114,12 @@ export const CampaignsHubWorkspace: React.FC<CampaignsHubWorkspaceProps> = ({
   const [validatingChannel, setValidatingChannel] = useState<string | null>(null);
   const [validationMsg, setValidationMsg] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (initialSegmentPreset) {
+      setTab('WIZARD');
+    }
+  }, [initialSegmentPreset]);
 
   const loadOverview = async () => {
     setLoading(true);
@@ -141,10 +168,11 @@ export const CampaignsHubWorkspace: React.FC<CampaignsHubWorkspaceProps> = ({
 
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: '1rem', minWidth: 0, width: '100%' }}>
-      {/* Unified 6-Tab Campaigns Navigation */}
+      {/* Unified Campaigns Navigation */}
       <div className="viyaan-subtabs" role="tablist" aria-label="Campaigns Workspace Sections">
         {[
           { key: 'OVERVIEW' as CampaignsHubTab, label: 'Campaign Overview', icon: LayoutDashboard },
+          { key: 'WIZARD' as CampaignsHubTab, label: 'Guided Campaign Wizard', icon: Sparkles },
           { key: 'COMM_CENTER' as CampaignsHubTab, label: 'Communication Center', icon: Megaphone },
           { key: 'UPDATES' as CampaignsHubTab, label: 'Customer Updates', icon: Sparkles },
           { key: 'STUDIO' as CampaignsHubTab, label: 'Campaign Studio', icon: Megaphone },
@@ -184,8 +212,11 @@ export const CampaignsHubWorkspace: React.FC<CampaignsHubWorkspaceProps> = ({
                 </div>
               </div>
               <div style={{ display: 'flex', gap: '0.45rem', flexWrap: 'wrap' }}>
-                <button type="button" className="btn btn-primary btn-sm" onClick={() => setTab('STUDIO')}>
-                  Open Campaign Studio <ArrowRight size={13} />
+                <button type="button" className="btn btn-primary btn-sm" onClick={() => setTab('WIZARD')}>
+                  <Sparkles size={13} /> Launch Guided Wizard <ArrowRight size={13} />
+                </button>
+                <button type="button" className="btn btn-secondary btn-sm" onClick={() => setTab('STUDIO')}>
+                  Campaign Studio
                 </button>
                 {onAskAi && (
                   <button
@@ -243,7 +274,9 @@ export const CampaignsHubWorkspace: React.FC<CampaignsHubWorkspaceProps> = ({
           </div>
 
           {/* Complete Campaign Manager: Search, Filter, Lifecycle, Performance & Safe Delete */}
-          <CampaignManagerPanel organizationId={organizationId} onChanged={() => void loadOverview()} />
+          <LazyBoundary label="Campaign Manager">
+            <CampaignManagerPanel organizationId={organizationId} onChanged={() => void loadOverview()} />
+          </LazyBoundary>
 
           {/* Real Provider Readiness Matrix */}
           <div className="card" style={{ padding: '1rem 1.15rem', display: 'flex', flexDirection: 'column', gap: '0.75rem' }}>
@@ -308,57 +341,85 @@ export const CampaignsHubWorkspace: React.FC<CampaignsHubWorkspaceProps> = ({
         </div>
       )}
 
+      {/* ==================== TAB: GUIDED 10-STEP CAMPAIGN WIZARD ==================== */}
+      {tab === 'WIZARD' && (
+        <LazyBoundary label="Guided Campaign Wizard">
+          <CampaignWizardPanel
+            key={`ch-wizard-${organizationId}`}
+            organizationId={organizationId}
+            projects={projects}
+            initialSegmentPreset={initialSegmentPreset}
+            onOpenIntegrations={onOpenChannelSettings}
+            onCompleted={() => void loadOverview()}
+          />
+        </LazyBoundary>
+      )}
+
       {/* ==================== TAB: UNIVERSAL COMMUNICATION CENTER ==================== */}
       {tab === 'COMM_CENTER' && (
-        <UniversalCommunicationCenter key={`ch-comm-${organizationId}`} organizationId={organizationId} projects={projects} />
+        <LazyBoundary label="Communication Center">
+          <UniversalCommunicationCenter key={`ch-comm-${organizationId}`} organizationId={organizationId} projects={projects} />
+        </LazyBoundary>
       )}
 
       {/* ==================== TAB: CUSTOMER UPDATES PUBLISHER ==================== */}
       {tab === 'UPDATES' && (
-        <BusinessUpdatesPublisherPanel key={`ch-upd-${organizationId}`} organizationId={organizationId} projects={projects} />
+        <LazyBoundary label="Customer Updates">
+          <BusinessUpdatesPublisherPanel key={`ch-upd-${organizationId}`} organizationId={organizationId} projects={projects} />
+        </LazyBoundary>
       )}
 
       {/* ==================== TAB 2: CAMPAIGN STUDIO ==================== */}
       {tab === 'STUDIO' && (
-        <CampaignStudioWorkspace
-          key={`ch-studio-${organizationId}`}
-          organizationId={organizationId}
-          projects={projects}
-          initialSection="CAMPAIGNS"
-          propertiesEnabled={propertiesEnabled}
-          onGoToDelivery={() => setTab('DELIVERY')}
-        />
+        <LazyBoundary label="Campaign Studio">
+          <CampaignStudioWorkspace
+            key={`ch-studio-${organizationId}`}
+            organizationId={organizationId}
+            projects={projects}
+            initialSection="CAMPAIGNS"
+            propertiesEnabled={propertiesEnabled}
+            onGoToDelivery={() => setTab('DELIVERY')}
+          />
+        </LazyBoundary>
       )}
 
       {/* ==================== TAB 3: AUDIENCE & CONSENT ==================== */}
       {tab === 'AUDIENCE' && (
-        <CampaignAudienceConsentPanel key={`ch-aud-${organizationId}`} organizationId={organizationId} />
+        <LazyBoundary label="Audience & Consent">
+          <CampaignAudienceConsentPanel key={`ch-aud-${organizationId}`} organizationId={organizationId} />
+        </LazyBoundary>
       )}
 
       {/* ==================== TAB 4: APPROVALS ==================== */}
       {tab === 'APPROVALS' && (
-        <CampaignStudioWorkspace
-          key={`ch-appr-${organizationId}`}
-          organizationId={organizationId}
-          projects={projects}
-          initialSection="APPROVALS"
-          propertiesEnabled={propertiesEnabled}
-          onGoToDelivery={() => setTab('DELIVERY')}
-        />
+        <LazyBoundary label="Approvals">
+          <CampaignStudioWorkspace
+            key={`ch-appr-${organizationId}`}
+            organizationId={organizationId}
+            projects={projects}
+            initialSection="APPROVALS"
+            propertiesEnabled={propertiesEnabled}
+            onGoToDelivery={() => setTab('DELIVERY')}
+          />
+        </LazyBoundary>
       )}
 
       {/* ==================== TAB 5: DELIVERY & ACTIVITY ==================== */}
       {tab === 'DELIVERY' && (
-        <CommunicationExecutionWorkspace key={`ch-del-${organizationId}`} organizationId={organizationId} />
+        <LazyBoundary label="Delivery & Activity">
+          <CommunicationExecutionWorkspace key={`ch-del-${organizationId}`} organizationId={organizationId} />
+        </LazyBoundary>
       )}
 
       {/* ==================== TAB 6: PERFORMANCE ==================== */}
       {tab === 'PERFORMANCE' && (
-        <CampaignPerformancePanel
-          key={`ch-perf-${organizationId}`}
-          organizationId={organizationId}
-          onAskAi={onAskAi}
-        />
+        <LazyBoundary label="Performance">
+          <CampaignPerformancePanel
+            key={`ch-perf-${organizationId}`}
+            organizationId={organizationId}
+            onAskAi={onAskAi}
+          />
+        </LazyBoundary>
       )}
     </div>
   );

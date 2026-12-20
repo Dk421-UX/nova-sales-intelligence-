@@ -11,6 +11,14 @@ import {
   SubmitMessageRequest,
   SubmitMessageResponse,
 } from './types.ts';
+import {
+  calculateSmsSegments,
+  parseVendorEmailWebhookEvents,
+  resolveEmailVendor,
+  resolveSmsVendor,
+  submitVendorEmail,
+  submitVendorSms,
+} from './vendorOperations.ts';
 
 const OPT_OUT_KEYWORDS = ['STOP', 'UNSUBSCRIBE', 'CANCEL', 'END', 'QUIT', 'OPTOUT', 'OPT OUT', 'OPT-OUT', 'நிறுத்த', 'நிறுத்து'];
 
@@ -109,7 +117,7 @@ export class MetaWhatsAppProvider implements CommunicationProvider {
     return normalizeE164Phone(recipientAddress);
   }
 
-  validateMessage(req: Pick<SubmitMessageRequest, 'subject' | 'bodyText' | 'providerTemplateName' | 'isMarketing' | 'config'>) {
+  validateMessage(req: Pick<SubmitMessageRequest, 'subject' | 'bodyText' | 'providerTemplateName' | 'isMarketing'> & { config?: SubmitMessageRequest['config'] }) {
     const errors: string[] = [];
     const warnings: string[] = [];
     if (!req.bodyText || req.bodyText.trim().length < 2) {
@@ -401,12 +409,20 @@ export class ConfigurableEmailProvider implements CommunicationProvider {
   validateConfig(cfg: DecryptedProviderRuntimeConfig): ProviderConfigValidationResult {
     const errors: string[] = [];
     const warnings: string[] = [];
+    const vendor = resolveEmailVendor(cfg);
     const relayUrl = cfg.endpointUrl || process.env.EMAIL_RELAY_URL || '';
-    const sender = cfg.senderIdentifier || process.env.EMAIL_FROM_ADDRESS || '';
+    const sender = cfg.senderIdentifier || process.env.EMAIL_FROM_ADDRESS || process.env.SMTP_FROM || '';
+    const secret = cfg.secretValue || process.env.EMAIL_RELAY_API_KEY || process.env.SMTP_PASS || '';
+
     if (!sender.trim() || !normalizeEmailAddress(sender).valid) {
       errors.push('Valid sender email address (senderIdentifier) is required.');
     }
-    if (!relayUrl.trim()) {
+    if (vendor === 'smtp' || vendor === 'ses') {
+      const host = String(cfg.metadata?.smtpHost || process.env.SMTP_HOST || '').trim();
+      if (!host) errors.push(vendor === 'ses' ? 'Amazon SES SMTP host is required.' : 'SMTP host is required.');
+    } else if (vendor === 'resend' || vendor === 'brevo' || vendor === 'sendgrid') {
+      if (!secret.trim()) errors.push(`${vendor.toUpperCase()} API key is required.`);
+    } else if (!relayUrl.trim()) {
       errors.push('Email provider endpoint URL (endpointUrl / EMAIL_RELAY_URL) is required.');
     }
     if (!cfg.senderVerified) {
@@ -432,24 +448,6 @@ export class ConfigurableEmailProvider implements CommunicationProvider {
 
   async submitMessage(req: SubmitMessageRequest): Promise<SubmitMessageResponse> {
     const started = Date.now();
-    const doFetch = req.fetchImpl || fetch;
-    const relayUrl = (req.config.endpointUrl || process.env.EMAIL_RELAY_URL || '').trim();
-    const fromAddr = (req.config.senderIdentifier || process.env.EMAIL_FROM_ADDRESS || '').trim();
-    const apiKey = req.config.secretValue || process.env.EMAIL_RELAY_API_KEY || '';
-
-    if (!relayUrl || !fromAddr) {
-      return {
-        outcome: 'FAILED',
-        normalizedStatus: 'FAILED',
-        providerMessageId: null,
-        providerRawStatus: null,
-        failureClass: 'NON_RETRYABLE',
-        errorCode: 'EMAIL_NOT_CONFIGURED',
-        errorMessage: 'Email relay endpoint or sender address is not configured.',
-        latencyMs: Date.now() - started,
-      };
-    }
-
     const recip = this.validateRecipient(req.recipientAddress);
     if (!recip.valid || !recip.normalized) {
       return {
@@ -463,80 +461,7 @@ export class ConfigurableEmailProvider implements CommunicationProvider {
         latencyMs: Date.now() - started,
       };
     }
-
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), 12_000);
-    try {
-      const headers: Record<string, string> = {
-        'Content-Type': 'application/json',
-        'Idempotency-Key': req.idempotencyKey,
-      };
-      if (apiKey) headers['Authorization'] = `Bearer ${apiKey}`;
-
-      const res = await doFetch(relayUrl, {
-        method: 'POST',
-        headers,
-        body: JSON.stringify({
-          from: fromAddr,
-          to: recip.normalized,
-          subject: req.subject || 'Update',
-          text: req.bodyText,
-          ...(req.htmlBody ? { html: req.htmlBody } : {}),
-          category: req.emailCategory || (req.isMarketing ? 'MARKETING' : 'OPERATIONAL'),
-          idempotencyKey: req.idempotencyKey,
-        }),
-        signal: controller.signal,
-      });
-      clearTimeout(timer);
-
-      if (res.status === 429 || res.status >= 500) {
-        return {
-          outcome: 'FAILED',
-          normalizedStatus: 'FAILED',
-          providerMessageId: null,
-          providerRawStatus: `HTTP_${res.status}`,
-          failureClass: 'RETRYABLE',
-          errorCode: res.status === 429 ? 'PROVIDER_RATE_LIMITED' : `EMAIL_HTTP_${res.status}`,
-          errorMessage: `Email relay temporary failure (HTTP ${res.status}).`,
-          latencyMs: Date.now() - started,
-        };
-      }
-      if (!res.ok) {
-        return {
-          outcome: 'FAILED',
-          normalizedStatus: 'REJECTED',
-          providerMessageId: null,
-          providerRawStatus: `HTTP_${res.status}`,
-          failureClass: 'NON_RETRYABLE',
-          errorCode: `EMAIL_HTTP_${res.status}`,
-          errorMessage: `Email relay permanently rejected message (HTTP ${res.status}).`,
-          latencyMs: Date.now() - started,
-        };
-      }
-
-      const data = (await res.json().catch(() => ({}))) as any;
-      const msgId = String(data?.messageId || data?.id || `email_${req.idempotencyKey}`);
-      return {
-        outcome: 'ACCEPTED',
-        normalizedStatus: 'ACCEPTED',
-        providerMessageId: msgId,
-        providerRawStatus: 'accepted',
-        latencyMs: Date.now() - started,
-      };
-    } catch (err: any) {
-      clearTimeout(timer);
-      return {
-        outcome: 'FAILED',
-        normalizedStatus: 'FAILED',
-        providerMessageId: null,
-        providerRawStatus: err?.name || 'NETWORK_ERROR',
-        // Email adapter sends explicit Idempotency-Key header, so retry is safe on network error
-        failureClass: 'RETRYABLE',
-        errorCode: err?.name === 'AbortError' ? 'PROVIDER_TIMEOUT' : 'PROVIDER_NETWORK_ERROR',
-        errorMessage: 'Email relay request timed out or failed transiently.',
-        latencyMs: Date.now() - started,
-      };
-    }
+    return submitVendorEmail(req, recip.normalized);
   }
 
   verifyWebhookSignature(input: {
@@ -554,6 +479,8 @@ export class ConfigurableEmailProvider implements CommunicationProvider {
   }
 
   parseWebhookPayload(payload: unknown): NormalizedWebhookEvent[] {
+    const vendorEvents = parseVendorEmailWebhookEvents(payload);
+    if (vendorEvents.length > 0) return vendorEvents;
     const root = payload as any;
     const rawEvents = Array.isArray(root?.events) ? root.events : root?.event ? [root] : [];
     const out: NormalizedWebhookEvent[] = [];
@@ -651,11 +578,33 @@ export class IndiaDltSmsProvider implements CommunicationProvider {
   validateConfig(cfg: DecryptedProviderRuntimeConfig): ProviderConfigValidationResult {
     const errors: string[] = [];
     const warnings: string[] = [];
+    const vendor = resolveSmsVendor(cfg);
     const endpoint = cfg.endpointUrl || process.env.SMS_PROVIDER_ENDPOINT || '';
     const apiKey = cfg.secretValue || process.env.SMS_PROVIDER_API_KEY || '';
     const headerId = (cfg.senderIdentifier || '').trim();
     const peId = String(cfg.metadata?.peId || '').trim();
     const peTmBound = Boolean(cfg.metadata?.peTmBound);
+
+    if (vendor === 'twilio') {
+      const accountSid = String(cfg.businessAccountId || cfg.metadata?.accountSid || '').trim();
+      if (!accountSid) errors.push('Twilio Account SID is required.');
+      if (!apiKey.trim()) errors.push('Twilio Auth Token is required.');
+      if (!headerId) errors.push('Twilio From phone number or Messaging Service SID is required.');
+      return { valid: errors.length === 0, liveReady: errors.length === 0 && cfg.isEnabled, errors, warnings };
+    }
+
+    if (vendor === 'msg91') {
+      if (!apiKey.trim()) errors.push('MSG91 Authkey is required.');
+      if (!/^[A-Za-z0-9]{6}$/.test(headerId)) errors.push('MSG91 Sender ID must be a 6-character alphanumeric DLT header.');
+      if (!peId) warnings.push('India TRAI DLT Principal Entity ID (peId) is recommended for India commercial routes.');
+      return {
+        valid: errors.length === 0,
+        liveReady: errors.length === 0 && cfg.isEnabled && (peTmBound || Boolean(cfg.senderVerified)),
+        errors,
+        warnings,
+        regulatoryNotice: 'Indian commercial SMS via MSG91 requires active TRAI DLT header and Flow/Template ID approval.',
+      };
+    }
 
     if (!endpoint.trim()) errors.push('SMS gateway endpoint URL is required.');
     if (!apiKey.trim()) errors.push('SMS provider API key is not configured.');
@@ -683,20 +632,20 @@ export class IndiaDltSmsProvider implements CommunicationProvider {
     return normalizeE164Phone(recipientAddress);
   }
 
-  validateMessage(req: Pick<SubmitMessageRequest, 'bodyText' | 'isMarketing' | 'dltTemplateId'>) {
+  validateMessage(req: Pick<SubmitMessageRequest, 'bodyText' | 'isMarketing' | 'dltTemplateId'> & { config?: SubmitMessageRequest['config'] }) {
     const errors: string[] = [];
     const warnings: string[] = [];
     const body = String(req.bodyText || '').trim();
     if (!body) errors.push('SMS body cannot be empty.');
-    const isUnicode = /[^\u0000-\u007F]/.test(body); // e.g. Tamil script uses UCS-2 (70 chars/segment)
-    const maxLen = isUnicode ? 268 : 612;
-    if (body.length > maxLen) {
-      errors.push(`SMS body (${body.length} chars) exceeds ${isUnicode ? 'UCS-2 Unicode' : 'GSM-7'} maximum (${maxLen} chars).`);
+    const seg = calculateSmsSegments(body);
+    if (seg.exceedsLimit) {
+      errors.push(`SMS body (${seg.charCount} chars, ${seg.segments} segments) exceeds ${seg.encoding} maximum (${seg.maxChars} chars).`);
     }
-    if (isUnicode) {
+    if (seg.encoding === 'UCS-2') {
       warnings.push('Unicode (e.g. Tamil) SMS uses UCS-2 encoding (70 chars/single segment, 67 chars/concatenated segment).');
     }
-    if (!req.dltTemplateId) {
+    const vendor = req.config ? resolveSmsVendor(req.config) : 'generic_dlt';
+    if (vendor !== 'twilio' && !req.dltTemplateId) {
       errors.push('Approved TRAI DLT Template ID is required for India commercial SMS.');
     }
     return { valid: errors.length === 0, errors, warnings };
@@ -704,11 +653,6 @@ export class IndiaDltSmsProvider implements CommunicationProvider {
 
   async submitMessage(req: SubmitMessageRequest): Promise<SubmitMessageResponse> {
     const started = Date.now();
-    const doFetch = req.fetchImpl || fetch;
-    const endpoint = (req.config.endpointUrl || process.env.SMS_PROVIDER_ENDPOINT || '').trim();
-    const apiKey = req.config.secretValue || process.env.SMS_PROVIDER_API_KEY || '';
-    const peId = String(req.config.metadata?.peId || '').trim();
-
     const cfgCheck = this.validateConfig(req.config);
     const msgCheck = this.validateMessage(req);
     const recip = this.validateRecipient(req.recipientAddress);
@@ -724,75 +668,7 @@ export class IndiaDltSmsProvider implements CommunicationProvider {
         latencyMs: Date.now() - started,
       };
     }
-
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), 12_000);
-    try {
-      const res = await doFetch(endpoint, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${apiKey}`,
-          'Idempotency-Key': req.idempotencyKey,
-        },
-        body: JSON.stringify({
-          to: recip.normalized,
-          senderId: req.config.senderIdentifier,
-          peId,
-          dltTemplateId: req.dltTemplateId,
-          message: req.bodyText,
-          unicode: /[^\u0000-\u007F]/.test(req.bodyText),
-        }),
-        signal: controller.signal,
-      });
-      clearTimeout(timer);
-
-      if (res.status === 429 || res.status >= 500) {
-        return {
-          outcome: 'FAILED',
-          normalizedStatus: 'FAILED',
-          providerMessageId: null,
-          providerRawStatus: `HTTP_${res.status}`,
-          failureClass: 'RETRYABLE',
-          errorCode: res.status === 429 ? 'PROVIDER_RATE_LIMITED' : `SMS_HTTP_${res.status}`,
-          errorMessage: `SMS gateway temporary error (HTTP ${res.status}).`,
-          latencyMs: Date.now() - started,
-        };
-      }
-      if (!res.ok) {
-        return {
-          outcome: 'FAILED',
-          normalizedStatus: 'REJECTED',
-          providerMessageId: null,
-          providerRawStatus: `HTTP_${res.status}`,
-          failureClass: 'NON_RETRYABLE',
-          errorCode: `SMS_HTTP_${res.status}`,
-          errorMessage: `SMS gateway rejected message (HTTP ${res.status}).`,
-          latencyMs: Date.now() - started,
-        };
-      }
-
-      const data = (await res.json().catch(() => ({}))) as any;
-      return {
-        outcome: 'ACCEPTED',
-        normalizedStatus: 'ACCEPTED',
-        providerMessageId: String(data?.messageId || data?.request_id || `sms_${req.idempotencyKey}`),
-        providerRawStatus: 'accepted',
-        latencyMs: Date.now() - started,
-      };
-    } catch (err: any) {
-      clearTimeout(timer);
-      return {
-        outcome: 'FAILED',
-        normalizedStatus: 'FAILED',
-        providerMessageId: null,
-        providerRawStatus: err?.name || 'NETWORK_ERROR',
-        failureClass: 'RETRYABLE',
-        errorCode: err?.name === 'AbortError' ? 'PROVIDER_TIMEOUT' : 'PROVIDER_NETWORK_ERROR',
-        errorMessage: 'SMS gateway transient timeout/network failure.',
-        latencyMs: Date.now() - started,
-      };
-    }
+    return submitVendorSms(req, recip.normalized);
   }
 
   verifyWebhookSignature(input: {
@@ -810,6 +686,8 @@ export class IndiaDltSmsProvider implements CommunicationProvider {
   }
 
   parseWebhookPayload(payload: unknown): NormalizedWebhookEvent[] {
+    const vendorEvents = parseVendorEmailWebhookEvents(payload);
+    if (vendorEvents.length > 0) return vendorEvents;
     const root = payload as any;
     const rows = Array.isArray(root?.reports) ? root.reports : root?.providerMessageId ? [root] : [];
     return rows
@@ -876,17 +754,17 @@ export class TelegramBotProvider implements CommunicationProvider {
 
   validateRecipient(recipientAddress: string) {
     const clean = String(recipientAddress || '').trim();
-    // Telegram chat_id is numeric (e.g. "123456789" or "-100123456") or explicit "tg:123456789".
+    // Telegram chat_id is numeric (e.g. "123456789" or group "-100123456"), "tg:123456789", or authorized "@channel_handle".
     // Never accept phone numbers starting with "+"!
     const stripped = clean.replace(/^tg:/i, '');
-    if (!/^-?\d{5,20}$/.test(stripped)) {
-      return {
-        valid: false,
-        normalized: null,
-        error: 'Telegram requires an explicit verified numeric chat_id (bots cannot initiate unsolicited messages to phone numbers).',
-      };
+    if (/^-?\d{5,20}$/.test(stripped) || /^@[A-Za-z][A-Za-z0-9_]{4,31}$/.test(stripped)) {
+      return { valid: true, normalized: stripped };
     }
-    return { valid: true, normalized: stripped };
+    return {
+      valid: false,
+      normalized: null,
+      error: 'Telegram requires an explicit verified numeric chat_id (or @channel handle where bot is admin; bots cannot message phone numbers).',
+    };
   }
 
   validateMessage(req: Pick<SubmitMessageRequest, 'bodyText'>) {
@@ -990,6 +868,8 @@ export class TelegramBotProvider implements CommunicationProvider {
   }
 
   parseWebhookPayload(payload: unknown): NormalizedWebhookEvent[] {
+    const vendorEvents = parseVendorEmailWebhookEvents(payload);
+    if (vendorEvents.length > 0) return vendorEvents;
     const root = payload as any;
     const msg = root?.message;
     if (!msg?.message_id || !msg?.chat?.id) return [];

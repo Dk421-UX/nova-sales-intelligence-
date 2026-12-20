@@ -3582,4 +3582,174 @@ export const api = {
       'Unable to record link copy.'
     );
   },
+
+  // -------------------------------------------------------------
+  // REAL PROVIDER INTEGRATION OPERATIONS & ADVANCED ANALYTICS
+  // -------------------------------------------------------------
+  async testExecutionProviderConnection(channelType: 'WHATSAPP_OFFICIAL' | 'EMAIL_SMTP' | 'SMS_DLT' | 'TELEGRAM_BOT') {
+    return request<{ success: boolean; testResult: any }>(
+      `/crm/execution/providers/${encodeURIComponent(channelType)}/test-connection`,
+      { method: 'POST', headers: getCrmHeaders({ 'Content-Type': 'application/json' }), body: '{}' },
+      'Provider connection test failed.'
+    );
+  },
+  async sendExecutionProviderTestMessage(
+    channelType: 'WHATSAPP_OFFICIAL' | 'EMAIL_SMTP' | 'SMS_DLT' | 'TELEGRAM_BOT',
+    payload: {
+      recipientAddress: string;
+      subject?: string | null;
+      bodyText: string;
+      htmlBody?: string | null;
+      providerTemplateName?: string | null;
+      dltTemplateId?: string | null;
+    }
+  ) {
+    return request<{ success: boolean; result: any }>(
+      `/crm/execution/providers/${encodeURIComponent(channelType)}/test-message`,
+      { method: 'POST', headers: getCrmHeaders({ 'Content-Type': 'application/json' }), body: JSON.stringify(payload) },
+      'Failed to send test message.'
+    );
+  },
+  async disconnectExecutionProvider(channelType: 'WHATSAPP_OFFICIAL' | 'EMAIL_SMTP' | 'SMS_DLT' | 'TELEGRAM_BOT') {
+    return request<{ success: boolean; disconnected: boolean }>(
+      `/crm/execution/providers/${encodeURIComponent(channelType)}`,
+      { method: 'DELETE', headers: getCrmHeaders() },
+      'Failed to disconnect provider.'
+    );
+  },
+  async syncWhatsAppTemplates() {
+    return request<{ success: boolean; ok: boolean; templates: any[]; detail: string }>(
+      '/crm/execution/providers/WHATSAPP_OFFICIAL/templates',
+      { headers: getCrmHeaders() },
+      'Failed to synchronize WhatsApp templates.'
+    );
+  },
+  async getAdvancedAnalyticsSeries(params?: { days?: number; from?: string; to?: string }) {
+    const q = new URLSearchParams();
+    if (params?.days) q.set('days', String(params.days));
+    if (params?.from) q.set('from', params.from);
+    if (params?.to) q.set('to', params.to);
+    const qs = q.toString();
+    return request<{ success: boolean; series: any }>(
+      `/crm/intelligence/analytics/series${qs ? `?${qs}` : ''}`,
+      { headers: getCrmHeaders() },
+      'Failed to load analytics charts and segments.'
+    );
+  },
+
+  // -------------------------------------------------------------
+  // STAFF NOTIFICATIONS & RFC 8291 WEB PUSH SUBSCRIPTIONS
+  // -------------------------------------------------------------
+  async listStaffNotifications(opts?: { unreadOnly?: boolean; priority?: string; limit?: number }) {
+    const q = new URLSearchParams();
+    if (opts?.unreadOnly) q.set('unreadOnly', 'true');
+    if (opts?.priority) q.set('priority', opts.priority);
+    if (opts?.limit) q.set('limit', String(opts.limit));
+    const qs = q.toString();
+    return request<{ success: boolean; notifications: any[]; unreadCount: number }>(
+      `/v1/notifications${qs ? `?${qs}` : ''}`,
+      { headers: getCrmHeaders() },
+      'Failed to load notifications.'
+    );
+  },
+  async getStaffUnreadNotificationCount() {
+    return request<{ success: boolean; unreadCount: number }>(
+      '/v1/notifications/unread-count',
+      { headers: getCrmHeaders() },
+      'Failed to load unread notification count.'
+    );
+  },
+  async markStaffNotificationRead(id: string) {
+    return request<{ success: boolean; notification: any }>(
+      `/v1/notifications/${encodeURIComponent(id)}/read`,
+      { method: 'POST', headers: getCrmHeaders({ 'Content-Type': 'application/json' }), body: '{}' },
+      'Failed to mark notification read.'
+    );
+  },
+  async markAllStaffNotificationsRead() {
+    return request<{ success: boolean; updatedCount: number }>(
+      '/v1/notifications/read-all',
+      { method: 'POST', headers: getCrmHeaders({ 'Content-Type': 'application/json' }), body: '{}' },
+      'Failed to mark all notifications read.'
+    );
+  },
+  async clearStaffNotifications() {
+    return request<{ success: boolean; clearedCount: number }>(
+      '/v1/notifications/clear',
+      { method: 'DELETE', headers: getCrmHeaders() },
+      'Failed to clear notifications.'
+    );
+  },
+  async getStaffPushStatus() {
+    return request<{
+      success: boolean;
+      vapidPublicKey: string | null;
+      vapidConfiguredViaEnv: boolean;
+      vapidProductionReady: boolean;
+      vapidDiagnostic: string | null;
+      serviceWorkerPath: string;
+      activeDeviceCount: number;
+      devices: any[];
+      preferences: any;
+    }>('/v1/notifications/push/status', { headers: getCrmHeaders() }, 'Failed to load Web Push status.');
+  },
+  async subscribeStaffPush(payload: { endpoint: string; p256dh: string; authSecret: string; deviceLabel?: string; userAgent?: string }) {
+    return request<{ success: boolean; subscription: any }>(
+      '/v1/notifications/push/subscribe',
+      { method: 'POST', headers: getCrmHeaders({ 'Content-Type': 'application/json' }), body: JSON.stringify(payload) },
+      'Failed to register browser push subscription.'
+    );
+  },
+  async unsubscribeStaffPush(endpoint?: string) {
+    return request<{ success: boolean; removed: number }>(
+      '/v1/notifications/push/unsubscribe',
+      { method: 'POST', headers: getCrmHeaders({ 'Content-Type': 'application/json' }), body: JSON.stringify(endpoint ? { endpoint } : {}) },
+      'Failed to unsubscribe browser push.'
+    );
+  },
+  async sendStaffTestPush() {
+    return request<{
+      success: boolean;
+      notification: any;
+      totalDevices: number;
+      deliveredDevices: number;
+      expiredDevices: number;
+      failedDevices: number;
+      results: any[];
+    }>(
+      '/v1/notifications/push/test',
+      { method: 'POST', headers: getCrmHeaders({ 'Content-Type': 'application/json' }), body: '{}' },
+      'Failed to run encrypted Web Push test.'
+    );
+  },
+  async updateStaffNotificationPreferences(patch: any) {
+    return request<{ success: boolean; preferences: any }>(
+      '/v1/notifications/preferences',
+      { method: 'PUT', headers: getCrmHeaders({ 'Content-Type': 'application/json' }), body: JSON.stringify(patch) },
+      'Failed to save notification preferences.'
+    );
+  },
+  async executeHighVolumeCampaign(
+    campaignId: string,
+    payload: {
+      channel: 'WHATSAPP' | 'EMAIL' | 'SMS' | 'TELEGRAM' | 'WEB_PUSH';
+      providerName?: string;
+      subject?: string | null;
+      bodyTemplate: string;
+      chunkSize?: number;
+      requireVerified?: boolean;
+      cityFilter?: string | null;
+      lifecycleFilter?: string | null;
+    }
+  ) {
+    return request<{ success: boolean; execution: any }>(
+      `/crm/execution/campaigns/${encodeURIComponent(campaignId)}/execute-chunked`,
+      {
+        method: 'POST',
+        headers: getCrmHeaders({ 'Content-Type': 'application/json' }),
+        body: JSON.stringify(payload),
+      },
+      'Unable to launch chunked campaign execution.'
+    );
+  },
 };

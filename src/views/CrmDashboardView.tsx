@@ -11,6 +11,7 @@ import {
   WorkspaceSectionKey,
 } from '../utils/appRouter.ts';
 import { Layers, FileSpreadsheet, RefreshCw, LogOut, AlertTriangle, Settings, PlusCircle, Trash2 } from 'lucide-react';
+import { playNotificationChime } from '../utils/webPushClient.ts';
 
 // Route-level code splitting for heavy CRM workspaces (Stage 6.1)
 const OverviewWorkspace = lazy(() =>
@@ -61,6 +62,15 @@ const ExcelImportWizard = lazy(() =>
 );
 const LayoutMapperTool = lazy(() =>
   import('../components/CRM/LayoutMapperTool.tsx').then(m => ({ default: m.LayoutMapperTool }))
+);
+const NotificationsCenterWorkspace = lazy(() =>
+  import('../components/CRM/NotificationsCenterWorkspace.tsx').then(m => ({ default: m.NotificationsCenterWorkspace }))
+);
+const IntegrationCenterWorkspace = lazy(() =>
+  import('../components/CRM/IntegrationCenterWorkspace.tsx').then(m => ({ default: m.IntegrationCenterWorkspace }))
+);
+const IntegrationDocsWorkspace = lazy(() =>
+  import('../components/CRM/IntegrationDocsWorkspace.tsx').then(m => ({ default: m.IntegrationDocsWorkspace }))
 );
 
 interface CrmDashboardViewProps {
@@ -154,11 +164,14 @@ export const CrmDashboardView: React.FC<CrmDashboardViewProps> = ({
     contextLabel?: string | null;
   } | null>(null);
   const [pendingMatchCustomerId, setPendingMatchCustomerId] = useState<string | null>(null);
+  const [pendingCampaignSegment, setPendingCampaignSegment] = useState<string | null>(null);
+  const [unreadNotificationsCount, setUnreadNotificationsCount] = useState<number>(0);
   const [commInitialSubTab, setCommInitialSubTab] = useState<'INBOX' | 'EXECUTION' | 'CONSENTS' | 'TEMPLATES' | 'CHANNELS'>('INBOX');
   const [propertiesSubTab, setPropertiesSubTab] = useState<
     'DISCOVERY' | 'PROJECTS' | 'EXPLORER' | 'INVENTORY' | 'IMPORT' | 'MATCHING' | 'ANALYTICS'
   >('DISCOVERY');
   const loadEpochRef = useRef(0);
+  const loadedInventoryKeyRef = useRef<string | null>(null);
   // Multiple analytics reads can overlap (for example an initial load and an
   // import cleanup). Only the newest response may update sidebar/overview
   // counts, so an earlier request cannot restore deleted totals.
@@ -224,8 +237,15 @@ export const CrmDashboardView: React.FC<CrmDashboardViewProps> = ({
     let active = true;
     if (!selectedOrganizationId) {
       setCompanyLogoUrl(null);
+      setUnreadNotificationsCount(0);
       return;
     }
+    api
+      .getStaffUnreadNotificationCount()
+      .then(r => {
+        if (active) setUnreadNotificationsCount(Number(r.unreadCount || 0));
+      })
+      .catch(() => {});
     api.fetchWorkspaceLogoBlobUrl(selectedOrganizationId).then(url => {
       if (!active) {
         if (url) URL.revokeObjectURL(url);
@@ -239,11 +259,50 @@ export const CrmDashboardView: React.FC<CrmDashboardViewProps> = ({
     return () => { active = false; };
   }, [selectedOrganizationId]);
 
+  // Listen for Service Worker Web Push events (sound coordination + badge refresh + subscription renewal)
   useEffect(() => {
-    if (selectedProjectId && projects.some(p => p.id === selectedProjectId)) {
-      void loadProjectInventory(selectedProjectId, loadEpochRef.current);
-    }
-  }, [selectedProjectId, projects]);
+    if (typeof navigator === 'undefined' || !('serviceWorker' in navigator)) return;
+    const onSwMessage = (event: MessageEvent) => {
+      const msg = event.data;
+      if (!msg || typeof msg !== 'object') return;
+      if (msg.type === 'VIYAAN_PUSH_RECEIVED') {
+        if (msg.payload?.playSound) {
+          playNotificationChime();
+        }
+        api
+          .getStaffUnreadNotificationCount()
+          .then(r => setUnreadNotificationsCount(Number(r.unreadCount || 0)))
+          .catch(() => {});
+      } else if (msg.type === 'VIYAAN_PUSH_SUBSCRIPTION_CHANGED' && msg.subscription?.endpoint) {
+        api
+          .subscribeStaffPush({
+            endpoint: msg.subscription.endpoint,
+            p256dh: msg.subscription.p256dh,
+            authSecret: msg.subscription.authSecret,
+          })
+          .catch(() => {});
+      }
+    };
+    navigator.serviceWorker.addEventListener('message', onSwMessage);
+    return () => navigator.serviceWorker.removeEventListener('message', onSwMessage);
+  }, []);
+
+  // Lazy-load the 7-endpoint project inventory bundle ONLY when viewing the Properties workspace
+  // (prevents 7 unnecessary API calls during initial Overview / Customers dashboard login).
+  useEffect(() => {
+    const isPropertiesSection =
+      activeTab === 'PROPERTIES' ||
+      activeTab === 'PROJECTS' ||
+      activeTab === 'PLOT_EXPLORER' ||
+      activeTab === 'INVENTORY' ||
+      activeTab === 'HEALTH';
+    if (!isPropertiesSection) return;
+    if (!selectedProjectId || !projects.some(p => p.id === selectedProjectId)) return;
+    const invKey = `${selectedOrganizationId}:${selectedProjectId}:${workspaceDataVersion}`;
+    if (loadedInventoryKeyRef.current === invKey) return;
+    loadedInventoryKeyRef.current = invKey;
+    void loadProjectInventory(selectedProjectId, loadEpochRef.current);
+  }, [activeTab, selectedOrganizationId, selectedProjectId, projects, workspaceDataVersion]);
 
   // Sync sub-tab inside unified Properties workspace when navigating via sidebar or deep link (/properties, /projects, /plot-explorer, /inventory, /project-health)
   useEffect(() => {
@@ -362,6 +421,7 @@ export const CrmDashboardView: React.FC<CrmDashboardViewProps> = ({
 
   const handleOrganizationChange = async (orgId: string, pushUrl = true) => {
     const epoch = ++loadEpochRef.current;
+    loadedInventoryKeyRef.current = null;
     setIsSwitchingOrg(true);
     setProjects([]);
     setSelectedProjectId('');
@@ -832,14 +892,31 @@ export const CrmDashboardView: React.FC<CrmDashboardViewProps> = ({
       title: 'Ask AI',
       description: 'Ask natural-language business questions grounded in your authorized company records.',
     },
+    NOTIFICATIONS: {
+      title: 'Notifications Center',
+      description: 'Manage encrypted browser Web Push subscriptions, sound preferences, alert categories, and history.',
+    },
+    INTEGRATIONS: {
+      title: 'Integration Center',
+      description: 'Connect WhatsApp Business Cloud API, Email (Resend/Brevo/SendGrid/SES/SMTP), SMS (Twilio/MSG91/DLT), and Telegram.',
+    },
+    DOCUMENTATION: {
+      title: 'Integration Documentation',
+      description: 'Step-by-step company setup manuals, API key checklists, webhook URLs, and troubleshooting guides.',
+    },
     SETTINGS: {
       title: 'Settings',
-      description: 'Company profile, branding, team roles, AI privacy policies, integrations, and activity logs.',
+      description: 'Company profile, 7-step onboarding wizard, branding, team roles, AI privacy policies, and activity logs.',
     },
   };
 
   const currentMeta =
-    activeTab === 'PROJECTS'
+    activeTab === 'CUSTOMER_INTELLIGENCE'
+      ? {
+          title: 'Customer Intelligence & Segments',
+          description: 'Actionable customer segments, retention trajectory, delivery funnel, and 1-click targeted campaigns.',
+        }
+      : activeTab === 'PROJECTS'
       ? {
           title: 'Projects & Layouts',
           description: `Manage real estate projects, master layouts, and readiness across ${organizationDisplayName}.`,
@@ -887,6 +964,7 @@ export const CrmDashboardView: React.FC<CrmDashboardViewProps> = ({
         propertiesLabel="Properties"
         canManageTeam={isAdmin}
         projectCount={projects.length}
+        unreadNotificationsCount={unreadNotificationsCount}
         organizations={organizations}
         selectedOrganizationId={selectedOrganizationId}
         onSelectNav={nav => {
@@ -899,6 +977,7 @@ export const CrmDashboardView: React.FC<CrmDashboardViewProps> = ({
         }}
         onSelectOrganization={orgId => void handleOrganizationChange(orgId)}
         onOpenWorkspaceSelector={onOpenWorkspaceSelector}
+        onOpenNotifications={() => handleTabChange('NOTIFICATIONS')}
         onLogout={onLogout}
         headerActions={
           onOpenPublicShowcase && workspaceConfig?.settings?.publicCatalogEnabled !== false && propertiesEnabled ? (
@@ -1015,7 +1094,12 @@ export const CrmDashboardView: React.FC<CrmDashboardViewProps> = ({
               organizationId={selectedOrganizationId}
               projects={projects}
               propertiesEnabled={propertiesEnabled}
+              initialTab={activeTab === 'CUSTOMER_INTELLIGENCE' ? 'CHARTS' : 'OVERVIEW'}
               onNavigate={section => handleTabChange(section)}
+              onLaunchSegmentCampaign={segmentPreset => {
+                setPendingCampaignSegment(segmentPreset);
+                handleTabChange('CAMPAIGNS');
+              }}
             />
           </LazyBoundary>
         )}
@@ -1028,15 +1112,43 @@ export const CrmDashboardView: React.FC<CrmDashboardViewProps> = ({
               projects={projects}
               propertiesEnabled={propertiesEnabled}
               isAdmin={isAdmin}
-              onOpenChannelSettings={() => {
-                setCommInitialSubTab('CHANNELS');
-                handleTabChange('COMMUNICATIONS');
-              }}
+              initialSegmentPreset={pendingCampaignSegment}
+              onOpenChannelSettings={() => handleTabChange('INTEGRATIONS')}
               onAskAi={(prompt, ctx) => {
                 setPendingQuickAsk(prompt);
                 setPendingAiContext(ctx || null);
                 handleTabChange('AI_BI');
               }}
+            />
+          </LazyBoundary>
+        )}
+
+        {activePrimaryNav === 'NOTIFICATIONS' && (
+          <LazyBoundary label="Notifications Center">
+            <NotificationsCenterWorkspace
+              key={`notif-${selectedOrganizationId}`}
+              organizationId={selectedOrganizationId}
+              onUnreadCountChanged={count => setUnreadNotificationsCount(count)}
+            />
+          </LazyBoundary>
+        )}
+
+        {activePrimaryNav === 'INTEGRATIONS' && (
+          <LazyBoundary label="Integration Center">
+            <IntegrationCenterWorkspace
+              key={`intg-${selectedOrganizationId}`}
+              organizationId={selectedOrganizationId}
+              isAdmin={isAdmin}
+              onOpenDocs={() => handleTabChange('DOCUMENTATION')}
+              onOpenCampaigns={() => handleTabChange('CAMPAIGNS')}
+            />
+          </LazyBoundary>
+        )}
+
+        {activePrimaryNav === 'DOCUMENTATION' && (
+          <LazyBoundary label="Integration Documentation">
+            <IntegrationDocsWorkspace
+              onOpenIntegrations={() => handleTabChange('INTEGRATIONS')}
             />
           </LazyBoundary>
         )}
@@ -1084,10 +1196,8 @@ export const CrmDashboardView: React.FC<CrmDashboardViewProps> = ({
               isAdmin={isAdmin}
               canViewAudit={canViewAudit}
               onConfigUpdated={initializeWorkspace}
-              onOpenCommunicationsChannels={() => {
-                setCommInitialSubTab('CHANNELS');
-                handleTabChange('COMMUNICATIONS');
-              }}
+              onNavigate={section => handleTabChange(section)}
+              onOpenCommunicationsChannels={() => handleTabChange('INTEGRATIONS')}
             />
           </LazyBoundary>
         )}

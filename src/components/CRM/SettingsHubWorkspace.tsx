@@ -1,6 +1,7 @@
 import React, { useEffect, useState } from 'react';
 import { BookOpen, Building2, History, MessageSquare, ShieldCheck, Sparkles, Users } from 'lucide-react';
 import { api } from '../../services/api.ts';
+import { WorkspaceSectionKey } from '../../utils/appRouter.ts';
 import { AuditLogViewer } from './AuditLogViewer.tsx';
 import { ApiWebhooksAndHealthPanel } from './ApiWebhooksAndHealthPanel.tsx';
 import { CommunicationSettingsPanel } from './CommunicationSettingsPanel.tsx';
@@ -16,6 +17,7 @@ interface SettingsHubWorkspaceProps {
   canViewAudit: boolean;
   onConfigUpdated: () => void | Promise<void>;
   onOpenCommunicationsChannels: () => void;
+  onNavigate?: (section: WorkspaceSectionKey) => void;
 }
 
 export const SettingsHubWorkspace: React.FC<SettingsHubWorkspaceProps> = ({
@@ -25,6 +27,7 @@ export const SettingsHubWorkspace: React.FC<SettingsHubWorkspaceProps> = ({
   canViewAudit,
   onConfigUpdated,
   onOpenCommunicationsChannels,
+  onNavigate,
 }) => {
   const [tab, setTab] = useState<SettingsHubTab>(initialTab);
   const [aiConfig, setAiConfig] = useState<any | null>(null);
@@ -263,7 +266,7 @@ export const SettingsHubWorkspace: React.FC<SettingsHubWorkspaceProps> = ({
         <CommunicationSettingsPanel onOpenFullCommunicationsWorkspace={onOpenCommunicationsChannels} />
       )}
 
-      {effectiveTab === 'GUIDANCE' && <OnboardingGuidanceCenter />}
+      {effectiveTab === 'GUIDANCE' && <OnboardingGuidanceCenter onNavigate={onNavigate} />}
 
       {effectiveTab === 'ACTIVITY' && canViewAudit && (
         <div style={{ display: 'flex', flexDirection: 'column', gap: '1.1rem' }}>

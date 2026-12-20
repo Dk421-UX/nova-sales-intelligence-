@@ -121,6 +121,70 @@ executionRouter.post('/providers/:channelType/validate', authenticateToken, with
   }
 });
 
+executionRouter.post(
+  '/providers/:channelType/test-connection',
+  rateLimit('comm_provider_test', 20, 60_000),
+  authenticateToken,
+  withSaasTenant('org:manage'),
+  async (req: AuthRequest, res: Response) => {
+    try {
+      const parsed = channelEnum.safeParse(req.params.channelType);
+      if (!parsed.success) return res.status(400).json({ error: 'Unsupported communication channel.' });
+      const data = await executionRepository.testProviderConnection(req.tenantContext!, parsed.data);
+      res.json({ success: true, ...data });
+    } catch (err) {
+      handleExecError(res, err, 'Failed to test provider connection.');
+    }
+  }
+);
+
+const testMessageSchema = z.object({
+  recipientAddress: z.string().trim().min(3).max(240),
+  subject: z.string().trim().max(240).nullable().optional(),
+  bodyText: z.string().trim().min(1).max(4000),
+  htmlBody: z.string().max(20000).nullable().optional(),
+  providerTemplateName: z.string().trim().max(180).nullable().optional(),
+  dltTemplateId: z.string().trim().max(180).nullable().optional(),
+}).strict();
+
+executionRouter.post(
+  '/providers/:channelType/test-message',
+  rateLimit('comm_provider_test_msg', 15, 60_000),
+  authenticateToken,
+  withSaasTenant('org:manage'),
+  validateBody(testMessageSchema),
+  async (req: AuthRequest, res: Response) => {
+    try {
+      const parsed = channelEnum.safeParse(req.params.channelType);
+      if (!parsed.success) return res.status(400).json({ error: 'Unsupported communication channel.' });
+      const data = await executionRepository.sendProviderTestMessage(req.tenantContext!, parsed.data, req.body);
+      res.json({ success: true, ...data });
+    } catch (err) {
+      handleExecError(res, err, 'Failed to send test message.');
+    }
+  }
+);
+
+executionRouter.get('/providers/WHATSAPP_OFFICIAL/templates', authenticateToken, withSaasTenant('org:read'), async (req: AuthRequest, res: Response) => {
+  try {
+    const data = await executionRepository.syncWhatsAppTemplates(req.tenantContext!);
+    res.json({ success: true, ...data });
+  } catch (err) {
+    handleExecError(res, err, 'Failed to synchronize WhatsApp templates.');
+  }
+});
+
+executionRouter.delete('/providers/:channelType', authenticateToken, withSaasTenant('org:manage'), async (req: AuthRequest, res: Response) => {
+  try {
+    const parsed = channelEnum.safeParse(req.params.channelType);
+    if (!parsed.success) return res.status(400).json({ error: 'Unsupported communication channel.' });
+    const data = await executionRepository.disconnectProviderConfig(req.tenantContext!, parsed.data);
+    res.json({ success: true, ...data });
+  } catch (err) {
+    handleExecError(res, err, 'Failed to disconnect provider.');
+  }
+});
+
 // Preflight & Execution Lifecycle
 executionRouter.post('/preflight', authenticateToken, withSaasTenant('properties:read'), validateBody(preflightSchema), async (req: AuthRequest, res: Response) => {
   try {
@@ -286,8 +350,39 @@ executionRouter.post(
         campaignId: String(req.params.campaignId),
         ...req.body,
       });
+      if (req.tenantContext?.organizationId) {
+        import('../services/intelligence/universalBusinessInsightsService.ts')
+          .then(m => m.invalidateBusinessPulseCache(req.tenantContext!.organizationId))
+          .catch(() => {});
+        import('../services/notifications/notificationIntelligenceService.ts')
+          .then(m =>
+            m.notificationIntelligenceService.emitNotification(req.tenantContext!, {
+              audienceType: 'STAFF',
+              eventType: 'CAMPAIGN_COMPLETED',
+              priority: 'IMPORTANT',
+              title: `Campaign Queued (${req.body.channel})`,
+              body: `Enqueued ${(result as any)?.enqueuedCount ?? 0} recipient(s) (${(result as any)?.skippedOptOut ?? 0} opted-out skipped) via ${req.body.channel}.`,
+              deepLink: `/workspaces/${req.tenantContext!.organizationId}/campaigns`,
+            })
+          )
+          .catch(() => {});
+      }
       res.status(202).json({ success: true, execution: result });
-    } catch (err) {
+    } catch (err: any) {
+      if (req.tenantContext?.organizationId) {
+        import('../services/notifications/notificationIntelligenceService.ts')
+          .then(m =>
+            m.notificationIntelligenceService.emitNotification(req.tenantContext!, {
+              audienceType: 'STAFF',
+              eventType: 'CAMPAIGN_FAILED',
+              priority: 'CRITICAL',
+              title: `Campaign Launch Failed (${req.body?.channel || 'Channel'})`,
+              body: err?.message || 'Unable to enqueue campaign messages.',
+              deepLink: `/workspaces/${req.tenantContext!.organizationId}/campaigns`,
+            })
+          )
+          .catch(() => {});
+      }
       handleExecError(res, err, 'Unable to enqueue chunked campaign execution.');
     }
   }

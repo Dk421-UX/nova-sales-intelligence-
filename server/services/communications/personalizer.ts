@@ -14,11 +14,30 @@ export interface CustomerPersonalizationContext {
   purchaseCount: number;
   targetProjectName?: string | null;
   targetProjectLocation?: string | null;
+  propertyName?: string | null;
+  plotNumber?: string | null;
+  plotSize?: string | number | null;
+  purchaseDate?: string | null;
+  investmentInterest?: string | null;
+  customerStatus?: string | null;
+  location?: string | null;
   pendingFollowupTitle?: string | null;
   templateBody?: string | null;
   templateSubject?: string | null;
   purpose: CommunicationPurpose;
 }
+
+export const SUPPORTED_PERSONALIZATION_TOKENS = [
+  { token: '{{customer_name}}', label: 'Customer Name', fallback: 'Valued Customer' },
+  { token: '{{company_name}}', label: 'Company Name', fallback: 'our team' },
+  { token: '{{property_name}}', label: 'Property / Project Name', fallback: 'our featured property' },
+  { token: '{{plot_number}}', label: 'Plot / Unit Number', fallback: 'your selected plot' },
+  { token: '{{plot_size}}', label: 'Plot Size (sq.ft)', fallback: 'standard layout size' },
+  { token: '{{purchase_date}}', label: 'Purchase Date', fallback: 'your recent booking' },
+  { token: '{{investment_interest}}', label: 'Investment Interest', fallback: 'real estate investment opportunities' },
+  { token: '{{customer_status}}', label: 'Customer Status', fallback: 'Active' },
+  { token: '{{location}}', label: 'Location / City', fallback: 'your preferred location' },
+] as const;
 
 export interface GroundedPersonalizedMessage {
   subject: string;
@@ -46,16 +65,34 @@ export function generateGroundedPersonalizedMessage(ctx: CustomerPersonalization
     purpose: ctx.purpose,
   };
 
-  // If a company template is provided, perform strict safe placeholder substitution with verified facts only
+  const propertyName = (ctx.propertyName || targetProject || prevProject || '').trim() || 'our featured property';
+  const plotNumber = (ctx.plotNumber || '').trim() || 'your selected plot';
+  const plotSize =
+    ctx.plotSize !== undefined && ctx.plotSize !== null && String(ctx.plotSize).trim() !== ''
+      ? `${String(ctx.plotSize).trim().replace(/\s*sq\.?ft\.?$/i, '')} sq.ft`
+      : 'standard layout size';
+  const purchaseDate = (ctx.purchaseDate || '').trim() || 'your recent booking';
+  const investmentInterest = (ctx.investmentInterest || '').trim() || 'real estate investment opportunities';
+  const customerStatus = (ctx.customerStatus || '').trim() || 'Active';
+  const location = (ctx.location || targetLocation || '').trim() || 'your preferred location';
+
+  // If a company template is provided, perform strict safe placeholder substitution with verified facts + safe fallbacks
   if (ctx.templateBody && ctx.templateBody.trim()) {
     const replaceVars = (tpl: string) =>
       tpl
-        .replace(/\{\{\s*customer_name\s*\}\}/gi, ctx.customerName)
+        .replace(/\{\{\s*customer_name\s*\}\}/gi, ctx.customerName || 'Valued Customer')
         .replace(/\{\{\s*first_name\s*\}\}/gi, firstName)
-        .replace(/\{\{\s*company_name\s*\}\}/gi, ctx.companyName)
+        .replace(/\{\{\s*company_name\s*\}\}/gi, ctx.companyName || 'our team')
         .replace(/\{\{\s*previous_project\s*\}\}/gi, prevProject || 'your previous project with us')
         .replace(/\{\{\s*target_project\s*\}\}/gi, targetProject || 'our latest community')
-        .replace(/\{\{\s*target_location\s*\}\}/gi, targetLocation || '');
+        .replace(/\{\{\s*target_location\s*\}\}/gi, targetLocation || location)
+        .replace(/\{\{\s*property_name\s*\}\}/gi, propertyName)
+        .replace(/\{\{\s*plot_number\s*\}\}/gi, plotNumber)
+        .replace(/\{\{\s*plot_size\s*\}\}/gi, plotSize)
+        .replace(/\{\{\s*purchase_date\s*\}\}/gi, purchaseDate)
+        .replace(/\{\{\s*investment_interest\s*\}\}/gi, investmentInterest)
+        .replace(/\{\{\s*customer_status\s*\}\}/gi, customerStatus)
+        .replace(/\{\{\s*location\s*\}\}/gi, location);
 
     return {
       subject: replaceVars(ctx.templateSubject || `Update from ${ctx.companyName}`),

@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { lazy, useEffect, useMemo, useState } from 'react';
 import {
   AlertTriangle,
   ArrowRight,
@@ -12,12 +12,23 @@ import {
 import { api } from '../../services/api.ts';
 import { Project } from '../../types/models.ts';
 import { WorkspaceSectionKey } from '../../utils/appRouter.ts';
-import { AiBusinessIntelligenceWorkspace } from './AiBusinessIntelligenceWorkspace.tsx';
-import { InsightsOpportunitiesPanel } from './InsightsOpportunitiesPanel.tsx';
-import { InsightsActionsPanel } from './InsightsActionsPanel.tsx';
+import { LazyBoundary } from './LazyBoundary.tsx';
 import { BusinessPulsePanel } from './BusinessPulsePanel.tsx';
 
-export type InsightsHubTab = 'OVERVIEW' | 'ASK_AI' | 'OPPORTUNITIES' | 'ACTIONS';
+const AiBusinessIntelligenceWorkspace = lazy(() =>
+  import('./AiBusinessIntelligenceWorkspace.tsx').then(m => ({ default: m.AiBusinessIntelligenceWorkspace }))
+);
+const InsightsOpportunitiesPanel = lazy(() =>
+  import('./InsightsOpportunitiesPanel.tsx').then(m => ({ default: m.InsightsOpportunitiesPanel }))
+);
+const InsightsActionsPanel = lazy(() =>
+  import('./InsightsActionsPanel.tsx').then(m => ({ default: m.InsightsActionsPanel }))
+);
+const AnalyticsChartsPanel = lazy(() =>
+  import('./AnalyticsChartsPanel.tsx').then(m => ({ default: m.AnalyticsChartsPanel }))
+);
+
+export type InsightsHubTab = 'OVERVIEW' | 'CHARTS' | 'ASK_AI' | 'OPPORTUNITIES' | 'ACTIONS';
 
 interface InsightsHubWorkspaceProps {
   organizationId: string;
@@ -25,6 +36,7 @@ interface InsightsHubWorkspaceProps {
   propertiesEnabled?: boolean;
   initialTab?: InsightsHubTab;
   onNavigate?: (section: WorkspaceSectionKey) => void;
+  onLaunchSegmentCampaign?: (segmentPreset: string) => void;
 }
 
 function formatPoint(pt: any, suffix = ''): { text: string; muted: boolean } {
@@ -40,8 +52,13 @@ export const InsightsHubWorkspace: React.FC<InsightsHubWorkspaceProps> = ({
   propertiesEnabled = false,
   initialTab = 'OVERVIEW',
   onNavigate,
+  onLaunchSegmentCampaign,
 }) => {
   const [tab, setTab] = useState<InsightsHubTab>(initialTab);
+
+  useEffect(() => {
+    setTab(initialTab);
+  }, [initialTab]);
   const [analytics, setAnalytics] = useState<any | null>(null);
   const [nbaData, setNbaData] = useState<any | null>(null);
   const [openOppsCount, setOpenOppsCount] = useState<number | null>(null);
@@ -216,10 +233,11 @@ export const InsightsHubWorkspace: React.FC<InsightsHubWorkspaceProps> = ({
 
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: '1rem', minWidth: 0, width: '100%' }}>
-      {/* Unified 4-Tab Insights Navigation */}
+      {/* Unified Insights Navigation */}
       <div className="viyaan-subtabs" role="tablist" aria-label="Insights Sections">
         {[
-          { key: 'OVERVIEW' as InsightsHubTab, label: 'Overview', icon: BarChart3 },
+          { key: 'OVERVIEW' as InsightsHubTab, label: 'Executive Overview', icon: BarChart3 },
+          { key: 'CHARTS' as InsightsHubTab, label: 'Visual Analytics & Segments', icon: Compass },
           { key: 'ASK_AI' as InsightsHubTab, label: 'Ask AI', icon: Sparkles },
           {
             key: 'OPPORTUNITIES' as InsightsHubTab,
@@ -404,41 +422,59 @@ export const InsightsHubWorkspace: React.FC<InsightsHubWorkspaceProps> = ({
         </div>
       )}
 
+      {/* ==================== TAB: VISUAL ANALYTICS & CUSTOMER SEGMENTS ==================== */}
+      {tab === 'CHARTS' && (
+        <LazyBoundary label="Visual Analytics & Segments">
+          <AnalyticsChartsPanel
+            key={`ins-charts-${organizationId}`}
+            organizationId={organizationId}
+            propertiesEnabled={propertiesEnabled}
+            onLaunchSegmentCampaign={onLaunchSegmentCampaign}
+          />
+        </LazyBoundary>
+      )}
+
       {/* ==================== TAB 2: UNIFIED ASK AI ==================== */}
       {tab === 'ASK_AI' && (
-        <AiBusinessIntelligenceWorkspace
-          key={`ins-ask-${organizationId}`}
-          organizationId={organizationId}
-          projects={projects}
-          propertiesEnabled={propertiesEnabled}
-          streamlined
-          initialQuestion={askQuestion}
-          onInitialQuestionConsumed={() => setAskQuestion(null)}
-          initialContext={askContext}
-          onInitialContextConsumed={() => setAskContext(null)}
-        />
+        <LazyBoundary label="Ask AI">
+          <AiBusinessIntelligenceWorkspace
+            key={`ins-ask-${organizationId}`}
+            organizationId={organizationId}
+            projects={projects}
+            propertiesEnabled={propertiesEnabled}
+            streamlined
+            initialQuestion={askQuestion}
+            onInitialQuestionConsumed={() => setAskQuestion(null)}
+            initialContext={askContext}
+            onInitialContextConsumed={() => setAskContext(null)}
+          />
+        </LazyBoundary>
       )}
 
       {/* ==================== TAB 3: OPPORTUNITIES ==================== */}
       {tab === 'OPPORTUNITIES' && (
-        <InsightsOpportunitiesPanel
-          key={`ins-opp-${organizationId}`}
-          organizationId={organizationId}
-          propertiesEnabled={propertiesEnabled}
-          onNavigate={navigateSafe}
-          onAskAi={handleOpenAskAi}
-        />
+        <LazyBoundary label="Opportunities">
+          <InsightsOpportunitiesPanel
+            key={`ins-opp-${organizationId}`}
+            organizationId={organizationId}
+            propertiesEnabled={propertiesEnabled}
+            onNavigate={navigateSafe}
+            onAskAi={handleOpenAskAi}
+          />
+        </LazyBoundary>
       )}
 
       {/* ==================== TAB 4: RECOMMENDED ACTIONS ==================== */}
       {tab === 'ACTIONS' && (
-        <InsightsActionsPanel
-          key={`ins-act-${organizationId}`}
-          organizationId={organizationId}
-          propertiesEnabled={propertiesEnabled}
-          onNavigate={navigateSafe}
-          onAskAi={handleOpenAskAi}
-        />
+        <LazyBoundary label="Recommended Actions">
+          <InsightsActionsPanel
+            key={`ins-act-${organizationId}`}
+            organizationId={organizationId}
+            propertiesEnabled={propertiesEnabled}
+            onNavigate={navigateSafe}
+            onAskAi={handleOpenAskAi}
+          />
+        </LazyBoundary>
       )}
     </div>
   );

@@ -23,6 +23,10 @@ import {
   resolveProviderForDispatch,
 } from '../services/communications/providers/providerRegistry.ts';
 import {
+  fetchMetaWhatsAppTemplates,
+  testProviderLiveConnection,
+} from '../services/communications/providers/vendorOperations.ts';
+import {
   DecryptedProviderRuntimeConfig,
   ExecutionChannelType,
   NormalizedWebhookEvent,
@@ -417,6 +421,170 @@ export const executionRepository = {
       isMock: adapter.isMock,
       validation: adapter.validateConfig(decrypted),
     };
+  },
+
+  async testProviderConnection(
+    ctx: ScopeContext,
+    channelType: ExecutionChannelType,
+    fetchImpl?: typeof fetch
+  ) {
+    assertPermissions(ctx, ['org:manage']);
+    const decrypted = await this.getDecryptedProviderConfig(ctx, channelType);
+    if (!decrypted) {
+      throw new TenantDomainError(404, 'PROVIDER_NOT_CONFIGURED', `No provider is configured for channel ${channelType}.`);
+    }
+    const result = await testProviderLiveConnection(decrypted, fetchImpl);
+    const now = new Date().toISOString();
+    const nextMeta = {
+      ...decrypted.metadata,
+      lastVerifiedAt: now,
+      lastVerificationOk: result.ok,
+      lastVerificationDetail: result.detail,
+      verifiedIdentity: result.verifiedIdentity || null,
+    };
+    if (isPostgresEnabled()) {
+      await runScopedWrite(ctx, async db => {
+        await db.query(
+          `UPDATE comm_provider_configs
+           SET sender_verified = CASE WHEN $3 THEN TRUE ELSE sender_verified END,
+               metadata_json = $4::jsonb,
+               updated_at = $5::timestamptz
+           WHERE organization_id = $1 AND channel_type = $2`,
+          [ctx.organizationId, channelType, result.ok && !decrypted.isMock, JSON.stringify(nextMeta), now]
+        );
+        await recordExecAudit(ctx, { entityId: decrypted.id, action: 'COMM_PROVIDER_TESTED', newValues: { channelType, ok: result.ok, vendor: result.vendor } }, db);
+      });
+    } else {
+      getDb()
+        .prepare(
+          `UPDATE comm_provider_configs
+           SET sender_verified = CASE WHEN ? = 1 THEN 1 ELSE sender_verified END,
+               metadata_json = ?,
+               updated_at = ?
+           WHERE organization_id = ? AND channel_type = ?`
+        )
+        .run(result.ok && !decrypted.isMock ? 1 : 0, JSON.stringify(nextMeta), now, ctx.organizationId, channelType);
+      await recordExecAudit(ctx, { entityId: decrypted.id, action: 'COMM_PROVIDER_TESTED', newValues: { channelType, ok: result.ok, vendor: result.vendor } });
+    }
+    return { testResult: result };
+  },
+
+  async sendProviderTestMessage(
+    ctx: ScopeContext,
+    channelType: ExecutionChannelType,
+    input: {
+      recipientAddress: string;
+      subject?: string | null;
+      bodyText: string;
+      htmlBody?: string | null;
+      providerTemplateName?: string | null;
+      dltTemplateId?: string | null;
+    },
+    fetchImpl?: typeof fetch
+  ) {
+    assertPermissions(ctx, ['org:manage']);
+    const decrypted = await this.getDecryptedProviderConfig(ctx, channelType);
+    if (!decrypted) {
+      throw new TenantDomainError(404, 'PROVIDER_NOT_CONFIGURED', `No provider is configured for channel ${channelType}.`);
+    }
+    const adapter = resolveProviderForDispatch(decrypted, Boolean(fetchImpl));
+    const res = await adapter.submitMessage({
+      executionId: `test_${crypto.randomUUID().slice(0, 8)}`,
+      executionItemId: `test_item_${crypto.randomUUID().slice(0, 8)}`,
+      idempotencyKey: `test:${ctx.organizationId}:${channelType}:${Date.now()}`,
+      recipientAddress: input.recipientAddress,
+      subject: input.subject || 'VIYAAN AI Integration Test Message',
+      bodyText: input.bodyText,
+      htmlBody: input.htmlBody || null,
+      providerTemplateName: input.providerTemplateName || null,
+      dltTemplateId: input.dltTemplateId || null,
+      isMarketing: false,
+      config: decrypted,
+      fetchImpl,
+    });
+    await recordExecAudit(ctx, {
+      entityId: decrypted.id,
+      action: 'COMM_PROVIDER_TEST_MESSAGE',
+      newValues: { channelType, outcome: res.outcome, normalizedStatus: res.normalizedStatus, errorCode: res.errorCode || null },
+    });
+    return { result: res };
+  },
+
+  async syncWhatsAppTemplates(ctx: ScopeContext, fetchImpl?: typeof fetch) {
+    assertPermissions(ctx, ['org:read']);
+    const decrypted = await this.getDecryptedProviderConfig(ctx, 'WHATSAPP_OFFICIAL');
+    if (!decrypted) {
+      return { ok: false, templates: [], detail: 'WhatsApp provider is not configured.' };
+    }
+    return fetchMetaWhatsAppTemplates(decrypted, fetchImpl);
+  },
+
+  async disconnectProviderConfig(ctx: ScopeContext, channelType: ExecutionChannelType) {
+    assertPermissions(ctx, ['org:manage']);
+    const now = new Date().toISOString();
+    const actor = getActor(ctx);
+    const existing = await this.getDecryptedProviderConfig(ctx, channelType);
+    if (!existing) {
+      throw new TenantDomainError(404, 'PROVIDER_NOT_CONFIGURED', `No provider configured for channel ${channelType}.`);
+    }
+    const cleanMeta = {
+      ...existing.metadata,
+      disconnectedAt: now,
+      lastVerificationOk: false,
+      lastVerificationDetail: 'Disconnected by administrator; encrypted credentials wiped.',
+    };
+    if (isPostgresEnabled()) {
+      await runScopedWrite(ctx, async db => {
+        await db.query(
+          `UPDATE comm_provider_configs
+           SET is_enabled = FALSE,
+               sender_verified = FALSE,
+               encrypted_secret = NULL,
+               secret_key_id = NULL,
+               secret_masked_hint = NULL,
+               encrypted_webhook_secret = NULL,
+               webhook_secret_key_id = NULL,
+               webhook_secret_masked_hint = NULL,
+               metadata_json = $3::jsonb,
+               updated_by = $4,
+               updated_at = $5::timestamptz
+           WHERE organization_id = $1 AND channel_type = $2`,
+          [ctx.organizationId, channelType, JSON.stringify(cleanMeta), actor, now]
+        );
+        await recordExecAudit(ctx, { entityId: existing.id, action: 'COMM_PROVIDER_DISCONNECTED', newValues: { channelType, providerName: existing.providerName } }, db);
+      });
+    } else {
+      getDb()
+        .prepare(
+          `UPDATE comm_provider_configs
+           SET is_enabled = 0,
+               sender_verified = 0,
+               encrypted_secret = NULL,
+               secret_key_id = NULL,
+               secret_masked_hint = NULL,
+               encrypted_webhook_secret = NULL,
+               webhook_secret_key_id = NULL,
+               webhook_secret_masked_hint = NULL,
+               metadata_json = ?,
+               updated_by = ?,
+               updated_at = ?
+           WHERE organization_id = ? AND channel_type = ?`
+        )
+        .run(JSON.stringify(cleanMeta), actor, now, ctx.organizationId, channelType);
+      await recordExecAudit(ctx, { entityId: existing.id, action: 'COMM_PROVIDER_DISCONNECTED', newValues: { channelType, providerName: existing.providerName } });
+    }
+    try {
+      const { notificationIntelligenceService } = await import('../services/notifications/notificationIntelligenceService.ts');
+      await notificationIntelligenceService.emitNotification(ctx, {
+        audienceType: 'STAFF',
+        eventType: 'INTEGRATION_DISCONNECTED',
+        priority: 'IMPORTANT',
+        title: `${channelType.replace(/_/g, ' ')} Integration Disconnected`,
+        body: `An administrator disconnected ${existing.displayLabel} and wiped stored credentials.`,
+        deepLink: '/integrations',
+      });
+    } catch {}
+    return { disconnected: true, channelType };
   },
 
   // =========================================================================

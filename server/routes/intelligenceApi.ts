@@ -363,3 +363,16 @@ intelligenceRouter.get('/business-pulse', authenticateToken, withSaasTenant('org
     handleIntelError(res, err, 'Unable to load your business overview right now.');
   }
 });
+
+intelligenceRouter.get('/analytics/series', authenticateToken, withSaasTenant('org:read'), async (req: AuthRequest, res: Response) => {
+  try {
+    const series = await universalBusinessInsightsService.getAdvancedAnalyticsSeries(req.tenantContext!, {
+      days: req.query.days ? Number(req.query.days) : undefined,
+      from: typeof req.query.from === 'string' ? req.query.from : null,
+      to: typeof req.query.to === 'string' ? req.query.to : null,
+    });
+    res.json({ success: true, series });
+  } catch (err) {
+    handleIntelError(res, err, 'Unable to load advanced analytics series.');
+  }
+});

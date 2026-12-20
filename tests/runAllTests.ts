@@ -965,6 +965,10 @@ async function runSuite() {
   const { runViyaanProductionRecoveryTests } = await import('./viyaanProductionRecoveryTests.ts');
   await runViyaanProductionRecoveryTests(assert);
 
+  // Test Group 54: VIYAAN AI Master Production Upgrade — Performance, Providers, RFC 8291 Web Push, Analytics & Security
+  const { runViyaanMasterUpgradeTests } = await import('./viyaanMasterUpgradeTests.ts');
+  await runViyaanMasterUpgradeTests(assert);
+
   // -------------------------------------------------------------
   // SUMMARY & CLEANUP
   // -------------------------------------------------------------

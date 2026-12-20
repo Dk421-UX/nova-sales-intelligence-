@@ -293,6 +293,23 @@ retentionRouter.get('/followups', authenticateToken, withSaasTenant('org:read'),
 retentionRouter.post('/followups', authenticateToken, withSaasTenant('properties:write'), validateBody(createFollowupSchema), async (req: AuthRequest, res: Response) => {
   try {
     const followup = await retentionRepository.createFollowup(req.tenantContext!, req.body);
+    if (!followup.idempotentReplay && req.tenantContext?.organizationId) {
+      import('../services/intelligence/universalBusinessInsightsService.ts')
+        .then(m => m.invalidateBusinessPulseCache(req.tenantContext!.organizationId))
+        .catch(() => {});
+      import('../services/notifications/notificationIntelligenceService.ts')
+        .then(m =>
+          m.notificationIntelligenceService.emitNotification(req.tenantContext!, {
+            audienceType: 'STAFF',
+            eventType: 'NEW_FOLLOWUP',
+            priority: 'RELEVANT',
+            title: `New Follow-up Scheduled`,
+            body: `${(followup as any).title || req.body?.title || 'Follow-up task'} due ${(followup as any).due_at || req.body?.dueAt || 'soon'}.`,
+            deepLink: `/workspaces/${req.tenantContext!.organizationId}/customers`,
+          })
+        )
+        .catch(() => {});
+    }
     res.status(followup.idempotentReplay ? 200 : 201).json({ success: true, followup, idempotentReplay: Boolean(followup.idempotentReplay) });
   } catch (err) {
     handleRetentionError(res, err, 'Failed to create follow-up.');

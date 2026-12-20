@@ -9,6 +9,7 @@ export type WorkspaceSectionKey =
   | 'COMMUNICATIONS'
   | 'AI_BI'
   | 'INTELLIGENCE'
+  | 'CUSTOMER_INTELLIGENCE'
   | 'RETENTION'
   | 'CUSTOMERS'
   | 'QUALITY'
@@ -16,6 +17,9 @@ export type WorkspaceSectionKey =
   | 'PURCHASES'
   | 'INVENTORY'
   | 'HEALTH'
+  | 'NOTIFICATIONS'
+  | 'INTEGRATIONS'
+  | 'DOCUMENTATION'
   | 'TEAM'
   | 'SETTINGS'
   | 'AUDIT';
@@ -29,6 +33,9 @@ export type PrimaryNavKey =
   | 'CAMPAIGNS'
   | 'COMMUNICATIONS'
   | 'ASK_AI'
+  | 'NOTIFICATIONS'
+  | 'INTEGRATIONS'
+  | 'DOCUMENTATION'
   | 'SETTINGS';
 
 export const SECTION_TO_SLUG: Record<WorkspaceSectionKey, string> = {
@@ -40,6 +47,7 @@ export const SECTION_TO_SLUG: Record<WorkspaceSectionKey, string> = {
   COMMUNICATIONS: 'communications',
   AI_BI: 'ask-business',
   INTELLIGENCE: 'intelligence',
+  CUSTOMER_INTELLIGENCE: 'customer-intelligence',
   RETENTION: 'insights',
   CUSTOMERS: 'customers',
   QUALITY: 'record-quality',
@@ -47,6 +55,9 @@ export const SECTION_TO_SLUG: Record<WorkspaceSectionKey, string> = {
   PURCHASES: 'purchases',
   INVENTORY: 'inventory',
   HEALTH: 'project-health',
+  NOTIFICATIONS: 'notifications',
+  INTEGRATIONS: 'integrations',
+  DOCUMENTATION: 'documentation',
   TEAM: 'team',
   SETTINGS: 'settings',
   AUDIT: 'activity',
@@ -70,6 +81,7 @@ export function mapSectionToPrimaryNav(section: WorkspaceSectionKey): PrimaryNav
     case 'QUALITY':
       return 'DATA_HUB';
     case 'INTELLIGENCE':
+    case 'CUSTOMER_INTELLIGENCE':
       return 'INSIGHTS';
     case 'CAMPAIGNS':
       return 'CAMPAIGNS';
@@ -77,6 +89,12 @@ export function mapSectionToPrimaryNav(section: WorkspaceSectionKey): PrimaryNav
       return 'COMMUNICATIONS';
     case 'AI_BI':
       return 'ASK_AI';
+    case 'NOTIFICATIONS':
+      return 'NOTIFICATIONS';
+    case 'INTEGRATIONS':
+      return 'INTEGRATIONS';
+    case 'DOCUMENTATION':
+      return 'DOCUMENTATION';
     case 'TEAM':
     case 'SETTINGS':
     case 'AUDIT':
@@ -102,6 +120,12 @@ export function mapPrimaryNavToSection(nav: PrimaryNavKey): WorkspaceSectionKey 
       return 'COMMUNICATIONS';
     case 'ASK_AI':
       return 'AI_BI';
+    case 'NOTIFICATIONS':
+      return 'NOTIFICATIONS';
+    case 'INTEGRATIONS':
+      return 'INTEGRATIONS';
+    case 'DOCUMENTATION':
+      return 'DOCUMENTATION';
     case 'SETTINGS':
       return 'SETTINGS';
   }
@@ -113,6 +137,8 @@ export const SLUG_TO_SECTION: Record<string, WorkspaceSectionKey> = {
   ) as Record<string, WorkspaceSectionKey>),
   'data-hub': 'INGESTION',
   'ask-ai': 'AI_BI',
+  analytics: 'INTELLIGENCE',
+  docs: 'DOCUMENTATION',
 };
 
 export type ParsedAppRoute =

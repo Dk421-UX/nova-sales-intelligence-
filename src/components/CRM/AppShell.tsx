@@ -1,8 +1,11 @@
 import React, { useEffect, useState } from 'react';
 import {
   BarChart3,
+  Bell,
+  BookOpen,
   Building2,
   CalendarClock,
+  Compass,
   Database,
   LayoutDashboard,
   LogOut,
@@ -11,6 +14,7 @@ import {
   MessageSquare,
   PanelLeftClose,
   PanelLeftOpen,
+  Plug,
   ReceiptText,
   Settings,
   ShieldCheck,
@@ -53,10 +57,12 @@ interface AppShellProps {
   selectedOrganizationId: string;
   customerCount?: number;
   projectCount?: number;
+  unreadNotificationsCount?: number;
   onSelectNav: (nav: PrimaryNavKey) => void;
   onSelectSection?: (section: WorkspaceSectionKey) => void;
   onSelectOrganization: (orgId: string) => void;
   onOpenWorkspaceSelector?: () => void;
+  onOpenNotifications?: () => void;
   onLogout: () => void;
   headerActions?: React.ReactNode;
   children: React.ReactNode;
@@ -69,10 +75,31 @@ export function buildSidebarNavGroups(opts: {
   propertiesLabel?: string;
   canManageTeam?: boolean;
   projectCount?: number;
+  unreadNotificationsCount?: number;
 }): AppShellNavGroup[] {
-  const { propertiesEnabled, propertiesLabel = 'Properties', canManageTeam = true, projectCount } = opts;
+  const {
+    propertiesEnabled,
+    propertiesLabel = 'Properties',
+    canManageTeam = true,
+    projectCount,
+    unreadNotificationsCount = 0,
+  } = opts;
 
   const businessItems: AppShellNavItem[] = [
+    {
+      key: 'CUSTOMERS',
+      legacyNavKey: 'CUSTOMERS',
+      label: 'Customers',
+      description: 'Customer directory, 360° profiles, and Relationship Spaces',
+      icon: Users,
+    },
+    {
+      key: 'CUSTOMER_INTELLIGENCE',
+      legacyNavKey: 'INSIGHTS',
+      label: 'Customer Intelligence',
+      description: 'Actionable customer segments, retention trends, and targeted campaign launches',
+      icon: Compass,
+    },
     ...(propertiesEnabled
       ? [
           {
@@ -86,13 +113,6 @@ export function buildSidebarNavGroups(opts: {
         ]
       : []),
     {
-      key: 'CUSTOMERS',
-      legacyNavKey: 'CUSTOMERS',
-      label: 'Customers',
-      description: 'Customer directory, 360° profiles, and Relationship Spaces',
-      icon: Users,
-    },
-    {
       key: 'PURCHASES',
       legacyNavKey: 'CUSTOMERS',
       label: 'Purchases',
@@ -103,10 +123,17 @@ export function buildSidebarNavGroups(opts: {
 
   const relationshipItems: AppShellNavItem[] = [
     {
+      key: 'CAMPAIGNS',
+      legacyNavKey: 'CAMPAIGNS',
+      label: 'Campaigns',
+      description: 'Guided 10-step Campaign Wizard, studio, consent audiences, and delivery tracking',
+      icon: Megaphone,
+    },
+    {
       key: 'COMMUNICATIONS',
       legacyNavKey: 'COMMUNICATIONS',
       label: 'Communication Center',
-      description: 'Shared inbox, delivery tracking, consents, and channels',
+      description: 'Shared inbox, delivery tracking, consents, and templates',
       icon: MessageSquare,
     },
     {
@@ -117,15 +144,23 @@ export function buildSidebarNavGroups(opts: {
       icon: CalendarClock,
     },
     {
-      key: 'CAMPAIGNS',
-      legacyNavKey: 'CAMPAIGNS',
-      label: 'Campaigns',
-      description: 'Campaign studio, consent audiences, and performance tracking',
-      icon: Megaphone,
+      key: 'NOTIFICATIONS',
+      legacyNavKey: 'NOTIFICATIONS',
+      label: 'Notifications',
+      description: 'Encrypted Web Push settings, alert categories, sound preferences, and notification history',
+      icon: Bell,
+      badge: unreadNotificationsCount > 0 ? unreadNotificationsCount : null,
     },
   ];
 
   const intelligenceItems: AppShellNavItem[] = [
+    {
+      key: 'INTELLIGENCE',
+      legacyNavKey: 'INSIGHTS',
+      label: 'Analytics',
+      description: 'Executive dashboard, SVG trends, delivery funnels, opportunities, and exports',
+      icon: BarChart3,
+    },
     {
       key: 'INGESTION',
       legacyNavKey: 'DATA_HUB',
@@ -140,16 +175,23 @@ export function buildSidebarNavGroups(opts: {
       description: 'Ask natural-language questions grounded in company records',
       icon: Sparkles,
     },
-    {
-      key: 'INTELLIGENCE',
-      legacyNavKey: 'INSIGHTS',
-      label: 'Insights & Analytics',
-      description: 'Business pulse, opportunities, and unified analytics',
-      icon: BarChart3,
-    },
   ];
 
   const adminItems: AppShellNavItem[] = [
+    {
+      key: 'INTEGRATIONS',
+      legacyNavKey: 'INTEGRATIONS',
+      label: 'Integrations',
+      description: 'Self-service WhatsApp, Email, SMS, and Telegram API key vault & live connection testing',
+      icon: Plug,
+    },
+    {
+      key: 'DOCUMENTATION',
+      legacyNavKey: 'DOCUMENTATION',
+      label: 'Documentation',
+      description: 'Step-by-step setup guides for Meta WhatsApp, Resend, Brevo, SendGrid, SES, Twilio, MSG91 & Telegram',
+      icon: BookOpen,
+    },
     ...(canManageTeam
       ? [
           {
@@ -164,8 +206,8 @@ export function buildSidebarNavGroups(opts: {
     {
       key: 'SETTINGS',
       legacyNavKey: 'SETTINGS',
-      label: 'Organization Settings',
-      description: 'Company profile, branding, AI privacy, channels, and audit logs',
+      label: 'Settings',
+      description: 'Company profile, onboarding wizard, branding, AI privacy, and activity logs',
       icon: Settings,
     },
   ];
@@ -173,12 +215,12 @@ export function buildSidebarNavGroups(opts: {
   return [
     {
       id: 'home',
-      label: 'Home',
+      label: 'Overview',
       items: [
         {
           key: 'OVERVIEW',
           legacyNavKey: 'OVERVIEW',
-          label: 'Home',
+          label: 'Overview',
           description: 'Business health, today’s priorities, and quick actions',
           icon: LayoutDashboard,
         },
@@ -191,17 +233,17 @@ export function buildSidebarNavGroups(opts: {
     },
     {
       id: 'relationships',
-      label: 'Customer Relationships',
+      label: 'Campaigns & Alerts',
       items: relationshipItems,
     },
     {
       id: 'intelligence',
-      label: 'Intelligence',
+      label: 'Intelligence & Analytics',
       items: intelligenceItems,
     },
     {
       id: 'admin',
-      label: 'Administration',
+      label: 'Integrations & Admin',
       items: adminItems,
     },
   ];
@@ -222,10 +264,12 @@ export const AppShell: React.FC<AppShellProps> = ({
   organizations,
   selectedOrganizationId,
   projectCount,
+  unreadNotificationsCount = 0,
   onSelectNav,
   onSelectSection,
   onSelectOrganization,
   onOpenWorkspaceSelector,
+  onOpenNotifications,
   onLogout,
   headerActions,
   children,
@@ -263,6 +307,7 @@ export const AppShell: React.FC<AppShellProps> = ({
     propertiesLabel,
     canManageTeam,
     projectCount,
+    unreadNotificationsCount,
   });
 
   const isNavItemActive = (item: AppShellNavItem): boolean => {
@@ -541,6 +586,33 @@ export const AppShell: React.FC<AppShellProps> = ({
             </div>
 
             <div className="viyaan-topbar-right">
+              {onOpenNotifications && (
+                <button
+                  type="button"
+                  className="btn btn-secondary btn-sm"
+                  onClick={onOpenNotifications}
+                  aria-label={`Notifications${unreadNotificationsCount > 0 ? ` (${unreadNotificationsCount} unread)` : ''}`}
+                  title="Notifications Center & Browser Push"
+                  style={{ position: 'relative', display: 'inline-flex', alignItems: 'center', gap: '0.35rem' }}
+                >
+                  <Bell size={15} />
+                  {unreadNotificationsCount > 0 && (
+                    <span
+                      style={{
+                        background: '#ef4444',
+                        color: '#fff',
+                        fontSize: '0.68rem',
+                        fontWeight: 700,
+                        borderRadius: 999,
+                        padding: '0.05rem 0.42rem',
+                        lineHeight: 1.3,
+                      }}
+                    >
+                      {unreadNotificationsCount > 99 ? '99+' : unreadNotificationsCount}
+                    </span>
+                  )}
+                </button>
+              )}
               {headerActions}
               <button
                 type="button"

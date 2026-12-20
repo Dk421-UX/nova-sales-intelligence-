@@ -12,7 +12,9 @@ import { authenticateToken, AuthRequest } from '../middleware/auth.ts';
 import { rateLimit, validateBody } from '../middleware/security.ts';
 import { runScopedRead } from '../repositories/types.ts';
 import { ALL_API_KEY_SCOPES, commApiKeyService, CommApiKeyScope } from '../services/communications/commApiKeyService.ts';
-import { EMAIL_DNS_SETUP_GUIDANCE, testUnifiedEmailConnection } from '../services/communications/unifiedEmailAdapter.ts';
+import { EMAIL_DNS_SETUP_GUIDANCE } from '../services/communications/unifiedEmailAdapter.ts';
+import { decryptProviderSecret } from '../services/communications/providers/credentialVault.ts';
+import { testProviderLiveConnection } from '../services/communications/providers/vendorOperations.ts';
 import { universalCommEngine } from '../services/communications/universalCommEngine.ts';
 import { getRuntimeVapidKeys, webPushService } from '../services/communications/webPushService.ts';
 import { TenantContext, TenantDomainError } from '../services/tenant/types.ts';
@@ -299,31 +301,31 @@ v1CommunicationRouter.post(
             .get(req.tenantContext!.organizationId, String(req.params.id)) as any);
       if (!row) return res.status(404).json({ error: { code: 'PROVIDER_NOT_FOUND', message: 'Provider configuration not found.' } });
 
-      if (row.channel_type === 'EMAIL_SMTP') {
-        const meta = row.metadata_json && typeof row.metadata_json === 'object'
-          ? row.metadata_json
-          : typeof row.metadata_json === 'string'
-          ? JSON.parse(row.metadata_json || '{}')
-          : {};
-        const check = await testUnifiedEmailConnection({
-          mode: row.is_mock ? 'mock' : row.endpoint_url ? 'http_relay' : 'smtp',
-          fromAddress: row.sender_identifier || 'noreply@example.com',
-          smtpHost: meta.smtpHost || process.env.SMTP_HOST,
-          smtpPort: Number(meta.smtpPort || process.env.SMTP_PORT || 587),
-          relayUrl: row.endpoint_url,
-        });
-        return res.json({ success: true, testResult: check });
-      }
-      const hasCreds = Boolean(row.secret_encrypted || row.is_mock);
-      return res.json({
-        success: true,
-        testResult: {
-          ok: hasCreds && Boolean(row.is_enabled),
-          detail: hasCreds
-            ? `Provider '${row.provider_name}' configuration validated (${row.is_mock ? 'mock mode' : 'encrypted credentials stored'}).`
-            : `Missing encrypted credentials for '${row.provider_name}'.`,
-        },
-      });
+      const meta = row.metadata_json && typeof row.metadata_json === 'object'
+        ? row.metadata_json
+        : typeof row.metadata_json === 'string'
+        ? JSON.parse(row.metadata_json || '{}')
+        : {};
+      const decryptedCfg = {
+        id: String(row.id),
+        organizationId: String(row.organization_id),
+        channelType: row.channel_type,
+        providerName: row.provider_name,
+        displayLabel: String(row.display_label || row.provider_name),
+        isEnabled: Boolean(row.is_enabled),
+        isMock: Boolean(row.is_mock) || String(row.provider_name || '').startsWith('mock_'),
+        senderIdentifier: row.sender_identifier || null,
+        senderVerified: Boolean(row.sender_verified),
+        businessAccountId: row.business_account_id || null,
+        apiVersion: row.api_version || null,
+        endpointUrl: row.endpoint_url || null,
+        rateLimitPerMinute: Number(row.rate_limit_per_minute || 60),
+        secretValue: decryptProviderSecret(row.encrypted_secret || row.secret_encrypted, row.secret_key_id),
+        webhookSecret: decryptProviderSecret(row.encrypted_webhook_secret || row.webhook_secret_encrypted, row.webhook_secret_key_id),
+        metadata: meta,
+      };
+      const testResult = await testProviderLiveConnection(decryptedCfg);
+      return res.json({ success: true, testResult });
     } catch (err) {
       handleV1CommError(res, err, 'Failed to test provider connection.');
     }
@@ -338,10 +340,10 @@ v1CommunicationRouter.get(
     res.json({
       success: true,
       webhooks: [
-        { channel: 'WHATSAPP', path: '/api/webhooks/communications/whatsapp', signatureHeader: 'X-Hub-Signature-256', algorithm: 'HMAC-SHA256' },
-        { channel: 'SMS', path: '/api/webhooks/communications/sms', signatureHeader: 'X-Webhook-Signature', algorithm: 'HMAC-SHA256' },
-        { channel: 'TELEGRAM', path: '/api/webhooks/communications/telegram', signatureHeader: 'X-Telegram-Bot-Api-Secret-Token', algorithm: 'CONSTANT_TIME_SECRET' },
-        { channel: 'EMAIL', path: '/api/webhooks/communications/email', signatureHeader: 'X-Webhook-Signature', algorithm: 'HMAC-SHA256' },
+        { channel: 'WHATSAPP', path: '/api/webhooks/communications/meta_whatsapp', aliasPath: '/api/webhooks/communications/whatsapp', signatureHeader: 'X-Hub-Signature-256', algorithm: 'HMAC-SHA256' },
+        { channel: 'SMS', path: '/api/webhooks/communications/india_dlt_sms', aliasPath: '/api/webhooks/communications/sms', signatureHeader: 'x-comm-signature-256', algorithm: 'HMAC-SHA256' },
+        { channel: 'TELEGRAM', path: '/api/webhooks/communications/telegram_bot', aliasPath: '/api/webhooks/communications/telegram', signatureHeader: 'X-Telegram-Bot-Api-Secret-Token', algorithm: 'CONSTANT_TIME_SECRET' },
+        { channel: 'EMAIL', path: '/api/webhooks/communications/configurable_email', aliasPath: '/api/webhooks/communications/email', signatureHeader: 'x-comm-signature-256', algorithm: 'HMAC-SHA256' },
       ],
       organizationId: req.tenantContext!.organizationId,
     });

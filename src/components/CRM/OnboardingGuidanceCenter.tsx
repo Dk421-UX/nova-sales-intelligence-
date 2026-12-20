@@ -1,6 +1,11 @@
 import React, { useEffect, useState } from 'react';
-import { Bell, BookOpen, CheckCircle2, Circle, FastForward, Search, ShieldCheck, Sparkles } from 'lucide-react';
+import { ArrowRight, Bell, BookOpen, CheckCircle2, Circle, FastForward, Rocket, Search, ShieldCheck, Sparkles } from 'lucide-react';
 import { api } from '../../services/api.ts';
+import { WorkspaceSectionKey } from '../../utils/appRouter.ts';
+
+interface OnboardingGuidanceCenterProps {
+  onNavigate?: (section: WorkspaceSectionKey) => void;
+}
 
 interface GuideTopic {
   id: string;
@@ -101,7 +106,7 @@ const GUIDANCE_MANUALS: GuideTopic[] = [
   },
 ];
 
-export const OnboardingGuidanceCenter: React.FC = () => {
+export const OnboardingGuidanceCenter: React.FC<OnboardingGuidanceCenterProps> = ({ onNavigate }) => {
   const [onboarding, setOnboarding] = useState<any | null>(null);
   const [savingStep, setSavingStep] = useState<string | null>(null);
   const [query, setQuery] = useState('');
@@ -109,18 +114,48 @@ export const OnboardingGuidanceCenter: React.FC = () => {
   const [unreadCount, setUnreadCount] = useState(0);
   const [priorityFilter, setPriorityFilter] = useState('');
   const [usage, setUsage] = useState<any | null>(null);
+  const [wizardMetrics, setWizardMetrics] = useState<{
+    hasOrgProfile: boolean;
+    hasCustomers: boolean;
+    customerCount: number;
+    configuredChannels: number;
+    verifiedChannels: number;
+    campaignCount: number;
+  }>({
+    hasOrgProfile: true,
+    hasCustomers: false,
+    customerCount: 0,
+    configuredChannels: 0,
+    verifiedChannels: 0,
+    campaignCount: 0,
+  });
   const [notice, setNotice] = useState<string | null>(null);
 
   const loadLiveState = async () => {
-    const [oRes, nRes, uRes] = await Promise.all([
+    const [oRes, nRes, uRes, cRes, pRes, campRes] = await Promise.all([
       api.getCompanyOnboardingStatus().catch(() => ({ onboarding: null })),
       api.v1ListStaffNotifications({ priority: priorityFilter || undefined, limit: 20 }).catch(() => ({ notifications: [], unreadCount: 0 })),
       api.getAiUsageSummary().catch(() => ({ usage: null })),
+      api.listCustomers({ limit: 1, offset: 0 }).catch(() => ({ totalCount: 0, customers: [] })),
+      api.listExecutionProviders().catch(() => ({ configs: [] })),
+      api.listStudioCampaigns({ limit: 5 }).catch(() => ({ campaigns: [] })),
     ]);
     setOnboarding(oRes.onboarding || null);
     setNotifications(nRes.notifications || []);
     setUnreadCount(nRes.unreadCount || 0);
     setUsage(uRes.usage || null);
+    const configs: any[] = pRes.configs || [];
+    const configuredChannels = configs.filter(c => c.isEnabled && (c.hasSecret || c.secretMaskedHint)).length;
+    const verifiedChannels = configs.filter(c => c.isEnabled && c.senderVerified).length;
+    const totalCustomers = Number(cRes.totalCount ?? (cRes.customers || []).length ?? 0);
+    setWizardMetrics({
+      hasOrgProfile: true,
+      hasCustomers: totalCustomers > 0,
+      customerCount: totalCustomers,
+      configuredChannels,
+      verifiedChannels,
+      campaignCount: (campRes.campaigns || []).length,
+    });
   };
 
   useEffect(() => {
@@ -159,8 +194,149 @@ export const OnboardingGuidanceCenter: React.FC = () => {
   const steps: any[] = onboarding?.steps || [];
   const pct: number = onboarding?.completionPercent ?? 0;
 
+  const sevenStepWizard: Array<{
+    num: number;
+    title: string;
+    detail: string;
+    ready: boolean;
+    actionLabel: string;
+    target: WorkspaceSectionKey;
+  }> = [
+    {
+      num: 1,
+      title: 'Company Profile',
+      detail: 'Workspace identity, industry vertical, branding, and locale.',
+      ready: wizardMetrics.hasOrgProfile,
+      actionLabel: 'Review Settings',
+      target: 'SETTINGS',
+    },
+    {
+      num: 2,
+      title: 'Administrator Configuration',
+      detail: 'Verify Owner/Admin role access and invite team members.',
+      ready: true,
+      actionLabel: 'Manage Team',
+      target: 'TEAM',
+    },
+    {
+      num: 3,
+      title: 'Customer Data Import',
+      detail: wizardMetrics.hasCustomers
+        ? `${wizardMetrics.customerCount} customer record(s) active in this workspace.`
+        : 'Import Excel/CSV customer records or add your first customers.',
+      ready: wizardMetrics.hasCustomers,
+      actionLabel: 'Open Data Hub',
+      target: 'INGESTION',
+    },
+    {
+      num: 4,
+      title: 'Communication Channel Setup',
+      detail:
+        wizardMetrics.configuredChannels > 0
+          ? `${wizardMetrics.configuredChannels} channel credential(s) stored in AES-256-GCM vault.`
+          : 'Configure WhatsApp, Email, SMS, or Telegram in Integration Center.',
+      ready: wizardMetrics.configuredChannels > 0,
+      actionLabel: 'Open Integrations',
+      target: 'INTEGRATIONS',
+    },
+    {
+      num: 5,
+      title: 'Integration Verification',
+      detail:
+        wizardMetrics.verifiedChannels > 0
+          ? `${wizardMetrics.verifiedChannels} provider(s) passed live verification.`
+          : 'Run live Test Connection on at least one configured channel.',
+      ready: wizardMetrics.verifiedChannels > 0,
+      actionLabel: 'Verify Channels',
+      target: 'INTEGRATIONS',
+    },
+    {
+      num: 6,
+      title: 'First Campaign Test',
+      detail:
+        wizardMetrics.campaignCount > 0
+          ? `${wizardMetrics.campaignCount} campaign(s) drafted or executed.`
+          : 'Use the 10-step Campaign Wizard to preview and send a safe test message.',
+      ready: wizardMetrics.campaignCount > 0,
+      actionLabel: 'Open Campaign Wizard',
+      target: 'CAMPAIGNS',
+    },
+    {
+      num: 7,
+      title: 'Campaign Launch Readiness',
+      detail:
+        wizardMetrics.hasCustomers && wizardMetrics.verifiedChannels > 0
+          ? 'Ready for live tenant-isolated multi-channel campaigns.'
+          : 'Complete Steps 3 and 5 before authorizing live customer broadcasts.',
+      ready: wizardMetrics.hasCustomers && wizardMetrics.verifiedChannels > 0,
+      actionLabel: 'Launch Campaigns',
+      target: 'CAMPAIGNS',
+    },
+  ];
+  const wizardDoneCount = sevenStepWizard.filter(s => s.ready).length;
+  const wizardPct = Math.round((wizardDoneCount / sevenStepWizard.length) * 100);
+
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: '1.1rem' }}>
+      {/* 7-Step Self-Service Company Onboarding Wizard */}
+      <div className="card" style={{ padding: '1.15rem', display: 'flex', flexDirection: 'column', gap: '0.85rem', border: '1px solid rgba(212,175,55,0.3)' }}>
+        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '0.5rem' }}>
+          <div>
+            <h3 style={{ margin: 0, color: '#fff', fontSize: '1.04rem', display: 'flex', alignItems: 'center', gap: '0.45rem' }}>
+              <Rocket size={17} color="#d4af37" /> 7-Step Company Onboarding Wizard ({wizardPct}% Live Readiness)
+            </h3>
+            <div style={{ fontSize: '0.8rem', color: 'var(--text-muted)', marginTop: 2 }}>
+              Automatically evaluated from your live workspace data, encrypted integration vault, and campaign activity.
+            </div>
+          </div>
+          <span style={{ fontSize: '0.8rem', fontWeight: 700, color: wizardPct === 100 ? '#34d399' : '#fbbf24' }}>
+            {wizardDoneCount} / {sevenStepWizard.length} Milestones Ready
+          </span>
+        </div>
+
+        <div style={{ height: 8, borderRadius: 999, background: 'rgba(148,163,184,0.2)', overflow: 'hidden' }}>
+          <div style={{ width: `${wizardPct}%`, height: '100%', background: 'linear-gradient(90deg, #d4af37, #34d399)', transition: 'width 0.25s ease' }} />
+        </div>
+
+        <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(min(250px, 100%), 1fr))', gap: '0.65rem' }}>
+          {sevenStepWizard.map(item => (
+            <div
+              key={item.num}
+              style={{
+                padding: '0.8rem 0.9rem',
+                borderRadius: 9,
+                background: item.ready ? 'rgba(16,185,129,0.08)' : 'rgba(15,23,42,0.6)',
+                border: `1px solid ${item.ready ? 'rgba(52,211,153,0.35)' : 'rgba(148,163,184,0.18)'}`,
+                display: 'flex',
+                flexDirection: 'column',
+                gap: '0.4rem',
+              }}
+            >
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '0.4rem' }}>
+                <span style={{ display: 'inline-flex', alignItems: 'center', gap: '0.4rem', color: '#fff', fontSize: '0.85rem', fontWeight: 600 }}>
+                  {item.ready ? <CheckCircle2 size={15} color="#34d399" /> : <Circle size={15} color="#94a3b8" />}
+                  {item.num}. {item.title}
+                </span>
+                <span style={{ fontSize: '0.68rem', fontWeight: 700, color: item.ready ? '#34d399' : '#fbbf24' }}>
+                  {item.ready ? 'READY' : 'NEXT'}
+                </span>
+              </div>
+              <div style={{ fontSize: '0.76rem', color: '#cbd5e1', lineHeight: 1.4 }}>{item.detail}</div>
+              {onNavigate && (
+                <button
+                  type="button"
+                  className="btn btn-secondary btn-sm"
+                  style={{ marginTop: 'auto', alignSelf: 'flex-start', fontSize: '0.74rem' }}
+                  onClick={() => onNavigate(item.target)}
+                >
+                  {item.actionLabel} <ArrowRight size={12} />
+                </button>
+              )}
+            </div>
+          ))}
+        </div>
+      </div>
+
       {/* Staff Notification Center */}
       <div className="card" style={{ padding: '1.15rem', display: 'flex', flexDirection: 'column', gap: '0.75rem' }}>
         <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '0.5rem' }}>

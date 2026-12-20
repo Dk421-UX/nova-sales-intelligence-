@@ -1,5 +1,5 @@
 import { config } from '../config.ts';
-import { validatePostgresConnectionString } from '../db/postgres/pool.ts';
+import { resolvePostgresTlsCaConfig, validatePostgresConnectionString } from '../db/postgres/pool.ts';
 import { isMasterEncryptionKeyConfigured } from '../services/communications/providers/credentialVault.ts';
 import { validatePublicOrigin } from '../services/relationship/publicUrlPolicy.ts';
 
@@ -92,6 +92,19 @@ export function validateEnvironment(): EnvValidationResult {
       }
       for (const w of connValidation.warnings) {
         warnings.push(w);
+      }
+      if (postgresSslEnabled) {
+        const isSupa = connValidation.metadata.isSupabasePooler || /\.supabase\.co$/i.test(connValidation.metadata.host || '');
+        const caInfo = resolvePostgresTlsCaConfig({ isSupabaseHost: isSupa });
+        if (caInfo.error) {
+          errors.push(caInfo.error);
+        } else if (caInfo.warning) {
+          warnings.push(caInfo.warning);
+        } else if (isSupa && caInfo.certificates.length === 0) {
+          warnings.push(
+            'Supabase PostgreSQL TLS is enabled without a loaded Supabase Root CA (prod-ca-2021.crt). If you encounter SELF_SIGNED_CERT_IN_CHAIN, provide prod-ca-2021.crt via DATABASE_CA_CERT_PATH, DATABASE_CA_CERT, or DATABASE_CA_CERT_BASE64 (do NOT disable TLS).'
+          );
+        }
       }
     }
     if (isProduction && !postgresSslEnabled) {

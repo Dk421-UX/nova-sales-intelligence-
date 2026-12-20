@@ -15,7 +15,7 @@ import { isPostgresEnabled } from '../../db/postgres/pool.ts';
 import { withPostgresTransaction } from '../../db/postgres/transaction.ts';
 import { assertStaffContext, runScopedRead, runScopedWrite, ScopeContext } from '../../repositories/types.ts';
 import { isWithinQuietHours, universalCommEngine } from '../communications/universalCommEngine.ts';
-import { webPushService } from '../communications/webPushService.ts';
+import { mapEventTypeToStaffCategory, webPushService } from '../communications/webPushService.ts';
 import { TenantDomainError } from '../tenant/types.ts';
 
 export type NotificationPriority = 'CRITICAL' | 'IMPORTANT' | 'RELEVANT' | 'INFORMATIONAL';
@@ -168,7 +168,7 @@ export const notificationIntelligenceService = {
               recipientAddress: sub.endpoint,
               subject: input.title,
               bodyText: input.body,
-              payload: { deepLink: input.deepLink || null, notificationId: id, priority },
+              payload: { deepLink: input.deepLink || null, notificationId: id, priority, p256dh: sub.p256dh, authSecret: sub.authSecret },
               idempotencyKey: input.dedupeKey ? `push:${input.dedupeKey}:${sub.id}` : `push:${id}:${sub.id}`,
               nowDate: input.nowDate,
             });
@@ -178,6 +178,52 @@ export const notificationIntelligenceService = {
               webPushQueued = true;
             }
           }
+        }
+      }
+    }
+
+    // Attempt Priority 1 native Web Push for STAFF notifications (respecting per-user preferences & categories)
+    if (input.audienceType === 'STAFF') {
+      const categoryKey = mapEventTypeToStaffCategory(input.eventType);
+      const staffSubs = await webPushService.listActiveStaffSubscriptions(ctx, input.userId || null);
+      if (staffSubs.length === 0) {
+        fallbackReason = 'No active staff browser push subscriptions registered; stored in-app.';
+      } else {
+        const prefCache = new Map<string, Awaited<ReturnType<typeof webPushService.getStaffPreferences>>>();
+        for (const sub of staffSubs.slice(0, 15)) {
+          let prefs = prefCache.get(sub.userId);
+          if (!prefs) {
+            prefs = await webPushService.getStaffPreferences(ctx, sub.userId);
+            prefCache.set(sub.userId, prefs);
+          }
+          if (!prefs.pushEnabled || !prefs.categories[categoryKey]) continue;
+          const enq = await universalCommEngine.enqueueMessage(ctx, {
+            customerId: null,
+            channel: 'WEB_PUSH',
+            messageCategory: 'STAFF_NOTIFICATION',
+            recipientAddress: sub.endpoint,
+            subject: input.title,
+            bodyText: input.body,
+            payload: {
+              deepLink: input.deepLink || '/notifications',
+              notificationId: id,
+              priority,
+              category: categoryKey,
+              playSound: prefs.soundEnabled,
+              p256dh: sub.p256dh,
+              authSecret: sub.authSecret,
+            },
+            idempotencyKey: input.dedupeKey ? `staffpush:${input.dedupeKey}:${sub.id}` : `staffpush:${id}:${sub.id}`,
+            nowDate: input.nowDate,
+          });
+          if (!enq.suppressed) {
+            deliveryChannel = 'WEB_PUSH';
+            outboxMessageId = enq.message.id;
+            webPushQueued = true;
+          }
+        }
+        if (!webPushQueued) {
+          fallbackReason = `Staff browser push skipped per user notification preferences (${categoryKey}); stored in-app.`;
         }
       }
     }
@@ -467,5 +513,119 @@ export const notificationIntelligenceService = {
     return db
       .prepare(`UPDATE viyaan_notifications SET is_read = 1, read_at = ? WHERE organization_id = ? AND audience_type = 'STAFF' AND is_read = 0`)
       .run(now, organizationId).changes;
+  },
+
+  async clearStaffNotifications(ctx: ScopeContext): Promise<number> {
+    assertStaffContext(ctx);
+    const userId = 'userId' in ctx && ctx.userId ? ctx.userId : null;
+    if (isPostgresEnabled()) {
+      return runScopedWrite(ctx, async db => {
+        const res = userId
+          ? await db.query(
+              `DELETE FROM viyaan_notifications WHERE organization_id = $1::uuid AND audience_type = 'STAFF' AND (user_id IS NULL OR user_id = $2)`,
+              [ctx.organizationId, userId]
+            )
+          : await db.query(
+              `DELETE FROM viyaan_notifications WHERE organization_id = $1::uuid AND audience_type = 'STAFF'`,
+              [ctx.organizationId]
+            );
+        return res.rowCount || 0;
+      });
+    }
+    const db = getDb();
+    return userId
+      ? db
+          .prepare(`DELETE FROM viyaan_notifications WHERE organization_id = ? AND audience_type = 'STAFF' AND (user_id IS NULL OR user_id = ?)`)
+          .run(ctx.organizationId, userId).changes
+      : db
+          .prepare(`DELETE FROM viyaan_notifications WHERE organization_id = ? AND audience_type = 'STAFF'`)
+          .run(ctx.organizationId).changes;
+  },
+
+  /**
+   * Executes a REAL end-to-end encrypted Web Push test for the requesting staff user's active devices.
+   * Never fakes success with an in-app toast when no browser push subscription is active or push service rejects it.
+   */
+  async sendTestPushForStaff(
+    ctx: ScopeContext,
+    fetchImpl?: typeof fetch
+  ): Promise<{
+    notification: NotificationRecord;
+    totalDevices: number;
+    deliveredDevices: number;
+    expiredDevices: number;
+    failedDevices: number;
+    results: Array<{
+      subscriptionId: string;
+      deviceLabel: string | null;
+      status: 'ACCEPTED_BY_PUSH_SERVICE' | 'EXPIRED' | 'FAILED';
+      errorCode?: string;
+      errorMessage?: string;
+    }>;
+  }> {
+    assertStaffContext(ctx);
+    const userId = 'userId' in ctx && ctx.userId ? ctx.userId : null;
+    if (!userId) {
+      throw new TenantDomainError(401, 'STAFF_USER_REQUIRED', 'Authenticated staff user is required.');
+    }
+    const subs = await webPushService.listActiveStaffSubscriptions(ctx, userId);
+    const prefs = await webPushService.getStaffPreferences(ctx, userId);
+    const emitted = await this.emitNotification(ctx, {
+      audienceType: 'STAFF',
+      userId,
+      eventType: 'SYSTEM_ALERT',
+      priority: 'RELEVANT',
+      title: 'VIYAAN AI — Verified Web Push Test',
+      body: `End-to-end encrypted RFC 8291 Web Push verified at ${new Date().toLocaleTimeString()}. Click to open Notifications.`,
+      deepLink: `/workspaces/${ctx.organizationId}/notifications`,
+      metadata: { isTestPush: true },
+    });
+
+    const results: Array<{
+      subscriptionId: string;
+      deviceLabel: string | null;
+      status: 'ACCEPTED_BY_PUSH_SERVICE' | 'EXPIRED' | 'FAILED';
+      errorCode?: string;
+      errorMessage?: string;
+    }> = [];
+    let deliveredDevices = 0;
+    let expiredDevices = 0;
+    let failedDevices = 0;
+
+    for (const sub of subs) {
+      const res = await webPushService.dispatchWebPush({
+        organizationId: ctx.organizationId,
+        endpoint: sub.endpoint,
+        p256dh: sub.p256dh,
+        authSecret: sub.authSecret,
+        title: emitted.notification.title,
+        body: emitted.notification.body,
+        url: emitted.notification.deepLink,
+        tag: `viyaan-test-${Date.now()}`,
+        category: 'systemAlert',
+        playSound: prefs.soundEnabled,
+        isMock: process.env.NODE_ENV === 'test' && !fetchImpl,
+        fetchImpl,
+      });
+      if (res.accepted) deliveredDevices++;
+      else if (res.pushDeliveryStatus === 'EXPIRED') expiredDevices++;
+      else failedDevices++;
+      results.push({
+        subscriptionId: sub.id,
+        deviceLabel: sub.deviceLabel,
+        status: res.pushDeliveryStatus,
+        errorCode: res.errorCode,
+        errorMessage: res.errorMessage,
+      });
+    }
+
+    return {
+      notification: emitted.notification,
+      totalDevices: subs.length,
+      deliveredDevices,
+      expiredDevices,
+      failedDevices,
+      results,
+    };
   },
 };

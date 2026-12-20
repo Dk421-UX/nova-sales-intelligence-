@@ -1,13 +1,24 @@
-// VIYAAN CONNECT — Standards-based Web Push Service Worker
-// Handles push payloads, tag deduplication, and deep-link navigation to the exact customer Personal Space.
+// VIYAAN AI + VIYAAN CONNECT — Standards-Based Web Push Service Worker (RFC 8291 / RFC 8292)
+// Handles encrypted push payloads, tag deduplication, deep-link routing (with query params),
+// subscription renewal (pushsubscriptionchange), and opt-in in-app notification sound bridge.
+
+self.addEventListener('install', () => {
+  self.skipWaiting();
+});
+
+self.addEventListener('activate', event => {
+  event.waitUntil(self.clients.claim());
+});
 
 self.addEventListener('push', event => {
   let data = {
-    title: 'New Update',
-    body: 'You have a new update in your personal space.',
+    title: 'VIYAAN AI Notification',
+    body: 'You have a new update in your workspace.',
     url: '/',
     icon: '/viyaan-ai-logo.png',
     tag: undefined,
+    category: 'systemAlert',
+    playSound: false,
   };
   try {
     if (event.data) {
@@ -18,6 +29,8 @@ self.addEventListener('push', event => {
         url: typeof parsed.url === 'string' && parsed.url.trim() ? parsed.url.trim() : data.url,
         icon: typeof parsed.icon === 'string' && parsed.icon.trim() ? parsed.icon.trim() : data.icon,
         tag: typeof parsed.tag === 'string' && parsed.tag.trim() ? parsed.tag.trim() : undefined,
+        category: typeof parsed.category === 'string' ? parsed.category : 'systemAlert',
+        playSound: Boolean(parsed.playSound),
       };
     }
   } catch {
@@ -30,30 +43,76 @@ self.addEventListener('push', event => {
     body: data.body,
     icon: data.icon,
     badge: data.icon,
-    data: { url: data.url },
-    renotify: false,
+    data: { url: data.url, category: data.category },
+    renotify: Boolean(data.tag),
+    silent: false,
   };
   if (data.tag) {
     options.tag = data.tag;
   }
 
-  event.waitUntil(self.registration.showNotification(data.title, options));
+  event.waitUntil(
+    Promise.all([
+      self.registration.showNotification(data.title, options),
+      self.clients.matchAll({ type: 'window', includeUncontrolled: true }).then(clientList => {
+        for (const client of clientList) {
+          client.postMessage({
+            type: 'VIYAAN_PUSH_RECEIVED',
+            payload: data,
+          });
+        }
+      }),
+    ])
+  );
 });
 
 self.addEventListener('notificationclick', event => {
   event.notification.close();
-  const targetUrl = (event.notification && event.notification.data && event.notification.data.url) || '/';
+  const rawTarget = (event.notification && event.notification.data && event.notification.data.url) || '/';
+  const resolvedUrl = new URL(rawTarget, self.location.origin).href;
+
   event.waitUntil(
     self.clients.matchAll({ type: 'window', includeUncontrolled: true }).then(clientList => {
       for (const client of clientList) {
-        if (client.url.endsWith(targetUrl) && 'focus' in client) {
-          return client.focus();
-        }
+        try {
+          const clientOrigin = new URL(client.url).origin;
+          if (clientOrigin === self.location.origin && 'focus' in client) {
+            if (client.url !== resolvedUrl && 'navigate' in client) {
+              return client.navigate(resolvedUrl).then(() => client.focus());
+            }
+            return client.focus();
+          }
+        } catch {}
       }
       if (self.clients.openWindow) {
-        return self.clients.openWindow(targetUrl);
+        return self.clients.openWindow(resolvedUrl);
       }
       return undefined;
     })
+  );
+});
+
+self.addEventListener('pushsubscriptionchange', event => {
+  event.waitUntil(
+    (async () => {
+      try {
+        const appServerKey = event.oldSubscription?.options?.applicationServerKey;
+        const newSub = appServerKey
+          ? await self.registration.pushManager.subscribe({
+              userVisibleOnly: true,
+              applicationServerKey: appServerKey,
+            })
+          : null;
+        const clients = await self.clients.matchAll({ type: 'window', includeUncontrolled: true });
+        for (const client of clients) {
+          client.postMessage({
+            type: 'VIYAAN_PUSH_SUBSCRIPTION_CHANGED',
+            subscription: newSub ? newSub.toJSON() : null,
+          });
+        }
+      } catch {
+        // Browser will prompt re-subscription on next open
+      }
+    })()
   );
 });

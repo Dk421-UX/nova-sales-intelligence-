@@ -624,7 +624,7 @@ export const universalCommEngine = {
 
       const initialStatus: OutboxMessageStatus = policy.allowed ? 'PENDING' : 'SUPPRESSED';
       const id = `cmsg_${crypto.randomUUID().slice(0, 12)}`;
-      return runScopedWrite(ctx, async db => {
+      const pgOut = await runScopedWrite(ctx, async db => {
         const res = await db.query<any>(
           `INSERT INTO comm_outbox_messages (
              id, organization_id, customer_id, channel, provider_name, message_category,
@@ -674,6 +674,10 @@ export const universalCommEngine = {
         );
         return { message: mapOutboxRow(res.rows[0]), deduplicated: false, suppressed: !policy.allowed };
       });
+      if (!pgOut.suppressed && !pgOut.deduplicated) {
+        import('../../workers/commWorker.ts').then(m => m.triggerInProcessCommWorkerDrain()).catch(() => {});
+      }
+      return pgOut;
     }
 
     const db = getDb();
@@ -762,6 +766,9 @@ export const universalCommEngine = {
     })();
 
     const row = db.prepare(`SELECT * FROM comm_outbox_messages WHERE id = ?`).get(id);
+    if (initialStatus === 'PENDING') {
+      import('../../workers/commWorker.ts').then(m => m.triggerInProcessCommWorkerDrain()).catch(() => {});
+    }
     return {
       message: mapOutboxRow(row),
       deduplicated: false,
@@ -796,12 +803,16 @@ export const universalCommEngine = {
       const res = await webPushService.dispatchWebPush({
         organizationId: msg.organizationId,
         endpoint: msg.recipientAddress,
-        subject: 'mailto:notifications@viyaan.ai',
+        p256dh: typeof msg.payload?.p256dh === 'string' ? msg.payload.p256dh : null,
+        authSecret: typeof msg.payload?.authSecret === 'string' ? msg.payload.authSecret : null,
+        subject: process.env.VAPID_SUBJECT || 'mailto:notifications@viyaan.ai',
         title: msg.subject || 'Notification',
         body: msg.bodyText,
         url: typeof msg.payload?.deepLink === 'string' ? msg.payload.deepLink : null,
         tag: typeof msg.payload?.updateId === 'string' ? `upd:${msg.payload.updateId}` : `notif:${msg.id}`,
         icon: typeof msg.payload?.icon === 'string' ? msg.payload.icon : null,
+        category: typeof msg.payload?.category === 'string' ? msg.payload.category : null,
+        playSound: Boolean(msg.payload?.playSound),
         isMock: process.env.NODE_ENV === 'test' || msg.providerName.includes('mock'),
       });
       accepted = res.accepted;
