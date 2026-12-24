@@ -18,6 +18,7 @@ import {
   DEFAULT_CUSTOMER_INTELLIGENCE_CONFIG,
   parsePurchaseDate,
 } from '../services/customer/purchaseAndCohortEngine.ts';
+import { evaluateExplainableRetention } from '../services/intelligence/explainableRetentionEngine.ts';
 import { TenantDomainError } from '../services/tenant/types.ts';
 import { auditRepository } from './auditRepository.ts';
 import { assertStaffContext, runScopedRead, runScopedWrite, ScopeContext } from './types.ts';
@@ -301,6 +302,8 @@ function assembleCustomer360PgPayload(
     matchingRuns: any[];
     campaignSnapshots: any[];
     connectInteractions: any[];
+    replyClassifications?: any[];
+    automationRuns?: any[];
     intelCfg: CustomerIntelligenceConfig;
   },
   timelinePagination: { offset?: number; limit?: number }
@@ -374,6 +377,8 @@ function assembleCustomer360PgPayload(
       consents: datasets.consents,
       connectInteractions: datasets.connectInteractions,
       campaignInteractions: datasets.execItems,
+      replyClassifications: datasets.replyClassifications || [],
+      automationRuns: datasets.automationRuns || [],
     },
     timelinePagination
   );
@@ -425,7 +430,54 @@ function assembleCustomer360PgPayload(
     datasets.intelCfg.priorityWeights
   );
 
-  return {
+  const explainableRetention = evaluateExplainableRetention({
+    id: String(datasets.customer?.id || customerId),
+    customerName: String(datasets.customer?.customer_name || 'Customer'),
+    city: datasets.customer?.city ?? null,
+    status: String(datasets.customer?.customer_status || 'ACTIVE'),
+    createdAt: String(datasets.customer?.created_at || new Date().toISOString()),
+    purchases: (datasets.purchases || []).map((p: any) => ({
+      id: String(p.id),
+      amount: p.amount !== null && p.amount !== undefined ? Number(p.amount) : null,
+      projectName: p.project_name || p.project_name_raw || null,
+      occurredAt: String(p.purchase_date || p.created_at || new Date().toISOString()),
+      status: String(p.transaction_status || 'RECORDED'),
+    })),
+    activities: (datasets.activities || []).map((a: any) => ({
+      id: String(a.id),
+      activityType: String(a.activity_type || 'ACTIVITY'),
+      title: String(a.title || ''),
+      occurredAt: String(a.occurred_at || a.created_at || new Date().toISOString()),
+    })),
+    followups: (datasets.followups || []).map((f: any) => ({
+      id: String(f.id),
+      title: String(f.title || 'Follow-up'),
+      status: String(f.status || 'PENDING'),
+      dueAt: String(f.due_at || ''),
+      priority: String(f.category || 'MEDIUM'),
+    })),
+    replies: (datasets.replyClassifications || []).map((r: any) => ({
+      id: String(r.id),
+      intent: String(r.reviewed_intent || r.intent || 'UNCERTAIN'),
+      channel: String(r.channel || 'PORTAL'),
+      createdAt: String(r.created_at || new Date().toISOString()),
+      messageText: String(r.message_text || ''),
+    })),
+    outboundMessages: mergedComms
+      .filter((m: any) => !m.reply_text)
+      .map((m: any) => ({
+        id: String(m.id),
+        channel: String(m.channel_type || m.channel || 'EMAIL'),
+        status: String(m.delivery_status || m.status || 'PENDING'),
+        createdAt: String(m.sent_at || m.created_at || new Date().toISOString()),
+      })),
+  });
+
+  // Stage 2A keeps its original 24 enumerable top-level keys as a stable
+  // compatibility contract. Stage 3C–3E data remains available to internal
+  // callers and is explicitly serialized by the HTTP route below, but does
+  // not silently change Object.keys()/spread consumers of the legacy shape.
+  const payload = {
     customer: datasets.customer,
     contacts: datasets.contacts,
     purchases: datasets.purchases,
@@ -437,6 +489,9 @@ function assembleCustomer360PgPayload(
     activities: datasets.activities,
     followups: datasets.followups,
     recommendations: datasets.recommendations,
+    replyClassifications: datasets.replyClassifications || [],
+    automationRuns: datasets.automationRuns || [],
+    explainableRetention,
     preferences,
     consents: datasets.consents,
     communications: mergedComms,
@@ -451,6 +506,15 @@ function assembleCustomer360PgPayload(
     purchaseCohort,
     relationshipPriority,
   };
+
+  Object.defineProperties(payload, {
+    connectInteractions: { value: datasets.connectInteractions, enumerable: false, configurable: true },
+    replyClassifications: { value: datasets.replyClassifications || [], enumerable: false, configurable: true },
+    automationRuns: { value: datasets.automationRuns || [], enumerable: false, configurable: true },
+    explainableRetention: { value: explainableRetention, enumerable: false, configurable: true },
+  });
+
+  return payload;
 }
 
 export async function executeCustomer360Pg(
@@ -1392,6 +1456,23 @@ export const customerRepository = {
       connectInteractions = [];
     }
 
+    let replyClassifications: any[] = [];
+    let automationRuns: any[] = [];
+    try {
+      replyClassifications = db
+        .prepare(
+          `SELECT * FROM customer_reply_classifications WHERE organization_id = ? AND customer_id = ? ORDER BY created_at DESC LIMIT 25`
+        )
+        .all(ctx.organizationId, customerId) as any[];
+    } catch {}
+    try {
+      automationRuns = db
+        .prepare(
+          `SELECT * FROM retention_automation_runs WHERE organization_id = ? AND customer_id = ? ORDER BY created_at DESC LIMIT 20`
+        )
+        .all(ctx.organizationId, customerId) as any[];
+    } catch {}
+
     const relationshipTimeline = buildUnifiedRelationshipTimeline(
       {
         customer,
@@ -1403,6 +1484,8 @@ export const customerRepository = {
         communications,
         consents,
         connectInteractions,
+        replyClassifications,
+        automationRuns,
       },
       timelinePagination
     );
@@ -1475,6 +1558,49 @@ export const customerRepository = {
       }
     } catch {}
 
+    const explainableRetention = evaluateExplainableRetention({
+      id: String(customer.id),
+      customerName: String(customer.customer_name || 'Customer'),
+      city: customer.city ?? null,
+      status: String(customer.customer_status || 'ACTIVE'),
+      createdAt: String(customer.created_at || new Date().toISOString()),
+      purchases: (purchases || []).map((p: any) => ({
+        id: String(p.id),
+        amount: p.amount !== null && p.amount !== undefined ? Number(p.amount) : null,
+        projectName: p.project_name || p.project_name_raw || null,
+        occurredAt: String(p.purchase_date || p.created_at || new Date().toISOString()),
+        status: String(p.transaction_status || 'RECORDED'),
+      })),
+      activities: (activities || []).map((a: any) => ({
+        id: String(a.id),
+        activityType: String(a.activity_type || 'ACTIVITY'),
+        title: String(a.title || ''),
+        occurredAt: String(a.occurred_at || a.created_at || new Date().toISOString()),
+      })),
+      followups: (followups || []).map((f: any) => ({
+        id: String(f.id),
+        title: String(f.title || 'Follow-up'),
+        status: String(f.status || 'PENDING'),
+        dueAt: String(f.due_at || ''),
+        priority: String(f.category || 'MEDIUM'),
+      })),
+      replies: replyClassifications.map((r: any) => ({
+        id: String(r.id),
+        intent: String(r.reviewed_intent || r.intent || 'UNCERTAIN'),
+        channel: String(r.channel || 'PORTAL'),
+        createdAt: String(r.created_at || new Date().toISOString()),
+        messageText: String(r.message_text || ''),
+      })),
+      outboundMessages: (communications || [])
+        .filter((m: any) => !m.reply_text)
+        .map((m: any) => ({
+          id: String(m.id),
+          channel: String(m.channel_type || m.channel || 'EMAIL'),
+          status: String(m.delivery_status || m.status || 'PENDING'),
+          createdAt: String(m.sent_at || m.created_at || new Date().toISOString()),
+        })),
+    });
+
     return {
       customer,
       assignedEmployee,
@@ -1489,6 +1615,9 @@ export const customerRepository = {
       activities,
       followups,
       recommendations,
+      replyClassifications,
+      automationRuns,
+      explainableRetention,
       preferences,
       consents,
       communications,

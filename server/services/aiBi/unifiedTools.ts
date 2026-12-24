@@ -5,11 +5,20 @@ import { communicationRepository } from '../../repositories/communicationReposit
 import { customerRepository } from '../../repositories/customerRepository.ts';
 import { dataIntelligenceRepository } from '../../repositories/dataIntelligenceRepository.ts';
 import { executionRepository } from '../../repositories/executionRepository.ts';
+import { ingestionRepository } from '../../repositories/ingestionRepository.ts';
 import { intelligenceRepository } from '../../repositories/intelligenceRepository.ts';
 import { qualityRepository } from '../../repositories/qualityRepository.ts';
 import { retentionRepository } from '../../repositories/retentionRepository.ts';
 import { runScopedRead, ScopeContext } from '../../repositories/types.ts';
+import { customerEngagementEngine } from '../intelligence/customerEngagementEngine.ts';
+import { explainableRetentionEngine } from '../intelligence/explainableRetentionEngine.ts';
+import { salesIntelligenceService } from '../intelligence/salesIntelligenceService.ts';
 import { PermissionKey } from '../tenant/types.ts';
+
+// Keep business figures deterministic across host locales. The API and AI
+// answers use western thousands separators; currency labels remain explicit.
+const formatBusinessNumber = (value: number | null | undefined): string =>
+  value === null || value === undefined ? '' : Number(value).toLocaleString('en-US');
 
 export type UnifiedAiToolName =
   | 'customers_and_lifecycle_summary'
@@ -21,7 +30,15 @@ export type UnifiedAiToolName =
   | 'opportunities_summary'
   | 'notification_enabled_customers'
   | 'customer_relationship_activity_summary'
-  | 'prepare_business_update_draft';
+  | 'prepare_business_update_draft'
+  | 'proactive_attention_and_retention'
+  | 'customer_risk_and_next_action'
+  | 'inbound_reply_engagement_summary'
+  | 'sales_and_revenue_intelligence'
+  | 'project_performance_intelligence'
+  | 'employee_performance_intelligence'
+  | 'management_daily_priorities'
+  | 'excel_workbook_and_import_intelligence';
 
 export interface ToolEvidenceRef {
   sourceType:
@@ -62,7 +79,8 @@ export interface UnifiedToolDefinition {
     | 'realEstateIntelligence'
     | 'campaignStudio'
     | 'communicationExecution'
-    | 'dataIntelligence';
+    | 'dataIntelligence'
+    | 'businessAnalytics';
   requiredPermissions: readonly PermissionKey[];
   description: string;
 }
@@ -128,6 +146,54 @@ export const UNIFIED_AI_TOOL_REGISTRY: Record<UnifiedAiToolName, UnifiedToolDefi
     requiredPermissions: ['org:read', 'projects:read'],
     description: 'Prepares a draft business update and audience review preview without publishing automatically.',
   },
+  proactive_attention_and_retention: {
+    name: 'proactive_attention_and_retention',
+    moduleKey: 'customerIntelligence',
+    requiredPermissions: ['org:read', 'projects:read'],
+    description: 'Explains which customers need attention today, stopped responding, may be losing interest, have unresolved issues, or are repeat-purchase opportunities.',
+  },
+  customer_risk_and_next_action: {
+    name: 'customer_risk_and_next_action',
+    moduleKey: 'customerIntelligence',
+    requiredPermissions: ['org:read', 'projects:read'],
+    description: 'Explains why a specific customer is considered at risk and recommends practical next steps grounded in real records.',
+  },
+  inbound_reply_engagement_summary: {
+    name: 'inbound_reply_engagement_summary',
+    moduleKey: 'customerIntelligence',
+    requiredPermissions: ['org:read', 'projects:read'],
+    description: 'Summarizes recent classified customer replies, complaints, callback requests, and items awaiting human review.',
+  },
+  sales_and_revenue_intelligence: {
+    name: 'sales_and_revenue_intelligence',
+    moduleKey: 'businessAnalytics',
+    requiredPermissions: ['org:read', 'projects:read'],
+    description: 'Deterministic sales totals, booking value vs recognized revenue, monthly/quarterly/YoY comparisons, acquisition conversion, anomalies, and forecast eligibility.',
+  },
+  project_performance_intelligence: {
+    name: 'project_performance_intelligence',
+    moduleKey: 'realEstateIntelligence',
+    requiredPermissions: ['org:read', 'projects:read', 'properties:read'],
+    description: 'Project-wise sales ranking, authoritative unsold inventory share, and inventory freshness.',
+  },
+  employee_performance_intelligence: {
+    name: 'employee_performance_intelligence',
+    moduleKey: 'businessAnalytics',
+    requiredPermissions: ['org:manage'],
+    description: 'Management-only employee follow-up discipline, workload, logged activities, and attributed customer sales with sample-size fairness context.',
+  },
+  management_daily_priorities: {
+    name: 'management_daily_priorities',
+    moduleKey: 'businessAnalytics',
+    requiredPermissions: ['org:read', 'projects:read'],
+    description: 'Executive daily briefing combining urgent retention risks, overdue follow-ups, sales anomalies, and operational priorities.',
+  },
+  excel_workbook_and_import_intelligence: {
+    name: 'excel_workbook_and_import_intelligence',
+    moduleKey: 'dataIntelligence',
+    requiredPermissions: ['org:read', 'projects:read'],
+    description: 'Latest Excel/CSV import summaries, workbook contents, data-quality changes, and reconciled XLSX report export links.',
+  },
 };
 
 export function hasRequiredPermissions(
@@ -154,6 +220,77 @@ export function detectCrossModuleTools(question: string): UnifiedAiToolName[] {
   const pushUnique = (t: UnifiedAiToolName) => {
     if (!selected.includes(t)) selected.push(t);
   };
+
+  // Milestone 7: Management daily focus / executive performance briefing
+  if (
+    /\b(what\s+should\s+management\s+focus\s+on|what\s+needs\s+my\s+attention\s+today|biggest\s+operational\s+risks?|how\s+is\s+our\s+business\s+performing)\b/i.test(
+      q
+    )
+  ) {
+    return ['management_daily_priorities'];
+  }
+
+  // Milestone 7: Employee performance intelligence (RBAC-protected org:manage)
+  if (
+    /\b(which\s+employees?\s+need|employee\s+performance|staff\s+performance|sales\s+rep\s+performance|follow-?up\s+discipline|team\s+workload)\b/i.test(
+      q
+    )
+  ) {
+    return ['employee_performance_intelligence'];
+  }
+
+  // Milestone 7: Excel workbook inspection & on-demand reconciled report generation
+  if (
+    /\b(generate\s+(?:a\s+)?(?:sales|retention|customer|project|employee|data[- ]?quality)\s+report|download\s+(?:an?\s+)?(?:excel|xlsx)\s+report|what\s+does\s+this\s+workbook\s+contain|what\s+changed\s+after\s+the\s+latest\s+import|which\s+sheets?\s+contain)\b/i.test(
+      q
+    )
+  ) {
+    return ['excel_workbook_and_import_intelligence'];
+  }
+
+  // Milestone 7: Project sales / unsold inventory leadership
+  if (
+    /\b(which\s+project\s+(?:is\s+performing|performs)\s+best|best[- ]performing\s+project|highest\s+unsold\s+inventory|most\s+unsold\s+(?:units?|plots?|inventory))\b/i.test(
+      q
+    )
+  ) {
+    return ['project_performance_intelligence'];
+  }
+
+  // Milestone 7: Sales, revenue, period comparisons, acquisition conversion, and forecast eligibility
+  if (
+    /\b(how\s+much\s+(?:did\s+we\s+sell|revenue\s+did\s+we\s+generate)|compare\s+this\s+(?:month|quarter)\s+with|why\s+did\s+sales\s+decline|sales\s+forecast|forecast\s+next\s+month|which\s+acquisition\s+source\s+converts|conversion\s+rate|gross\s+booking\s+value|recognized\s+revenue)\b/i.test(
+      q
+    )
+  ) {
+    return ['sales_and_revenue_intelligence'];
+  }
+
+  // Focused Stage 3C/3D conversational customer-specific questions (next action / why at risk)
+  const asksSpecificCustomerRiskOrNext =
+    /\b(what\s+should\s+i\s+do\s+next\s+(?:with|for)|next\s+step\s+(?:with|for)|why\s+is\s+.+\s+(?:considered\s+)?at\s+risk|why\s+is\s+this\s+customer\s+(?:considered\s+)?at\s+risk|how\s+should\s+i\s+follow\s+up\s+with)\b/i.test(
+      q
+    );
+  if (asksSpecificCustomerRiskOrNext) {
+    return ['customer_risk_and_next_action'];
+  }
+
+  // Focused Stage 3D proactive retention & attention questions
+  const asksProactiveRetention =
+    /\b(need\w*\s+(?:my\s+|our\s+)?attention|stopped\s+responding|losing\s+interest|likely\s+to\s+purchase\s+again|repeat\s+purchase\s+opportunit|unresolved\s+issues?|personalized\s+follow-?up|who\s+is\s+at\s+risk|customers?\s+at\s+risk)\b/i.test(
+      q
+    );
+  if (asksProactiveRetention) {
+    pushUnique('proactive_attention_and_retention');
+    if (/\b(complaint\w*|repl(?:y|ies)|human\s+review)\b/i.test(q)) {
+      pushUnique('inbound_reply_engagement_summary');
+    }
+    return selected.slice(0, 4);
+  }
+
+  if (/\b(customer\s+repl(?:y|ies)|inbound\s+repl(?:y|ies)|replies\s+(?:need|pending)\s+review|pending\s+review\s+repl|customer\s+complaints?)\b/i.test(q)) {
+    pushUnique('inbound_reply_engagement_summary');
+  }
 
   if (/\b(enabled\s+(?:browser\s+)?notifications?|push\s+subscriptions?|subscribed\s+to\s+notifications?|who\s+has\s+notifications?\s+on)\b/i.test(q)) {
     pushUnique('notification_enabled_customers');
@@ -988,6 +1125,680 @@ export async function executeUnifiedAiTool(
           : [],
         limitations: preview.totalMatched === 0 ? ['No customers currently match this project interest filter.'] : [],
         suggestedNextAction: 'Open Campaigns → Updates to inspect the audience preview, edit the message, and confirm publication.',
+      };
+    }
+
+    case 'proactive_attention_and_retention': {
+      const q = String(options?.question || '');
+      const qLower = q.toLowerCase();
+      const wantsNumbers = /\b(score|scores|table|numbers|breakdown|metrics|exact|count|percentage|ltv|statistics|stats)\b/i.test(qLower);
+
+      const [workspace, engSummary] = await Promise.all([
+        explainableRetentionEngine.assessWorkspace(ctx, { limit: 200 }),
+        customerEngagementEngine.listEngagementSummary(ctx, { limit: 30 }),
+      ]);
+
+      if (workspace.assessments.length === 0) {
+        return {
+          toolName,
+          executed: true,
+          hasData: false,
+          summaryLines: [
+            "There aren't any customer records in your workspace yet, so I can't point out who needs attention or who is ready for a follow-up.",
+          ],
+          calculationNote: 'Checked workspace customer records, activities, follow-ups, purchases, and replies (0 customers found).',
+          evidenceReferences: [],
+          limitations: ['Add or import customers and log interactions so retention intelligence has verified history to work from.'],
+          suggestedNextAction: 'Import or add customers in the Customers workspace.',
+        };
+      }
+
+      const asksRepeat = /\b(purchase\s+again|repeat\s+purchase|buy\s+again|upsell)\b/i.test(qLower);
+      const asksStopped = /\b(stopped\s+responding|unanswered|no\s+reply|not\s+responding)\b/i.test(qLower);
+      const asksUnresolved = /\b(unresolved\s+issues?|complaint\w*|overdue)\b/i.test(qLower);
+      const asksLosingInterest = /\b(losing\s+interest|at\s+risk|churn|going\s+cold)\b/i.test(qLower);
+      const asksPersonalized = /\b(personalized\s+follow-?up|who\s+should\s+receive)\b/i.test(qLower);
+
+      const lines: string[] = [];
+      const refs: ToolEvidenceRef[] = [];
+      const limitations: string[] = [];
+
+      const formatItem = (a: (typeof workspace.assessments)[number]) => {
+        const topRec = a.recommendations[0];
+        if (wantsNumbers) {
+          const scoreStr =
+            a.churnRiskScore !== null && a.engagementScore !== null
+              ? ` | Risk: ${a.churnRiskBand} (${a.churnRiskScore}/100), Engagement: ${a.engagementScore}/100`
+              : ' | Insufficient history for numeric score';
+          const ltvStr = a.estimatedLifetimeValue !== null ? ` | Verified spend: ₹${a.estimatedLifetimeValue.toLocaleString()}` : '';
+          return `• ${a.customerName}${scoreStr}${ltvStr} — ${topRec ? `${topRec.whatWeNoticed} Suggested step: ${topRec.recommendedAction}` : a.humanSummary}`;
+        }
+        return `• ${a.customerName}: ${a.humanSummary}`;
+      };
+
+      const addRefs = (list: typeof workspace.assessments) => {
+        for (const a of list.slice(0, 6)) {
+          refs.push({
+            sourceType: 'CUSTOMER',
+            sourceId: a.customerId,
+            label: `${a.customerName} (${a.churnRiskBand.toLowerCase().replace(/_/g, ' ')})`,
+            organizationScoped: true,
+          });
+        }
+      };
+
+      if (asksRepeat) {
+        const list = workspace.repeatOpportunities.slice(0, 5);
+        if (list.length === 0) {
+          lines.push(
+            "Right now, none of your recorded buyers meet the verified repeat-purchase criteria (a past purchase with healthy recent engagement and no open complaints)."
+          );
+        } else {
+          lines.push(
+            `Based on recorded purchases and recent activity, ${list.length === 1 ? 'this customer looks' : `these ${list.length} customers look`} well-positioned for a thoughtful follow-up or repeat offer (note: this reflects observed patterns, not a guaranteed purchase):`
+          );
+          for (const a of list) lines.push(formatItem(a));
+          addRefs(list);
+        }
+      } else if (asksStopped) {
+        const list = workspace.stoppedResponding.slice(0, 5);
+        if (list.length === 0) {
+          lines.push("Good news — I don't see any customers who have stopped responding to recent outreach or gone quiet beyond 30 days.");
+        } else {
+          lines.push(
+            `Here ${list.length === 1 ? 'is the customer who has' : `are ${list.length} customers who have`} gone quiet or not replied to recent messages:`
+          );
+          for (const a of list) lines.push(formatItem(a));
+          addRefs(list);
+        }
+      } else if (asksUnresolved) {
+        const list = workspace.unresolvedIssues.slice(0, 5);
+        if (list.length === 0) {
+          lines.push('There are no open customer complaints or overdue follow-ups recorded right now.');
+        } else {
+          lines.push(
+            `${list.length === 1 ? 'One customer currently has' : `${list.length} customers currently have`} an open complaint or overdue follow-up that needs resolution:`
+          );
+          for (const a of list) lines.push(formatItem(a));
+          addRefs(list);
+        }
+      } else if (asksLosingInterest || asksPersonalized) {
+        const list = workspace.needsAttention.slice(0, 5);
+        if (list.length === 0) {
+          lines.push("None of your customers currently show clear signs of losing interest based on recorded history.");
+        } else {
+          lines.push(
+            asksPersonalized
+              ? `These ${list.length} customer(s) would benefit most from a personalized check-in right now rather than a generic broadcast:`
+              : `Based on recent activity and follow-up records, ${list.length === 1 ? 'this customer appears' : `these ${list.length} customers appear`} to be cooling off:`
+          );
+          for (const a of list) lines.push(formatItem(a));
+          addRefs(list);
+        }
+      } else {
+        // Default: "Which customers need my attention today?"
+        const urgent = workspace.needsAttention.slice(0, 5);
+        if (urgent.length === 0) {
+          lines.push(
+            'Nothing looks urgent in your customer records today — no open complaints, overdue follow-ups, or high-risk silent accounts.'
+          );
+          if (workspace.repeatOpportunities.length > 0) {
+            lines.push(
+              `If you have time for proactive outreach, ${workspace.repeatOpportunities
+                .slice(0, 2)
+                .map(c => c.customerName)
+                .join(' and ')} ${workspace.repeatOpportunities.length === 1 ? 'is a' : 'are'} strong repeat-buyer check-in candidate(s).`
+            );
+            addRefs(workspace.repeatOpportunities.slice(0, 2));
+          }
+        } else {
+          lines.push(
+            `Here ${urgent.length === 1 ? 'is the customer who needs' : `are the top ${urgent.length} customers who need`} your attention today:`
+          );
+          for (const a of urgent) lines.push(formatItem(a));
+          addRefs(urgent);
+        }
+        if (engSummary.pendingReviewCount > 0) {
+          lines.push(
+            `Also, ${engSummary.pendingReviewCount} recent customer repl${engSummary.pendingReviewCount === 1 ? 'y is' : 'ies are'} flagged for quick human review so nothing gets misclassified.`
+          );
+        }
+      }
+
+      if (workspace.summary.insufficientDataCount > 0) {
+        limitations.push(
+          `${workspace.summary.insufficientDataCount} customer(s) have no recorded interaction history yet, so they were not assigned a risk rating.`
+        );
+      }
+      if (wantsNumbers) {
+        lines.push(workspace.methodologyDisclaimer);
+      }
+
+      return {
+        toolName,
+        executed: true,
+        hasData: true,
+        summaryLines: lines,
+        calculationNote: `Evaluated ${workspace.assessments.length} workspace customers deterministically from recorded activities, follow-ups, purchases, messages, and replies.`,
+        evidenceReferences: refs.length > 0 ? refs : [{ sourceType: 'ANALYTICS', sourceId: ctx.organizationId, label: `Retention Assessment (${workspace.assessments.length} customers)`, organizationScoped: true }],
+        limitations,
+        suggestedNextAction:
+          workspace.needsAttention.length > 0
+            ? `Start with ${workspace.needsAttention[0].customerName} in Customer 360 to review their timeline and follow up directly.`
+            : 'Review Customer Insights → Explainable Retention for the full list.',
+      };
+    }
+
+    case 'customer_risk_and_next_action': {
+      const q = String(options?.question || '');
+      const qLower = q.toLowerCase();
+      const wantsNumbers = /\b(score|scores|table|numbers|breakdown|metrics|exact|count|percentage|ltv|evidence)\b/i.test(qLower);
+
+      // Resolve customer from context.customerId OR exact/partial name mention in the question (strictly tenant-scoped)
+      let targetCustomerId: string | null = options?.customerId || null;
+      let matchedCandidates: Array<{ id: string; customer_name: string }> = [];
+
+      if (!targetCustomerId) {
+        const allCustomers = isPostgresEnabled()
+          ? await runScopedRead(ctx, async db => {
+              const r = await db.query<any>(
+                `SELECT id, customer_name FROM customers WHERE organization_id = $1::uuid AND COALESCE(customer_status, 'ACTIVE') NOT IN ('MERGED', 'DELETED') AND deleted_at IS NULL LIMIT 500`,
+                [ctx.organizationId]
+              );
+              return r.rows;
+            })
+          : (getDb()
+              .prepare(`SELECT id, customer_name FROM customers WHERE organization_id = ? AND COALESCE(customer_status, 'ACTIVE') NOT IN ('MERGED', 'DELETED') AND deleted_at IS NULL LIMIT 500`)
+              .all(ctx.organizationId) as any[]);
+
+        matchedCandidates = allCustomers
+          .filter(c => {
+            const full = String(c.customer_name || '').trim().toLowerCase();
+            if (full.length < 3) return false;
+            if (qLower.includes(full)) return true;
+            const firstToken = full.split(/\s+/)[0];
+            if (firstToken && firstToken.length >= 3) {
+              const tokenRe = new RegExp(`\\b${firstToken.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\b`, 'i');
+              return tokenRe.test(qLower);
+            }
+            return false;
+          })
+          .map(c => ({ id: String(c.id), customer_name: String(c.customer_name) }));
+
+        if (matchedCandidates.length === 1) {
+          targetCustomerId = matchedCandidates[0].id;
+        }
+      }
+
+      if (!targetCustomerId) {
+        if (matchedCandidates.length > 1) {
+          const names = matchedCandidates.slice(0, 5).map(c => c.customer_name).join(', ');
+          return {
+            toolName,
+            executed: true,
+            hasData: true,
+            summaryLines: [
+              `I found more than one customer matching that name (${names}). Which one would you like me to look at?`,
+            ],
+            calculationNote: 'Ambiguous customer name reference — requested clarification instead of guessing.',
+            evidenceReferences: [],
+            limitations: ['Clarification needed to ensure recommendations match the exact customer record.'],
+            suggestedNextAction: `Reply with the customer's full name (for example, "${matchedCandidates[0].customer_name}") or select them in Customer 360.`,
+          };
+        }
+        return {
+          toolName,
+          executed: true,
+          hasData: true,
+          summaryLines: [
+            "I'd be glad to help with that, though I'm not sure which customer you mean yet. Could you share their name or open their profile in Customer 360 so I can check their exact history?",
+          ],
+          calculationNote: 'No customer selected in context or matched by name in the question — asked clarifying question.',
+          evidenceReferences: [],
+          limitations: ['I never guess which customer you mean without a selected profile or name match.'],
+          suggestedNextAction: 'Include the customer name in your question or open their profile in Customer 360.',
+        };
+      }
+
+      const assessment = await explainableRetentionEngine.assessCustomer(ctx, targetCustomerId);
+      const lines: string[] = [];
+
+      if (assessment.churnRiskBand === 'INSUFFICIENT_DATA') {
+        lines.push(assessment.humanSummary);
+        lines.push(assessment.uncertaintyNotice || 'Not enough recorded history is available to assess risk reliably.');
+      } else {
+        lines.push(assessment.humanSummary);
+        const topRec = assessment.recommendations[0];
+        if (topRec && !assessment.humanSummary.includes(topRec.recommendedAction)) {
+          lines.push(`Why this matters: ${topRec.whyItMatters}`);
+          lines.push(`Suggested next step: ${topRec.recommendedAction}`);
+        }
+        if (wantsNumbers) {
+          lines.push(
+            `Supporting details: Risk band ${assessment.churnRiskBand} (${assessment.churnRiskScore}/100), Engagement ${assessment.engagementScore}/100, Recorded purchases: ${assessment.purchaseCount}${
+              assessment.estimatedLifetimeValue !== null ? ` (₹${assessment.estimatedLifetimeValue.toLocaleString()})` : ''
+            }, Overdue follow-ups: ${assessment.overdueFollowupCount}, Unanswered messages: ${assessment.unansweredOutboundCount}.`
+          );
+        }
+      }
+
+      const refs: ToolEvidenceRef[] = [
+        {
+          sourceType: 'CUSTOMER',
+          sourceId: assessment.customerId,
+          label: `${assessment.customerName} (${assessment.churnRiskBand})`,
+          organizationScoped: true,
+        },
+      ];
+      for (const rec of assessment.recommendations.slice(0, 2)) {
+        for (const ev of rec.supportingEvidence.slice(0, 2)) {
+          refs.push({
+            sourceType: ev.source === 'FOLLOWUP' ? 'FOLLOWUP' : ev.source === 'MESSAGE' ? 'EXECUTION' : 'CUSTOMER',
+            sourceId: ev.recordId || assessment.customerId,
+            label: ev.detail,
+            timestamp: ev.occurredAt || null,
+            organizationScoped: true,
+          });
+        }
+      }
+
+      return {
+        toolName,
+        executed: true,
+        hasData: true,
+        summaryLines: lines,
+        calculationNote: `Assessed ${assessment.customerName} deterministically from recorded purchases, activities, follow-ups, messages, and replies.`,
+        evidenceReferences: refs,
+        limitations: assessment.uncertaintyNotice ? [assessment.uncertaintyNotice] : [],
+        suggestedNextAction: assessment.recommendations[0]?.recommendedAction || `Open ${assessment.customerName}'s Customer 360 profile.`,
+      };
+    }
+
+    case 'inbound_reply_engagement_summary': {
+      const summary = await customerEngagementEngine.listEngagementSummary(ctx, { limit: 20 });
+      if (summary.recentReplies.length === 0) {
+        return {
+          toolName,
+          executed: true,
+          hasData: false,
+          summaryLines: ['No inbound customer replies have been recorded in your workspace yet.'],
+          calculationNote: 'Checked customer_reply_classifications for this workspace (0 replies recorded).',
+          evidenceReferences: [],
+          limitations: ['Record customer replies from email, WhatsApp, SMS, Telegram, or portal to enable reply intelligence.'],
+          suggestedNextAction: 'Log or connect inbound customer replies in Customer Retention & Engagement.',
+        };
+      }
+
+      const lines: string[] = [
+        `There ${summary.recentReplies.length === 1 ? 'is 1 recent customer reply' : `are ${summary.recentReplies.length} recent customer replies`} recorded${
+          summary.openComplaints.length > 0 ? `, including ${summary.openComplaints.length} complaint(s)` : ''
+        }${summary.pendingReviewCount > 0 ? ` and ${summary.pendingReviewCount} item(s) waiting for human review` : ''}.`,
+      ];
+      for (const r of summary.recentReplies.slice(0, 4)) {
+        const effIntent = (r.reviewedIntent || r.intent).toLowerCase().replace(/_/g, ' ');
+        lines.push(
+          `• ${r.customerName} (${r.channel}): classified as "${effIntent}"${r.requiresHumanReview && r.reviewStatus === 'PENDING_REVIEW' ? ' (needs human review)' : ''} — "${r.messageText.slice(0, 90)}${r.messageText.length > 90 ? '…' : ''}"`
+        );
+      }
+
+      return {
+        toolName,
+        executed: true,
+        hasData: true,
+        summaryLines: lines,
+        calculationNote: `Summarized ${summary.recentReplies.length} classified inbound replies (${summary.pendingReviewCount} pending human review, ${summary.openComplaints.length} complaints).`,
+        evidenceReferences: summary.recentReplies.slice(0, 4).map(r => ({
+          sourceType: 'CUSTOMER',
+          sourceId: r.customerId,
+          label: `${r.customerName} reply (${r.reviewedIntent || r.intent})`,
+          timestamp: r.createdAt,
+          organizationScoped: true,
+        })),
+        limitations: [
+          'Reply classifications are automated suggestions and are never treated as verified customer commitments without human confirmation.',
+        ],
+        suggestedNextAction:
+          summary.pendingReviewCount > 0
+            ? 'Review pending reply classifications in Customer Insights → Explainable Retention.'
+            : 'Follow up with customers who requested a callback or meeting.',
+      };
+    }
+
+    case 'sales_and_revenue_intelligence': {
+      const q = String(options?.question || '').toLowerCase();
+      const wantsYoy = /\b(yoy|year[- ]over[- ]year|last\s+year)\b/i.test(q);
+      const wantsForecast = /\b(forecast|predict|projection|next\s+month)\b/i.test(q);
+      const wantsQuarter = /\b(quarter|quarterly)\b/i.test(q);
+      const wantsDecline = /\b(why\s+did\s+sales\s+decline|drop|down|decline)\b/i.test(q);
+      const wantsSource = /\b(acquisition\s+source|channel\s+converts|where\s+are\s+we\s+losing\s+leads)\b/i.test(q);
+
+      const report = await salesIntelligenceService.getSalesOverview(ctx, {
+        compare: wantsYoy ? 'yoy' : 'previous_period',
+      });
+      const m = report.metrics;
+      const lines: string[] = [];
+
+      if (report.recordsAnalyzed.purchases === 0 && report.recordsAnalyzed.enquiries === 0) {
+        return {
+          toolName,
+          executed: true,
+          hasData: false,
+          summaryLines: [
+            "There are no recorded sales, bookings, or enquiries in your workspace yet, so I can't compute sales performance or period comparisons.",
+          ],
+          calculationNote: 'Checked customer_purchases and enquiries via deterministic Metric Registry (0 records found).',
+          evidenceReferences: [],
+          limitations: ['Import or record purchase and enquiry data to unlock verified sales intelligence.'],
+          suggestedNextAction: 'Upload a sales workbook in Data Ingestion or record bookings in Customers.',
+        };
+      }
+
+      if (wantsForecast) {
+        const fc = report.forecastEligibility;
+        if (!fc.eligible) {
+          lines.push(
+            `I cannot generate a reliable sales forecast yet (INSUFFICIENT_DATA): ${fc.missingRequirements.join(' ')}`
+          );
+        } else {
+          lines.push(
+            `Deterministic trend projection for ${fc.forecastPeriod} (based on ${fc.historicalMonthsCount} months of recorded history): projected gross booking value is ${report.currency} ${formatBusinessNumber(fc.projectedGrossBookingValue)} (uncertainty range ${report.currency} ${formatBusinessNumber(fc.uncertaintyRange?.low)}–${formatBusinessNumber(fc.uncertaintyRange?.high)}). This is a rule-based moving-average projection, not a guaranteed outcome.`
+          );
+        }
+      } else if (wantsSource) {
+        if (report.acquisitionSources.length === 0) {
+          lines.push('No enquiry acquisition source records exist yet to compare conversion rates across channels.');
+        } else {
+          lines.push(
+            `Lead-to-booking conversion across ${report.recordsAnalyzed.enquiries} recorded enquiry(ies) is ${m.leadToBookingConversionPct !== null ? `${m.leadToBookingConversionPct}%` : 'unavailable'}:`
+          );
+          for (const src of report.acquisitionSources.slice(0, 5)) {
+            lines.push(
+              `• ${src.source}: ${src.enquiryCount} enquiry(ies), ${src.convertedCount} converted (${src.conversionRatePct !== null ? `${src.conversionRatePct}%` : 'N/A'}).`
+            );
+          }
+        }
+      } else if (wantsQuarter && report.quarterlySeries.length >= 2) {
+        const currQ = report.quarterlySeries[report.quarterlySeries.length - 1];
+        const prevQ = report.quarterlySeries[report.quarterlySeries.length - 2];
+        const delta =
+          prevQ.grossBookingValue > 0
+            ? `${(((currQ.grossBookingValue - prevQ.grossBookingValue) / prevQ.grossBookingValue) * 100).toFixed(1)}%`
+            : 'N/A (prior quarter was 0)';
+        lines.push(
+          `Quarter comparison (${currQ.quarter} vs ${prevQ.quarter}): ${currQ.quarter} recorded ${currQ.salesCount} sale(s) with gross booking value ${report.currency} ${formatBusinessNumber(currQ.grossBookingValue)} (recognized completed revenue: ${report.currency} ${formatBusinessNumber(currQ.recognizedRevenue)}), compared with ${prevQ.quarter} at ${prevQ.salesCount} sale(s) and ${report.currency} ${formatBusinessNumber(prevQ.grossBookingValue)} (change: ${delta}).`
+        );
+      } else {
+        const bookingStr =
+          m.grossBookingValue !== null ? `${report.currency} ${formatBusinessNumber(m.grossBookingValue)}` : 'unavailable (missing amounts)';
+        const revStr =
+          m.recognizedRevenue !== null
+            ? `${report.currency} ${formatBusinessNumber(m.recognizedRevenue)} (${m.completedSalesCount} completed)`
+            : 'not yet recorded (0 completed transactions with amounts)';
+        lines.push(
+          `Verified sales summary (${report.recordsAnalyzed.purchases} non-cancelled bookings/purchases): Gross booking value is ${bookingStr}, while recognized (completed) revenue is ${revStr}.`
+        );
+        if (report.periodComparison) {
+          const pc = report.periodComparison;
+          const pctStr = pc.bookingValueDeltaPct !== null ? `${pc.bookingValueDeltaPct >= 0 ? '+' : ''}${pc.bookingValueDeltaPct}%` : 'N/A';
+          lines.push(
+          `Latest period comparison (${pc.currentPeriodLabel} vs ${pc.previousPeriodLabel}): ${report.currency} ${formatBusinessNumber(pc.currentBookingValue)} (${pc.currentSalesCount} sales) vs ${report.currency} ${formatBusinessNumber(pc.previousBookingValue)} (${pc.previousSalesCount} sales) — change: ${pctStr}.`
+          );
+        }
+        if (wantsDecline) {
+          if (report.anomalies.length > 0) {
+            const a = report.anomalies[0];
+            lines.push(`Statistical observation: ${a.title}.`);
+            lines.push(`Possible hypotheses (not confirmed root causes): ${a.possibleHypotheses.join(' ')}`);
+          } else {
+            lines.push(
+              'Verified records do not show a statistically confirmed sales decline anomaly yet, or there are not enough historical months to isolate a specific cause.'
+            );
+          }
+        }
+      }
+
+      return {
+        toolName,
+        executed: true,
+        hasData: true,
+        summaryLines: lines,
+        calculationNote: `Computed deterministically via Metric Registry across ${report.recordsAnalyzed.purchases} purchases, ${report.recordsAnalyzed.customers} customers, and ${report.recordsAnalyzed.enquiries} enquiries.`,
+        evidenceReferences: [
+          {
+            sourceType: 'ANALYTICS',
+            sourceId: ctx.organizationId,
+            label: `Sales Intelligence (${report.recordsAnalyzed.purchases} bookings, ${report.monthlySeries.length} month(s) history)`,
+            timestamp: report.generatedAt,
+            organizationScoped: true,
+          },
+        ],
+        limitations: report.limitations,
+        suggestedNextAction: 'Open Business Intelligence → Sales Intelligence or export the reconciled Sales Performance .xlsx report.',
+      };
+    }
+
+    case 'project_performance_intelligence': {
+      const report = await salesIntelligenceService.getSalesOverview(ctx);
+      if (report.projectPerformance.length === 0) {
+        return {
+          toolName,
+          executed: true,
+          hasData: false,
+          summaryLines: ['No projects or recorded project sales exist in your workspace yet.'],
+          calculationNote: 'Checked projects, properties, and customer_purchases (0 projects found).',
+          evidenceReferences: [],
+          limitations: ['Add projects and inventory records to compare project performance.'],
+          suggestedNextAction: 'Add projects in the Properties workspace.',
+        };
+      }
+
+      const q = String(options?.question || '').toLowerCase();
+      const wantsUnsold = /\b(unsold|available|remaining|slow)\b/i.test(q);
+      const ranked = wantsUnsold
+        ? [...report.projectPerformance].sort((a, b) => b.availableUnits - a.availableUnits || (b.unsoldRatePct || 0) - (a.unsoldRatePct || 0))
+        : report.projectPerformance;
+      const top = ranked[0];
+      const lines: string[] = [];
+
+      if (wantsUnsold) {
+        lines.push(
+          `${top.projectName} currently has the most unsold inventory with ${top.availableUnits} available unit(s) out of ${top.totalUnits} (${top.unsoldRatePct !== null ? `${top.unsoldRatePct}%` : 'N/A'} unsold), based on authoritative live properties records${report.inventorySummary.lastUpdatedAt ? ` last updated ${report.inventorySummary.lastUpdatedAt.slice(0, 10)}` : ''}.`
+        );
+      } else {
+        lines.push(
+          `${top.projectName} is currently leading in recorded bookings with ${top.salesCount} sale(s) and gross booking value ${report.currency} ${formatBusinessNumber(top.grossBookingValue)} (${top.availableUnits}/${top.totalUnits} units still available).`
+        );
+      }
+      for (const p of ranked.slice(1, 4)) {
+        lines.push(
+          `• ${p.projectName}: ${p.salesCount} sale(s), ${report.currency} ${formatBusinessNumber(p.grossBookingValue)} booking value, ${p.availableUnits}/${p.totalUnits} available.`
+        );
+      }
+
+      return {
+        toolName,
+        executed: true,
+        hasData: true,
+        summaryLines: lines,
+        calculationNote: `Evaluated ${report.projectPerformance.length} projects against authoritative properties inventory (${report.inventorySummary.totalUnits} units).`,
+        evidenceReferences: ranked.slice(0, 4).map(p => ({
+          sourceType: 'PROJECT',
+          sourceId: p.projectId || p.projectName,
+          label: `${p.projectName} (${p.salesCount} sales, ${p.availableUnits}/${p.totalUnits} available)`,
+          timestamp: p.inventoryLastUpdatedAt,
+          organizationScoped: true,
+        })),
+        limitations: report.limitations,
+        suggestedNextAction: 'Download the Project Performance .xlsx report or inspect inventory in Business Intelligence.',
+      };
+    }
+
+    case 'employee_performance_intelligence': {
+      const empReport = await salesIntelligenceService.getEmployeePerformance(ctx);
+      if (empReport.employees.length === 0 && empReport.unassignedFollowupsCount === 0) {
+        return {
+          toolName,
+          executed: true,
+          hasData: false,
+          summaryLines: ['No staff follow-ups or attributed employee activities have been recorded yet.'],
+          calculationNote: 'Checked customer_followups and customer_activities by employee (0 records found).',
+          evidenceReferences: [],
+          limitations: [empReport.fairnessNotice],
+          suggestedNextAction: 'Assign follow-up owners in Customer 360 to track team discipline.',
+        };
+      }
+
+      const lines: string[] = [];
+      const needsHelp = empReport.employees.filter(e => e.overdueFollowups > 0);
+      if (needsHelp.length > 0) {
+        lines.push(
+          `${needsHelp.length} team member(s) currently have overdue follow-ups that may need workload support:`
+        );
+        for (const e of needsHelp.slice(0, 5)) {
+          lines.push(
+            `• ${e.employeeName}: ${e.overdueFollowups} overdue, ${e.completedFollowups} completed (${e.followupDisciplinePct !== null ? `${e.followupDisciplinePct}%` : 'N/A'} discipline), ${e.loggedActivities} logged activity(ies)${e.sampleSizeNote ? ` — Note: ${e.sampleSizeNote}` : ''}`
+          );
+        }
+      } else {
+        lines.push('No assigned employees currently have overdue follow-ups.');
+      }
+      if (empReport.unassignedOverdueCount > 0) {
+        lines.push(`Attention: ${empReport.unassignedOverdueCount} overdue follow-up(s) currently have no assigned employee owner.`);
+      }
+
+      return {
+        toolName,
+        executed: true,
+        hasData: true,
+        summaryLines: lines,
+        calculationNote: `Evaluated ${empReport.employees.length} team member(s) and ${empReport.unassignedFollowupsCount} unassigned follow-up(s).`,
+        evidenceReferences: [
+          {
+            sourceType: 'ANALYTICS',
+            sourceId: ctx.organizationId,
+            label: `Employee Performance Summary (${empReport.employees.length} staff)`,
+            timestamp: empReport.generatedAt,
+            organizationScoped: true,
+          },
+        ],
+        limitations: [empReport.fairnessNotice],
+        suggestedNextAction: 'Review team workload in Business Intelligence → Employee Performance or export the Employee Performance .xlsx report.',
+      };
+    }
+
+    case 'management_daily_priorities': {
+      const [retIntel, sales, eng] = await Promise.all([
+        explainableRetentionEngine.assessWorkspace(ctx, { limit: 200 }),
+        salesIntelligenceService.getSalesOverview(ctx),
+        customerEngagementEngine.listEngagementSummary(ctx, { limit: 25 }),
+      ]);
+
+      const lines: string[] = [];
+      lines.push(
+        `Here is your grounded workspace briefing across ${sales.recordsAnalyzed.customers} customer(s) and ${sales.recordsAnalyzed.purchases} recorded booking(s):`
+      );
+      if (retIntel.summary.needsAttentionCount > 0) {
+        const topNames = retIntel.needsAttention.slice(0, 3).map(c => c.customerName).join(', ');
+        lines.push(
+          `• Retention priority: ${retIntel.summary.needsAttentionCount} customer(s) need immediate attention (${topNames}), including ${eng.openComplaints.length} open complaint(s) and ${eng.overdueFollowups.length} overdue follow-up(s).`
+        );
+      } else {
+        lines.push('• Retention priority: No urgent complaints or high-risk customer alerts today.');
+      }
+      if (retIntel.summary.repeatPurchaseOpportunityCount > 0) {
+        lines.push(
+          `• Growth opportunity: ${retIntel.summary.repeatPurchaseOpportunityCount} existing buyer(s) match verified repeat-purchase criteria.`
+        );
+      }
+      if (sales.anomalies.length > 0) {
+        lines.push(`• Operational signal: ${sales.anomalies[0].title}.`);
+      }
+      if (eng.pendingReviewCount > 0) {
+        lines.push(`• Human review queue: ${eng.pendingReviewCount} inbound customer repl${eng.pendingReviewCount === 1 ? 'y needs' : 'ies need'} confirmation.`);
+      }
+
+      return {
+        toolName,
+        executed: true,
+        hasData: sales.recordsAnalyzed.customers > 0 || sales.recordsAnalyzed.purchases > 0,
+        summaryLines: lines,
+        calculationNote: `Combined Explainable Retention (${retIntel.totalEvaluated} customers), Sales Intelligence (${sales.recordsAnalyzed.purchases} bookings), and Engagement Summary.`,
+        evidenceReferences: [
+          {
+            sourceType: 'ANALYTICS',
+            sourceId: ctx.organizationId,
+            label: `Management Daily Briefing (${sales.recordsAnalyzed.customers} customers, ${sales.recordsAnalyzed.purchases} bookings)`,
+            timestamp: sales.generatedAt,
+            organizationScoped: true,
+          },
+        ],
+        limitations: sales.limitations,
+        suggestedNextAction:
+          retIntel.needsAttention.length > 0
+            ? `Start by resolving ${retIntel.needsAttention[0].customerName}'s open issue in Customer 360.`
+            : 'Review Business Intelligence → Sales Intelligence for trends and exportable reports.',
+      };
+    }
+
+    case 'excel_workbook_and_import_intelligence': {
+      const q = String(options?.question || '').toLowerCase();
+      const wantsReport = /\b(generate|download|export)\b/i.test(q);
+      const [impRes, qOv] = await Promise.all([
+        ingestionRepository.listImportHistory(ctx, 10),
+        qualityRepository.getQualityOverview(ctx),
+      ]);
+      const imports = Array.isArray(impRes) ? impRes : (impRes as any)?.items || [];
+
+      const lines: string[] = [];
+      if (wantsReport) {
+        const reportType = /\b(retention)\b/i.test(q)
+          ? 'RETENTION_OPPORTUNITIES'
+          : /\b(employee|staff)\b/i.test(q)
+            ? 'EMPLOYEE_PERFORMANCE'
+            : /\b(project|inventory)\b/i.test(q)
+              ? 'PROJECT_PERFORMANCE'
+              : /\b(customer)\b/i.test(q)
+                ? 'CUSTOMER_ANALYSIS'
+                : /\b(quality|duplicate)\b/i.test(q)
+                  ? 'DATA_QUALITY'
+                  : 'SALES_PERFORMANCE';
+        lines.push(
+          `Your reconciled ${reportType.replace(/_/g, ' ').toLowerCase()} Excel workbook (.xlsx) is ready to generate directly from the verified Metric Registry.`
+        );
+        lines.push(
+          `Use the Excel Report Export bar in Business Intelligence (or GET /api/crm/intelligence/reports/export?type=${reportType}) to download it with summary formulas, filters, and metric definitions.`
+        );
+      }
+
+      if (imports.length === 0) {
+        lines.push('No spreadsheet workbooks have been uploaded into this workspace yet.');
+      } else {
+        const latest = imports[0];
+        lines.push(
+          `Latest workbook import: "${latest.filename}" (category: ${latest.dataset_category || latest.detected_category || 'UNCLASSIFIED'}, status: ${latest.lifecycle_status || latest.status}, ${Number(latest.total_rows || 0)} total row(s), ${Number(latest.applied_rows || latest.imported_rows || 0)} applied, ${Number(latest.invalid_rows || 0)} invalid).`
+        );
+        lines.push(
+          `Workspace data quality currently shows ${qOv.pendingReviews} pending review(s) and ${qOv.conflictingInformation} open field conflict(s).`
+        );
+      }
+
+      return {
+        toolName,
+        executed: true,
+        hasData: imports.length > 0 || wantsReport,
+        summaryLines: lines,
+        calculationNote: `Checked ${imports.length} recent import record(s) and workspace data quality overview.`,
+        evidenceReferences: imports.slice(0, 3).map((imp: any) => ({
+          sourceType: 'DATA_QUALITY' as const,
+          sourceId: String(imp.id),
+          label: `Import: ${imp.filename} (${imp.lifecycle_status || imp.status})`,
+          timestamp: imp.created_at || null,
+          organizationScoped: true as const,
+        })),
+        limitations: [],
+        suggestedNextAction: wantsReport
+          ? 'Open Business Intelligence → Export Excel Reports to download the reconciled .xlsx workbook.'
+          : 'Open Data Ingestion to inspect sheet mappings, data quality, or run background imports.',
       };
     }
   }

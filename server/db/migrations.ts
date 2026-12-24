@@ -2843,4 +2843,142 @@ export function runMigrations(db: DatabaseType = getDb()) {
     applyM44();
     console.log('[Migration] Applied: 044_staff_web_push_and_notif_prefs');
   }
+
+  // Migration 45: Stage 3B Unified Bulk Campaign Outbox Indexing, Priority & Scheduling
+  const m45Exists = db.prepare('SELECT version FROM schema_migrations WHERE version = 45').get();
+  if (!m45Exists) {
+    const applyM45 = db.transaction(() => {
+      const addColSafe = (table: string, colDef: string) => {
+        try {
+          db.exec(`ALTER TABLE ${table} ADD COLUMN ${colDef}`);
+        } catch {
+          // Column already exists
+        }
+      };
+      addColSafe('comm_outbox_messages', 'campaign_id TEXT');
+      addColSafe('comm_outbox_messages', 'scheduled_for TEXT');
+      addColSafe('comm_outbox_messages', 'priority INTEGER NOT NULL DEFAULT 50');
+
+      addColSafe('business_updates', "target_customer_ids_json TEXT NOT NULL DEFAULT '[]'");
+      addColSafe('business_updates', 'target_segment_id TEXT');
+      addColSafe('business_updates', "routing_mode TEXT NOT NULL DEFAULT 'EXPLICIT'");
+      addColSafe('business_updates', 'destination_url TEXT');
+      addColSafe('business_updates', 'audience_snapshot_json TEXT');
+      addColSafe('business_updates', 'scheduled_claimed_at TEXT');
+      addColSafe('business_updates', 'materialization_cursor INTEGER NOT NULL DEFAULT 0');
+      addColSafe('business_updates', 'materialization_total INTEGER NOT NULL DEFAULT 0');
+      addColSafe('business_updates', "materialization_status TEXT NOT NULL DEFAULT 'IDLE'");
+
+      db.exec(`
+        CREATE TABLE IF NOT EXISTS comm_rate_limit_buckets (
+          organization_id TEXT NOT NULL,
+          channel TEXT NOT NULL,
+          window_bucket TEXT NOT NULL,
+          used_count INTEGER NOT NULL DEFAULT 0,
+          updated_at TEXT NOT NULL,
+          PRIMARY KEY (organization_id, channel, window_bucket)
+        );
+        CREATE INDEX IF NOT EXISTS idx_sq_com_org_campaign ON comm_outbox_messages (organization_id, campaign_id, status);
+        CREATE INDEX IF NOT EXISTS idx_sq_com_sched_priority ON comm_outbox_messages (status, priority DESC, scheduled_for, created_at);
+        CREATE INDEX IF NOT EXISTS idx_sq_com_org_priority_due ON comm_outbox_messages (organization_id, priority DESC, created_at);
+        CREATE INDEX IF NOT EXISTS idx_sq_com_rate_window ON comm_outbox_messages (organization_id, channel, status, sent_at);
+        CREATE INDEX IF NOT EXISTS idx_sq_bupd_sched_due ON business_updates (status, scheduled_at, scheduled_claimed_at);
+        CREATE INDEX IF NOT EXISTS idx_sq_bupd_mat_status ON business_updates (materialization_status, scheduled_claimed_at);
+      `);
+      db.prepare('INSERT INTO schema_migrations (version, name, applied_at) VALUES (?, ?, ?)').run(
+        45,
+        '045_stage3b_bulk_campaign_outbox',
+        new Date().toISOString()
+      );
+    });
+    applyM45();
+    console.log('[Migration] Applied: 045_stage3b_bulk_campaign_outbox');
+  }
+
+  // Migration 46: Stage 3C + 3D + 3E Customer Engagement Intelligence & Campaign Automation
+  const m46Exists = db.prepare('SELECT version FROM schema_migrations WHERE version = 46').get();
+  if (!m46Exists) {
+    const applyM46 = db.transaction(() => {
+      db.exec(`
+        CREATE TABLE IF NOT EXISTS customer_reply_classifications (
+          id TEXT PRIMARY KEY,
+          organization_id TEXT NOT NULL,
+          customer_id TEXT NOT NULL,
+          channel TEXT NOT NULL,
+          direction TEXT NOT NULL DEFAULT 'INBOUND',
+          message_text TEXT NOT NULL,
+          intent TEXT NOT NULL,
+          confidence REAL NOT NULL DEFAULT 0.5,
+          requires_human_review INTEGER NOT NULL DEFAULT 1,
+          review_status TEXT NOT NULL DEFAULT 'PENDING_REVIEW',
+          reviewed_intent TEXT,
+          reviewed_by TEXT,
+          reviewed_at TEXT,
+          matched_signals_json TEXT NOT NULL DEFAULT '[]',
+          activity_id TEXT,
+          followup_id TEXT,
+          provider_message_id TEXT,
+          created_at TEXT NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS retention_automation_rules (
+          id TEXT PRIMARY KEY,
+          organization_id TEXT NOT NULL,
+          name TEXT NOT NULL,
+          description TEXT,
+          trigger_type TEXT NOT NULL,
+          trigger_config_json TEXT NOT NULL DEFAULT '{}',
+          channels_json TEXT NOT NULL DEFAULT '["PERSONAL_SPACE","WEB_PUSH"]',
+          routing_mode TEXT NOT NULL DEFAULT 'EXPLICIT',
+          approval_mode TEXT NOT NULL DEFAULT 'REVIEW_BEFORE_SEND',
+          message_title TEXT NOT NULL,
+          message_template TEXT NOT NULL,
+          destination_url TEXT,
+          template_id TEXT,
+          status TEXT NOT NULL DEFAULT 'DRAFT',
+          last_evaluated_at TEXT,
+          evaluation_claimed_at TEXT,
+          created_by TEXT NOT NULL,
+          created_at TEXT NOT NULL,
+          updated_at TEXT NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS retention_automation_runs (
+          id TEXT PRIMARY KEY,
+          organization_id TEXT NOT NULL,
+          rule_id TEXT NOT NULL,
+          customer_id TEXT NOT NULL,
+          dedupe_key TEXT NOT NULL,
+          channel TEXT NOT NULL,
+          outcome TEXT NOT NULL,
+          outbox_message_id TEXT,
+          reason TEXT,
+          evidence_json TEXT NOT NULL DEFAULT '{}',
+          created_at TEXT NOT NULL,
+          updated_at TEXT NOT NULL,
+          UNIQUE (organization_id, rule_id, dedupe_key)
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_sq_crc_org_cust ON customer_reply_classifications (organization_id, customer_id, created_at DESC);
+        CREATE INDEX IF NOT EXISTS idx_sq_crc_org_review ON customer_reply_classifications (organization_id, requires_human_review, review_status);
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_sq_crc_org_prov_msg ON customer_reply_classifications (organization_id, provider_message_id) WHERE provider_message_id IS NOT NULL;
+        CREATE INDEX IF NOT EXISTS idx_sq_rar_org_status ON retention_automation_rules (organization_id, status, updated_at DESC);
+        CREATE INDEX IF NOT EXISTS idx_sq_rarun_org_rule ON retention_automation_runs (organization_id, rule_id, created_at DESC);
+      `);
+      db.prepare('INSERT INTO schema_migrations (version, name, applied_at) VALUES (?, ?, ?)').run(
+        46,
+        '046_stage3cde_intelligence_automation',
+        new Date().toISOString()
+      );
+    });
+    applyM46();
+    console.log('[Migration] Applied: 046_stage3cde_intelligence_automation');
+  } else {
+    try {
+      db.exec(`ALTER TABLE retention_automation_rules ADD COLUMN evaluation_claimed_at TEXT;`);
+    } catch {}
+    try {
+      db.exec(`CREATE UNIQUE INDEX IF NOT EXISTS idx_sq_crc_org_prov_msg ON customer_reply_classifications (organization_id, provider_message_id) WHERE provider_message_id IS NOT NULL;`);
+    } catch {}
+  }
 }

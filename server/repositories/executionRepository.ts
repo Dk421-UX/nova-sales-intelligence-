@@ -2031,6 +2031,32 @@ export const executionRepository = {
           })
           .catch(() => undefined);
 
+        // Stage 3C Bridge: Route verified, deduplicated, customer-matched inbound provider webhooks into
+        // Customer Engagement Intelligence (intent classification, human-review queue, activity & follow-up creation).
+        if (matchedCustId && ev.textBody && ev.textBody.trim()) {
+          const engChannel =
+            ev.channelType === 'WHATSAPP_OFFICIAL'
+              ? 'WHATSAPP'
+              : ev.channelType === 'EMAIL_SMTP'
+                ? 'EMAIL'
+                : ev.channelType === 'SMS_DLT'
+                  ? 'SMS'
+                  : ev.channelType === 'TELEGRAM_BOT'
+                    ? 'TELEGRAM'
+                    : 'PORTAL';
+          await import('../services/intelligence/customerEngagementEngine.ts')
+            .then(m =>
+              m.customerEngagementEngine.recordInboundCustomerReply(ctx, {
+                customerId: matchedCustId,
+                channel: engChannel,
+                messageText: ev.textBody.slice(0, 2000),
+                providerMessageId: ev.providerMessageId,
+                occurredAt: ev.receivedAt,
+              })
+            )
+            .catch(() => undefined);
+        }
+
         if (ev.isOptOutCommand) {
           await this.addSuppression(ctx, {
             channelType: ev.channelType,

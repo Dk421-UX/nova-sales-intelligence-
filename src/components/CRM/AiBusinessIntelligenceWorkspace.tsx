@@ -46,10 +46,15 @@ interface ChatTurn {
 }
 
 const UNIVERSAL_QUICK_PROMPTS = [
-  'How many active customers do we have and which have outstanding follow-ups?',
-  'Which segments are eligible for a campaign and how many messages were delivered?',
-  'What are the main data-quality problems and operational issues right now?',
-  'Explain the biggest opportunities in our current business data',
+  'Which customers need my attention today?',
+  'What should management focus on today?',
+  'How much did we sell this month?',
+  'Compare this quarter with the previous quarter',
+  'Which project performs best?',
+  'Who has stopped responding?',
+  'Who is likely to purchase again?',
+  'Which employees need management attention?',
+  'Generate a sales report for this quarter',
 ];
 
 const REAL_ESTATE_QUICK_PROMPTS = [

@@ -258,7 +258,17 @@ customerRouter.get('/:customerId', authenticateToken, withSaasTenant('properties
       limit: Number.isFinite(timelineLimit) ? timelineLimit : 40,
     });
     if (!profile) return res.status(404).json({ error: 'Customer not found in organization.' });
-    res.json({ success: true, ...profile });
+    const profileWithExtensions = profile as any;
+    res.json({
+      success: true,
+      ...profileWithExtensions,
+      // Explicitly serialize the Stage 3C–3E extensions while preserving the
+      // enumerable Stage 2A 24-key object contract for internal consumers.
+      connectInteractions: profileWithExtensions.connectInteractions,
+      replyClassifications: profileWithExtensions.replyClassifications,
+      automationRuns: profileWithExtensions.automationRuns,
+      explainableRetention: profileWithExtensions.explainableRetention,
+    });
   } catch (err) {
     handleCustomerError(res, err, 'Failed to load customer 360 profile.');
   }

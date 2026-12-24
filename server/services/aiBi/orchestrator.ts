@@ -22,6 +22,10 @@ export interface AskAssistantContext {
 export type GroundedAnswerType =
   | 'VERIFIED_FACT'
   | 'DERIVED_CALCULATION'
+  | 'CALCULATED_RESULT'
+  | 'ESTIMATE'
+  | 'FORECAST'
+  | 'HYPOTHESIS'
   | 'INFERENCE'
   | 'RECOMMENDATION'
   | 'INSUFFICIENT_DATA';
@@ -286,9 +290,15 @@ export async function answerBusinessQuestion(input: {
     ((askContext.propertyIds?.length ?? 0) >= 2 && /\b(compare|better|difference|versus|vs\.?)\b/.test(q));
   const isPropertyMatchingQ =
     /\b(match\w*|best\s+(available\s+)?(plot|propert|unit|option)|suitable\s+(plot|propert|unit)|fit\w*\s+this\s+customer|for\s+this\s+customer|recommend\s+(a\s+)?(plot|propert|unit))\b/.test(q);
+  const isRetentionNextActionQ =
+    /\b(need\w*\s+(?:my\s+|our\s+)?attention|at\s+risk|losing\s+interest|stopped\s+responding|likely\s+to\s+purchase\s+again|unresolved\s+issues?|what\s+should\s+i\s+do\s+next|next\s+step\s+(?:with|for)|why\s+is\s+.+\s+(?:considered\s+)?at\s+risk|personalized\s+follow-?up)\b/i.test(
+      q
+    );
   const isSpecificCustomerContextQ =
     Boolean(askContext.customerId) &&
+    !isRetentionNextActionQ &&
     /\b(this\s+customer|customer\s+preference|customer\s+budget|customer\s+summary|what\s+does\s+this\s+customer|selected\s+customer)\b/.test(q);
+  const isAiIdentityQ = /\b(are\s+you\s+(a\s+)?(human|real\s+person|bot|ai)|who\s+are\s+you)\b/i.test(q);
   const isInventoryQ = /\b(inventory|project\w*|plot\w*|apartment\w*|unit\w*|propert(?:y|ies)|available|booked|sold|incomplete|price\w*|status history|facing|sq\.?\s*ft|sqft|lakh\w*|crore\w*)\b/.test(q);
   const isDocQ = /\b(polic(?:y|ies)|document\w*|note\w*|faq\w*|guideline\w*|brochure\w*|process\w*|rule\w*)\b/.test(q);
 
@@ -309,6 +319,23 @@ export async function answerBusinessQuestion(input: {
   const plannedTools = detectCrossModuleTools(trimmedQ);
   const allowCrossModule = settings.aiDataPolicy?.allowCrossModuleQueries !== false;
   const effectivePlannedTools = allowCrossModule ? plannedTools : plannedTools.slice(0, 1);
+
+  // Transparent AI identity check (never pretend to be human)
+  if (isAiIdentityQ) {
+    return {
+      answer:
+        "I'm VIYAAN AI, an AI business intelligence assistant built into your workspace. I answer questions strictly from your company's real customer, interaction, follow-up, and inventory records—and I'll tell you plainly whenever data is missing rather than guessing.",
+      answerType: 'VERIFIED_FACT',
+      evidenceReferences: [],
+      calculationExplanation: 'Direct transparent AI identity disclosure.',
+      evidenceStrength: 'HIGH_VERIFIED',
+      evidenceStrengthReason: 'Direct assistant capability and transparency response.',
+      limitations: ['I am an AI assistant, not a human teammate, and I cannot send messages or modify records without your approval.'],
+      suggestedNextAction: 'Try asking "Which customers need my attention today?" or "Who has stopped responding?".',
+      executedOperations: ['ai_transparency_identity'],
+      providerUsed: 'deterministic_engine',
+    };
+  }
 
   // Route specialized context-bound / filter-bound queries first, then unified multi-tool execution
   if (isFollowUpCompareQ) {
@@ -689,9 +716,16 @@ export async function answerBusinessQuestion(input: {
       };
     }
 
-    answerType = enabledToRun.includes('opportunities_summary') && enabledToRun.length === 1
-      ? 'RECOMMENDATION'
-      : 'DERIVED_CALCULATION';
+    answerType =
+      enabledToRun.includes('opportunities_summary') && enabledToRun.length === 1
+        ? 'RECOMMENDATION'
+        : enabledToRun.includes('sales_and_revenue_intelligence') && /\b(forecast|projection)\b/i.test(trimmedQ)
+          ? summaryParts.join(' ').includes('INSUFFICIENT_DATA')
+            ? 'INSUFFICIENT_DATA'
+            : 'FORECAST'
+          : enabledToRun.includes('sales_and_revenue_intelligence') && /\b(why\s+did\s+sales\s+decline)\b/i.test(trimmedQ)
+            ? 'HYPOTHESIS'
+            : 'DERIVED_CALCULATION';
     calculationExplanation = calcNotes.join(' | ');
   } else if (isDocQ && matchedChunks.length > 0) {
     executedOperations.push('knowledge_document_retrieval');

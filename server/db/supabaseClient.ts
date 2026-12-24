@@ -4,6 +4,16 @@ import { config } from '../config.ts';
 let supabaseClient: SupabaseClient | null = null;
 let supabaseAdminClient: SupabaseClient | null = null;
 
+/**
+ * Supabase is a production provider. Local/test processes must not hydrate or
+ * write against it merely because a developer's environment contains cloud
+ * credentials. Remote non-production use requires an explicit opt-in.
+ */
+function isSupabaseRuntimeAllowed(): boolean {
+  const nodeEnv = String(config.nodeEnv || process.env.NODE_ENV || 'development').toLowerCase();
+  return nodeEnv === 'production' || process.env.ALLOW_REMOTE_DEV_SUPABASE === 'true';
+}
+
 // Helper to get effective Supabase URL (supports both legacy and new env key names)
 function getEffectiveUrl(): string {
   return config.supabaseUrl 
@@ -28,6 +38,7 @@ function getEffectiveServiceKey(): string {
 }
 
 export function getSupabase(): SupabaseClient | null {
+  if (!isSupabaseRuntimeAllowed()) return null;
   const url = getEffectiveUrl();
   const anonKey = getEffectiveAnonKey();
   if (!url || !anonKey) {
@@ -40,6 +51,7 @@ export function getSupabase(): SupabaseClient | null {
 }
 
 export function getSupabaseAdmin(): SupabaseClient | null {
+  if (!isSupabaseRuntimeAllowed()) return null;
   const url = getEffectiveUrl();
   const serviceKey = getEffectiveServiceKey();
   if (!url || !serviceKey) {
@@ -57,6 +69,7 @@ export function getSupabaseAdmin(): SupabaseClient | null {
 }
 
 export function isSupabaseConfigured(): boolean {
+  if (!isSupabaseRuntimeAllowed()) return false;
   const url = getEffectiveUrl();
   const anonKey = getEffectiveAnonKey();
   const serviceKey = getEffectiveServiceKey();

@@ -222,6 +222,17 @@ export async function runNovaOperatingSystemTests(assert: AssertFn) {
       businessAccountId: 'WABA_TEST_01',
       isEnabled: true,
     });
+    const { executionRepository } = await import('../server/repositories/executionRepository.ts');
+    await executionRepository.upsertProviderConfig(novaCtx, {
+      channelType: 'WHATSAPP_OFFICIAL',
+      providerName: 'meta_whatsapp',
+      displayLabel: 'NOVA Official WhatsApp',
+      senderIdentifier: '1000999888',
+      businessAccountId: 'WABA_TEST_01',
+      secretValue: 'test_wa_token_encrypted_12345',
+      senderVerified: true,
+      isEnabled: true,
+    });
 
     await communicationRepository.setCustomerConsent(novaCtx, created.id, {
       channelType: 'WHATSAPP_OFFICIAL',

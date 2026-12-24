@@ -1,3 +1,15 @@
+/**
+ * Communication Execution & Provider Governance API (`/api/crm/execution/*`).
+ *
+ * Architectural Execution Boundary (Stage 3B vs Stage 5.6):
+ * - Provider Credential Management, Webhook Verification, Inbound Replies & Suppressions live here
+ *   and serve the entire platform uniformly.
+ * - `comm_executions` / `comm_execution_items` (POST /executions + POST /worker/tick) is the legacy
+ *   Stage 5.6 explicit-tick Campaign Studio execution path preserved for backward compatibility.
+ * - ALL unified bulk retention campaigns (`businessUpdateService`), high-volume chunked executions
+ *   (`POST /campaigns/:campaignId/execute-chunked`), and Stage 3E automated retention rules route
+ *   strictly through the single durable outbox (`comm_outbox_messages` + `DurableCommunicationWorker`).
+ */
 import { Response, Router } from 'express';
 import { z } from 'zod';
 import { config } from '../config.ts';

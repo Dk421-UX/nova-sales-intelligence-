@@ -16,7 +16,7 @@ import {
 import { api } from '../../services/api.ts';
 import { RealEstateMatchingPanel } from './RealEstateMatchingPanel.tsx';
 
-type BiSubTab = 'dashboard' | 'inventory_overview' | 'projects' | 'explorer' | 'matching' | 'opportunities';
+type BiSubTab = 'dashboard' | 'sales_bi' | 'team_bi' | 'inventory_overview' | 'projects' | 'explorer' | 'matching' | 'opportunities';
 
 const PRIO_STYLE: Record<string, { color: string; bg: string }> = {
   HIGH: { color: '#f87171', bg: 'rgba(248,113,113,0.14)' },
@@ -39,6 +39,10 @@ export const BusinessIntelligenceWorkspace: React.FC = () => {
   const [notice, setNotice] = useState<string | null>(null);
 
   const [overview, setOverview] = useState<any | null>(null);
+  const [salesReport, setSalesReport] = useState<any | null>(null);
+  const [employeeReport, setEmployeeReport] = useState<any | null>(null);
+  const [employeePermError, setEmployeePermError] = useState<string | null>(null);
+  const [exportingType, setExportingType] = useState<string | null>(null);
   const [opportunities, setOpportunities] = useState<any[]>([]);
   const [inventoryItems, setInventoryItems] = useState<any[]>([]);
   const [inventoryTotal, setInventoryTotal] = useState(0);
@@ -64,7 +68,7 @@ export const BusinessIntelligenceWorkspace: React.FC = () => {
     setLoading(true);
     setError(null);
     try {
-      const [ovRes, oppRes, invRes] = await Promise.all([
+      const [ovRes, oppRes, invRes, salesRes] = await Promise.all([
         api.getIntelligenceOverview(),
         api.listBusinessOpportunities(),
         api.searchIntelligenceInventory({
@@ -74,8 +78,20 @@ export const BusinessIntelligenceWorkspace: React.FC = () => {
           q: searchQ.trim() || undefined,
           limit: 60,
         }),
+        api.getSalesIntelligence().catch(() => ({ report: null })),
       ]);
       setOverview(ovRes.overview);
+      setSalesReport(salesRes.report || null);
+      api
+        .getEmployeePerformance()
+        .then(r => {
+          setEmployeeReport(r.report || null);
+          setEmployeePermError(null);
+        })
+        .catch((e: any) => {
+          setEmployeeReport(null);
+          setEmployeePermError(e?.message || 'Management permission required to inspect employee performance.');
+        });
       if (ovRes.overview?.labels) {
         setProjectLabel(ovRes.overview.labels.projectLabel || 'Project');
         setInventoryLabel(ovRes.overview.labels.inventoryLabel || 'Property');
@@ -154,6 +170,36 @@ export const BusinessIntelligenceWorkspace: React.FC = () => {
     }
   };
 
+  const handleExportExcel = async (
+    reportType:
+      | 'SALES_PERFORMANCE'
+      | 'CUSTOMER_ANALYSIS'
+      | 'RETENTION_OPPORTUNITIES'
+      | 'EMPLOYEE_PERFORMANCE'
+      | 'PROJECT_PERFORMANCE'
+      | 'DATA_QUALITY'
+      | 'IMPORT_SUMMARY'
+  ) => {
+    setExportingType(reportType);
+    setError(null);
+    try {
+      const { blob, filename } = await api.downloadIntelligenceExcelReport(reportType);
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = filename;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      URL.revokeObjectURL(url);
+      setNotice(`Downloaded reconciled Excel report: ${filename}`);
+    } catch (err: any) {
+      setError(err?.message || 'Failed to download Excel report.');
+    } finally {
+      setExportingType(null);
+    }
+  };
+
   const handleSaveLabels = async (e: React.FormEvent) => {
     e.preventDefault();
     setError(null);
@@ -199,6 +245,8 @@ export const BusinessIntelligenceWorkspace: React.FC = () => {
       <div style={{ display: 'flex', gap: '0.5rem', flexWrap: 'wrap' }}>
         {[
           { id: 'dashboard', label: 'BI Dashboard', icon: BarChart3 },
+          { id: 'sales_bi', label: 'Sales & Reports', icon: Sparkles },
+          { id: 'team_bi', label: 'Team Performance', icon: CheckCircle2 },
           { id: 'inventory_overview', label: `${inventoryLabel} Overview`, icon: Layers },
           { id: 'projects', label: `${projectLabel} Intelligence (${projectSummaries.length})`, icon: Building2 },
           { id: 'explorer', label: `${inventoryLabel} Explorer (${inventoryTotal})`, icon: Search },
@@ -524,6 +572,129 @@ export const BusinessIntelligenceWorkspace: React.FC = () => {
               )}
             </div>
           )}
+          {/* A2. MILESTONE 5 + 6 + 8: SALES INTELLIGENCE, ANOMALIES, FORECAST & RECONCILED EXCEL REPORTS */}
+          {subTab === 'sales_bi' && (
+            <div style={{ display: 'flex', flexDirection: 'column', gap: '1.1rem' }}>
+              <div className="card" style={{ padding: '1.15rem 1.35rem', display: 'flex', flexDirection: 'column', gap: '0.75rem' }}>
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '0.6rem' }}>
+                  <div>
+                    <h3 style={{ margin: 0, fontSize: '1.02rem', color: '#f8fafc' }}>Reconciled Excel Intelligence Reports (.xlsx)</h3>
+                    <p style={{ margin: '0.2rem 0 0', fontSize: '0.8rem', color: '#94a3b8' }}>
+                      Every exported workbook uses the central deterministic Metric Registry, neutralizes formula injection, and includes formulas + metadata.
+                    </p>
+                  </div>
+                </div>
+                <div style={{ display: 'flex', gap: '0.45rem', flexWrap: 'wrap' }}>
+                  {([
+                    ['SALES_PERFORMANCE', 'Sales Performance'],
+                    ['RETENTION_OPPORTUNITIES', 'Retention Intelligence'],
+                    ['CUSTOMER_ANALYSIS', 'Customer Analysis'],
+                    ['PROJECT_PERFORMANCE', 'Project Performance'],
+                    ['EMPLOYEE_PERFORMANCE', 'Employee Performance'],
+                    ['DATA_QUALITY', 'Data Quality'],
+                    ['IMPORT_SUMMARY', 'Import Summary'],
+                  ] as const).map(([key, label]) => (
+                    <button
+                      key={key}
+                      className="btn btn-secondary btn-sm"
+                      disabled={exportingType === key}
+                      onClick={() => void handleExportExcel(key)}
+                    >
+                      {exportingType === key ? 'Generating...' : `Export ${label} (.xlsx)`}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              {salesReport ? (
+                <>
+                  <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(185px, 1fr))', gap: '0.8rem' }}>
+                    {[
+                      { label: 'Recorded Sales / Bookings', value: String(salesReport.metrics.totalSalesCount) },
+                      { label: 'Gross Booking Value', value: salesReport.metrics.grossBookingValue !== null ? `${salesReport.currency} ${Number(salesReport.metrics.grossBookingValue).toLocaleString()}` : 'Unavailable' },
+                      { label: 'Recognized (Completed) Revenue', value: salesReport.metrics.recognizedRevenue !== null ? `${salesReport.currency} ${Number(salesReport.metrics.recognizedRevenue).toLocaleString()}` : 'Not Recorded' },
+                      { label: 'Repeat Purchase Rate', value: salesReport.metrics.repeatPurchaseRatePct !== null ? `${salesReport.metrics.repeatPurchaseRatePct}%` : 'N/A' },
+                      { label: '90-Day Active Retention', value: salesReport.metrics.customerRetention90dPct !== null ? `${salesReport.metrics.customerRetention90dPct}%` : 'N/A' },
+                      { label: 'Lead-to-Booking Conversion', value: salesReport.metrics.leadToBookingConversionPct !== null ? `${salesReport.metrics.leadToBookingConversionPct}%` : 'N/A' },
+                    ].map(k => (
+                      <div key={k.label} className="card" style={{ padding: '0.95rem 1.1rem' }}>
+                        <div style={{ fontSize: '0.72rem', color: '#94a3b8', textTransform: 'uppercase' }}>{k.label}</div>
+                        <div style={{ fontSize: '1.35rem', fontWeight: 700, color: '#f8fafc', marginTop: '0.25rem' }}>{k.value}</div>
+                      </div>
+                    ))}
+                  </div>
+
+                  {salesReport.periodComparison && (
+                    <div className="card" style={{ padding: '1rem 1.25rem', fontSize: '0.86rem', color: '#e2e8f0' }}>
+                      <strong>Latest Period Comparison ({salesReport.periodComparison.currentPeriodLabel} vs {salesReport.periodComparison.previousPeriodLabel}):</strong>{' '}
+                      {salesReport.currency} {Number(salesReport.periodComparison.currentBookingValue).toLocaleString()} ({salesReport.periodComparison.currentSalesCount} sales) vs{' '}
+                      {salesReport.currency} {Number(salesReport.periodComparison.previousBookingValue).toLocaleString()} ({salesReport.periodComparison.previousSalesCount} sales)
+                      {salesReport.periodComparison.bookingValueDeltaPct !== null ? ` · Delta: ${salesReport.periodComparison.bookingValueDeltaPct >= 0 ? '+' : ''}${salesReport.periodComparison.bookingValueDeltaPct}%` : ''}
+                    </div>
+                  )}
+
+                  <div className="card" style={{ padding: '1rem 1.25rem', display: 'flex', flexDirection: 'column', gap: '0.45rem' }}>
+                    <strong style={{ color: '#f8fafc', fontSize: '0.94rem' }}>Forecast Eligibility &amp; Anomalies</strong>
+                    <div style={{ fontSize: '0.83rem', color: '#cbd5e1' }}>
+                      {salesReport.forecastEligibility?.eligible
+                        ? `Deterministic trend projection (${salesReport.forecastEligibility.forecastPeriod}): ${salesReport.currency} ${Number(salesReport.forecastEligibility.projectedGrossBookingValue).toLocaleString()} (range ${Number(salesReport.forecastEligibility.uncertaintyRange?.low).toLocaleString()}–${Number(salesReport.forecastEligibility.uncertaintyRange?.high).toLocaleString()}).`
+                        : `Forecast withheld (INSUFFICIENT_DATA): ${(salesReport.forecastEligibility?.missingRequirements || []).join(' ')}`}
+                    </div>
+                    {(salesReport.anomalies || []).map((a: any) => (
+                      <div key={a.id} style={{ padding: '0.6rem 0.8rem', borderRadius: 8, background: 'rgba(251,191,36,0.1)', border: '1px solid rgba(251,191,36,0.28)', fontSize: '0.8rem', color: '#fde68a' }}>
+                        <strong>[Statistical Anomaly] {a.title}</strong> — {a.observedDetail} ({a.disclaimer})
+                      </div>
+                    ))}
+                  </div>
+                </>
+              ) : (
+                <div className="card" style={{ padding: '1.5rem', textAlign: 'center', color: '#94a3b8' }}>Sales intelligence data is loading or unavailable.</div>
+              )}
+            </div>
+          )}
+
+          {/* A3. MILESTONE 5 + 8: MANAGEMENT-ONLY EMPLOYEE PERFORMANCE INTELLIGENCE */}
+          {subTab === 'team_bi' && (
+            <div className="card" style={{ padding: '1.15rem 1.35rem', display: 'flex', flexDirection: 'column', gap: '0.8rem' }}>
+              <h3 style={{ margin: 0, fontSize: '1.02rem', color: '#f8fafc' }}>Employee Follow-up Discipline &amp; Workload</h3>
+              {employeePermError ? (
+                <div style={{ padding: '0.8rem 1rem', borderRadius: 8, background: 'rgba(251,191,36,0.1)', color: '#fde68a', fontSize: '0.84rem' }}>
+                  {employeePermError}
+                </div>
+              ) : employeeReport ? (
+                <>
+                  <p style={{ margin: 0, fontSize: '0.8rem', color: '#94a3b8' }}>{employeeReport.fairnessNotice}</p>
+                  {employeeReport.unassignedOverdueCount > 0 && (
+                    <div style={{ padding: '0.65rem 0.85rem', borderRadius: 8, background: 'rgba(239,68,68,0.12)', color: '#fca5a5', fontSize: '0.82rem' }}>
+                      {employeeReport.unassignedOverdueCount} overdue follow-up(s) currently have no assigned staff owner.
+                    </div>
+                  )}
+                  {(employeeReport.employees || []).length === 0 ? (
+                    <div style={{ color: '#94a3b8', fontSize: '0.84rem' }}>No staff-assigned follow-ups or activities recorded yet.</div>
+                  ) : (
+                    (employeeReport.employees || []).map((emp: any) => (
+                      <div key={emp.employeeId} style={{ padding: '0.75rem 0.95rem', borderRadius: 8, background: 'rgba(15,23,42,0.55)', display: 'flex', justifyContent: 'space-between', flexWrap: 'wrap', gap: '0.6rem' }}>
+                        <div>
+                          <div style={{ fontWeight: 600, color: '#f8fafc', fontSize: '0.9rem' }}>{emp.employeeName}</div>
+                          <div style={{ fontSize: '0.79rem', color: '#cbd5e1', marginTop: 2 }}>
+                            Follow-ups: {emp.completedFollowups} completed · {emp.overdueFollowups} overdue · {emp.pendingFollowups} pending · Discipline: {emp.followupDisciplinePct !== null ? `${emp.followupDisciplinePct}%` : 'N/A'}
+                          </div>
+                          {emp.sampleSizeNote && <div style={{ fontSize: '0.74rem', color: '#94a3b8', marginTop: 2 }}>{emp.sampleSizeNote}</div>}
+                        </div>
+                        <div style={{ fontSize: '0.8rem', color: '#94a3b8', textAlign: 'right' }}>
+                          <div>Activities: {emp.loggedActivities} ({emp.callsAndMeetings} calls/meetings)</div>
+                          <div>Attributed Sales: {emp.attributedSalesCount}</div>
+                        </div>
+                      </div>
+                    ))
+                  )}
+                </>
+              ) : (
+                <div style={{ color: '#94a3b8', fontSize: '0.84rem' }}>Loading employee performance...</div>
+              )}
+            </div>
+          )}
+
           {/* D2. STAGE 5.4 DETERMINISTIC PROPERTY MATCHING & COMPARISON */}
           {subTab === 'matching' && (
             <RealEstateMatchingPanel projectSummaries={projectSummaries} inventoryLabel={inventoryLabel} />

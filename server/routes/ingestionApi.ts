@@ -17,6 +17,8 @@ import {
   reanalyzeStoredIngestion,
 } from '../services/ingestion/orchestrator.ts';
 import { importCleanupService } from '../services/ingestion/importCleanupService.ts';
+import { backgroundImportService } from '../services/ingestion/backgroundImportService.ts';
+import { analyzeWorkbookIntelligence } from '../services/ingestion/workbookIntelligence.ts';
 import {
   discoverWorkspaceDatasetRelationships,
   listWorkspaceRelationships,
@@ -591,6 +593,45 @@ ingestionRouter.get('/:importId/source-download', authenticateToken, withIngesti
     handleIngestionError(res, err, 'Failed to download original uploaded file.', 404);
   }
 });
+
+ingestionRouter.post(
+  '/workbook-preview',
+  rateLimit('ingestion_upload', 20, 60_000),
+  authenticateToken,
+  withIngestionTenant('imports:apply'),
+  ingestionUpload.single('file'),
+  async (req: AuthRequest, res: Response) => {
+    try {
+      if (!req.file) {
+        return res.status(400).json({ error: 'Please upload an Excel (.xlsx) or CSV (.csv) workbook to inspect.' });
+      }
+      const report = analyzeWorkbookIntelligence(req.file.buffer, req.file.originalname);
+      res.json({ success: true, workbook: report });
+    } catch (err) {
+      handleIngestionError(res, err, 'Workbook inspection failed.');
+    }
+  }
+);
+
+ingestionRouter.post(
+  '/:importId/approve-async',
+  rateLimit('ingestion_approve_async', 20, 60_000),
+  authenticateToken,
+  withIngestionTenant('imports:apply'),
+  validateBody(approveSchema),
+  async (req: AuthRequest, res: Response) => {
+    try {
+      const queued = await backgroundImportService.enqueueApprovedImportAsync(
+        getScopeContext(req),
+        String(req.params.importId),
+        req.body || {}
+      );
+      res.status(202).json({ success: true, ...queued });
+    } catch (err) {
+      handleIngestionError(res, err, 'Failed to queue background import execution.');
+    }
+  }
+);
 
 ingestionRouter.get('/:importId/progress', authenticateToken, withIngestionTenant('imports:apply'), async (req: AuthRequest, res: Response) => {
   try {

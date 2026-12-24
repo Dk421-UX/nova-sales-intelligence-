@@ -29,6 +29,7 @@ export type PostgresDiagnosticCode =
   | 'MISSING_DATABASE'
   | 'MISSING_USERNAME'
   | 'INSECURE_SSL_OVERRIDE'
+  | 'PRODUCTION_HOST_BLOCKED_IN_NON_PROD'
   | 'INVALID_TLS_CA_CONFIG'
   | 'TLS_CERTIFICATE_ERROR'
   | 'POOLER_TENANT_OR_USER_NOT_FOUND'
@@ -177,6 +178,10 @@ function extractPemCertificates(rawText: string): string[] {
   return matches ? matches.map(m => m.trim()) : [];
 }
 
+function resolveCertificatePath(rawPath: string): string {
+  return path.isAbsolute(rawPath) ? rawPath : path.resolve(process.cwd(), rawPath);
+}
+
 /**
  * Resolves PostgreSQL TLS Root CA certificates cleanly WITHOUT ever weakening TLS verification.
  * - Supports DATABASE_CA_CERT / DATABASE_SSL_CA (inline or \n-escaped PEM),
@@ -225,53 +230,60 @@ export function resolvePostgresTlsCaConfig(options?: { isSupabaseHost?: boolean 
   // 3. Explicit PostgreSQL CA file path (fail closed if explicitly set and unreadable)
   const explicitCaPath = (process.env.DATABASE_CA_CERT_PATH || process.env.PGSSLROOTCERT || '').trim();
   if (explicitCaPath) {
+    const resolvedCaPath = resolveCertificatePath(explicitCaPath);
     try {
-      const content = fs.readFileSync(explicitCaPath, 'utf8');
+      const content = fs.readFileSync(resolvedCaPath, 'utf8');
       const certs = extractPemCertificates(content);
       if (certs.length === 0) {
         return {
           certificates: [],
-          source: explicitCaPath,
+          source: resolvedCaPath,
           error: 'Configured PostgreSQL CA certificate file does not contain a valid PEM certificate.',
         };
       }
-      return { certificates: certs, source: explicitCaPath };
+      return { certificates: certs, source: resolvedCaPath };
     } catch {
       return {
         certificates: [],
-        source: explicitCaPath,
-        error: `Configured PostgreSQL CA certificate path could not be read (${explicitCaPath}).`,
+        source: resolvedCaPath,
+        error: `Configured PostgreSQL CA certificate path could not be read (${resolvedCaPath}).`,
       };
     }
   }
 
-  // 4. NODE_EXTRA_CA_CERTS fallback (Node ignores NODE_EXTRA_CA_CERTS when loaded from .env via dotenv;
-  // reading it explicitly here passes the CA straight into pg.Pool's ssl.ca chain safely).
+  // 4. NODE_EXTRA_CA_CERTS + 5. Standard Supabase prod-ca-2021.crt fallback locations.
+  // Merge BOTH sources (never early-return on NODE_EXTRA_CA_CERTS) so a proxy/sandbox/tool
+  // setting NODE_EXTRA_CA_CERTS cannot mask ./prod-ca-2021.crt or /etc/secrets/prod-ca-2021.crt.
+  const mergedCerts: string[] = [];
+  const mergedSources: string[] = [];
   const extraCaPath = (process.env.NODE_EXTRA_CA_CERTS || '').trim();
+  const resolvedExtraCaPath = extraCaPath ? resolveCertificatePath(extraCaPath) : '';
   let missingExtraCaWarning: string | undefined;
   if (extraCaPath) {
-    if (fs.existsSync(extraCaPath)) {
+    if (fs.existsSync(resolvedExtraCaPath)) {
       try {
-        const content = fs.readFileSync(extraCaPath, 'utf8');
+        const content = fs.readFileSync(resolvedExtraCaPath, 'utf8');
         const certs = extractPemCertificates(content);
         if (certs.length > 0) {
-          return { certificates: certs, source: `NODE_EXTRA_CA_CERTS (${extraCaPath})` };
+          mergedCerts.push(...certs);
+          mergedSources.push(`NODE_EXTRA_CA_CERTS (${resolvedExtraCaPath})`);
+        } else {
+          return {
+            certificates: [],
+            source: resolvedExtraCaPath,
+            error: `NODE_EXTRA_CA_CERTS file (${resolvedExtraCaPath}) does not contain a valid PEM certificate.`,
+          };
         }
-        return {
-          certificates: [],
-          source: extraCaPath,
-          error: `NODE_EXTRA_CA_CERTS file (${extraCaPath}) does not contain a valid PEM certificate.`,
-        };
       } catch {
         return {
           certificates: [],
-          source: extraCaPath,
-          error: `NODE_EXTRA_CA_CERTS file could not be read (${extraCaPath}).`,
+          source: resolvedExtraCaPath,
+          error: `NODE_EXTRA_CA_CERTS file could not be read (${resolvedExtraCaPath}).`,
         };
       }
     } else {
       missingExtraCaWarning =
-        `NODE_EXTRA_CA_CERTS points to '${extraCaPath}', which does not exist on this machine. ` +
+        `NODE_EXTRA_CA_CERTS points to '${resolvedExtraCaPath}', which does not exist on this machine. ` +
         `Download Supabase's prod-ca-2021.crt and place it at ./prod-ca-2021.crt (or set DATABASE_CA_CERT_PATH / DATABASE_CA_CERT / DATABASE_CA_CERT_BASE64).`;
     }
   }
@@ -284,17 +296,26 @@ export function resolvePostgresTlsCaConfig(options?: { isSupabaseHost?: boolean 
       path.resolve(process.cwd(), 'certs', 'prod-ca-2021.crt'),
     ];
     for (const cand of candidatePaths) {
-      if (cand !== extraCaPath && fs.existsSync(cand)) {
+      if (cand !== resolvedExtraCaPath && fs.existsSync(cand)) {
         try {
           const certs = extractPemCertificates(fs.readFileSync(cand, 'utf8'));
           if (certs.length > 0) {
-            return { certificates: certs, source: cand };
+            mergedCerts.push(...certs);
+            mergedSources.push(cand);
+            break;
           }
         } catch {
           // Continue scanning candidates
         }
       }
     }
+  }
+
+  if (mergedCerts.length > 0) {
+    return {
+      certificates: Array.from(new Set(mergedCerts)),
+      source: mergedSources.join(' + '),
+    };
   }
 
   return {
@@ -304,12 +325,19 @@ export function resolvePostgresTlsCaConfig(options?: { isSupabaseHost?: boolean 
   };
 }
 
+export function isProductionSupabaseHost(hostname: string | null | undefined): boolean {
+  const host = String(hostname || '').trim().toLowerCase();
+  if (!host) return false;
+  return /\.pooler\.supabase\.com$/i.test(host) || /\.supabase\.co$/i.test(host);
+}
+
 export function validatePostgresConnectionString(
   rawValue: string | undefined | null,
   sourceEnvVar = 'DATABASE_APP_URL',
-  options?: { requireSsl?: boolean }
+  options?: { requireSsl?: boolean; nodeEnv?: string; allowRemoteDev?: boolean; enforceEnvSeparation?: boolean }
 ): PostgresConnectionValidationResult {
   const sslEnabled = options?.requireSsl ?? isPostgresSslEnabled();
+  const effectiveEnv = (options?.nodeEnv ?? process.env.NODE_ENV ?? config.nodeEnv ?? 'development').trim().toLowerCase();
   const hasCustomCa = Boolean(
     process.env.DATABASE_CA_CERT ||
       process.env.DATABASE_SSL_CA ||
@@ -537,6 +565,24 @@ export function validatePostgresConnectionString(
     };
   }
 
+  // Strict environment separation: block accidental local/test connections to production Supabase hosts
+  if (options?.enforceEnvSeparation && isProductionSupabaseHost(host) && effectiveEnv !== 'production') {
+    const allowedInTest = effectiveEnv === 'test' && process.env.POSTGRES_TEST_ALLOW_REMOTE === 'true';
+    const allowedInDev =
+      effectiveEnv !== 'test' &&
+      (options?.allowRemoteDev === true || process.env.ALLOW_REMOTE_DEV_POSTGRES === 'true');
+    if (!allowedInTest && !allowedInDev) {
+      return {
+        valid: false,
+        code: 'PRODUCTION_HOST_BLOCKED_IN_NON_PROD',
+        error: `Refusing to connect to remote Supabase host '${host}' while NODE_ENV='${effectiveEnv}'. Local and test environments must use an isolated PostgreSQL instance.`,
+        hint: `Use isolated local PostgreSQL (see docker-compose.pg-verify.yml and .env.local.example), or explicitly opt in with ALLOW_REMOTE_DEV_POSTGRES=true only if intentionally connecting to an isolated non-production remote database.`,
+        warnings,
+        metadata,
+      };
+    }
+  }
+
   if (isSupabasePooler && !username.includes('.')) {
     warnings.push(
       `${sourceEnvVar} targets Supabase Pooler (${host}) with username '${username}' missing the '.<project_ref>' suffix (expected e.g. 'nova_app.<project_ref>').`
@@ -653,6 +699,8 @@ export function validateConfiguredAppConnection(preferWorker = false): PostgresC
   const source = resolveAppConnectionSource(preferWorker);
   return validatePostgresConnectionString(source.value, source.sourceEnvVar, {
     requireSsl: isPostgresSslEnabled(),
+    nodeEnv: config.nodeEnv,
+    enforceEnvSeparation: true,
   });
 }
 
@@ -664,6 +712,8 @@ function buildPoolConfig(
   const sslEnabled = isPostgresSslEnabled();
   const validation = validatePostgresConnectionString(rawConnectionString, sourceEnvVar, {
     requireSsl: sslEnabled,
+    nodeEnv: config.nodeEnv,
+    enforceEnvSeparation: true,
   });
 
   if (!validation.valid || !validation.parsed) {
@@ -690,11 +740,15 @@ function buildPoolConfig(
     if (customCa.warning) {
       console.warn(`[Postgres TLS] ${customCa.warning}`);
     }
-    // Preserve Node's full built-in root CA bundle alongside any custom CA (e.g. Supabase prod-ca-2021.crt)
-    // while strictly enforcing rejectUnauthorized: true (never weakens TLS verification).
+    // Preserve Node's full default root CA bundle (including --use-system-ca on Node 24+ when enabled)
+    // alongside any custom CA (e.g. Supabase prod-ca-2021.crt) while strictly enforcing rejectUnauthorized: true.
+    const baseRoots =
+      typeof (tls as any).getCACertificates === 'function'
+        ? ((tls as any).getCACertificates('default') as string[])
+        : [...tls.rootCertificates];
     sslConfig =
       customCa.certificates.length > 0
-        ? { rejectUnauthorized: true, ca: [...tls.rootCertificates, ...customCa.certificates] }
+        ? { rejectUnauthorized: true, ca: Array.from(new Set([...baseRoots, ...customCa.certificates])) }
         : { rejectUnauthorized: true };
   }
 

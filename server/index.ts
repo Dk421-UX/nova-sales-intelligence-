@@ -174,8 +174,26 @@ app.use('/layouts', (_req, res) => {
   return res.status(403).json({ error: 'Invalid layout path.', code: 'INVALID_LAYOUT_PATH' });
 });
 
-// Initialize Database & Startup Safety Check
-try {
+// Initialize Database & Startup Safety Check. HTTP must not bind until this
+// completes; a failed dependency is a failed process, never a misleading API.
+async function runWithBoundedRetry<T>(label: string, operation: () => Promise<T>, attempts = 2): Promise<T> {
+  let lastError: unknown;
+  for (let attempt = 1; attempt <= attempts; attempt += 1) {
+    try {
+      return await operation();
+    } catch (error) {
+      lastError = error;
+      if (attempt < attempts) {
+        const delayMs = 250 * attempt;
+        console.warn(`[Startup] ${label} failed (attempt ${attempt}/${attempts}); retrying in ${delayMs}ms.`);
+        await new Promise(resolve => setTimeout(resolve, delayMs));
+      }
+    }
+  }
+  throw lastError instanceof Error ? lastError : new Error(`${label} failed.`);
+}
+
+async function initializeRuntime(): Promise<void> {
   if (isPostgresEnabled()) {
     console.log('[Startup] Direct PostgreSQL tenant persistence is enabled.');
     const connCheck = validateConfiguredAppConnection();
@@ -194,7 +212,7 @@ try {
       isSupabasePooler: connCheck.metadata.isSupabasePooler,
     });
     if (isRestrictedRoleEnforced()) {
-      const roleStatus = await assertRestrictedApplicationRole();
+      const roleStatus = await runWithBoundedRetry('restricted PostgreSQL role validation', () => assertRestrictedApplicationRole());
       console.log(`[Startup] Verified restricted PostgreSQL role '${roleStatus.roleName}' (NOBYPASSRLS).`);
     }
   } else if (config.nodeEnv === 'production' || isSupabaseConfigured()) {
@@ -206,11 +224,7 @@ try {
     // Always run SQLite migrations synchronously when SQLite serves request-time queries
     runMigrations(getDb());
     console.log('[Startup] Production Database: Supabase PostgreSQL is the permanent authoritative source of truth.');
-    // Hydrate state from Supabase PostgreSQL asynchronously
-    initAndSyncFromSupabase().catch(err => {
-      console.error('[Startup] Supabase hydration error:', err.message);
-      if (config.nodeEnv === 'production') process.exit(1);
-    });
+    await runWithBoundedRetry('Supabase hydration', () => initAndSyncFromSupabase());
   } else {
     // Local Development Mode
     const db = getDb();
@@ -223,15 +237,19 @@ try {
       seedDatabase();
     }
   }
+}
+
+try {
+  await initializeRuntime();
 } catch (e: any) {
   const classified = isPostgresEnabled() ? classifyPostgresError(e) : null;
   console.error('[Startup] Database initialization exception:', classified ? `${classified.code}: ${classified.message}` : e?.message || 'Unknown error');
   if (classified?.hint) {
     console.error('[Startup] Diagnostic hint:', classified.hint);
   }
-  if (config.nodeEnv === 'production') {
-    throw e;
-  }
+  console.error('[Startup] Database initialization failed; HTTP server will not start.');
+  await closePostgresPool().catch(() => undefined);
+  throw e;
 }
 
 // Dynamic Health check endpoint (Liveness)

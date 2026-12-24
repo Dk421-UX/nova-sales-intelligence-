@@ -138,13 +138,64 @@ export class DurableCommunicationWorker {
 
     const db = getDb();
     return db.transaction(() => {
-      const due = db
+      // True multi-tenant fair + priority-aware claiming (mirrors PG migration 0042 LATERAL):
+      // 1. Discover distinct active organizations first so Org A's huge backlog can NEVER hide Org B.
+      // 2. Pull up to `limit` due rows per org ordered by priority DESC, created_at ASC.
+      // 3. Interleave fairly across orgs within each priority tier (TRANSACTIONAL=100 > CAMPAIGN=25).
+      const activeOrgs = db
         .prepare(
-          `SELECT * FROM comm_outbox_messages
-           WHERE status = 'PENDING' OR (status = 'RETRY_WAIT' AND (next_retry_at IS NULL OR next_retry_at <= ?))
-           ORDER BY created_at ASC LIMIT ?`
+          `SELECT organization_id
+           FROM comm_outbox_messages
+           WHERE (status = 'PENDING' OR (status = 'RETRY_WAIT' AND (next_retry_at IS NULL OR next_retry_at <= ?)))
+             AND (scheduled_for IS NULL OR scheduled_for <= ?)
+           GROUP BY organization_id
+           ORDER BY MAX(COALESCE(priority, 50)) DESC, MIN(created_at) ASC
+           LIMIT 50`
         )
-        .all(nowIso, limit) as any[];
+        .all(nowIso, nowIso) as Array<{ organization_id: string }>;
+
+      const perOrgStmt = db.prepare(
+        `SELECT * FROM comm_outbox_messages
+         WHERE organization_id = ?
+           AND (status = 'PENDING' OR (status = 'RETRY_WAIT' AND (next_retry_at IS NULL OR next_retry_at <= ?)))
+           AND (scheduled_for IS NULL OR scheduled_for <= ?)
+         ORDER BY COALESCE(priority, 50) DESC, created_at ASC
+         LIMIT ?`
+      );
+      const rawDue: any[] = [];
+      for (const org of activeOrgs) {
+        const rows = perOrgStmt.all(org.organization_id, nowIso, nowIso, limit) as any[];
+        rawDue.push(...rows);
+      }
+
+      // Interleave fairly by organization within each priority tier
+      const byPriorityOrg = new Map<number, Map<string, any[]>>();
+      for (const r of rawDue) {
+        const prio = Number(r.priority ?? 50);
+        const orgId = String(r.organization_id);
+        if (!byPriorityOrg.has(prio)) byPriorityOrg.set(prio, new Map());
+        const orgMap = byPriorityOrg.get(prio)!;
+        if (!orgMap.has(orgId)) orgMap.set(orgId, []);
+        orgMap.get(orgId)!.push(r);
+      }
+      const due: any[] = [];
+      const sortedPrios = Array.from(byPriorityOrg.keys()).sort((a, b) => b - a);
+      for (const prio of sortedPrios) {
+        const orgQueues = Array.from(byPriorityOrg.get(prio)!.values());
+        let added = true;
+        while (due.length < limit && added) {
+          added = false;
+          for (const q of orgQueues) {
+            if (due.length >= limit) break;
+            if (q.length > 0) {
+              due.push(q.shift()!);
+              added = true;
+            }
+          }
+        }
+        if (due.length >= limit) break;
+      }
+
       const claimed: OutboxMessageRecord[] = [];
       const upd = db.prepare(
         `UPDATE comm_outbox_messages
@@ -158,6 +209,9 @@ export class DurableCommunicationWorker {
             id: String(r.id),
             organizationId: String(r.organization_id),
             customerId: r.customer_id ? String(r.customer_id) : null,
+            campaignId: r.campaign_id ? String(r.campaign_id) : null,
+            scheduledFor: r.scheduled_for ? String(r.scheduled_for) : null,
+            priority: Number(r.priority ?? 50),
             channel: r.channel,
             providerName: String(r.provider_name),
             messageCategory: r.message_category,
@@ -221,8 +275,31 @@ export class DurableCommunicationWorker {
     } catch {}
   }
 
+  private lastScheduleCheckMs = 0;
+
   /**
-   * Runs one complete poll cycle: recover expired leases, claim due jobs, dispatch concurrently.
+   * Atomically claims and triggers due SCHEDULED campaigns/business updates and Stage 3E active automations.
+   * Runs inside the background worker so scheduled campaigns and automations execute without user interaction.
+   */
+  async runScheduledCampaignsTick(force = false): Promise<number> {
+    const nowMs = Date.now();
+    if (!force && nowMs - this.lastScheduleCheckMs < 1500) return 0;
+    this.lastScheduleCheckMs = nowMs;
+    let triggered = 0;
+    try {
+      const { businessUpdateService } = await import('../services/connect/businessUpdateService.ts');
+      triggered += await businessUpdateService.processDueScheduledUpdates();
+    } catch {}
+    try {
+      const { campaignAutomationService } = await import('../services/intelligence/campaignAutomationService.ts');
+      triggered += await campaignAutomationService.processActiveAutomations(10);
+    } catch {}
+    return triggered;
+  }
+
+  /**
+   * Runs one complete poll cycle: trigger due scheduled campaigns, recover expired leases,
+   * claim due jobs fairly, and dispatch concurrently.
    */
   async runOnce(opts?: { simulateFailure?: 'RETRYABLE' | 'NON_RETRYABLE' | null }): Promise<{
     recovered: number;
@@ -230,7 +307,9 @@ export class DurableCommunicationWorker {
     sent: number;
     retried: number;
     failed: number;
+    scheduledTriggered?: number;
   }> {
+    const scheduledTriggered = await this.runScheduledCampaignsTick(false);
     const recovered = await this.recoverExpiredLeases();
     const availableSlots = Math.max(0, this.concurrency - this.activeJobs);
     if (availableSlots === 0) {

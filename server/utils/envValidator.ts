@@ -39,8 +39,9 @@ export function validateEnvironment(): EnvValidationResult {
   const hasOfficialUrl = Boolean(config.officialWebsiteUrl);
   const publicOriginCheck = validatePublicOrigin(config.publicAppUrl || undefined);
 
-  const isSupabaseFullyConfigured = hasSupabaseUrl && (hasSupabaseAnon || hasSupabaseService);
   const isProduction = config.nodeEnv === 'production';
+  const remoteSupabaseExplicitlyAllowed = isProduction || process.env.ALLOW_REMOTE_DEV_SUPABASE === 'true';
+  const isSupabaseFullyConfigured = remoteSupabaseExplicitlyAllowed && hasSupabaseUrl && (hasSupabaseAnon || hasSupabaseService);
   const postgresEnabled = Boolean(config.postgres.enabled);
   const postgresSslEnabled = Boolean(config.postgres.ssl);
   const resolvedAppUrl = config.postgres.appDatabaseUrl || config.postgres.databaseUrl || '';
@@ -80,6 +81,8 @@ export function validateEnvironment(): EnvValidationResult {
     } else {
       const connValidation = validatePostgresConnectionString(resolvedAppUrl, resolvedSourceVar, {
         requireSsl: postgresSslEnabled,
+        nodeEnv: config.nodeEnv,
+        enforceEnvSeparation: true,
       });
       postgresConnectionUrlValid = connValidation.valid;
       if (connValidation.metadata.host) {

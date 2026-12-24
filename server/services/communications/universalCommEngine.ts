@@ -23,7 +23,8 @@ export type OutboxMessageStatus =
   | 'FAILED'
   | 'RETRY_WAIT'
   | 'CANCELLED'
-  | 'SUPPRESSED';
+  | 'SUPPRESSED'
+  | 'PAUSED';
 
 export type OutboxMessageCategory =
   | 'TRANSACTIONAL'
@@ -37,6 +38,9 @@ export interface OutboxMessageRecord {
   id: string;
   organizationId: string;
   customerId: string | null;
+  campaignId?: string | null;
+  scheduledFor?: string | null;
+  priority?: number;
   channel: UniversalCommChannel;
   providerName: string;
   messageCategory: OutboxMessageCategory;
@@ -119,11 +123,29 @@ function parseJsonSafe<T>(val: unknown, fallback: T): T {
   return fallback;
 }
 
+function defaultPriorityForCategory(category: OutboxMessageCategory): number {
+  switch (category) {
+    case 'TRANSACTIONAL':
+    case 'NOTIFICATION':
+    case 'STAFF_NOTIFICATION':
+      return 100;
+    case 'RELATIONSHIP_UPDATE':
+      return 75;
+    case 'CAMPAIGN':
+    case 'AI_DRAFT':
+    default:
+      return 25;
+  }
+}
+
 function mapOutboxRow(r: any): OutboxMessageRecord {
   return {
     id: String(r.id),
     organizationId: String(r.organization_id),
     customerId: r.customer_id ? String(r.customer_id) : null,
+    campaignId: r.campaign_id ? String(r.campaign_id) : null,
+    scheduledFor: r.scheduled_for ? String(r.scheduled_for) : null,
+    priority: r.priority !== undefined && r.priority !== null ? Number(r.priority) : 50,
     channel: r.channel as UniversalCommChannel,
     providerName: String(r.provider_name),
     messageCategory: r.message_category as OutboxMessageCategory,
@@ -235,6 +257,7 @@ async function evaluateDeterministicSendPolicy(
     messageCategory: OutboxMessageCategory;
     templateId?: string | null;
     nowDate?: Date;
+    excludeMessageId?: string | null;
   }
 ): Promise<{ allowed: boolean; reasonCode?: string; reason?: string }> {
   if (!input.customerId) {
@@ -271,17 +294,27 @@ async function evaluateDeterministicSendPolicy(
         };
       }
 
-      // 2. Check customer_comm_consents
+      // 2. Check channel-specific customer_comm_consents (M3: channel opt-out blocks ONLY that channel)
+      const pgChannelAliases =
+        input.channel === 'WHATSAPP'
+          ? ['WHATSAPP', 'WHATSAPP_OFFICIAL']
+          : input.channel === 'SMS'
+            ? ['SMS', 'SMS_DLT']
+            : input.channel === 'EMAIL'
+              ? ['EMAIL', 'EMAIL_SMTP']
+              : input.channel === 'TELEGRAM'
+                ? ['TELEGRAM', 'TELEGRAM_BOT']
+                : ['WEB_PUSH'];
       const consRes = await db.query<{ channel_type: string; consent_status: string }>(
         `SELECT channel_type, consent_status FROM customer_comm_consents
-         WHERE organization_id = $1::uuid AND customer_id = $2`,
-        [input.organizationId, input.customerId]
+         WHERE organization_id = $1::uuid AND customer_id = $2 AND UPPER(channel_type) = ANY($3::text[])`,
+        [input.organizationId, input.customerId, pgChannelAliases]
       );
       if (consRes.rows.some(c => String(c.consent_status).toUpperCase() === 'SUPPRESSED')) {
-        return { allowed: false, reasonCode: 'CONSENT_SUPPRESSED', reason: 'Customer consent status is SUPPRESSED.' };
+        return { allowed: false, reasonCode: 'CONSENT_SUPPRESSED', reason: `Customer consent status for ${input.channel} is SUPPRESSED.` };
       }
       if (consRes.rows.some(c => String(c.consent_status).toUpperCase() === 'OPTED_OUT')) {
-        return { allowed: false, reasonCode: 'CONSENT_OPTED_OUT', reason: 'Customer has opted out of communications.' };
+        return { allowed: false, reasonCode: 'CONSENT_OPTED_OUT', reason: `Customer has opted out of ${input.channel} communications.` };
       }
 
       // 3. Check customer_notification_preferences
@@ -310,13 +343,21 @@ async function evaluateDeterministicSendPolicy(
         }
         const maxPerDay = Math.max(1, Number(pref.max_messages_per_day || 5));
         const sinceIso = new Date((input.nowDate || new Date()).getTime() - 86_400_000).toISOString();
-        const sentTodayRes = await db.query<{ c: string }>(
-          `SELECT COUNT(*)::text AS c FROM comm_outbox_messages
-           WHERE organization_id = $1::uuid AND customer_id = $2
-             AND status IN ('PENDING','PROCESSING','SENT','DELIVERED')
-             AND created_at >= $3::timestamptz`,
-          [input.organizationId, input.customerId, sinceIso]
-        );
+        const sentTodayRes = input.excludeMessageId
+          ? await db.query<{ c: string }>(
+              `SELECT COUNT(*)::text AS c FROM comm_outbox_messages
+               WHERE organization_id = $1::uuid AND customer_id = $2
+                 AND status IN ('PENDING','PROCESSING','SENT','DELIVERED')
+                 AND created_at >= $3::timestamptz AND id != $4`,
+              [input.organizationId, input.customerId, sinceIso, input.excludeMessageId]
+            )
+          : await db.query<{ c: string }>(
+              `SELECT COUNT(*)::text AS c FROM comm_outbox_messages
+               WHERE organization_id = $1::uuid AND customer_id = $2
+                 AND status IN ('PENDING','PROCESSING','SENT','DELIVERED')
+                 AND created_at >= $3::timestamptz`,
+              [input.organizationId, input.customerId, sinceIso]
+            );
         if (Number(sentTodayRes.rows[0]?.c || 0) >= maxPerDay) {
           return { allowed: false, reasonCode: 'FREQUENCY_LIMIT_EXCEEDED', reason: `Daily frequency limit (${maxPerDay}/day) reached for customer.` };
         }
@@ -371,16 +412,30 @@ async function evaluateDeterministicSendPolicy(
     }
   } catch {}
 
-  // 2. Check customer_comm_consents
+  // 2. Check channel-specific customer_comm_consents (M3: channel opt-out blocks ONLY that channel)
   try {
+    const sqChannelAliases =
+      input.channel === 'WHATSAPP'
+        ? ['WHATSAPP', 'WHATSAPP_OFFICIAL']
+        : input.channel === 'SMS'
+          ? ['SMS', 'SMS_DLT']
+          : input.channel === 'EMAIL'
+            ? ['EMAIL', 'EMAIL_SMTP']
+            : input.channel === 'TELEGRAM'
+              ? ['TELEGRAM', 'TELEGRAM_BOT']
+              : ['WEB_PUSH'];
+    const ph = sqChannelAliases.map(() => '?').join(',');
     const consents = db
-      .prepare(`SELECT channel_type, consent_status FROM customer_comm_consents WHERE organization_id = ? AND customer_id = ?`)
-      .all(input.organizationId, input.customerId) as Array<{ channel_type: string; consent_status: string }>;
+      .prepare(
+        `SELECT channel_type, consent_status FROM customer_comm_consents
+         WHERE organization_id = ? AND customer_id = ? AND UPPER(channel_type) IN (${ph})`
+      )
+      .all(input.organizationId, input.customerId, ...sqChannelAliases) as Array<{ channel_type: string; consent_status: string }>;
     if (consents.some(c => String(c.consent_status).toUpperCase() === 'SUPPRESSED')) {
-      return { allowed: false, reasonCode: 'CONSENT_SUPPRESSED', reason: 'Customer consent status is SUPPRESSED.' };
+      return { allowed: false, reasonCode: 'CONSENT_SUPPRESSED', reason: `Customer consent status for ${input.channel} is SUPPRESSED.` };
     }
     if (consents.some(c => String(c.consent_status).toUpperCase() === 'OPTED_OUT')) {
-      return { allowed: false, reasonCode: 'CONSENT_OPTED_OUT', reason: 'Customer has opted out of communications.' };
+      return { allowed: false, reasonCode: 'CONSENT_OPTED_OUT', reason: `Customer has opted out of ${input.channel} communications.` };
     }
   } catch {}
 
@@ -408,12 +463,21 @@ async function evaluateDeterministicSendPolicy(
       }
       const maxPerDay = Math.max(1, Number(pref.max_messages_per_day || 5));
       const sinceIso = new Date((input.nowDate || new Date()).getTime() - 86_400_000).toISOString();
-      const sentToday = db
-        .prepare(
-          `SELECT COUNT(*) AS c FROM comm_outbox_messages
-           WHERE organization_id = ? AND customer_id = ? AND status IN ('PENDING','PROCESSING','SENT','DELIVERED') AND created_at >= ?`
-        )
-        .get(input.organizationId, input.customerId, sinceIso) as { c: number };
+      const sentToday = (
+        input.excludeMessageId
+          ? db
+              .prepare(
+                `SELECT COUNT(*) AS c FROM comm_outbox_messages
+                 WHERE organization_id = ? AND customer_id = ? AND status IN ('PENDING','PROCESSING','SENT','DELIVERED') AND created_at >= ? AND id != ?`
+              )
+              .get(input.organizationId, input.customerId, sinceIso, input.excludeMessageId)
+          : db
+              .prepare(
+                `SELECT COUNT(*) AS c FROM comm_outbox_messages
+                 WHERE organization_id = ? AND customer_id = ? AND status IN ('PENDING','PROCESSING','SENT','DELIVERED') AND created_at >= ?`
+              )
+              .get(input.organizationId, input.customerId, sinceIso)
+      ) as { c: number };
       if (Number(sentToday?.c || 0) >= maxPerDay) {
         return { allowed: false, reasonCode: 'FREQUENCY_LIMIT_EXCEEDED', reason: `Daily frequency limit (${maxPerDay}/day) reached for customer.` };
       }
@@ -568,6 +632,209 @@ async function loadTenantProviderConfig(organizationId: string, channel: Univers
   }
 }
 
+/**
+ * H4-B: Concurrency-safe, livelock-free atomic durable rate-limit slot acquisition.
+ * Uses per-(organization_id, channel, UTC-minute-bucket) row locks in `comm_rate_limit_buckets`:
+ * - Exactly `rateLimitPerMinute` concurrent dispatches acquire slots; all excess defer cleanly.
+ * - Survives process restarts and coordinates across multiple worker processes.
+ * - Never counts sibling PROCESSING messages as a reason to livelock all concurrent workers.
+ */
+async function checkDurableProviderRateLimit(
+  organizationId: string,
+  channel: UniversalCommChannel,
+  _excludeMessageId: string,
+  rateLimitPerMinute: number
+): Promise<{ allowed: boolean; currentCount: number; retryAfterSeconds: number; windowBucket?: string }> {
+  const limit = Number(rateLimitPerMinute || 0);
+  if (!Number.isFinite(limit) || limit <= 0) {
+    return { allowed: true, currentCount: 0, retryAfterSeconds: 0 };
+  }
+  const nowDate = new Date();
+  const windowBucket = nowDate.toISOString().slice(0, 16); // YYYY-MM-DDTHH:MM UTC minute bucket
+  const nowIso = nowDate.toISOString();
+  const secsRemaining = Math.max(5, 60 - nowDate.getUTCSeconds() + 1);
+
+  if (isPostgresEnabled()) {
+    const acquired = await withPostgresTransaction(
+      { tenantContext: { source: 'system', organizationId } },
+      async db => {
+        const res = await db.query<{ used_count: number }>(
+          `INSERT INTO comm_rate_limit_buckets (organization_id, channel, window_bucket, used_count, updated_at)
+           VALUES ($1::uuid, $2, $3, 1, $4::timestamptz)
+           ON CONFLICT (organization_id, channel, window_bucket) DO UPDATE
+             SET used_count = comm_rate_limit_buckets.used_count + 1,
+                 updated_at = EXCLUDED.updated_at
+             WHERE comm_rate_limit_buckets.used_count < $5
+           RETURNING used_count`,
+          [organizationId, channel, windowBucket, nowIso, limit]
+        );
+        return res.rows[0] ? Number(res.rows[0].used_count) : null;
+      }
+    );
+    return {
+      allowed: acquired !== null,
+      currentCount: acquired ?? limit,
+      retryAfterSeconds: secsRemaining,
+      windowBucket,
+    };
+  }
+
+  const db = getDb();
+  const acquired = db.transaction(() => {
+    db.prepare(
+      `INSERT OR IGNORE INTO comm_rate_limit_buckets (organization_id, channel, window_bucket, used_count, updated_at)
+       VALUES (?, ?, ?, 0, ?)`
+    ).run(organizationId, channel, windowBucket, nowIso);
+    const upd = db
+      .prepare(
+        `UPDATE comm_rate_limit_buckets
+         SET used_count = used_count + 1, updated_at = ?
+         WHERE organization_id = ? AND channel = ? AND window_bucket = ? AND used_count < ?`
+      )
+      .run(nowIso, organizationId, channel, windowBucket, limit);
+    if (upd.changes === 1) {
+      const row = db
+        .prepare(
+          `SELECT used_count FROM comm_rate_limit_buckets WHERE organization_id = ? AND channel = ? AND window_bucket = ?`
+        )
+        .get(organizationId, channel, windowBucket) as { used_count: number } | undefined;
+      return Number(row?.used_count || 1);
+    }
+    return null;
+  })();
+
+  return {
+    allowed: acquired !== null,
+    currentCount: acquired ?? limit,
+    retryAfterSeconds: secsRemaining,
+    windowBucket,
+  };
+}
+
+async function persistDispatchSuppression(
+  msg: OutboxMessageRecord,
+  reasonCode: string,
+  reason: string,
+  now: string
+): Promise<void> {
+  if (isPostgresEnabled()) {
+    await withPostgresTransaction(
+      { tenantContext: { source: 'system', organizationId: msg.organizationId } },
+      async db => {
+        await db.query(
+          `UPDATE comm_outbox_messages
+           SET status = 'SUPPRESSED', lease_owner = NULL, lease_expires_at = NULL, next_retry_at = NULL,
+               error_class = 'POLICY_BLOCKED', error_code = $1, error_message = $2, updated_at = $3::timestamptz
+           WHERE id = $4 AND organization_id = $5::uuid`,
+          [reasonCode, reason, now, msg.id, msg.organizationId]
+        );
+        await db.query(
+          `INSERT INTO comm_outbox_events (id, organization_id, message_id, previous_status, new_status, event_source, detail, metadata_json, created_at)
+           VALUES ($1, $2::uuid, $3, 'PROCESSING', 'SUPPRESSED', 'DISPATCH_CONSENT_GUARD', $4, $5::jsonb, $6::timestamptz)`,
+          [
+            `coev_${crypto.randomUUID().slice(0, 12)}`,
+            msg.organizationId,
+            msg.id,
+            reason,
+            JSON.stringify({ reasonCode }),
+            now,
+          ]
+        );
+        await db.query(
+          `UPDATE business_update_deliveries
+           SET delivery_status = 'SUPPRESSED', error_message = $1, updated_at = $2::timestamptz
+           WHERE organization_id = $3::uuid AND outbox_message_id = $4`,
+          [reason, now, msg.organizationId, msg.id]
+        );
+      }
+    );
+    return;
+  }
+
+  const db = getDb();
+  db.transaction(() => {
+    db.prepare(
+      `UPDATE comm_outbox_messages
+       SET status = 'SUPPRESSED', lease_owner = NULL, lease_expires_at = NULL, next_retry_at = NULL,
+           error_class = 'POLICY_BLOCKED', error_code = ?, error_message = ?, updated_at = ?
+       WHERE id = ? AND organization_id = ?`
+    ).run(reasonCode, reason, now, msg.id, msg.organizationId);
+    recordEventSqlite(db, {
+      organizationId: msg.organizationId,
+      messageId: msg.id,
+      previousStatus: 'PROCESSING',
+      newStatus: 'SUPPRESSED',
+      eventSource: 'DISPATCH_CONSENT_GUARD',
+      detail: reason,
+      metadata: { reasonCode },
+    });
+    try {
+      db.prepare(
+        `UPDATE business_update_deliveries
+         SET delivery_status = 'SUPPRESSED', error_message = ?, updated_at = ?
+         WHERE organization_id = ? AND outbox_message_id = ?`
+      ).run(reason, now, msg.organizationId, msg.id);
+    } catch {}
+  })();
+}
+
+async function persistRateLimitDeferral(
+  msg: OutboxMessageRecord,
+  retryAfterSeconds: number,
+  limitPerMin: number,
+  now: string
+): Promise<void> {
+  const nextRetryAt = new Date(Date.now() + retryAfterSeconds * 1000).toISOString();
+  const detail = `Deferred by durable provider rate limit (${limitPerMin}/min for ${msg.channel}); retry scheduled at ${nextRetryAt}.`;
+
+  if (isPostgresEnabled()) {
+    await withPostgresTransaction(
+      { tenantContext: { source: 'system', organizationId: msg.organizationId } },
+      async db => {
+        await db.query(
+          `UPDATE comm_outbox_messages
+           SET status = 'RETRY_WAIT', next_retry_at = $1::timestamptz, lease_owner = NULL, lease_expires_at = NULL,
+               error_class = 'RETRYABLE', error_code = 'PROVIDER_RATE_LIMITED', error_message = $2, updated_at = $3::timestamptz
+           WHERE id = $4 AND organization_id = $5::uuid`,
+          [nextRetryAt, detail, now, msg.id, msg.organizationId]
+        );
+        await db.query(
+          `INSERT INTO comm_outbox_events (id, organization_id, message_id, previous_status, new_status, event_source, detail, metadata_json, created_at)
+           VALUES ($1, $2::uuid, $3, 'PROCESSING', 'RETRY_WAIT', 'RATE_LIMIT_GUARD', $4, $5::jsonb, $6::timestamptz)`,
+          [
+            `coev_${crypto.randomUUID().slice(0, 12)}`,
+            msg.organizationId,
+            msg.id,
+            detail,
+            JSON.stringify({ limitPerMin, retryAfterSeconds }),
+            now,
+          ]
+        );
+      }
+    );
+    return;
+  }
+
+  const db = getDb();
+  db.transaction(() => {
+    db.prepare(
+      `UPDATE comm_outbox_messages
+       SET status = 'RETRY_WAIT', next_retry_at = ?, lease_owner = NULL, lease_expires_at = NULL,
+           error_class = 'RETRYABLE', error_code = 'PROVIDER_RATE_LIMITED', error_message = ?, updated_at = ?
+       WHERE id = ? AND organization_id = ?`
+    ).run(nextRetryAt, detail, now, msg.id, msg.organizationId);
+    recordEventSqlite(db, {
+      organizationId: msg.organizationId,
+      messageId: msg.id,
+      previousStatus: 'PROCESSING',
+      newStatus: 'RETRY_WAIT',
+      eventSource: 'RATE_LIMIT_GUARD',
+      detail,
+      metadata: { limitPerMin, retryAfterSeconds },
+    });
+  })();
+}
+
 export const universalCommEngine = {
   /**
    * Enqueues a message into the durable transactional outbox.
@@ -577,6 +844,9 @@ export const universalCommEngine = {
     ctx: ScopeContext,
     input: {
       customerId?: string | null;
+      campaignId?: string | null;
+      scheduledFor?: string | null;
+      priority?: number | null;
       channel: UniversalCommChannel;
       providerName?: string | null;
       messageCategory?: OutboxMessageCategory;
@@ -595,6 +865,19 @@ export const universalCommEngine = {
     const category: OutboxMessageCategory = input.messageCategory || 'TRANSACTIONAL';
     const providerName = input.providerName || defaultProviderForChannel(input.channel, process.env.NODE_ENV === 'test');
     const maxAttempts = Math.max(1, Math.min(10, Number(input.maxAttempts || 5)));
+    const priority =
+      typeof input.priority === 'number' && Number.isFinite(input.priority)
+        ? Math.max(1, Math.min(100, Math.round(input.priority)))
+        : defaultPriorityForCategory(category);
+    const campaignId =
+      (typeof input.campaignId === 'string' && input.campaignId.trim()) ||
+      (typeof input.payload?.campaignId === 'string' && input.payload.campaignId.trim()) ||
+      (typeof input.payload?.updateId === 'string' && input.payload.updateId.trim()) ||
+      null;
+    const scheduledFor =
+      typeof input.scheduledFor === 'string' && input.scheduledFor.trim() && !Number.isNaN(Date.parse(input.scheduledFor))
+        ? new Date(input.scheduledFor).toISOString()
+        : null;
     const now = new Date().toISOString();
     const actor = 'userId' in ctx && ctx.userId ? ctx.userId : 'system';
 
@@ -627,40 +910,87 @@ export const universalCommEngine = {
       const initialStatus: OutboxMessageStatus = policy.allowed ? 'PENDING' : 'SUPPRESSED';
       const id = `cmsg_${crypto.randomUUID().slice(0, 12)}`;
       const pgOut = await runScopedWrite(ctx, async db => {
-        const res = await db.query<any>(
-          `INSERT INTO comm_outbox_messages (
-             id, organization_id, customer_id, channel, provider_name, message_category,
-             recipient_address, template_id, subject, body_text, payload_json,
-             idempotency_key, status, attempt_count, max_attempts,
-             error_class, error_code, error_message, created_by, created_at, updated_at
-           ) VALUES (
-             $1, $2::uuid, $3, $4, $5, $6,
-             $7, $8, $9, $10, $11::jsonb,
-             $12, $13, 0, $14,
-             $15, $16, $17, $18, $19::timestamptz, $19::timestamptz
-           ) RETURNING *`,
-          [
-            id,
-            ctx.organizationId,
-            input.customerId ?? null,
-            input.channel,
-            providerName,
-            category,
-            input.recipientAddress.trim(),
-            input.templateId ?? null,
-            input.subject ?? null,
-            input.bodyText,
-            JSON.stringify(input.payload || {}),
-            idempotencyKey,
-            initialStatus,
-            maxAttempts,
-            policy.allowed ? null : 'POLICY_BLOCKED',
-            policy.allowed ? null : policy.reasonCode || 'POLICY_SUPPRESSED',
-            policy.allowed ? null : policy.reason || 'Suppressed by communication policy',
-            actor,
-            now,
-          ]
-        );
+        let res: any;
+        try {
+          await db.query(`SAVEPOINT sp_enqueue_s3b`);
+          res = await db.query<any>(
+            `INSERT INTO comm_outbox_messages (
+               id, organization_id, customer_id, campaign_id, scheduled_for, priority,
+               channel, provider_name, message_category,
+               recipient_address, template_id, subject, body_text, payload_json,
+               idempotency_key, status, attempt_count, max_attempts,
+               error_class, error_code, error_message, created_by, created_at, updated_at
+             ) VALUES (
+               $1, $2::uuid, $3, $4, $5::timestamptz, $6,
+               $7, $8, $9,
+               $10, $11, $12, $13, $14::jsonb,
+               $15, $16, 0, $17,
+               $18, $19, $20, $21, $22::timestamptz, $22::timestamptz
+             ) RETURNING *`,
+            [
+              id,
+              ctx.organizationId,
+              input.customerId ?? null,
+              campaignId,
+              scheduledFor,
+              priority,
+              input.channel,
+              providerName,
+              category,
+              input.recipientAddress.trim(),
+              input.templateId ?? null,
+              input.subject ?? null,
+              input.bodyText,
+              JSON.stringify(input.payload || {}),
+              idempotencyKey,
+              initialStatus,
+              maxAttempts,
+              policy.allowed ? null : 'POLICY_BLOCKED',
+              policy.allowed ? null : policy.reasonCode || 'POLICY_SUPPRESSED',
+              policy.allowed ? null : policy.reason || 'Suppressed by communication policy',
+              actor,
+              now,
+            ]
+          );
+          await db.query(`RELEASE SAVEPOINT sp_enqueue_s3b`);
+        } catch (colErr: any) {
+          if (colErr?.code !== '42703') throw colErr;
+          await db.query(`ROLLBACK TO SAVEPOINT sp_enqueue_s3b`);
+          res = await db.query<any>(
+            `INSERT INTO comm_outbox_messages (
+               id, organization_id, customer_id, channel, provider_name, message_category,
+               recipient_address, template_id, subject, body_text, payload_json,
+               idempotency_key, status, attempt_count, max_attempts,
+               error_class, error_code, error_message, created_by, created_at, updated_at
+             ) VALUES (
+               $1, $2::uuid, $3, $4, $5, $6,
+               $7, $8, $9, $10, $11::jsonb,
+               $12, $13, 0, $14,
+               $15, $16, $17, $18, $19::timestamptz, $19::timestamptz
+             ) RETURNING *`,
+            [
+              id,
+              ctx.organizationId,
+              input.customerId ?? null,
+              input.channel,
+              providerName,
+              category,
+              input.recipientAddress.trim(),
+              input.templateId ?? null,
+              input.subject ?? null,
+              input.bodyText,
+              JSON.stringify(input.payload || {}),
+              idempotencyKey,
+              initialStatus,
+              maxAttempts,
+              policy.allowed ? null : 'POLICY_BLOCKED',
+              policy.allowed ? null : policy.reasonCode || 'POLICY_SUPPRESSED',
+              policy.allowed ? null : policy.reason || 'Suppressed by communication policy',
+              actor,
+              now,
+            ]
+          );
+        }
         await db.query(
           `INSERT INTO comm_outbox_events (id, organization_id, message_id, previous_status, new_status, event_source, detail, created_at)
            VALUES ($1, $2::uuid, $3, NULL, $4, $5, $6, $7::timestamptz)`,
@@ -710,15 +1040,19 @@ export const universalCommEngine = {
     db.transaction(() => {
       db.prepare(
         `INSERT INTO comm_outbox_messages (
-           id, organization_id, customer_id, channel, provider_name, message_category,
+           id, organization_id, customer_id, campaign_id, scheduled_for, priority,
+           channel, provider_name, message_category,
            recipient_address, template_id, subject, body_text, payload_json,
            idempotency_key, status, attempt_count, max_attempts, error_code, error_message,
            created_by, created_at, updated_at
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?)`
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?)`
       ).run(
         id,
         ctx.organizationId,
         input.customerId ?? null,
+        campaignId,
+        scheduledFor,
+        priority,
         input.channel,
         providerName,
         category,
@@ -778,6 +1112,99 @@ export const universalCommEngine = {
     };
   },
 
+  async pauseCampaignOutbox(ctx: ScopeContext, campaignId: string): Promise<{ pausedCount: number }> {
+    assertStaffContext(ctx);
+    const now = new Date().toISOString();
+    if (isPostgresEnabled()) {
+      const pausedCount = await runScopedWrite(ctx, async db => {
+        const res = await db.query(
+          `UPDATE comm_outbox_messages
+           SET status = 'PAUSED', updated_at = $1::timestamptz
+           WHERE organization_id = $2::uuid
+             AND status IN ('PENDING', 'RETRY_WAIT')
+             AND (campaign_id = $3 OR (campaign_id IS NULL AND payload_json::text LIKE $4))`,
+          [now, ctx.organizationId, campaignId, `%${campaignId}%`]
+        );
+        return res.rowCount || 0;
+      });
+      return { pausedCount };
+    }
+    const info = getDb()
+      .prepare(
+        `UPDATE comm_outbox_messages
+         SET status = 'PAUSED', updated_at = ?
+         WHERE organization_id = ?
+           AND status IN ('PENDING', 'RETRY_WAIT')
+           AND (campaign_id = ? OR (campaign_id IS NULL AND payload_json LIKE ?))`
+      )
+      .run(now, ctx.organizationId, campaignId, `%${campaignId}%`);
+    return { pausedCount: info.changes };
+  },
+
+  async resumeCampaignOutbox(ctx: ScopeContext, campaignId: string): Promise<{ resumedCount: number }> {
+    assertStaffContext(ctx);
+    const now = new Date().toISOString();
+    if (isPostgresEnabled()) {
+      const resumedCount = await runScopedWrite(ctx, async db => {
+        const res = await db.query(
+          `UPDATE comm_outbox_messages
+           SET status = 'PENDING', updated_at = $1::timestamptz
+           WHERE organization_id = $2::uuid
+             AND status = 'PAUSED'
+             AND (campaign_id = $3 OR (campaign_id IS NULL AND payload_json::text LIKE $4))`,
+          [now, ctx.organizationId, campaignId, `%${campaignId}%`]
+        );
+        return res.rowCount || 0;
+      });
+      if (resumedCount > 0) {
+        import('../../workers/commWorker.ts').then(m => m.triggerInProcessCommWorkerDrain()).catch(() => {});
+      }
+      return { resumedCount };
+    }
+    const info = getDb()
+      .prepare(
+        `UPDATE comm_outbox_messages
+         SET status = 'PENDING', updated_at = ?
+         WHERE organization_id = ?
+           AND status = 'PAUSED'
+           AND (campaign_id = ? OR (campaign_id IS NULL AND payload_json LIKE ?))`
+      )
+      .run(now, ctx.organizationId, campaignId, `%${campaignId}%`);
+    if (info.changes > 0) {
+      import('../../workers/commWorker.ts').then(m => m.triggerInProcessCommWorkerDrain()).catch(() => {});
+    }
+    return { resumedCount: info.changes };
+  },
+
+  async cancelCampaignOutbox(ctx: ScopeContext, campaignId: string, reason = 'Campaign cancelled by staff'): Promise<{ cancelledCount: number }> {
+    assertStaffContext(ctx);
+    const now = new Date().toISOString();
+    if (isPostgresEnabled()) {
+      const cancelledCount = await runScopedWrite(ctx, async db => {
+        const res = await db.query(
+          `UPDATE comm_outbox_messages
+           SET status = 'CANCELLED', next_retry_at = NULL, error_code = 'CAMPAIGN_CANCELLED', error_message = $1, updated_at = $2::timestamptz
+           WHERE organization_id = $3::uuid
+             AND status IN ('PENDING', 'RETRY_WAIT', 'PAUSED')
+             AND (campaign_id = $4 OR (campaign_id IS NULL AND payload_json::text LIKE $5))`,
+          [reason, now, ctx.organizationId, campaignId, `%${campaignId}%`]
+        );
+        return res.rowCount || 0;
+      });
+      return { cancelledCount };
+    }
+    const info = getDb()
+      .prepare(
+        `UPDATE comm_outbox_messages
+         SET status = 'CANCELLED', next_retry_at = NULL, error_code = 'CAMPAIGN_CANCELLED', error_message = ?, updated_at = ?
+         WHERE organization_id = ?
+           AND status IN ('PENDING', 'RETRY_WAIT', 'PAUSED')
+           AND (campaign_id = ? OR (campaign_id IS NULL AND payload_json LIKE ?))`
+      )
+      .run(reason, now, ctx.organizationId, campaignId, `%${campaignId}%`);
+    return { cancelledCount: info.changes };
+  },
+
   /**
    * Executes delivery for a claimed PROCESSING message, updating state to SENT, RETRY_WAIT, or FAILED (dead-lettered).
    * Explicitly distinguishes SENT (provider accepted) from DELIVERED (webhook confirmation).
@@ -792,6 +1219,84 @@ export const universalCommEngine = {
   ): Promise<{ finalStatus: OutboxMessageStatus; providerMessageId: string | null }> {
     const now = new Date().toISOString();
     const nextAttempt = msg.attemptCount + 1;
+
+    // H4-A: Live dispatch-time consent, opt-out & suppression revalidation right before external transmission
+    if (msg.customerId && !msg.payload?.isTestCampaign && !opts?.simulateFailure) {
+      const sysCtx: ScopeContext = {
+        organizationId: msg.organizationId,
+        userId: 'system_dispatch_guard',
+        membershipId: 'system_dispatch_guard',
+        membershipVersion: 1,
+        requestId: `dguard_${msg.id}`,
+        roleKeys: ['SYSTEM'],
+        permissions: ['org:read'],
+        source: 'system',
+      };
+      const livePolicy = await evaluateDeterministicSendPolicy(sysCtx, {
+        organizationId: msg.organizationId,
+        customerId: msg.customerId,
+        channel: msg.channel,
+        recipientAddress: msg.recipientAddress,
+        messageCategory: msg.messageCategory,
+        templateId: msg.templateId,
+        excludeMessageId: msg.id,
+      });
+      if (!livePolicy.allowed) {
+        await persistDispatchSuppression(
+          msg,
+          livePolicy.reasonCode || 'DISPATCH_CONSENT_WITHDRAWN',
+          livePolicy.reason || 'Suppressed at dispatch time due to updated customer consent or suppression policy.',
+          now
+        );
+        return { finalStatus: 'SUPPRESSED', providerMessageId: null };
+      }
+
+      // For promotional/campaign external messaging, enforce explicit OPTED_IN at dispatch time (fail closed if missing)
+      if (msg.messageCategory === 'CAMPAIGN' && msg.channel !== 'WEB_PUSH') {
+        const chAliases =
+          msg.channel === 'WHATSAPP'
+            ? ['WHATSAPP', 'WHATSAPP_OFFICIAL']
+            : msg.channel === 'SMS'
+              ? ['SMS', 'SMS_DLT']
+              : msg.channel === 'TELEGRAM'
+                ? ['TELEGRAM', 'TELEGRAM_BOT']
+                : ['EMAIL', 'EMAIL_SMTP'];
+        let hasExplicitOptIn = false;
+        if (isPostgresEnabled()) {
+          hasExplicitOptIn = await withPostgresTransaction(
+            { readOnly: true, tenantContext: { source: 'system', organizationId: msg.organizationId } },
+            async db => {
+              const r = await db.query<{ consent_status: string }>(
+                `SELECT consent_status FROM customer_comm_consents
+                 WHERE organization_id = $1::uuid AND customer_id = $2 AND UPPER(channel_type) = ANY($3::text[])
+                 ORDER BY updated_at DESC LIMIT 1`,
+                [msg.organizationId, msg.customerId, chAliases]
+              );
+              return String(r.rows[0]?.consent_status || '').toUpperCase() === 'OPTED_IN';
+            }
+          );
+        } else {
+          const ph = chAliases.map(() => '?').join(',');
+          const r = getDb()
+            .prepare(
+              `SELECT consent_status FROM customer_comm_consents
+               WHERE organization_id = ? AND customer_id = ? AND UPPER(channel_type) IN (${ph})
+               ORDER BY updated_at DESC LIMIT 1`
+            )
+            .get(msg.organizationId, msg.customerId, ...chAliases) as { consent_status?: string } | undefined;
+          hasExplicitOptIn = String(r?.consent_status || '').toUpperCase() === 'OPTED_IN';
+        }
+        if (!hasExplicitOptIn) {
+          await persistDispatchSuppression(
+            msg,
+            'CONSENT_MISSING_OR_WITHDRAWN',
+            `Blocked at dispatch time: explicit ${msg.channel} OPTED_IN consent is missing or withdrawn.`,
+            now
+          );
+          return { finalStatus: 'SUPPRESSED', providerMessageId: null };
+        }
+      }
+    }
 
     let accepted = false;
     let providerMessageId: string | null = null;
@@ -875,6 +1380,20 @@ export const universalCommEngine = {
           metadata: {},
         };
 
+        // H4-B: Concurrency-safe durable DB-backed provider rate limiting
+        if (cfg && runtimeCfg.rateLimitPerMinute > 0) {
+          const rateCheck = await checkDurableProviderRateLimit(
+            msg.organizationId,
+            'EMAIL',
+            msg.id,
+            runtimeCfg.rateLimitPerMinute
+          );
+          if (!rateCheck.allowed) {
+            await persistRateLimitDeferral(msg, rateCheck.retryAfterSeconds, runtimeCfg.rateLimitPerMinute, now);
+            return { finalStatus: 'RETRY_WAIT', providerMessageId: null };
+          }
+        }
+
         try {
           const adapter = resolveProviderForDispatch(runtimeCfg, Boolean(opts?.fetchImpl));
           const submitRes = await adapter.submitMessage({
@@ -884,7 +1403,12 @@ export const universalCommEngine = {
             recipientAddress: msg.recipientAddress,
             subject: msg.subject,
             bodyText: msg.bodyText,
-            htmlBody: typeof msg.payload?.html === 'string' ? msg.payload.html : null,
+            htmlBody:
+              typeof msg.payload?.htmlBody === 'string'
+                ? msg.payload.htmlBody
+                : typeof msg.payload?.html === 'string'
+                  ? msg.payload.html
+                  : null,
             providerTemplateName: msg.templateId,
             isMarketing: msg.messageCategory === 'CAMPAIGN',
             emailCategory: msg.messageCategory === 'CAMPAIGN' ? 'MARKETING' : 'OPERATIONAL',
@@ -935,6 +1459,21 @@ export const universalCommEngine = {
         webhookSecret: null,
         metadata: {},
       };
+
+      // H4-B: Concurrency-safe durable DB-backed provider rate limiting
+      if (cfg && runtimeCfg.rateLimitPerMinute > 0) {
+        const rateCheck = await checkDurableProviderRateLimit(
+          msg.organizationId,
+          msg.channel,
+          msg.id,
+          runtimeCfg.rateLimitPerMinute
+        );
+        if (!rateCheck.allowed) {
+          await persistRateLimitDeferral(msg, rateCheck.retryAfterSeconds, runtimeCfg.rateLimitPerMinute, now);
+          return { finalStatus: 'RETRY_WAIT', providerMessageId: null };
+        }
+      }
+
       const submitRes = await adapter.submitMessage({
         executionId: msg.id,
         executionItemId: msg.id,

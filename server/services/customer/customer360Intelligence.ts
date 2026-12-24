@@ -41,7 +41,9 @@ export interface UnifiedTimelineEvent {
     | 'CONSENT_UPDATED'
     | 'CONNECT_INTERACTION'
     | 'CAMPAIGN_INTERACTION'
-    | 'RELATIONSHIP_URL_EVENT';
+    | 'RELATIONSHIP_URL_EVENT'
+    | 'REPLY_CLASSIFIED'
+    | 'AUTOMATION_RUN';
   occurredAt: string | null;
   timestampUnknown: boolean;
   sourceModule: 'CUSTOMERS' | 'PURCHASES' | 'ENQUIRIES' | 'RETENTION' | 'COMMUNICATIONS' | 'CONNECT' | 'CAMPAIGNS' | 'RELATIONSHIP_URL';
@@ -203,6 +205,8 @@ export function buildUnifiedRelationshipTimeline(
     connectInteractions?: any[];
     campaignInteractions?: any[];
     relationshipUrlEvents?: any[];
+    replyClassifications?: any[];
+    automationRuns?: any[];
   },
   pagination: { offset?: number; limit?: number } = {}
 ): { events: UnifiedTimelineEvent[]; total: number; offset: number; limit: number } {
@@ -378,6 +382,44 @@ export function buildUnifiedRelationshipTimeline(
       title: rel.title || 'Relationship URL activity',
       description: String(rel.description || 'Customer accessed permanent relationship workspace.').slice(0, 180),
       actor: null,
+    });
+  }
+
+  for (const rc of input.replyClassifications || []) {
+    const ts = rc.created_at || null;
+    const effIntent = String(rc.reviewed_intent || rc.intent || 'UNCERTAIN').replace(/_/g, ' ');
+    all.push({
+      eventId: `ev_rcls_${rc.id}`,
+      eventType: 'REPLY_CLASSIFIED',
+      occurredAt: ts,
+      timestampUnknown: !ts,
+      sourceModule: 'RETENTION',
+      sourceRecordId: String(rc.id),
+      title: `Reply classified (${rc.channel || 'INBOUND'}): ${effIntent}`,
+      description: String(rc.message_text || '').slice(0, 180),
+      actor: rc.reviewed_by || null,
+      metadata: {
+        intent: rc.reviewed_intent || rc.intent,
+        confidence: Number(rc.confidence ?? 0.5),
+        requiresHumanReview: Boolean(rc.requires_human_review),
+        reviewStatus: rc.review_status || 'PENDING_REVIEW',
+      },
+    });
+  }
+
+  for (const ar of input.automationRuns || []) {
+    const ts = ar.created_at || ar.updated_at || null;
+    all.push({
+      eventId: `ev_arun_${ar.id}`,
+      eventType: 'AUTOMATION_RUN',
+      occurredAt: ts,
+      timestampUnknown: !ts,
+      sourceModule: 'CAMPAIGNS',
+      sourceRecordId: String(ar.id),
+      title: `Retention Automation (${ar.channel || 'MULTI'}) — ${ar.outcome || 'RECORDED'}`,
+      description: String(ar.reason || 'Automated retention workflow run').slice(0, 180),
+      actor: null,
+      metadata: { ruleId: ar.rule_id, outcome: ar.outcome, outboxMessageId: ar.outbox_message_id || null },
     });
   }
 

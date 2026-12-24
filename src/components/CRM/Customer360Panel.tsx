@@ -1503,11 +1503,42 @@ export const Customer360Panel = React.memo<Customer360PanelProps>(props => {
               )}
             </section>
 
-            {/* 4. AI-Generated Customer Insights */}
+            {/* 4. Unified Explainable Retention, Reply Understanding & Customer Insights */}
             <section className="c360-section" aria-label="AI-generated Customer Insights">
               <div className="c360-section-head">
-                <h5 className="c360-section-title"><Sparkles size={14} color="#38bdf8" /> AI-Generated Customer Insights</h5>
+                <h5 className="c360-section-title"><Sparkles size={14} color="#38bdf8" /> Explainable Retention &amp; Customer Insights</h5>
+                {selectedProfile.explainableRetention?.churnRiskBand && (
+                  <span style={{ fontSize: '0.7rem', padding: '0.16rem 0.5rem', borderRadius: 999, background: selectedProfile.explainableRetention.churnRiskBand === 'HIGH' ? 'rgba(239,68,68,0.16)' : selectedProfile.explainableRetention.churnRiskBand === 'INSUFFICIENT_DATA' ? 'rgba(148,163,184,0.16)' : 'rgba(56,189,248,0.16)', color: selectedProfile.explainableRetention.churnRiskBand === 'HIGH' ? '#fca5a5' : selectedProfile.explainableRetention.churnRiskBand === 'INSUFFICIENT_DATA' ? '#cbd5e1' : '#7dd3fc' }}>
+                    {String(selectedProfile.explainableRetention.churnRiskBand).replace(/_/g, ' ')}
+                  </span>
+                )}
               </div>
+              {selectedProfile.explainableRetention && (
+                <div style={{ padding: '0.65rem 0.75rem', background: 'rgba(15,23,42,0.75)', border: '1px solid rgba(56,189,248,0.22)', borderRadius: 8, fontSize: '0.76rem', color: '#e2e8f0', display: 'flex', flexDirection: 'column', gap: '0.35rem', marginBottom: '0.45rem' }}>
+                  <div>{selectedProfile.explainableRetention.humanSummary}</div>
+                  {selectedProfile.explainableRetention.recommendations?.[0] && (
+                    <div style={{ fontSize: '0.73rem', color: '#cbd5e1', display: 'flex', flexDirection: 'column', gap: '0.2rem' }}>
+                      <div><strong style={{ color: '#94a3b8' }}>What we noticed:</strong> {selectedProfile.explainableRetention.recommendations[0].whatWeNoticed}</div>
+                      <div><strong style={{ color: '#94a3b8' }}>Why it matters:</strong> {selectedProfile.explainableRetention.recommendations[0].whyItMatters}</div>
+                      <div><strong style={{ color: '#34d399' }}>Recommended next action:</strong> {selectedProfile.explainableRetention.recommendations[0].recommendedAction}</div>
+                      <div style={{ color: '#94a3b8' }}>Confidence: {selectedProfile.explainableRetention.recommendations[0].confidence} — {selectedProfile.explainableRetention.recommendations[0].confidenceReason}</div>
+                    </div>
+                  )}
+                  {selectedProfile.explainableRetention.uncertaintyNotice && (
+                    <div style={{ fontSize: '0.72rem', color: '#fde68a' }}>{selectedProfile.explainableRetention.uncertaintyNotice}</div>
+                  )}
+                </div>
+              )}
+              {Array.isArray(selectedProfile.replyClassifications) && selectedProfile.replyClassifications.length > 0 && (
+                <div style={{ display: 'flex', flexDirection: 'column', gap: '0.3rem', marginBottom: '0.45rem' }}>
+                  <div style={{ fontSize: '0.7rem', color: '#94a3b8', fontWeight: 600 }}>Classified Customer Replies ({selectedProfile.replyClassifications.length})</div>
+                  {selectedProfile.replyClassifications.slice(0, 3).map((rc: any) => (
+                    <div key={rc.id} style={{ padding: '0.45rem 0.65rem', background: '#070b14', border: '1px solid var(--border-subtle)', borderRadius: 6, fontSize: '0.73rem', color: '#cbd5e1' }}>
+                      <strong style={{ color: '#7dd3fc' }}>{String(rc.reviewed_intent || rc.intent).replace(/_/g, ' ')}</strong> ({rc.channel}, {Math.round(Number(rc.confidence || 0) * 100)}%){rc.requires_human_review && rc.review_status === 'PENDING_REVIEW' ? ' · Needs Review' : ''} — “{String(rc.message_text || '').slice(0, 120)}”
+                    </div>
+                  ))}
+                </div>
+              )}
               {Array.isArray(selectedProfile.relationshipInsights) && selectedProfile.relationshipInsights.length > 0 ? (
                 <div style={{ display: 'flex', flexDirection: 'column', gap: '0.4rem' }}>
                   {selectedProfile.relationshipInsights.slice(0, 5).map((ins: any, idx: number) => (

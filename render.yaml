@@ -17,9 +17,9 @@ services:
       - key: TRUST_PROXY
         value: "2" # 2 hops for Browser -> Vercel Edge -> Render Proxy -> Express (use "1" if serving only directly on Render)
       - key: PUBLIC_APP_URL
-        value: https://nova-property-explorer.onrender.com
+        value: https://viyaan-ai-data-intelligence-platform.vercel.app
       - key: CORS_ALLOWED_ORIGINS
-        sync: false # Comma-separated origins, e.g. https://nova-property-explorer.onrender.com,https://<your-vercel-production-domain>
+        sync: false # Comma-separated origins, e.g. https://viyaan-ai-data-intelligence-platform.vercel.app,https://nova-property-explorer.onrender.com
       - key: POSTGRES_ENABLED
         sync: false
       - key: DATABASE_SSL

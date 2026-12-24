@@ -3435,10 +3435,56 @@ export const api = {
     );
   },
   async publishBusinessUpdate(updateId: string) {
-    return request<{ success: boolean; update: any; totalRecipients: number; personalSpaceDelivered: number; webPushQueued: number; whatsappQueued: number; suppressedCount: number }>(
+    return request<{
+      success: boolean;
+      update: any;
+      totalRecipients: number;
+      personalSpaceDelivered: number;
+      webPushQueued: number;
+      whatsappQueued: number;
+      emailQueued?: number;
+      smsQueued?: number;
+      telegramQueued?: number;
+      suppressedCount: number;
+    }>(
       `/crm/updates/${encodeURIComponent(updateId)}/publish`,
       { method: 'POST', headers: getCrmHeaders({ 'Content-Type': 'application/json' }), body: '{}' },
       'Unable to publish business update.'
+    );
+  },
+  async testSendBusinessUpdate(payload: {
+    channel: 'WEB_PUSH' | 'WHATSAPP' | 'EMAIL' | 'SMS' | 'TELEGRAM';
+    recipients: string[];
+    title: string;
+    message: string;
+    templateId?: string | null;
+    destinationUrl?: string | null;
+  }) {
+    return request<{ success: boolean; testMode: true; channel: string; results: any[] }>(
+      '/crm/updates/test-send',
+      { method: 'POST', headers: getCrmHeaders({ 'Content-Type': 'application/json' }), body: JSON.stringify(payload) },
+      'Unable to send test campaign.'
+    );
+  },
+  async pauseBusinessUpdate(updateId: string) {
+    return request<{ success: boolean; update: any; pausedOutboxCount: number }>(
+      `/crm/updates/${encodeURIComponent(updateId)}/pause`,
+      { method: 'POST', headers: getCrmHeaders({ 'Content-Type': 'application/json' }), body: '{}' },
+      'Unable to pause campaign.'
+    );
+  },
+  async resumeBusinessUpdate(updateId: string) {
+    return request<{ success: boolean; update: any; resumedOutboxCount: number }>(
+      `/crm/updates/${encodeURIComponent(updateId)}/resume`,
+      { method: 'POST', headers: getCrmHeaders({ 'Content-Type': 'application/json' }), body: '{}' },
+      'Unable to resume campaign.'
+    );
+  },
+  async getBusinessUpdateAnalytics(updateId: string) {
+    return request<{ success: boolean; analytics: any }>(
+      `/crm/updates/${encodeURIComponent(updateId)}/analytics`,
+      { headers: getCrmHeaders() },
+      'Unable to load campaign analytics.'
     );
   },
   async cancelPendingBusinessUpdate(updateId: string) {
@@ -3750,5 +3796,189 @@ export const api = {
       },
       'Unable to launch chunked campaign execution.'
     );
+  },
+
+  // --- Stage 3C + 3D + 3E: Customer Engagement Intelligence, Explainable Retention & Campaign Automations ---
+  async recordInboundCustomerReply(payload: {
+    customerId: string;
+    channel: 'EMAIL' | 'WHATSAPP' | 'SMS' | 'TELEGRAM' | 'WEB_PUSH' | 'PORTAL' | 'PHONE';
+    messageText: string;
+    providerMessageId?: string | null;
+    assignedToUserId?: string | null;
+  }) {
+    return request<{ success: boolean; id: string; classification: any; activityId: string; followupId: string | null; autoOptedOut: boolean }>(
+      '/crm/retention/engagement/replies',
+      { method: 'POST', headers: getCrmHeaders({ 'Content-Type': 'application/json' }), body: JSON.stringify(payload) },
+      'Failed to record customer reply.'
+    );
+  },
+  async reviewReplyClassification(classificationId: string, payload: { status: 'CONFIRMED' | 'OVERRIDDEN'; reviewedIntent?: string }) {
+    return request<{ success: boolean; record: any }>(
+      `/crm/retention/engagement/replies/${encodeURIComponent(classificationId)}/review`,
+      { method: 'POST', headers: getCrmHeaders({ 'Content-Type': 'application/json' }), body: JSON.stringify(payload) },
+      'Failed to review reply classification.'
+    );
+  },
+  async getEngagementSummary(params?: { customerId?: string; limit?: number }) {
+    const qs = new URLSearchParams();
+    if (params?.customerId) qs.set('customerId', params.customerId);
+    if (params?.limit) qs.set('limit', String(params.limit));
+    return request<{ success: boolean; summary: any }>(
+      `/crm/retention/engagement/summary${qs.toString() ? `?${qs.toString()}` : ''}`,
+      { headers: getCrmHeaders() },
+      'Failed to load engagement summary.'
+    );
+  },
+  async getExplainableRetentionIntelligence(limit = 100) {
+    return request<{ success: boolean; intelligence: any }>(
+      `/crm/retention/explain?limit=${encodeURIComponent(String(limit))}`,
+      { headers: getCrmHeaders() },
+      'Failed to load explainable retention intelligence.'
+    );
+  },
+  async getExplainableCustomerRetention(customerId: string) {
+    return request<{ success: boolean; assessment: any }>(
+      `/crm/retention/explain/${encodeURIComponent(customerId)}`,
+      { headers: getCrmHeaders() },
+      'Failed to load customer retention explanation.'
+    );
+  },
+  async listRetentionAutomations() {
+    return request<{ success: boolean; automations: any[] }>(
+      '/crm/retention/automations',
+      { headers: getCrmHeaders() },
+      'Failed to load campaign automations.'
+    );
+  },
+  async createRetentionAutomation(payload: {
+    name: string;
+    description?: string;
+    triggerType: string;
+    triggerConfig?: Record<string, unknown>;
+    channels?: string[];
+    routingMode?: 'EXPLICIT' | 'AUTO_LOWEST_COST';
+    approvalMode?: 'REVIEW_BEFORE_SEND' | 'AUTO_SEND_ELIGIBLE';
+    messageTitle: string;
+    messageTemplate: string;
+    destinationUrl?: string | null;
+    activateImmediately?: boolean;
+  }) {
+    return request<{ success: boolean; automation: any }>(
+      '/crm/retention/automations',
+      { method: 'POST', headers: getCrmHeaders({ 'Content-Type': 'application/json' }), body: JSON.stringify(payload) },
+      'Failed to create campaign automation.'
+    );
+  },
+  async pauseRetentionAutomation(ruleId: string) {
+    return request<{ success: boolean; automation: any }>(
+      `/crm/retention/automations/${encodeURIComponent(ruleId)}/pause`,
+      { method: 'POST', headers: getCrmHeaders() },
+      'Failed to pause automation.'
+    );
+  },
+  async resumeRetentionAutomation(ruleId: string) {
+    return request<{ success: boolean; automation: any }>(
+      `/crm/retention/automations/${encodeURIComponent(ruleId)}/resume`,
+      { method: 'POST', headers: getCrmHeaders() },
+      'Failed to resume automation.'
+    );
+  },
+  async cancelRetentionAutomation(ruleId: string) {
+    return request<{ success: boolean; automation: any }>(
+      `/crm/retention/automations/${encodeURIComponent(ruleId)}/cancel`,
+      { method: 'POST', headers: getCrmHeaders() },
+      'Failed to cancel automation.'
+    );
+  },
+  async evaluateRetentionAutomation(ruleId: string) {
+    return request<{ success: boolean; evaluation: any }>(
+      `/crm/retention/automations/${encodeURIComponent(ruleId)}/evaluate`,
+      { method: 'POST', headers: getCrmHeaders() },
+      'Failed to evaluate automation.'
+    );
+  },
+  async getRetentionAutomationHistory(ruleId: string) {
+    return request<{ success: boolean; history: any[] }>(
+      `/crm/retention/automations/${encodeURIComponent(ruleId)}/history`,
+      { headers: getCrmHeaders() },
+      'Failed to load automation execution history.'
+    );
+  },
+  async approveRetentionAutomationRun(runId: string) {
+    return request<{ success: boolean; run: any }>(
+      `/crm/retention/automations/runs/${encodeURIComponent(runId)}/approve`,
+      { method: 'POST', headers: getCrmHeaders() },
+      'Failed to approve automation run.'
+    );
+  },
+
+  // --- Milestones 5 & 6: Metric Registry, Sales & Employee Intelligence, Async Excel Jobs & XLSX Reports ---
+  async getMetricRegistry() {
+    return request<{ success: boolean; metrics: any[] }>(
+      '/crm/intelligence/metrics/registry',
+      { headers: getCrmHeaders() },
+      'Failed to load metric registry.'
+    );
+  },
+  async getSalesIntelligence(params?: { from?: string; to?: string; compare?: 'previous_period' | 'yoy' }) {
+    const qs = new URLSearchParams();
+    if (params?.from) qs.set('from', params.from);
+    if (params?.to) qs.set('to', params.to);
+    if (params?.compare) qs.set('compare', params.compare);
+    return request<{ success: boolean; report: any }>(
+      `/crm/intelligence/sales${qs.toString() ? `?${qs.toString()}` : ''}`,
+      { headers: getCrmHeaders() },
+      'Failed to load sales intelligence.'
+    );
+  },
+  async getEmployeePerformance(params?: { from?: string; to?: string }) {
+    const qs = new URLSearchParams();
+    if (params?.from) qs.set('from', params.from);
+    if (params?.to) qs.set('to', params.to);
+    return request<{ success: boolean; report: any }>(
+      `/crm/intelligence/employees${qs.toString() ? `?${qs.toString()}` : ''}`,
+      { headers: getCrmHeaders() },
+      'Failed to load employee performance intelligence.'
+    );
+  },
+  async approveIngestionAsync(
+    importId: string,
+    payload: { skipInvalid?: boolean; allowWarnings?: boolean; batchSize?: number } = {}
+  ) {
+    return request<{ success: boolean; accepted: boolean; importId: string; status: string; pollUrl: string }>(
+      `/crm/ingestion/${encodeURIComponent(importId)}/approve-async`,
+      { method: 'POST', headers: getCrmHeaders({ 'Content-Type': 'application/json' }), body: JSON.stringify(payload) },
+      'Failed to queue background import execution.'
+    );
+  },
+  async downloadIntelligenceExcelReport(
+    reportType:
+      | 'SALES_PERFORMANCE'
+      | 'CUSTOMER_ANALYSIS'
+      | 'RETENTION_OPPORTUNITIES'
+      | 'EMPLOYEE_PERFORMANCE'
+      | 'PROJECT_PERFORMANCE'
+      | 'DATA_QUALITY'
+      | 'IMPORT_SUMMARY',
+    params?: { from?: string; to?: string }
+  ): Promise<{ blob: Blob; filename: string }> {
+    const qs = new URLSearchParams({ type: reportType });
+    if (params?.from) qs.set('from', params.from);
+    if (params?.to) qs.set('to', params.to);
+    const url = `${API_BASE}/crm/intelligence/reports/export?${qs.toString()}`;
+    const res = await fetch(url, { headers: getCrmHeaders(), credentials: 'include' });
+    if (!res.ok) {
+      let msg = 'Failed to export Excel report.';
+      try {
+        const j = await res.json();
+        if (j?.error) msg = j.error;
+      } catch {}
+      throw new Error(msg);
+    }
+    const cd = res.headers.get('content-disposition') || '';
+    const match = cd.match(/filename="([^"]+)"/i);
+    const filename = match?.[1] || `viyaan-${reportType.toLowerCase()}.xlsx`;
+    const blob = await res.blob();
+    return { blob, filename };
   },
 };

@@ -3,6 +3,9 @@ import { z } from 'zod';
 import { authenticateToken, AuthRequest } from '../middleware/auth.ts';
 import { validateBody } from '../middleware/security.ts';
 import { retentionRepository } from '../repositories/retentionRepository.ts';
+import { campaignAutomationService } from '../services/intelligence/campaignAutomationService.ts';
+import { customerEngagementEngine } from '../services/intelligence/customerEngagementEngine.ts';
+import { explainableRetentionEngine } from '../services/intelligence/explainableRetentionEngine.ts';
 import { phase2RetentionService } from '../services/retention/phase2RetentionService.ts';
 import type { HistoricalRelationshipCohort, Phase2LifecycleClass } from '../services/retention/phase2LifecycleEngine.ts';
 import { TenantDomainError } from '../services/tenant/types.ts';
@@ -100,6 +103,51 @@ const updateFollowupSchema = z.object({
   dueAt: z.string().trim().min(8).max(64).optional(),
   notes: z.string().max(2000).optional(),
   title: z.string().trim().min(2).max(200).optional(),
+}).strict();
+
+const recordInboundReplySchema = z.object({
+  customerId: z.string().trim().min(1).max(160),
+  channel: z.enum(['EMAIL', 'WHATSAPP', 'SMS', 'TELEGRAM', 'WEB_PUSH', 'PORTAL', 'PHONE']),
+  messageText: z.string().trim().min(1).max(4000),
+  providerMessageId: z.string().trim().max(200).nullable().optional(),
+  assignedToUserId: z.string().trim().max(160).nullable().optional(),
+}).strict();
+
+const reviewReplySchema = z.object({
+  status: z.enum(['CONFIRMED', 'OVERRIDDEN']),
+  reviewedIntent: z.enum([
+    'INTERESTED',
+    'NOT_INTERESTED',
+    'WANTS_MORE_INFO',
+    'REQUESTS_CALLBACK',
+    'NEEDS_TIME_TO_DECIDE',
+    'COMPLAINT',
+    'WANTS_MEETING',
+    'UNCERTAIN',
+  ]).optional(),
+}).strict();
+
+const createAutomationSchema = z.object({
+  name: z.string().trim().min(2).max(140),
+  description: z.string().trim().max(500).nullable().optional(),
+  triggerType: z.enum([
+    'INACTIVE_CUSTOMER',
+    'POST_PURCHASE_FOLLOWUP',
+    'APPOINTMENT_REMINDER',
+    'UNRESOLVED_FOLLOWUP',
+    'LIFECYCLE_TRANSITION',
+    'REPEAT_PURCHASE_OPPORTUNITY',
+    'BEHAVIOUR_REPLY_TRIGGERED',
+  ]),
+  triggerConfig: z.record(z.string(), z.unknown()).optional(),
+  channels: z.array(z.enum(['PERSONAL_SPACE', 'WEB_PUSH', 'TELEGRAM', 'EMAIL', 'WHATSAPP', 'SMS'])).min(1).max(6).optional(),
+  routingMode: z.enum(['EXPLICIT', 'AUTO_LOWEST_COST']).optional(),
+  approvalMode: z.enum(['REVIEW_BEFORE_SEND', 'AUTO_SEND_ELIGIBLE']).optional(),
+  messageTitle: z.string().trim().min(2).max(200),
+  messageTemplate: z.string().trim().min(4).max(4000),
+  destinationUrl: z.string().trim().max(600).nullable().optional(),
+  templateId: z.string().trim().max(160).nullable().optional(),
+  activateImmediately: z.boolean().optional(),
 }).strict();
 
 export const retentionRouter = Router();
@@ -322,5 +370,143 @@ retentionRouter.patch('/followups/:followupId', authenticateToken, withSaasTenan
     res.json({ success: true, followup });
   } catch (err) {
     handleRetentionError(res, err, 'Failed to update follow-up.');
+  }
+});
+
+// =========================================================================
+// Stage 3C — Real-Time Customer Engagement & Conversation Understanding
+// =========================================================================
+
+retentionRouter.post('/engagement/replies', authenticateToken, withSaasTenant('properties:write'), validateBody(recordInboundReplySchema), async (req: AuthRequest, res: Response) => {
+  try {
+    const result = await customerEngagementEngine.recordInboundCustomerReply(req.tenantContext!, req.body);
+    res.status(201).json({ success: true, ...result });
+  } catch (err) {
+    handleRetentionError(res, err, 'Failed to record and classify customer reply.');
+  }
+});
+
+retentionRouter.post('/engagement/replies/:classificationId/review', authenticateToken, withSaasTenant('properties:write'), validateBody(reviewReplySchema), async (req: AuthRequest, res: Response) => {
+  try {
+    const record = await customerEngagementEngine.reviewReplyClassification(
+      req.tenantContext!,
+      String(req.params.classificationId),
+      req.body
+    );
+    res.json({ success: true, record });
+  } catch (err) {
+    handleRetentionError(res, err, 'Failed to save human review for reply classification.');
+  }
+});
+
+retentionRouter.get('/engagement/summary', authenticateToken, withSaasTenant('org:read'), async (req: AuthRequest, res: Response) => {
+  try {
+    const summary = await customerEngagementEngine.listEngagementSummary(req.tenantContext!, {
+      customerId: typeof req.query.customerId === 'string' ? req.query.customerId : undefined,
+      limit: req.query.limit ? Number(req.query.limit) : undefined,
+    });
+    res.json({ success: true, summary });
+  } catch (err) {
+    handleRetentionError(res, err, 'Failed to load customer engagement summary.');
+  }
+});
+
+// =========================================================================
+// Stage 3D — Explainable AI Retention Intelligence
+// =========================================================================
+
+retentionRouter.get('/explain', authenticateToken, withSaasTenant('org:read'), async (req: AuthRequest, res: Response) => {
+  try {
+    const limit = req.query.limit ? Number(req.query.limit) : 100;
+    const intelligence = await explainableRetentionEngine.assessWorkspace(req.tenantContext!, { limit });
+    res.json({ success: true, intelligence });
+  } catch (err) {
+    handleRetentionError(res, err, 'Failed to compute explainable retention intelligence.');
+  }
+});
+
+retentionRouter.get('/explain/:customerId', authenticateToken, withSaasTenant('org:read'), async (req: AuthRequest, res: Response) => {
+  try {
+    const assessment = await explainableRetentionEngine.assessCustomer(req.tenantContext!, String(req.params.customerId));
+    res.json({ success: true, assessment });
+  } catch (err) {
+    handleRetentionError(res, err, 'Failed to compute customer retention assessment.');
+  }
+});
+
+// =========================================================================
+// Stage 3E — Intelligent Campaign Automation
+// =========================================================================
+
+retentionRouter.get('/automations', authenticateToken, withSaasTenant('org:read'), async (req: AuthRequest, res: Response) => {
+  try {
+    const automations = await campaignAutomationService.listAutomations(req.tenantContext!);
+    res.json({ success: true, automations });
+  } catch (err) {
+    handleRetentionError(res, err, 'Failed to load campaign automations.');
+  }
+});
+
+retentionRouter.post('/automations', authenticateToken, withSaasTenant('properties:write'), validateBody(createAutomationSchema), async (req: AuthRequest, res: Response) => {
+  try {
+    const automation = await campaignAutomationService.createAutomation(req.tenantContext!, req.body);
+    res.status(201).json({ success: true, automation });
+  } catch (err) {
+    handleRetentionError(res, err, 'Failed to create campaign automation.');
+  }
+});
+
+retentionRouter.post('/automations/:ruleId/pause', authenticateToken, withSaasTenant('properties:write'), async (req: AuthRequest, res: Response) => {
+  try {
+    const automation = await campaignAutomationService.pauseAutomation(req.tenantContext!, String(req.params.ruleId));
+    res.json({ success: true, automation });
+  } catch (err) {
+    handleRetentionError(res, err, 'Failed to pause campaign automation.');
+  }
+});
+
+retentionRouter.post('/automations/:ruleId/resume', authenticateToken, withSaasTenant('properties:write'), async (req: AuthRequest, res: Response) => {
+  try {
+    const automation = await campaignAutomationService.resumeAutomation(req.tenantContext!, String(req.params.ruleId));
+    res.json({ success: true, automation });
+  } catch (err) {
+    handleRetentionError(res, err, 'Failed to resume campaign automation.');
+  }
+});
+
+retentionRouter.post('/automations/:ruleId/cancel', authenticateToken, withSaasTenant('properties:write'), async (req: AuthRequest, res: Response) => {
+  try {
+    const automation = await campaignAutomationService.cancelAutomation(req.tenantContext!, String(req.params.ruleId));
+    res.json({ success: true, automation });
+  } catch (err) {
+    handleRetentionError(res, err, 'Failed to cancel campaign automation.');
+  }
+});
+
+retentionRouter.post('/automations/:ruleId/evaluate', authenticateToken, withSaasTenant('properties:write'), async (req: AuthRequest, res: Response) => {
+  try {
+    const evaluation = await campaignAutomationService.evaluateAutomationRule(req.tenantContext!, String(req.params.ruleId));
+    res.json({ success: true, evaluation });
+  } catch (err) {
+    handleRetentionError(res, err, 'Failed to evaluate campaign automation.');
+  }
+});
+
+retentionRouter.get('/automations/:ruleId/history', authenticateToken, withSaasTenant('org:read'), async (req: AuthRequest, res: Response) => {
+  try {
+    const limit = req.query.limit ? Number(req.query.limit) : 100;
+    const history = await campaignAutomationService.getAutomationHistory(req.tenantContext!, String(req.params.ruleId), limit);
+    res.json({ success: true, history });
+  } catch (err) {
+    handleRetentionError(res, err, 'Failed to load campaign automation history.');
+  }
+});
+
+retentionRouter.post('/automations/runs/:runId/approve', authenticateToken, withSaasTenant('properties:write'), async (req: AuthRequest, res: Response) => {
+  try {
+    const run = await campaignAutomationService.approvePendingRun(req.tenantContext!, String(req.params.runId));
+    res.json({ success: true, run });
+  } catch (err) {
+    handleRetentionError(res, err, 'Failed to approve automation run.');
   }
 });

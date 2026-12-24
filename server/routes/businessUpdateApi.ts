@@ -31,17 +31,23 @@ const categoryEnum = z.enum([
 const audienceEnum = z.enum([
   'INDIVIDUAL',
   'ALL_ELIGIBLE',
-  'PROJECT_INTEREST',
-  'ACTIVE_BOOKINGS',
+  'SELECTED_CUSTOMERS',
+  'SEGMENT',
+  'RECENTLY_ACTIVE',
+  'INACTIVE',
   'EXISTING_BUYERS',
   'REPEAT_BUYERS',
+  'ACTIVE_BOOKINGS',
+  'PROJECT_INTEREST',
   'LOCATION',
+  'OVERDUE_FOLLOWUPS',
   'UPCOMING_APPOINTMENTS',
   'PUSH_SUBSCRIBED',
-  'OVERDUE_FOLLOWUPS',
+  'RETENTION_RISK',
 ]);
 
-const channelEnum = z.enum(['PERSONAL_SPACE', 'WEB_PUSH', 'WHATSAPP', 'EMAIL', 'SMS']);
+const channelEnum = z.enum(['PERSONAL_SPACE', 'WEB_PUSH', 'WHATSAPP', 'EMAIL', 'SMS', 'TELEGRAM']);
+const routingModeEnum = z.enum(['EXPLICIT', 'AUTO_LOWEST_COST']);
 
 const createUpdateSchema = z.object({
   title: z.string().trim().min(2).max(200),
@@ -52,9 +58,13 @@ const createUpdateSchema = z.object({
   attachmentName: z.string().trim().max(180).nullable().optional(),
   audienceRule: audienceEnum.optional(),
   targetCustomerId: z.string().trim().max(160).nullable().optional(),
+  targetCustomerIds: z.array(z.string().trim().min(1).max(160)).max(2000).optional(),
+  targetSegmentId: z.string().trim().max(160).nullable().optional(),
   targetProjectId: z.string().trim().max(160).nullable().optional(),
   targetLocation: z.string().trim().max(160).nullable().optional(),
-  channels: z.array(channelEnum).min(1).max(5).optional(),
+  routingMode: routingModeEnum.optional(),
+  destinationUrl: z.string().trim().max(500).nullable().optional(),
+  channels: z.array(channelEnum).min(1).max(6).optional(),
   templateId: z.string().trim().max(160).nullable().optional(),
   status: z.enum(['DRAFT', 'REVIEW', 'SCHEDULED']).optional(),
   scheduledAt: z.string().trim().max(64).nullable().optional(),
@@ -67,9 +77,22 @@ const previewSchema = z.object({
   category: categoryEnum.optional(),
   audienceRule: audienceEnum,
   targetCustomerId: z.string().trim().max(160).nullable().optional(),
+  targetCustomerIds: z.array(z.string().trim().min(1).max(160)).max(2000).optional(),
+  targetSegmentId: z.string().trim().max(160).nullable().optional(),
   targetProjectId: z.string().trim().max(160).nullable().optional(),
   targetLocation: z.string().trim().max(160).nullable().optional(),
+  routingMode: routingModeEnum.optional(),
+  destinationUrl: z.string().trim().max(500).nullable().optional(),
   channels: z.array(channelEnum).optional(),
+}).strict();
+
+const testSendSchema = z.object({
+  channel: z.enum(['WEB_PUSH', 'WHATSAPP', 'EMAIL', 'SMS', 'TELEGRAM']),
+  recipients: z.array(z.string().trim().min(3).max(320)).min(1).max(3),
+  title: z.string().trim().min(2).max(200),
+  message: z.string().trim().min(2).max(4000),
+  templateId: z.string().trim().max(160).nullable().optional(),
+  destinationUrl: z.string().trim().max(500).nullable().optional(),
 }).strict();
 
 export const businessUpdateRouter = express.Router();
@@ -125,10 +148,47 @@ businessUpdateRouter.patch('/:updateId', authenticateToken, withSaasTenant('proj
 
 businessUpdateRouter.post('/:updateId/publish', authenticateToken, withSaasTenant('projects:write'), rateLimit('business-updates-publish', 20, 60_000), async (req: AuthRequest, res: Response) => {
   try {
-    const result = await businessUpdateService.publishUpdate(req.tenantContext!, String(req.params.updateId));
+    // H1: Return HTTP 202 Accepted promptly; DurableCommunicationWorker materializes recipients in bounded chunks.
+    const result = await businessUpdateService.enqueueAsyncPublish(req.tenantContext!, String(req.params.updateId));
+    res.status(202).json({ success: true, ...result });
+  } catch (err) {
+    handleUpdateError(res, err, 'Failed to enqueue campaign for publishing.');
+  }
+});
+
+businessUpdateRouter.post('/test-send', authenticateToken, withSaasTenant('projects:write'), rateLimit('business-updates-test', 15, 60_000), validateBody(testSendSchema), async (req: AuthRequest, res: Response) => {
+  try {
+    const result = await businessUpdateService.sendTestCampaign(req.tenantContext!, req.body);
     res.json({ success: true, ...result });
   } catch (err) {
-    handleUpdateError(res, err, 'Failed to publish business update.');
+    handleUpdateError(res, err, 'Failed to send test campaign.');
+  }
+});
+
+businessUpdateRouter.post('/:updateId/pause', authenticateToken, withSaasTenant('projects:write'), async (req: AuthRequest, res: Response) => {
+  try {
+    const result = await businessUpdateService.pauseUpdate(req.tenantContext!, String(req.params.updateId));
+    res.json({ success: true, ...result });
+  } catch (err) {
+    handleUpdateError(res, err, 'Failed to pause campaign.');
+  }
+});
+
+businessUpdateRouter.post('/:updateId/resume', authenticateToken, withSaasTenant('projects:write'), async (req: AuthRequest, res: Response) => {
+  try {
+    const result = await businessUpdateService.resumeUpdate(req.tenantContext!, String(req.params.updateId));
+    res.json({ success: true, ...result });
+  } catch (err) {
+    handleUpdateError(res, err, 'Failed to resume campaign.');
+  }
+});
+
+businessUpdateRouter.get('/:updateId/analytics', authenticateToken, withSaasTenant('org:read'), async (req: AuthRequest, res: Response) => {
+  try {
+    const analytics = await businessUpdateService.getCampaignAnalytics(req.tenantContext!, String(req.params.updateId));
+    res.json({ success: true, analytics });
+  } catch (err) {
+    handleUpdateError(res, err, 'Failed to load campaign analytics.');
   }
 });
 

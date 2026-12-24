@@ -7,9 +7,9 @@ import { auditRepository } from './auditRepository.ts';
 import { assertStaffContext, runScopedRead, runScopedWrite, ScopeContext } from './types.ts';
 import {
   CommChannelType,
-  dispatchChannelMessage,
   isChannelLiveConfigured,
 } from '../services/communications/channelAdapters.ts';
+import { universalCommEngine, UniversalCommChannel } from '../services/communications/universalCommEngine.ts';
 import {
   CommunicationPurpose,
   generateGroundedPersonalizedMessage,
@@ -918,27 +918,60 @@ export const communicationRepository = {
         continue;
       }
 
-      const dispatch = await dispatchChannelMessage({
-        channel: {
-          channelType: campaign.channel_type,
-          senderIdentifier: channel.senderIdentifier,
-          businessAccountId: channel.businessAccountId,
-          isEnabled: Boolean(channel.isEnabled),
-        },
+      const universalChannel: UniversalCommChannel =
+        campaign.channel_type === 'EMAIL_SMTP'
+          ? 'EMAIL'
+          : campaign.channel_type === 'SMS_DLT'
+            ? 'SMS'
+            : campaign.channel_type === 'TELEGRAM_BOT'
+              ? 'TELEGRAM'
+              : 'WHATSAPP';
+
+      const enq = await universalCommEngine.enqueueMessage(ctx, {
+        customerId: msg.customer_id,
+        campaignId,
+        channel: universalChannel,
+        messageCategory: 'CAMPAIGN',
         recipientAddress: msg.recipient_address,
+        templateId: template?.provider_template_name || null,
         subject: msg.subject_text,
         bodyText: msg.personalized_body,
-        providerTemplateName: template?.provider_template_name || null,
-        languageCode: template?.language_code || 'en',
+        payload: {
+          campaignId,
+          legacyCommMessageId: msg.id,
+          languageCode: template?.language_code || 'en',
+        },
+        idempotencyKey: `legacy_cmp:${campaignId}:${msg.id}`,
+      });
+
+      if (enq.suppressed) {
+        blockedCount++;
+        await this._updateMessageDispatchStatus(
+          ctx,
+          msg.id,
+          'BLOCKED_CONSENT',
+          null,
+          enq.message.errorMessage || 'Blocked by communication policy or opt-out.'
+        );
+        continue;
+      }
+
+      const dispatchRes = await universalCommEngine.dispatchClaimedMessage(enq.message, {
         fetchImpl: options.fetchImpl,
       });
 
-      if (dispatch.sent) {
+      if (dispatchRes.finalStatus === 'SENT') {
         sentCount++;
-        await this._updateMessageDispatchStatus(ctx, msg.id, 'SENT', dispatch.providerMessageId, null);
+        await this._updateMessageDispatchStatus(ctx, msg.id, 'SENT', dispatchRes.providerMessageId, null);
       } else {
         failedCount++;
-        await this._updateMessageDispatchStatus(ctx, msg.id, 'FAILED', null, dispatch.errorMessage || dispatch.errorCode || 'Dispatch failed');
+        await this._updateMessageDispatchStatus(
+          ctx,
+          msg.id,
+          'FAILED',
+          null,
+          enq.message.errorMessage || 'Provider rejected or failed campaign dispatch'
+        );
       }
     }
 

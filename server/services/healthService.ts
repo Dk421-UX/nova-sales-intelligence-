@@ -61,7 +61,11 @@ export async function getSystemHealth(): Promise<HealthReport> {
     const aiConfigured = Boolean(config.aiApiKey);
     const inProcessWorker = process.env.ENABLE_IN_PROCESS_COMM_WORKER === 'true';
     return {
-      status: pgHealth.healthy ? 'healthy' : 'error',
+      // PostgreSQL is mandatory for the service; storage is an optional
+      // readiness dependency but is required for uploads/reports. Keep the
+      // service distinguishable from an outage while making degraded storage
+      // visible to monitoring instead of reporting an unconditional healthy.
+      status: !pgHealth.healthy ? 'error' : storageHealth.healthy ? 'healthy' : 'degraded',
       timestamp: new Date().toISOString(),
       database: {
         provider: 'POSTGRESQL',

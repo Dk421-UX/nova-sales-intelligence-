@@ -30,6 +30,26 @@ function handleV1Error(res: Response, err: unknown, fallback = 'Unable to comple
   return res.status(500).json({ error: { code: 'PLATFORM_API_ERROR', message: fallback } });
 }
 
+function mapApiKeyScopesToPermissions(scopes: readonly string[]): string[] {
+  const perms = new Set<string>(['org:read']);
+  for (const s of scopes || []) {
+    if (s === 'customers:read' || s === 'catalog:read' || s === 'campaigns:read' || s === 'insights:read' || s === 'messages:read') {
+      perms.add('projects:read');
+      perms.add('properties:read');
+    }
+    if (s === 'customers:write' || s === 'messages:send' || s === 'campaigns:write') {
+      perms.add('projects:read');
+      perms.add('properties:read');
+      perms.add('projects:write');
+      perms.add('properties:write');
+    }
+    if (s === 'webhooks:manage' || s === 'admin:manage') {
+      perms.add('org:manage');
+    }
+  }
+  return Array.from(perms);
+}
+
 function authenticatePlatformAccess(requiredScope: CommApiKeyScope, staffPerm: 'org:read' | 'org:manage' | 'projects:write') {
   const staffGuard = withSaasTenant(staffPerm);
   return async (req: AuthRequest, res: Response, next: NextFunction) => {
@@ -40,6 +60,7 @@ function authenticatePlatformAccess(requiredScope: CommApiKeyScope, staffPerm: '
     if (apiKey) {
       try {
         const verified = await commApiKeyService.authenticateApiKey(apiKey, requiredScope);
+        const derivedPermissions = mapApiKeyScopesToPermissions((verified as any).scopes || [requiredScope]);
         const ctx: TenantContext = {
           source: 'staff',
           organizationId: verified.organizationId,
@@ -47,7 +68,7 @@ function authenticatePlatformAccess(requiredScope: CommApiKeyScope, staffPerm: '
           membershipId: verified.apiKeyId,
           membershipVersion: 1,
           roleKeys: ['API_KEY'],
-          permissions: ['org:read', 'projects:read', 'properties:read', 'projects:write', 'properties:write', 'org:manage'] as any,
+          permissions: derivedPermissions as any,
           requestId: String((req as any).requestId || crypto.randomUUID()),
         };
         req.tenantContext = ctx;

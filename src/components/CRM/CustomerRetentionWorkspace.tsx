@@ -14,7 +14,7 @@ import {
 } from 'lucide-react';
 import { api } from '../../services/api.ts';
 
-type RetentionSubTab = 'overview' | 'attention' | 'insights' | 'segments' | 'followups' | 'activities';
+type RetentionSubTab = 'overview' | 'attention' | 'explainable' | 'automations' | 'insights' | 'segments' | 'followups' | 'activities';
 
 const FOLLOWUP_BADGE: Record<string, { color: string; bg: string }> = {
   OVERDUE: { color: '#f87171', bg: 'rgba(248,113,113,0.14)' },
@@ -75,13 +75,28 @@ export const CustomerRetentionWorkspace: React.FC<{ organizationId: string; data
   const [actCustomerId, setActCustomerId] = useState('');
   const [actType, setActType] = useState('FOLLOWUP_CALL');
   const [actTitle, setActTitle] = useState('');
+
+  // Stage 3C + 3D + 3E state
+  const [explainableIntel, setExplainableIntel] = useState<any | null>(null);
+  const [engagementSummary, setEngagementSummary] = useState<any | null>(null);
+  const [automations, setAutomations] = useState<any[]>([]);
+  const [selectedAutoHistory, setSelectedAutoHistory] = useState<{ ruleId: string; ruleName: string; runs: any[] } | null>(null);
+  const [replyCustomerId, setReplyCustomerId] = useState('');
+  const [replyChannel, setReplyChannel] = useState<'WHATSAPP' | 'EMAIL' | 'SMS' | 'TELEGRAM' | 'PORTAL' | 'PHONE'>('WHATSAPP');
+  const [replyText, setReplyText] = useState('');
+  const [autoName, setAutoName] = useState('');
+  const [autoTrigger, setAutoTrigger] = useState('INACTIVE_CUSTOMER');
+  const [autoChannel, setAutoChannel] = useState('EMAIL');
+  const [autoApprovalMode, setAutoApprovalMode] = useState<'REVIEW_BEFORE_SEND' | 'AUTO_SEND_ELIGIBLE'>('REVIEW_BEFORE_SEND');
+  const [autoTitle, setAutoTitle] = useState('Checking in from {{company_name}}');
+  const [autoTemplate, setAutoTemplate] = useState('Hello {{customer_name}}, we wanted to check in and share the latest updates tailored for you.');
   const loadRequestRef = useRef(0);
 
   const loadAll = async (requestVersion = ++loadRequestRef.current) => {
     setLoading(true);
     setError(null);
     try {
-      const [dashRes, p2SumRes, p2QueueRes, recRes, segRes, fupRes, actRes, custRes, memRes] = await Promise.all([
+      const [dashRes, p2SumRes, p2QueueRes, recRes, segRes, fupRes, actRes, custRes, memRes, explainRes, engRes, autoRes] = await Promise.all([
         api.getRetentionDashboard(),
         api.getPhase2RetentionSummary().catch(() => ({ summary: null })),
         api.getPhase2AttentionQueue({ limit: 25, offset: 0, onlyNeedsAttention: attentionOnlyNeeds, cohort: attentionCohortFilter }).catch(() => ({ items: [], total: 0, limit: 25, offset: 0 })),
@@ -91,10 +106,16 @@ export const CustomerRetentionWorkspace: React.FC<{ organizationId: string; data
         api.listCustomerActivities(),
         api.listCustomers().catch(() => ({ customers: [] })),
         organizationId ? api.listWorkspaceMembers(organizationId).catch(() => ({ members: [] })) : Promise.resolve({ members: [] }),
+        api.getExplainableRetentionIntelligence(100).catch(() => ({ intelligence: null })),
+        api.getEngagementSummary({ limit: 25 }).catch(() => ({ summary: null })),
+        api.listRetentionAutomations().catch(() => ({ automations: [] })),
       ]);
       if (requestVersion !== loadRequestRef.current) return;
       setDashboard(dashRes.dashboard);
       setPhase2Summary(p2SumRes.summary || null);
+      setExplainableIntel(explainRes.intelligence || null);
+      setEngagementSummary(engRes.summary || null);
+      setAutomations(autoRes.automations || []);
       setAttentionQueue({
         items: p2QueueRes.items || [],
         total: p2QueueRes.total || 0,
@@ -264,6 +285,103 @@ export const CustomerRetentionWorkspace: React.FC<{ organizationId: string; data
     }
   };
 
+  const handleRecordReply = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!replyCustomerId || !replyText.trim()) return;
+    setError(null);
+    try {
+      const res = await api.recordInboundCustomerReply({
+        customerId: replyCustomerId,
+        channel: replyChannel,
+        messageText: replyText.trim(),
+      });
+      setReplyText('');
+      setNotice(
+        `Reply recorded and classified as ${res.classification.intent.replace(/_/g, ' ')} (confidence ${Math.round(res.classification.confidence * 100)}%).${res.autoOptedOut ? ' Customer opt-out was automatically honored.' : ''}`
+      );
+      await loadAll();
+    } catch (err: any) {
+      setError(err?.message || 'Failed to record customer reply.');
+    }
+  };
+
+  const handleReviewReply = async (classificationId: string, status: 'CONFIRMED' | 'OVERRIDDEN', reviewedIntent?: string) => {
+    setError(null);
+    try {
+      await api.reviewReplyClassification(classificationId, { status, reviewedIntent });
+      setNotice('Reply classification review saved.');
+      await loadAll();
+    } catch (err: any) {
+      setError(err?.message || 'Failed to save reply review.');
+    }
+  };
+
+  const handleCreateAutomation = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!autoName.trim() || !autoTitle.trim() || !autoTemplate.trim()) return;
+    setError(null);
+    try {
+      await api.createRetentionAutomation({
+        name: autoName.trim(),
+        triggerType: autoTrigger,
+        channels: [autoChannel],
+        approvalMode: autoApprovalMode,
+        messageTitle: autoTitle.trim(),
+        messageTemplate: autoTemplate.trim(),
+        activateImmediately: true,
+      });
+      setAutoName('');
+      setNotice('Campaign automation created and activated.');
+      await loadAll();
+    } catch (err: any) {
+      setError(err?.message || 'Failed to create automation.');
+    }
+  };
+
+  const handleAutomationAction = async (ruleId: string, action: 'pause' | 'resume' | 'cancel' | 'evaluate') => {
+    setError(null);
+    try {
+      if (action === 'pause') await api.pauseRetentionAutomation(ruleId);
+      if (action === 'resume') await api.resumeRetentionAutomation(ruleId);
+      if (action === 'cancel') await api.cancelRetentionAutomation(ruleId);
+      if (action === 'evaluate') {
+        const res = await api.evaluateRetentionAutomation(ruleId);
+        setNotice(
+          `Automation evaluated: ${res.evaluation.matchedCount} matched, ${res.evaluation.pendingApprovalCount} awaiting approval, ${res.evaluation.queuedCount} queued, ${res.evaluation.suppressedCount} suppressed.`
+        );
+      } else {
+        setNotice(`Automation ${action}d.`);
+      }
+      await loadAll();
+    } catch (err: any) {
+      setError(err?.message || `Failed to ${action} automation.`);
+    }
+  };
+
+  const handleViewAutomationHistory = async (rule: any) => {
+    setError(null);
+    try {
+      const res = await api.getRetentionAutomationHistory(rule.id);
+      setSelectedAutoHistory({ ruleId: rule.id, ruleName: rule.name, runs: res.history || [] });
+    } catch (err: any) {
+      setError(err?.message || 'Failed to load automation history.');
+    }
+  };
+
+  const handleApproveAutomationRun = async (runId: string) => {
+    setError(null);
+    try {
+      const res = await api.approveRetentionAutomationRun(runId);
+      setNotice(`Run updated: ${res.run.outcome} — ${res.run.reason || ''}`);
+      if (selectedAutoHistory) {
+        const hist = await api.getRetentionAutomationHistory(selectedAutoHistory.ruleId);
+        setSelectedAutoHistory({ ...selectedAutoHistory, runs: hist.history || [] });
+      }
+    } catch (err: any) {
+      setError(err?.message || 'Failed to approve run.');
+    }
+  };
+
   const metrics = dashboard?.metrics;
   const openRecs = recommendations.filter(r => r.status === 'OPEN');
 
@@ -296,6 +414,8 @@ export const CustomerRetentionWorkspace: React.FC<{ organizationId: string; data
       <div style={{ display: 'flex', gap: '0.5rem', flexWrap: 'wrap' }}>
         {[
           { id: 'overview', label: 'Retention Overview', icon: CheckCircle2 },
+          { id: 'explainable', label: `Explainable AI (${explainableIntel?.needsAttention?.length || 0})`, icon: Sparkles },
+          { id: 'automations', label: `Automations (${automations.length})`, icon: Settings2 },
           { id: 'attention', label: `Needs Attention (${attentionQueue.items.filter(i => i.needsAttention).length})`, icon: Users },
           { id: 'insights', label: `Follow-up Opportunities (${openRecs.length})`, icon: Sparkles },
           { id: 'segments', label: `Customer Segments (${segments.length})`, icon: Filter },
@@ -730,6 +850,198 @@ export const CustomerRetentionWorkspace: React.FC<{ organizationId: string; data
                   })
                 )}
               </div>
+            </div>
+          )}
+
+          {/* 1C. STAGE 3C + 3D EXPLAINABLE RETENTION & REPLY UNDERSTANDING */}
+          {subTab === 'explainable' && (
+            <div style={{ display: 'flex', flexDirection: 'column', gap: '1rem' }}>
+              <div className="card" style={{ padding: '1.15rem 1.35rem' }}>
+                <h3 style={{ margin: 0, fontSize: '1rem', color: '#f8fafc' }}>Explainable Retention Intelligence</h3>
+                <p style={{ margin: '0.25rem 0 0', fontSize: '0.82rem', color: '#94a3b8' }}>
+                  {explainableIntel?.methodologyDisclaimer ||
+                    'Rule-based retention guidance grounded strictly in recorded workspace history. Recommendations are never presented as guaranteed outcomes.'}
+                </p>
+              </div>
+
+              {(explainableIntel?.needsAttention || []).length === 0 ? (
+                <div className="card" style={{ padding: '1.5rem', textAlign: 'center', color: '#94a3b8' }}>
+                  No customers currently flagged for urgent retention attention.
+                </div>
+              ) : (
+                (explainableIntel?.needsAttention || []).slice(0, 12).map((item: any) => {
+                  const rec = item.recommendations?.[0];
+                  return (
+                    <div key={item.customerId} className="card" style={{ padding: '1rem 1.25rem', display: 'flex', flexDirection: 'column', gap: '0.5rem' }}>
+                      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '0.5rem' }}>
+                        <strong style={{ color: '#f8fafc', fontSize: '0.96rem' }}>{item.customerName}</strong>
+                        <span style={{ fontSize: '0.75rem', padding: '0.2rem 0.55rem', borderRadius: 999, background: item.churnRiskBand === 'HIGH' ? 'rgba(239,68,68,0.16)' : 'rgba(251,191,36,0.16)', color: item.churnRiskBand === 'HIGH' ? '#fca5a5' : '#fde68a' }}>
+                          {item.churnRiskBand} · {rec?.confidence || 'MODERATE'} confidence
+                        </span>
+                      </div>
+                      <div style={{ fontSize: '0.86rem', color: '#e2e8f0' }}>{item.humanSummary}</div>
+                      {rec && (
+                        <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(220px, 1fr))', gap: '0.55rem', fontSize: '0.8rem', color: '#cbd5e1', background: 'rgba(15,23,42,0.55)', padding: '0.7rem', borderRadius: 8 }}>
+                          <div><strong style={{ color: '#94a3b8' }}>What we noticed:</strong> {rec.whatWeNoticed}</div>
+                          <div><strong style={{ color: '#94a3b8' }}>Why it matters:</strong> {rec.whyItMatters}</div>
+                          <div><strong style={{ color: '#94a3b8' }}>Recommended action:</strong> {rec.recommendedAction}</div>
+                          <div><strong style={{ color: '#94a3b8' }}>Evidence:</strong> {(rec.supportingEvidence || []).map((e: any) => e.detail).join(' | ')}</div>
+                        </div>
+                      )}
+                    </div>
+                  );
+                })
+              )}
+
+              {/* Inbound Reply Classification & Human Review */}
+              <div className="card" style={{ padding: '1.15rem 1.35rem', display: 'flex', flexDirection: 'column', gap: '0.85rem' }}>
+                <div>
+                  <h3 style={{ margin: 0, fontSize: '1rem', color: '#f8fafc' }}>Inbound Customer Replies &amp; Human Review</h3>
+                  <p style={{ margin: '0.2rem 0 0', fontSize: '0.8rem', color: '#94a3b8' }}>
+                    Record inbound customer replies to classify intent, auto-honor STOP/opt-out requests, and create owner follow-ups. Uncertain cases always require human review.
+                  </p>
+                </div>
+                <form onSubmit={handleRecordReply} style={{ display: 'flex', gap: '0.55rem', flexWrap: 'wrap' }}>
+                  <select required value={replyCustomerId} onChange={e => setReplyCustomerId(e.target.value)} style={{ minWidth: 180, flex: 1 }}>
+                    <option value="">Select Customer *</option>
+                    {customers.map(c => <option key={c.id} value={c.id}>{c.customer_name}</option>)}
+                  </select>
+                  <select value={replyChannel} onChange={e => setReplyChannel(e.target.value as any)} style={{ width: 140 }}>
+                    <option value="WHATSAPP">WhatsApp</option>
+                    <option value="EMAIL">Email</option>
+                    <option value="SMS">SMS</option>
+                    <option value="TELEGRAM">Telegram</option>
+                    <option value="PORTAL">Portal</option>
+                    <option value="PHONE">Phone</option>
+                  </select>
+                  <input type="text" required value={replyText} onChange={e => setReplyText(e.target.value)} placeholder="Paste customer reply text..." style={{ flex: 2, minWidth: 220 }} />
+                  <button type="submit" className="btn btn-primary btn-sm">Classify &amp; Log Reply</button>
+                </form>
+
+                {(engagementSummary?.recentReplies || []).length > 0 && (
+                  <div style={{ display: 'flex', flexDirection: 'column', gap: '0.5rem' }}>
+                    {(engagementSummary.recentReplies as any[]).slice(0, 10).map((r: any) => (
+                      <div key={r.id} style={{ padding: '0.75rem 0.9rem', borderRadius: 8, background: 'rgba(15,23,42,0.55)', display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '0.5rem' }}>
+                        <div>
+                          <div style={{ fontSize: '0.86rem', color: '#f8fafc', fontWeight: 600 }}>
+                            {r.customerName} ({r.channel}) · {(r.reviewedIntent || r.intent).replace(/_/g, ' ')} ({Math.round(Number(r.confidence || 0) * 100)}%)
+                          </div>
+                          <div style={{ fontSize: '0.8rem', color: '#cbd5e1', marginTop: '0.15rem' }}>“{r.messageText}”</div>
+                        </div>
+                        {r.requiresHumanReview && r.reviewStatus === 'PENDING_REVIEW' ? (
+                          <div style={{ display: 'flex', gap: '0.4rem' }}>
+                            <button className="btn btn-primary btn-sm" onClick={() => handleReviewReply(r.id, 'CONFIRMED')}>Confirm</button>
+                            <button className="btn btn-secondary btn-sm" onClick={() => handleReviewReply(r.id, 'OVERRIDDEN', 'WANTS_MORE_INFO')}>Mark Info Request</button>
+                          </div>
+                        ) : (
+                          <span style={{ fontSize: '0.75rem', color: '#34d399' }}>{r.reviewStatus}</span>
+                        )}
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+            </div>
+          )}
+
+          {/* 1D. STAGE 3E INTELLIGENT CAMPAIGN AUTOMATIONS */}
+          {subTab === 'automations' && (
+            <div style={{ display: 'flex', flexDirection: 'column', gap: '1rem' }}>
+              <form className="card" style={{ padding: '1.15rem 1.35rem', display: 'flex', flexDirection: 'column', gap: '0.7rem' }} onSubmit={handleCreateAutomation}>
+                <h3 style={{ margin: 0, fontSize: '1rem', color: '#f8fafc' }}>Create Trigger-Based Retention Automation</h3>
+                <p style={{ margin: 0, fontSize: '0.8rem', color: '#94a3b8' }}>
+                  Automations evaluate live customer intelligence and strictly route through the durable communication outbox (honoring consent, suppression, quiet hours, and rate limits).
+                </p>
+                <div style={{ display: 'flex', gap: '0.6rem', flexWrap: 'wrap' }}>
+                  <input type="text" required value={autoName} onChange={e => setAutoName(e.target.value)} placeholder="Automation Name *" style={{ flex: 2, minWidth: 200 }} />
+                  <select value={autoTrigger} onChange={e => setAutoTrigger(e.target.value)} style={{ flex: 1, minWidth: 190 }}>
+                    <option value="INACTIVE_CUSTOMER">Inactive Customer Re-engagement</option>
+                    <option value="POST_PURCHASE_FOLLOWUP">Post-Purchase Follow-up</option>
+                    <option value="APPOINTMENT_REMINDER">Appointment Reminder</option>
+                    <option value="UNRESOLVED_FOLLOWUP">Unresolved Overdue Follow-up</option>
+                    <option value="REPEAT_PURCHASE_OPPORTUNITY">Repeat Purchase Opportunity</option>
+                    <option value="BEHAVIOUR_REPLY_TRIGGERED">Customer Reply Triggered</option>
+                    <option value="LIFECYCLE_TRANSITION">Lifecycle Transition</option>
+                  </select>
+                  <select value={autoChannel} onChange={e => setAutoChannel(e.target.value)} style={{ width: 150 }}>
+                    <option value="EMAIL">Email</option>
+                    <option value="PERSONAL_SPACE">Personal Space</option>
+                    <option value="WEB_PUSH">Web Push</option>
+                    <option value="WHATSAPP">WhatsApp</option>
+                    <option value="TELEGRAM">Telegram</option>
+                    <option value="SMS">SMS</option>
+                  </select>
+                  <select value={autoApprovalMode} onChange={e => setAutoApprovalMode(e.target.value as any)} style={{ width: 200 }}>
+                    <option value="REVIEW_BEFORE_SEND">Review Before Send (Recommended)</option>
+                    <option value="AUTO_SEND_ELIGIBLE">Auto-Send Eligible</option>
+                  </select>
+                </div>
+                <input type="text" required value={autoTitle} onChange={e => setAutoTitle(e.target.value)} placeholder="Message Title / Subject *" />
+                <textarea required rows={2} value={autoTemplate} onChange={e => setAutoTemplate(e.target.value)} placeholder="Personalized template ({{customer_name}}, {{company_name}})..." />
+                <div>
+                  <button type="submit" className="btn btn-primary btn-sm"><Plus size={14} /> Create &amp; Activate Automation</button>
+                </div>
+              </form>
+
+              <div style={{ display: 'flex', flexDirection: 'column', gap: '0.65rem' }}>
+                {automations.length === 0 ? (
+                  <div className="card" style={{ padding: '1.5rem', textAlign: 'center', color: '#94a3b8' }}>No campaign automations configured yet.</div>
+                ) : (
+                  automations.map((rule: any) => (
+                    <div key={rule.id} className="card" style={{ padding: '1rem 1.2rem', display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '0.75rem' }}>
+                      <div>
+                        <div style={{ fontWeight: 600, color: '#f8fafc', fontSize: '0.94rem' }}>
+                          {rule.name} <span style={{ fontSize: '0.74rem', marginLeft: 6, color: rule.status === 'ACTIVE' ? '#34d399' : '#fbbf24' }}>[{rule.status}]</span>
+                        </div>
+                        <div style={{ fontSize: '0.8rem', color: '#94a3b8', marginTop: '0.2rem' }}>
+                          Trigger: {String(rule.triggerType).replace(/_/g, ' ')} · Channels: {(rule.channels || []).join(', ')} · Mode: {rule.approvalMode === 'REVIEW_BEFORE_SEND' ? 'Review Before Send' : 'Auto-Send Eligible'}
+                        </div>
+                      </div>
+                      <div style={{ display: 'flex', gap: '0.4rem', flexWrap: 'wrap' }}>
+                        {rule.status === 'ACTIVE' && (
+                          <>
+                            <button className="btn btn-primary btn-sm" onClick={() => handleAutomationAction(rule.id, 'evaluate')}>Evaluate Now</button>
+                            <button className="btn btn-secondary btn-sm" onClick={() => handleAutomationAction(rule.id, 'pause')}>Pause</button>
+                          </>
+                        )}
+                        {(rule.status === 'PAUSED' || rule.status === 'DRAFT') && (
+                          <button className="btn btn-primary btn-sm" onClick={() => handleAutomationAction(rule.id, 'resume')}>Activate</button>
+                        )}
+                        {rule.status !== 'CANCELLED' && (
+                          <button className="btn btn-secondary btn-sm" onClick={() => handleAutomationAction(rule.id, 'cancel')}>Cancel</button>
+                        )}
+                        <button className="btn btn-secondary btn-sm" onClick={() => handleViewAutomationHistory(rule)}>History</button>
+                      </div>
+                    </div>
+                  ))
+                )}
+              </div>
+
+              {selectedAutoHistory && (
+                <div className="card" style={{ padding: '1rem 1.2rem', display: 'flex', flexDirection: 'column', gap: '0.6rem' }}>
+                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                    <strong style={{ color: '#f8fafc' }}>Execution History: {selectedAutoHistory.ruleName}</strong>
+                    <button className="btn btn-secondary btn-sm" onClick={() => setSelectedAutoHistory(null)}>Close</button>
+                  </div>
+                  {selectedAutoHistory.runs.length === 0 ? (
+                    <div style={{ fontSize: '0.82rem', color: '#94a3b8' }}>No runs recorded yet.</div>
+                  ) : (
+                    selectedAutoHistory.runs.map((run: any) => (
+                      <div key={run.id} style={{ padding: '0.65rem 0.85rem', borderRadius: 8, background: 'rgba(15,23,42,0.55)', display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '0.5rem' }}>
+                        <div>
+                          <div style={{ fontSize: '0.84rem', color: '#f8fafc' }}>
+                            {run.evidence?.customerName || run.customerId} · {run.channel} · <strong>{run.outcome}</strong>
+                          </div>
+                          <div style={{ fontSize: '0.78rem', color: '#94a3b8' }}>{run.reason}</div>
+                        </div>
+                        {run.outcome === 'PENDING_APPROVAL' && (
+                          <button className="btn btn-primary btn-sm" onClick={() => handleApproveAutomationRun(run.id)}>Approve &amp; Queue</button>
+                        )}
+                      </div>
+                    ))
+                  )}
+                </div>
+              )}
             </div>
           )}
 

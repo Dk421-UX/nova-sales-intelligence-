@@ -3,6 +3,9 @@ import { z } from 'zod';
 import { authenticateToken, AuthRequest } from '../middleware/auth.ts';
 import { validateBody } from '../middleware/security.ts';
 import { intelligenceRepository } from '../repositories/intelligenceRepository.ts';
+import { excelReportService, ExcelReportType, SUPPORTED_EXCEL_REPORT_TYPES } from '../services/intelligence/excelReportService.ts';
+import { listAuthorizedMetrics } from '../services/intelligence/metricRegistry.ts';
+import { salesIntelligenceService } from '../services/intelligence/salesIntelligenceService.ts';
 import { universalBusinessInsightsService } from '../services/intelligence/universalBusinessInsightsService.ts';
 import { universalMatchingService } from '../services/matching/universalMatchingService.ts';
 import { TenantDomainError } from '../services/tenant/types.ts';
@@ -374,5 +377,88 @@ intelligenceRouter.get('/analytics/series', authenticateToken, withSaasTenant('o
     res.json({ success: true, series });
   } catch (err) {
     handleIntelError(res, err, 'Unable to load advanced analytics series.');
+  }
+});
+
+// =========================================================================
+// Milestones 5 & 6 (Stage 3G): Metric Registry, Sales/Employee Intelligence & Excel Reports
+// =========================================================================
+
+intelligenceRouter.get('/metrics/registry', authenticateToken, withSaasTenant('org:read'), async (req: AuthRequest, res: Response) => {
+  try {
+    const metrics = listAuthorizedMetrics(req.tenantContext!);
+    res.json({ success: true, metrics });
+  } catch (err) {
+    handleIntelError(res, err, 'Unable to load business metric definitions.');
+  }
+});
+
+intelligenceRouter.get('/sales', authenticateToken, withSaasTenant('projects:read'), async (req: AuthRequest, res: Response) => {
+  try {
+    const compare = req.query.compare === 'yoy' ? 'yoy' : 'previous_period';
+    const report = await salesIntelligenceService.getSalesOverview(req.tenantContext!, {
+      from: typeof req.query.from === 'string' ? req.query.from : null,
+      to: typeof req.query.to === 'string' ? req.query.to : null,
+      compare,
+    });
+    res.json({ success: true, report });
+  } catch (err) {
+    handleIntelError(res, err, 'Unable to compute sales intelligence.');
+  }
+});
+
+intelligenceRouter.get('/employees', authenticateToken, withSaasTenant('org:manage'), async (req: AuthRequest, res: Response) => {
+  try {
+    const report = await salesIntelligenceService.getEmployeePerformance(req.tenantContext!, {
+      from: typeof req.query.from === 'string' ? req.query.from : null,
+      to: typeof req.query.to === 'string' ? req.query.to : null,
+    });
+    res.json({ success: true, report });
+  } catch (err) {
+    handleIntelError(res, err, 'Unable to compute employee performance intelligence.');
+  }
+});
+
+intelligenceRouter.get('/anomalies', authenticateToken, withSaasTenant('projects:read'), async (req: AuthRequest, res: Response) => {
+  try {
+    const sales = await salesIntelligenceService.getSalesOverview(req.tenantContext!, {
+      from: typeof req.query.from === 'string' ? req.query.from : null,
+      to: typeof req.query.to === 'string' ? req.query.to : null,
+    });
+    res.json({ success: true, anomalies: sales.anomalies, forecastEligibility: sales.forecastEligibility });
+  } catch (err) {
+    handleIntelError(res, err, 'Unable to compute business anomalies.');
+  }
+});
+
+intelligenceRouter.get('/forecast', authenticateToken, withSaasTenant('projects:read'), async (req: AuthRequest, res: Response) => {
+  try {
+    const sales = await salesIntelligenceService.getSalesOverview(req.tenantContext!);
+    res.json({ success: true, forecast: sales.forecastEligibility });
+  } catch (err) {
+    handleIntelError(res, err, 'Unable to assess forecast eligibility.');
+  }
+});
+
+intelligenceRouter.get('/reports/export', authenticateToken, withSaasTenant('projects:read'), async (req: AuthRequest, res: Response) => {
+  try {
+    const rawType = String(req.query.type || 'SALES_PERFORMANCE').trim().toUpperCase() as ExcelReportType;
+    if (!SUPPORTED_EXCEL_REPORT_TYPES.includes(rawType)) {
+      return res.status(400).json({
+        error: `Unsupported report type '${rawType}'. Supported: ${SUPPORTED_EXCEL_REPORT_TYPES.join(', ')}`,
+      });
+    }
+    const generated = await excelReportService.generateIntelligenceExcelReport(req.tenantContext!, {
+      reportType: rawType,
+      from: typeof req.query.from === 'string' ? req.query.from : null,
+      to: typeof req.query.to === 'string' ? req.query.to : null,
+    });
+    res.setHeader('Content-Type', generated.mimeType);
+    res.setHeader('Content-Disposition', `attachment; filename="${generated.filename}"`);
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Cache-Control', 'private, no-store');
+    res.send(generated.buffer);
+  } catch (err) {
+    handleIntelError(res, err, 'Failed to generate Excel intelligence report.');
   }
 });

@@ -104,8 +104,10 @@ async function cancelFutureScheduledSendsForCampaign(organizationId: string, cam
         const r1 = await pg.query(
           `UPDATE comm_outbox_messages
            SET status = 'CANCELLED', next_retry_at = NULL, error_code = 'CAMPAIGN_STOPPED', error_message = $1, updated_at = $2::timestamptz
-           WHERE organization_id = $3::uuid AND status IN ('PENDING', 'RETRY_WAIT') AND payload_json::text LIKE $4`,
-          [reason, now, organizationId, `%${campaignId}%`]
+           WHERE organization_id = $3::uuid
+             AND status IN ('PENDING', 'RETRY_WAIT', 'PAUSED')
+             AND (campaign_id = $4 OR (campaign_id IS NULL AND payload_json::text LIKE $5))`,
+          [reason, now, organizationId, campaignId, `%${campaignId}%`]
         );
         cancelled += r1.rowCount || 0;
       } catch {}
@@ -131,9 +133,11 @@ async function cancelFutureScheduledSendsForCampaign(organizationId: string, cam
       .prepare(
         `UPDATE comm_outbox_messages
          SET status = 'CANCELLED', next_retry_at = NULL, error_code = 'CAMPAIGN_STOPPED', error_message = ?, updated_at = ?
-         WHERE organization_id = ? AND status IN ('PENDING', 'RETRY_WAIT') AND payload_json LIKE ?`
+         WHERE organization_id = ?
+           AND status IN ('PENDING', 'RETRY_WAIT', 'PAUSED')
+           AND (campaign_id = ? OR (campaign_id IS NULL AND payload_json LIKE ?))`
       )
-      .run(reason, now, organizationId, `%${campaignId}%`);
+      .run(reason, now, organizationId, campaignId, `%${campaignId}%`);
     cancelled += info.changes;
   } catch {}
 
@@ -278,8 +282,11 @@ export const campaignLifecycleService = {
           aud = Number(snapRes.rows[0]?.eligible_count ?? snapRes.rows[0]?.total_matched ?? 0);
         }
         const obRes = await pg.query<{ status: string; c: string }>(
-          `SELECT status, COUNT(*)::text AS c FROM comm_outbox_messages WHERE organization_id = $1::uuid AND payload_json::text LIKE $2 GROUP BY status`,
-          [ctx.organizationId, `%${campaignId}%`]
+          `SELECT status, COUNT(*)::text AS c FROM comm_outbox_messages
+           WHERE organization_id = $1::uuid
+             AND (campaign_id = $2 OR (campaign_id IS NULL AND payload_json::text LIKE $3))
+           GROUP BY status`,
+          [ctx.organizationId, campaignId, `%${campaignId}%`]
         ).catch(() => ({ rows: [] as Array<{ status: string; c: string }> }));
         return { cRow, aud, obRows: obRes.rows };
       });
@@ -307,8 +314,13 @@ export const campaignLifecycleService = {
       } catch {}
       try {
         outboxRows = db
-          .prepare(`SELECT status, COUNT(*) AS c FROM comm_outbox_messages WHERE organization_id = ? AND payload_json LIKE ? GROUP BY status`)
-          .all(ctx.organizationId, `%${campaignId}%`) as Array<{ status: string; c: number }>;
+          .prepare(
+            `SELECT status, COUNT(*) AS c FROM comm_outbox_messages
+             WHERE organization_id = ?
+               AND (campaign_id = ? OR (campaign_id IS NULL AND payload_json LIKE ?))
+             GROUP BY status`
+          )
+          .all(ctx.organizationId, campaignId, `%${campaignId}%`) as Array<{ status: string; c: number }>;
       } catch {}
     }
 
