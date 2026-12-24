@@ -4,15 +4,19 @@
   "outputDirectory": "dist",
   "rewrites": [
     {
-      "source": "/api/(.*)",
-      "destination": "/api/index.ts"
+      "source": "/api/:path*",
+      "destination": "https://nova-property-explorer.onrender.com/api/:path*"
     },
     {
-      "source": "/uploads/(.*)",
-      "destination": "/api/index.ts"
+      "source": "/layouts/:path*",
+      "destination": "https://nova-property-explorer.onrender.com/layouts/:path*"
     },
     {
-      "source": "/((?!api|uploads).*)",
+      "source": "/uploads/:path*",
+      "destination": "https://nova-property-explorer.onrender.com/uploads/:path*"
+    },
+    {
+      "source": "/((?!api|layouts|uploads).*)",
       "destination": "/index.html"
     }
   ]

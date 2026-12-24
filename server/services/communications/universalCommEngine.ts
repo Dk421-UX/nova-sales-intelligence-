@@ -10,9 +10,8 @@ import { withPostgresTransaction } from '../../db/postgres/transaction.ts';
 import { assertStaffContext, runScopedRead, runScopedWrite, ScopeContext } from '../../repositories/types.ts';
 import { TenantDomainError } from '../tenant/types.ts';
 import { decryptProviderSecret } from './providers/credentialVault.ts';
-import { getProviderAdapter } from './providers/providerRegistry.ts';
+import { getProviderAdapter, resolveProviderForDispatch } from './providers/providerRegistry.ts';
 import { DecryptedProviderRuntimeConfig, ExecutionChannelType, ProviderName } from './providers/types.ts';
-import { sendUnifiedEmail, UnifiedEmailConfig } from './unifiedEmailAdapter.ts';
 import { webPushService } from './webPushService.ts';
 
 export type UniversalCommChannel = 'WHATSAPP' | 'SMS' | 'TELEGRAM' | 'EMAIL' | 'WEB_PUSH';
@@ -485,20 +484,23 @@ function loadTenantProviderConfigSqlite(organizationId: string, channel: Univers
     if (!row) return null;
     let secretValue: string | null = null;
     let webhookSecret: string | null = null;
+    const rawEncSecret = row.encrypted_secret ?? row.secret_encrypted;
+    const rawEncWebhook = row.encrypted_webhook_secret ?? row.webhook_secret_encrypted;
     try {
-      if (row.secret_encrypted) secretValue = decryptProviderSecret(row.secret_encrypted);
+      if (rawEncSecret) secretValue = decryptProviderSecret(rawEncSecret);
     } catch {}
     try {
-      if (row.webhook_secret_encrypted) webhookSecret = decryptProviderSecret(row.webhook_secret_encrypted);
+      if (rawEncWebhook) webhookSecret = decryptProviderSecret(rawEncWebhook);
     } catch {}
+    const providerName = String(row.provider_name) as ProviderName;
     return {
       id: String(row.id),
       organizationId: String(row.organization_id),
       channelType: row.channel_type as ExecutionChannelType,
-      providerName: row.provider_name as ProviderName,
-      displayLabel: String(row.display_label || row.provider_name),
+      providerName,
+      displayLabel: String(row.display_label || providerName),
       isEnabled: Boolean(row.is_enabled),
-      isMock: Boolean(row.is_mock),
+      isMock: providerName.startsWith('mock_') || Boolean(row.is_mock),
       senderIdentifier: row.sender_identifier ?? null,
       senderVerified: Boolean(row.sender_verified),
       businessAccountId: row.business_account_id ?? null,
@@ -782,14 +784,18 @@ export const universalCommEngine = {
    */
   async dispatchClaimedMessage(
     msg: OutboxMessageRecord,
-    opts?: { simulateFailure?: 'RETRYABLE' | 'NON_RETRYABLE' | null }
+    opts?: {
+      simulateFailure?: 'RETRYABLE' | 'NON_RETRYABLE' | 'UNCERTAIN' | null;
+      fetchImpl?: typeof fetch;
+      forceLiveEvaluation?: boolean;
+    }
   ): Promise<{ finalStatus: OutboxMessageStatus; providerMessageId: string | null }> {
     const now = new Date().toISOString();
     const nextAttempt = msg.attemptCount + 1;
 
     let accepted = false;
     let providerMessageId: string | null = null;
-    let failureClass: 'RETRYABLE' | 'NON_RETRYABLE' = 'NON_RETRYABLE';
+    let failureClass: 'RETRYABLE' | 'NON_RETRYABLE' | 'UNCERTAIN' = 'NON_RETRYABLE';
     let errorCode: string | null = null;
     let errorMessage: string | null = null;
 
@@ -797,7 +803,12 @@ export const universalCommEngine = {
     if (opts?.simulateFailure) {
       accepted = false;
       failureClass = opts.simulateFailure;
-      errorCode = opts.simulateFailure === 'RETRYABLE' ? 'SIMULATED_TIMEOUT' : 'SIMULATED_REJECTED';
+      errorCode =
+        opts.simulateFailure === 'RETRYABLE'
+          ? 'SIMULATED_TIMEOUT'
+          : opts.simulateFailure === 'UNCERTAIN'
+            ? 'SIMULATED_UNCERTAIN'
+            : 'SIMULATED_REJECTED';
       errorMessage = `Simulated ${opts.simulateFailure} provider error.`;
     } else if (msg.channel === 'WEB_PUSH') {
       const res = await webPushService.dispatchWebPush({
@@ -823,39 +834,74 @@ export const universalCommEngine = {
       errorMessage = res.errorMessage || null;
     } else if (msg.channel === 'EMAIL') {
       const cfg = await loadTenantProviderConfig(msg.organizationId, 'EMAIL');
-      const isMock = process.env.NODE_ENV === 'test' || msg.providerName === 'mock_email' || Boolean(cfg?.isMock);
-      const emailCfg: UnifiedEmailConfig = isMock
-        ? { mode: 'mock', fromAddress: cfg?.senderIdentifier || 'noreply@viyaan.ai', fromName: cfg?.displayLabel || 'VIYAAN AI' }
-        : cfg?.endpointUrl
-        ? {
-            mode: 'http_relay',
-            fromAddress: cfg.senderIdentifier || process.env.EMAIL_FROM_ADDRESS || 'noreply@viyaan.ai',
-            fromName: cfg.displayLabel,
-            relayUrl: cfg.endpointUrl,
-            relayApiKey: cfg.secretValue,
+      const allowImplicitTestMock =
+        !cfg && !opts?.forceLiveEvaluation && (process.env.NODE_ENV === 'test' || msg.providerName === 'mock_email');
+
+      if (!cfg && !allowImplicitTestMock) {
+        // Fail closed: never silently fall back to global SMTP credentials when a tenant has no enabled email config.
+        accepted = false;
+        providerMessageId = null;
+        failureClass = 'NON_RETRYABLE';
+        errorCode = 'EMAIL_PROVIDER_NOT_CONFIGURED';
+        errorMessage =
+          'No enabled email provider is configured for this organization. Configure Resend, Brevo, SendGrid, Amazon SES, SMTP, or Custom Relay in Integration Center.';
+      } else {
+        const runtimeCfg: DecryptedProviderRuntimeConfig = cfg || {
+          id: 'default_mock_email',
+          organizationId: msg.organizationId,
+          channelType: 'EMAIL_SMTP',
+          providerName: 'mock_email',
+          displayLabel: 'Mock Email Provider',
+          isEnabled: true,
+          isMock: true,
+          senderIdentifier: 'noreply@viyaan.ai',
+          senderVerified: true,
+          businessAccountId: null,
+          apiVersion: null,
+          endpointUrl: null,
+          rateLimitPerMinute: 60,
+          secretValue: null,
+          webhookSecret: null,
+          metadata: {},
+        };
+
+        try {
+          const adapter = resolveProviderForDispatch(runtimeCfg, Boolean(opts?.fetchImpl));
+          const submitRes = await adapter.submitMessage({
+            executionId: msg.id,
+            executionItemId: msg.id,
+            idempotencyKey: msg.idempotencyKey,
+            recipientAddress: msg.recipientAddress,
+            subject: msg.subject,
+            bodyText: msg.bodyText,
+            htmlBody: typeof msg.payload?.html === 'string' ? msg.payload.html : null,
+            providerTemplateName: msg.templateId,
+            isMarketing: msg.messageCategory === 'CAMPAIGN',
+            emailCategory: msg.messageCategory === 'CAMPAIGN' ? 'MARKETING' : 'OPERATIONAL',
+            config: runtimeCfg,
+            fetchImpl: opts?.fetchImpl,
+          });
+          accepted = submitRes.outcome === 'ACCEPTED';
+          providerMessageId = submitRes.providerMessageId || null;
+          if (submitRes.outcome === 'UNCERTAIN' || submitRes.failureClass === 'UNCERTAIN') {
+            failureClass = 'UNCERTAIN';
+            errorCode = submitRes.errorCode || 'PROVIDER_DELIVERY_UNCERTAIN';
+            errorMessage =
+              submitRes.errorMessage ||
+              'Email provider outcome is uncertain after transmission; marked for manual reconciliation to prevent duplicate sends.';
+          } else {
+            failureClass = submitRes.failureClass === 'RETRYABLE' ? 'RETRYABLE' : 'NON_RETRYABLE';
+            errorCode = submitRes.errorCode || null;
+            errorMessage = submitRes.errorMessage || null;
           }
-        : {
-            mode: 'smtp',
-            fromAddress: cfg?.senderIdentifier || process.env.EMAIL_FROM_ADDRESS || 'noreply@viyaan.ai',
-            fromName: cfg?.displayLabel,
-            smtpHost: String(cfg?.metadata?.smtpHost || process.env.SMTP_HOST || ''),
-            smtpPort: Number(cfg?.metadata?.smtpPort || process.env.SMTP_PORT || 587),
-            smtpSecure: Boolean(cfg?.metadata?.smtpSecure ?? false),
-            smtpUser: String(cfg?.metadata?.smtpUser || process.env.SMTP_USER || ''),
-            smtpPass: cfg?.secretValue || process.env.SMTP_PASS || '',
-          };
-      const res = await sendUnifiedEmail(emailCfg, {
-        to: msg.recipientAddress,
-        subject: msg.subject || 'Notification',
-        text: msg.bodyText,
-        html: typeof msg.payload?.html === 'string' ? msg.payload.html : null,
-        idempotencyKey: msg.idempotencyKey,
-      });
-      accepted = res.accepted;
-      providerMessageId = res.providerMessageId;
-      failureClass = res.failureClass || 'NON_RETRYABLE';
-      errorCode = res.errorCode || null;
-      errorMessage = res.errorMessage || null;
+        } catch (err: any) {
+          accepted = false;
+          providerMessageId = null;
+          failureClass = 'NON_RETRYABLE';
+          errorCode = err instanceof TenantDomainError ? err.code : 'EMAIL_DISPATCH_ERROR';
+          errorMessage = err instanceof Error ? err.message : 'Email provider dispatch failed.';
+        }
+      }
     } else {
       // WHATSAPP, SMS, TELEGRAM via existing providerRegistry adapters
       const cfg = await loadTenantProviderConfig(msg.organizationId, msg.channel);
@@ -889,12 +935,21 @@ export const universalCommEngine = {
         providerTemplateName: msg.templateId,
         isMarketing: msg.messageCategory === 'CAMPAIGN',
         config: runtimeCfg,
+        fetchImpl: opts?.fetchImpl,
       });
       accepted = submitRes.outcome === 'ACCEPTED';
       providerMessageId = submitRes.providerMessageId || null;
-      failureClass = submitRes.failureClass === 'RETRYABLE' ? 'RETRYABLE' : 'NON_RETRYABLE';
-      errorCode = submitRes.errorCode || null;
-      errorMessage = submitRes.errorMessage || null;
+      if (submitRes.outcome === 'UNCERTAIN' || submitRes.failureClass === 'UNCERTAIN') {
+        failureClass = 'UNCERTAIN';
+        errorCode = submitRes.errorCode || 'PROVIDER_DELIVERY_UNCERTAIN';
+        errorMessage =
+          submitRes.errorMessage ||
+          'Provider outcome is uncertain after transmission; marked for manual reconciliation to prevent duplicate sends.';
+      } else {
+        failureClass = submitRes.failureClass === 'RETRYABLE' ? 'RETRYABLE' : 'NON_RETRYABLE';
+        errorCode = submitRes.errorCode || null;
+        errorMessage = submitRes.errorMessage || null;
+      }
     }
 
     if (isPostgresEnabled()) {

@@ -2,28 +2,6 @@ import crypto from 'crypto';
 import { getDb } from '../db/database.ts';
 import { isPostgresEnabled } from '../db/postgres/pool.ts';
 import type { DbExecutor } from '../db/postgres/types.ts';
-
-async function queryOptionalPg<T extends Record<string, any> = any>(
-  db: DbExecutor,
-  savepointName: string,
-  sql: string,
-  params: unknown[]
-): Promise<{ rows: T[] }> {
-  // Always guard optional queries inside an active PG transaction with a SAVEPOINT
-  // so a missing/incompatible optional table never puts the outer transaction into 25P02 aborted state.
-  try {
-    await db.query(`SAVEPOINT ${savepointName}`);
-    const res = await db.query<T>(sql, params);
-    await db.query(`RELEASE SAVEPOINT ${savepointName}`);
-    return res;
-  } catch {
-    try {
-      await db.query(`ROLLBACK TO SAVEPOINT ${savepointName}`);
-      await db.query(`RELEASE SAVEPOINT ${savepointName}`);
-    } catch {}
-    return { rows: [] };
-  }
-}
 import {
   normalizeEmailField,
   normalizePhoneField,
@@ -51,6 +29,672 @@ function parseJsonSafe<T>(val: unknown, fallback: T): T {
     try { return JSON.parse(val) as T; } catch { return fallback; }
   }
   return fallback;
+}
+
+const OPTIONAL_PG_SCHEMA_ERROR_CODES = new Set(['42P01', '42703']);
+
+async function queryOptionalPg<T extends Record<string, any> = any>(
+  db: DbExecutor,
+  savepointName: string,
+  sql: string,
+  params: unknown[]
+): Promise<{ rows: T[] }> {
+  // Always guard optional queries inside an active PG transaction with a SAVEPOINT
+  // so a missing/incompatible optional table never puts the outer transaction into 25P02 aborted state.
+  // Only swallow schema-missing errors (42P01 undefined_table / 42703 undefined_column);
+  // never hide permission errors (42501), syntax errors, or unrelated database failures.
+  try {
+    await db.query(`SAVEPOINT ${savepointName}`);
+    const res = await db.query<T>(sql, params);
+    await db.query(`RELEASE SAVEPOINT ${savepointName}`);
+    return res;
+  } catch (err: any) {
+    try {
+      await db.query(`ROLLBACK TO SAVEPOINT ${savepointName}`);
+      await db.query(`RELEASE SAVEPOINT ${savepointName}`);
+    } catch {}
+    if (err?.code && OPTIONAL_PG_SCHEMA_ERROR_CODES.has(String(err.code))) {
+      return { rows: [] };
+    }
+    throw err;
+  }
+}
+
+function parseIntelConfigRow(row: any): CustomerIntelligenceConfig {
+  if (!row) return { ...DEFAULT_CUSTOMER_INTELLIGENCE_CONFIG };
+  const cohorts = parseJsonSafe(row.cohorts_json, DEFAULT_CUSTOMER_INTELLIGENCE_CONFIG.cohorts);
+  const weights = parseJsonSafe(row.priority_weights_json, DEFAULT_CUSTOMER_INTELLIGENCE_CONFIG.priorityWeights);
+  return {
+    cohorts: Array.isArray(cohorts) && cohorts.length > 0 ? cohorts : DEFAULT_CUSTOMER_INTELLIGENCE_CONFIG.cohorts,
+    dateBasis: row.date_basis === 'FIRST_PURCHASE' ? 'FIRST_PURCHASE' : 'LATEST_PURCHASE',
+    timezone: row.timezone || 'Asia/Kolkata',
+    priorityWeights: { ...DEFAULT_CUSTOMER_INTELLIGENCE_CONFIG.priorityWeights, ...weights },
+  };
+}
+
+/**
+ * Consolidated single-SELECT PostgreSQL query for Customer 360.
+ * - Executes inside an RLS-scoped READ ONLY transaction (`runScopedRead`).
+ * - Independently aggregates every 1-to-many child dataset inside ordered/limited
+ *   derived subqueries to prevent Cartesian multiplication and duplicate rows.
+ * - Uses native JSONB containment (`@>`) for `campaign_audience_snapshots.members_snapshot`
+ *   supporting both `customerId` and `customer_id` key variants without `::text LIKE`.
+ * - Short-circuits immediately (0 rows) when the customer does not exist in the tenant.
+ */
+export const CUSTOMER_360_CONSOLIDATED_PG_SQL = `
+WITH contact_vals AS (
+  SELECT LOWER(COALESCE(normalized_value, raw_value)) AS val
+  FROM customer_contacts
+  WHERE organization_id = $1 AND customer_id = $2
+)
+SELECT
+  to_jsonb(c) AS customer,
+  COALESCE((
+    SELECT json_agg(t) FROM (
+      SELECT * FROM customer_contacts
+      WHERE organization_id = $1 AND customer_id = $2
+      ORDER BY is_primary DESC, created_at ASC
+    ) t
+  ), '[]'::json) AS contacts,
+  COALESCE((
+    SELECT json_agg(t) FROM (
+      SELECT cp.*, p.name AS project_name, p.slug AS project_slug,
+             pr.property_number, pr.status AS property_current_status
+      FROM customer_purchases cp
+      LEFT JOIN projects p ON p.organization_id = cp.organization_id AND p.id = cp.project_id
+      LEFT JOIN properties pr ON pr.organization_id = cp.organization_id AND pr.id = cp.property_id
+      WHERE cp.organization_id = $1 AND cp.customer_id = $2
+      ORDER BY cp.purchase_date DESC NULLS LAST, cp.created_at DESC
+    ) t
+  ), '[]'::json) AS purchases,
+  COALESCE((
+    SELECT json_agg(t) FROM (
+      SELECT * FROM source_provenance
+      WHERE organization_id = $1
+        AND (
+          (entity_type = 'CUSTOMER' AND entity_id = $2)
+          OR (entity_type = 'PURCHASE' AND entity_id IN (
+            SELECT id FROM customer_purchases WHERE organization_id = $1 AND customer_id = $2
+          ))
+        )
+      ORDER BY created_at DESC LIMIT 40
+    ) t
+  ), '[]'::json) AS provenance,
+  COALESCE((
+    SELECT json_agg(t) FROM (
+      SELECT * FROM customer_aliases
+      WHERE organization_id = $1 AND customer_id = $2
+      ORDER BY created_at DESC
+    ) t
+  ), '[]'::json) AS aliases,
+  COALESCE((
+    SELECT json_agg(t) FROM (
+      SELECT * FROM entity_merge_history
+      WHERE organization_id = $1 AND (surviving_customer_id = $2 OR merged_customer_id = $2)
+      ORDER BY merged_at DESC LIMIT 20
+    ) t
+  ), '[]'::json) AS merge_history,
+  COALESCE((
+    SELECT json_agg(t) FROM (
+      SELECT * FROM data_quality_issues
+      WHERE organization_id = $1 AND entity_id = $2
+      ORDER BY created_at DESC LIMIT 25
+    ) t
+  ), '[]'::json) AS quality_issues,
+  COALESCE((
+    SELECT json_agg(t) FROM (
+      SELECT * FROM customer_lifecycle_events
+      WHERE organization_id = $1 AND customer_id = $2
+      ORDER BY occurred_at DESC LIMIT 30
+    ) t
+  ), '[]'::json) AS lifecycle_events,
+  COALESCE((
+    SELECT json_agg(t) FROM (
+      SELECT * FROM customer_activities
+      WHERE organization_id = $1 AND customer_id = $2
+      ORDER BY occurred_at DESC LIMIT 50
+    ) t
+  ), '[]'::json) AS activities,
+  COALESCE((
+    SELECT json_agg(t) FROM (
+      SELECT * FROM customer_followups
+      WHERE organization_id = $1 AND customer_id = $2
+      ORDER BY due_at ASC LIMIT 30
+    ) t
+  ), '[]'::json) AS followups,
+  COALESCE((
+    SELECT json_agg(t) FROM (
+      SELECT * FROM retention_recommendations
+      WHERE organization_id = $1 AND customer_id = $2
+      ORDER BY created_at DESC LIMIT 20
+    ) t
+  ), '[]'::json) AS recommendations,
+  (
+    SELECT to_jsonb(t) FROM (
+      SELECT * FROM customer_preferences
+      WHERE organization_id = $1 AND customer_id = $2
+      LIMIT 1
+    ) t
+  ) AS preferences,
+  COALESCE((
+    SELECT json_agg(t) FROM (
+      SELECT * FROM customer_comm_consents
+      WHERE organization_id = $1 AND customer_id = $2
+      ORDER BY channel_type ASC
+    ) t
+  ), '[]'::json) AS consents,
+  COALESCE((
+    SELECT json_agg(t) FROM (
+      SELECT * FROM comm_messages
+      WHERE organization_id = $1 AND customer_id = $2
+      ORDER BY created_at DESC LIMIT 30
+    ) t
+  ), '[]'::json) AS comm_messages,
+  COALESCE((
+    SELECT json_agg(t) FROM (
+      SELECT id, execution_id AS campaign_id, customer_id, channel_type, masked_recipient AS recipient_address,
+             rendered_subject AS subject_text, rendered_body AS personalized_body, dispatch_state AS delivery_status,
+             provider_message_id, submitted_at AS sent_at, created_at
+      FROM comm_execution_items
+      WHERE organization_id = $1 AND customer_id = $2
+      ORDER BY created_at DESC LIMIT 30
+    ) t
+  ), '[]'::json) AS exec_items,
+  COALESCE((
+    SELECT json_agg(t) FROM (
+      SELECT id, NULL AS campaign_id, customer_id, channel_type, masked_sender AS recipient_address,
+             CASE WHEN is_opt_out THEN 'Inbound Opt-Out' ELSE 'Inbound Reply' END AS subject_text,
+             message_text AS personalized_body, 'DELIVERED' AS delivery_status,
+             provider_message_id, message_text AS reply_text, received_at AS replied_at, received_at AS created_at
+      FROM comm_inbound_messages
+      WHERE organization_id = $1 AND customer_id = $2
+      ORDER BY received_at DESC LIMIT 30
+    ) t
+  ), '[]'::json) AS inbound_replies,
+  COALESCE((
+    SELECT json_agg(t) FROM (
+      SELECT e.*, p.name AS project_name
+      FROM enquiries e
+      LEFT JOIN projects p ON p.organization_id = e.organization_id AND p.id = e.project_id
+      WHERE e.organization_id = $1
+        AND (
+          LOWER(COALESCE(e.customer_email, '')) IN (SELECT val FROM contact_vals)
+          OR LOWER(COALESCE(e.customer_phone, '')) IN (SELECT val FROM contact_vals)
+        )
+      ORDER BY e.created_at DESC LIMIT 25
+    ) t
+  ), '[]'::json) AS enquiries,
+  COALESCE((
+    SELECT json_agg(t) FROM (
+      SELECT id, project_scope_id, algorithm_version, config_version,
+             candidate_count, matched_count, excluded_count, results_snapshot, created_at
+      FROM property_matching_runs
+      WHERE organization_id = $1 AND customer_id = $2
+      ORDER BY created_at DESC LIMIT 15
+    ) t
+  ), '[]'::json) AS matching_runs,
+  COALESCE((
+    SELECT json_agg(t) FROM (
+      SELECT s.id AS snapshot_id, s.campaign_id, s.channel_type, s.created_at AS snapshot_created_at,
+             c.name AS campaign_name, c.campaign_type, c.status AS campaign_status,
+             (
+               SELECT elem
+               FROM jsonb_array_elements(
+                 CASE WHEN jsonb_typeof(s.members_snapshot) = 'array' THEN s.members_snapshot ELSE '[]'::jsonb END
+               ) AS elem
+               WHERE elem->>'customerId' = $2::text OR elem->>'customer_id' = $2::text
+               LIMIT 1
+             ) AS matched_member
+      FROM campaign_audience_snapshots s
+      JOIN campaign_studio_campaigns c
+        ON c.organization_id = s.organization_id AND c.id = s.campaign_id
+      WHERE s.organization_id = $1
+        AND (
+          s.members_snapshot @> jsonb_build_array(jsonb_build_object('customerId', $2::text))
+          OR s.members_snapshot @> jsonb_build_array(jsonb_build_object('customer_id', $2::text))
+        )
+      ORDER BY s.created_at DESC LIMIT 15
+    ) t
+  ), '[]'::json) AS campaign_snapshots,
+  COALESCE((
+    SELECT json_agg(t) FROM (
+      SELECT m.id, m.body_text, m.sender_type, m.sender_id, m.visibility, m.created_at,
+             c.channel_type, c.subject
+      FROM connect_messages m
+      JOIN connect_conversations c ON c.id = m.conversation_id
+      WHERE c.organization_id = $1 AND c.customer_id = $2 AND m.visibility <> 'INTERNAL_NOTE'
+      ORDER BY m.created_at DESC LIMIT 50
+    ) t
+  ), '[]'::json) AS connect_interactions,
+  (
+    SELECT to_jsonb(t) FROM (
+      SELECT * FROM org_customer_intelligence_config
+      WHERE organization_id = $1
+      LIMIT 1
+    ) t
+  ) AS intel_config
+FROM customers c
+WHERE c.organization_id = $1 AND c.id = $2
+LIMIT 1
+`.trim();
+
+function assembleCustomer360PgPayload(
+  customerId: string,
+  datasets: {
+    customer: any;
+    contacts: any[];
+    purchases: any[];
+    provenance: any[];
+    aliases: any[];
+    mergeHistory: any[];
+    qualityIssues: any[];
+    lifecycleEvents: any[];
+    activities: any[];
+    followups: any[];
+    recommendations: any[];
+    preferences: any | null;
+    consents: any[];
+    commMessages: any[];
+    execItems: any[];
+    inboundReplies: any[];
+    enquiries: any[];
+    matchingRuns: any[];
+    campaignSnapshots: any[];
+    connectInteractions: any[];
+    intelCfg: CustomerIntelligenceConfig;
+  },
+  timelinePagination: { offset?: number; limit?: number }
+) {
+  const matchingHistory = (datasets.matchingRuns || []).map((r: any) => {
+    const parsedResults = parseJsonSafe<any[]>(r.results_snapshot, []);
+    return {
+      id: r.id,
+      projectScopeId: r.project_scope_id || null,
+      algorithmVersion: r.algorithm_version || 'stage54-v1.0',
+      configVersion: Number(r.config_version || 1),
+      candidateCount: Number(r.candidate_count || 0),
+      matchedCount: Number(r.matched_count || 0),
+      excludedCount: Number(r.excluded_count || 0),
+      topMatches: parsedResults.slice(0, 3).map((m: any) => ({
+        propertyId: m?.property?.propertyId || m?.propertyId || null,
+        propertyNumber: m?.property?.propertyNumber || m?.propertyNumber || null,
+        projectName: m?.property?.projectName || m?.projectName || null,
+        compatibilityScore: m?.compatibilityScore ?? null,
+      })),
+      createdAt: r.created_at,
+    };
+  });
+
+  const campaignParticipation: any[] = [];
+  for (const snap of datasets.campaignSnapshots || []) {
+    let found = snap.matched_member ? parseJsonSafe<any>(snap.matched_member, null) : null;
+    if (!found && snap.members_snapshot !== undefined) {
+      const members = parseJsonSafe<any[]>(snap.members_snapshot, []);
+      found = members.find((m: any) => m?.customerId === customerId || m?.customer_id === customerId) || null;
+    }
+    if (found) {
+      campaignParticipation.push({
+        campaignId: snap.campaign_id,
+        campaignName: snap.campaign_name,
+        campaignType: snap.campaign_type,
+        campaignStatus: snap.campaign_status,
+        channelType: snap.channel_type,
+        snapshotId: snap.snapshot_id,
+        eligibilityStatus: found.eligible === false ? 'EXCLUDED' : 'ELIGIBLE',
+        exclusionReason: found.exclusionReason || found.exclusion_reason || null,
+        snapshotCreatedAt: snap.snapshot_created_at,
+      });
+    }
+  }
+
+  const mergedComms = [
+    ...(datasets.commMessages || []),
+    ...(datasets.execItems || []),
+    ...(datasets.inboundReplies || []),
+  ];
+  const preferences = datasets.preferences || null;
+
+  const dataReliability = computeCustomerDataReliability({
+    customer: datasets.customer,
+    contacts: datasets.contacts,
+    provenance: datasets.provenance,
+    qualityIssues: datasets.qualityIssues,
+    preferences,
+  });
+
+  const relationshipTimeline = buildUnifiedRelationshipTimeline(
+    {
+      customer: datasets.customer,
+      purchases: datasets.purchases,
+      enquiries: datasets.enquiries,
+      activities: datasets.activities,
+      followups: datasets.followups,
+      lifecycleEvents: datasets.lifecycleEvents,
+      communications: mergedComms,
+      consents: datasets.consents,
+      connectInteractions: datasets.connectInteractions,
+      campaignInteractions: datasets.execItems,
+    },
+    timelinePagination
+  );
+
+  const { inactivityState, insights: relationshipInsights } = buildRelationshipInsights({
+    customer: datasets.customer,
+    contacts: datasets.contacts,
+    purchases: datasets.purchases,
+    enquiries: datasets.enquiries,
+    activities: datasets.activities,
+    followups: datasets.followups,
+    communications: mergedComms,
+    consents: datasets.consents,
+    reliability: dataReliability,
+  });
+
+  const purchaseCohort = classifyPurchaseCohort(
+    datasets.purchases.map((p: any) => ({
+      id: p.id,
+      purchaseDate: p.purchase_date ? String(p.purchase_date) : null,
+      purchaseDateRaw: p.purchase_date_raw || null,
+      purchaseDatePrecision: p.purchase_date_precision || null,
+      purchaseYear: p.purchase_year ?? null,
+      purchaseMonth: p.purchase_month ?? null,
+      amount: p.amount ?? null,
+      projectName: p.project_name || p.project_name_raw || null,
+      propertyNumber: p.property_number || p.property_number_raw || null,
+      transactionStatus: p.transaction_status || null,
+    })),
+    datasets.intelCfg
+  );
+
+  const recordedVal = datasets.purchases.reduce((s: number, p: any) => s + (Number(p.amount) > 0 ? Number(p.amount) : 0), 0);
+  const relationshipPriority = computeRelationshipPriority(
+    {
+      purchaseCount: datasets.purchases.length,
+      totalRecordedPurchaseValue: recordedVal > 0 ? recordedVal : null,
+      hasReliablePurchaseValue: recordedVal > 0,
+      interactionCount: datasets.activities.length,
+      lastInteractionAt: datasets.activities[0]?.occurred_at || null,
+      followupCount: datasets.followups.length,
+      openFollowupCount: datasets.followups.filter((f: any) => f.status === 'PENDING').length,
+      campaignReplyCount: datasets.inboundReplies.length,
+      campaignParticipationCount: campaignParticipation.length,
+      hasRecordedPreferences: Boolean(preferences),
+      verificationStatus: datasets.customer?.verification_status || null,
+      hasProjectAssociation: datasets.purchases.some((p: any) => Boolean(p.project_id || p.project_name_raw)),
+    },
+    datasets.intelCfg.priorityWeights
+  );
+
+  return {
+    customer: datasets.customer,
+    contacts: datasets.contacts,
+    purchases: datasets.purchases,
+    provenance: datasets.provenance,
+    aliases: datasets.aliases,
+    mergeHistory: datasets.mergeHistory,
+    qualityIssues: datasets.qualityIssues,
+    lifecycleEvents: datasets.lifecycleEvents,
+    activities: datasets.activities,
+    followups: datasets.followups,
+    recommendations: datasets.recommendations,
+    preferences,
+    consents: datasets.consents,
+    communications: mergedComms,
+    inboundReplies: datasets.inboundReplies,
+    matchingHistory,
+    campaignParticipation,
+    enquiries: datasets.enquiries,
+    dataReliability,
+    relationshipTimeline,
+    inactivityState,
+    relationshipInsights,
+    purchaseCohort,
+    relationshipPriority,
+  };
+}
+
+export async function executeCustomer360Pg(
+  ctx: ScopeContext,
+  customerId: string,
+  timelinePagination: { offset?: number; limit?: number } = {},
+  scopedRead: typeof runScopedRead = runScopedRead
+) {
+  assertStaffContext(ctx);
+  try {
+    return await scopedRead(ctx, async db => {
+      const res = await db.query<any>(CUSTOMER_360_CONSOLIDATED_PG_SQL, [ctx.organizationId, customerId]);
+      const row = res.rows[0];
+      if (!row || !row.customer) return null;
+
+      return assembleCustomer360PgPayload(
+        customerId,
+        {
+          customer: parseJsonSafe(row.customer, row.customer),
+          contacts: parseJsonSafe<any[]>(row.contacts, []),
+          purchases: parseJsonSafe<any[]>(row.purchases, []),
+          provenance: parseJsonSafe<any[]>(row.provenance, []),
+          aliases: parseJsonSafe<any[]>(row.aliases, []),
+          mergeHistory: parseJsonSafe<any[]>(row.merge_history, []),
+          qualityIssues: parseJsonSafe<any[]>(row.quality_issues, []),
+          lifecycleEvents: parseJsonSafe<any[]>(row.lifecycle_events, []),
+          activities: parseJsonSafe<any[]>(row.activities, []),
+          followups: parseJsonSafe<any[]>(row.followups, []),
+          recommendations: parseJsonSafe<any[]>(row.recommendations, []),
+          preferences: row.preferences ? parseJsonSafe(row.preferences, row.preferences) : null,
+          consents: parseJsonSafe<any[]>(row.consents, []),
+          commMessages: parseJsonSafe<any[]>(row.comm_messages, []),
+          execItems: parseJsonSafe<any[]>(row.exec_items, []),
+          inboundReplies: parseJsonSafe<any[]>(row.inbound_replies, []),
+          enquiries: parseJsonSafe<any[]>(row.enquiries, []),
+          matchingRuns: parseJsonSafe<any[]>(row.matching_runs, []),
+          campaignSnapshots: parseJsonSafe<any[]>(row.campaign_snapshots, []),
+          connectInteractions: parseJsonSafe<any[]>(row.connect_interactions, []),
+          intelCfg: parseIntelConfigRow(row.intel_config ? parseJsonSafe(row.intel_config, row.intel_config) : null),
+        },
+        timelinePagination
+      );
+    });
+  } catch (err: any) {
+    // Transaction-safe optional-table fallback:
+    // The consolidated transaction above has already been rolled back cleanly by runScopedRead.
+    // ONLY recover on 42P01 (undefined_table) or 42703 (undefined_column) — never hide permission
+    // errors (42501), syntax errors (42601), or connectivity/runtime failures.
+    if (!err?.code || !OPTIONAL_PG_SCHEMA_ERROR_CODES.has(String(err.code))) {
+      throw err;
+    }
+
+    return scopedRead(ctx, async db => {
+      const cRes = await db.query<any>(
+        `SELECT * FROM customers WHERE organization_id = $1 AND id = $2`,
+        [ctx.organizationId, customerId]
+      );
+      if (!cRes.rows[0]) return null;
+
+      const contactsRes = await db.query<any>(
+        `SELECT * FROM customer_contacts WHERE organization_id = $1 AND customer_id = $2 ORDER BY is_primary DESC, created_at ASC`,
+        [ctx.organizationId, customerId]
+      );
+      const purchasesRes = await db.query<any>(
+        `SELECT cp.*, p.name AS project_name, p.slug AS project_slug, pr.property_number, pr.status AS property_current_status
+         FROM customer_purchases cp
+         LEFT JOIN projects p ON p.organization_id = cp.organization_id AND p.id = cp.project_id
+         LEFT JOIN properties pr ON pr.organization_id = cp.organization_id AND pr.id = cp.property_id
+         WHERE cp.organization_id = $1 AND cp.customer_id = $2
+         ORDER BY cp.purchase_date DESC NULLS LAST, cp.created_at DESC`,
+        [ctx.organizationId, customerId]
+      );
+      const provRes = await queryOptionalPg(
+        db,
+        'sp_c360_prov',
+        `SELECT * FROM source_provenance
+         WHERE organization_id = $1 AND ((entity_type = 'CUSTOMER' AND entity_id = $2) OR (entity_type = 'PURCHASE' AND entity_id IN (SELECT id FROM customer_purchases WHERE organization_id = $1 AND customer_id = $2)))
+         ORDER BY created_at DESC LIMIT 40`,
+        [ctx.organizationId, customerId]
+      );
+      const aliasRes = await queryOptionalPg(
+        db,
+        'sp_c360_alias',
+        `SELECT * FROM customer_aliases WHERE organization_id = $1 AND customer_id = $2 ORDER BY created_at DESC`,
+        [ctx.organizationId, customerId]
+      );
+      const mergeRes = await queryOptionalPg(
+        db,
+        'sp_c360_merge',
+        `SELECT * FROM entity_merge_history WHERE organization_id = $1 AND (surviving_customer_id = $2 OR merged_customer_id = $2) ORDER BY merged_at DESC LIMIT 20`,
+        [ctx.organizationId, customerId]
+      );
+      const issuesRes = await queryOptionalPg(
+        db,
+        'sp_c360_issues',
+        `SELECT * FROM data_quality_issues WHERE organization_id = $1 AND entity_id = $2 ORDER BY created_at DESC LIMIT 25`,
+        [ctx.organizationId, customerId]
+      );
+      const lifecycleRes = await queryOptionalPg(
+        db,
+        'sp_c360_life',
+        `SELECT * FROM customer_lifecycle_events WHERE organization_id = $1 AND customer_id = $2 ORDER BY occurred_at DESC LIMIT 30`,
+        [ctx.organizationId, customerId]
+      );
+      const actRes = await queryOptionalPg(
+        db,
+        'sp_c360_act',
+        `SELECT * FROM customer_activities WHERE organization_id = $1 AND customer_id = $2 ORDER BY occurred_at DESC LIMIT 50`,
+        [ctx.organizationId, customerId]
+      );
+      const fupRes = await queryOptionalPg(
+        db,
+        'sp_c360_fup',
+        `SELECT * FROM customer_followups WHERE organization_id = $1 AND customer_id = $2 ORDER BY due_at ASC LIMIT 30`,
+        [ctx.organizationId, customerId]
+      );
+      const recRes = await queryOptionalPg(
+        db,
+        'sp_c360_rec',
+        `SELECT * FROM retention_recommendations WHERE organization_id = $1 AND customer_id = $2 ORDER BY created_at DESC LIMIT 20`,
+        [ctx.organizationId, customerId]
+      );
+      const prefRes = await queryOptionalPg(
+        db,
+        'sp_c360_pref',
+        `SELECT * FROM customer_preferences WHERE organization_id = $1 AND customer_id = $2 LIMIT 1`,
+        [ctx.organizationId, customerId]
+      );
+      const consentsRes = await queryOptionalPg(
+        db,
+        'sp_c360_consent',
+        `SELECT * FROM customer_comm_consents WHERE organization_id = $1 AND customer_id = $2 ORDER BY channel_type ASC`,
+        [ctx.organizationId, customerId]
+      );
+      const commRes = await queryOptionalPg(
+        db,
+        'sp_c360_comm',
+        `SELECT * FROM comm_messages WHERE organization_id = $1 AND customer_id = $2 ORDER BY created_at DESC LIMIT 30`,
+        [ctx.organizationId, customerId]
+      );
+      const execItemsRes = await queryOptionalPg(
+        db,
+        'sp_c360_exec',
+        `SELECT id, execution_id AS campaign_id, customer_id, channel_type, masked_recipient AS recipient_address,
+                rendered_subject AS subject_text, rendered_body AS personalized_body, dispatch_state AS delivery_status,
+                provider_message_id, submitted_at AS sent_at, created_at
+         FROM comm_execution_items WHERE organization_id = $1 AND customer_id = $2 ORDER BY created_at DESC LIMIT 30`,
+        [ctx.organizationId, customerId]
+      );
+      const inboundRes = await queryOptionalPg(
+        db,
+        'sp_c360_inb',
+        `SELECT id, NULL AS campaign_id, customer_id, channel_type, masked_sender AS recipient_address,
+                CASE WHEN is_opt_out THEN 'Inbound Opt-Out' ELSE 'Inbound Reply' END AS subject_text,
+                message_text AS personalized_body, 'DELIVERED' AS delivery_status,
+                provider_message_id, message_text AS reply_text, received_at AS replied_at, received_at AS created_at
+         FROM comm_inbound_messages WHERE organization_id = $1 AND customer_id = $2 ORDER BY received_at DESC LIMIT 30`,
+        [ctx.organizationId, customerId]
+      );
+      const enqRes = await queryOptionalPg(
+        db,
+        'sp_c360_enq',
+        `SELECT e.*, p.name AS project_name
+         FROM enquiries e
+         LEFT JOIN projects p ON p.organization_id = e.organization_id AND p.id = e.project_id
+         WHERE e.organization_id = $1
+           AND (
+             LOWER(COALESCE(e.customer_email, '')) IN (SELECT LOWER(COALESCE(normalized_value, raw_value)) FROM customer_contacts WHERE organization_id = $1 AND customer_id = $2)
+             OR LOWER(COALESCE(e.customer_phone, '')) IN (SELECT LOWER(COALESCE(normalized_value, raw_value)) FROM customer_contacts WHERE organization_id = $1 AND customer_id = $2)
+           )
+         ORDER BY e.created_at DESC LIMIT 25`,
+        [ctx.organizationId, customerId]
+      );
+      const matchRunsRes = await queryOptionalPg(
+        db,
+        'sp_c360_match',
+        `SELECT id, project_scope_id, algorithm_version, config_version, candidate_count, matched_count, excluded_count, results_snapshot, created_at
+         FROM property_matching_runs
+         WHERE organization_id = $1 AND customer_id = $2
+         ORDER BY created_at DESC LIMIT 15`,
+        [ctx.organizationId, customerId]
+      );
+      const campaignSnapsRes = await queryOptionalPg(
+        db,
+        'sp_c360_camp',
+        `SELECT s.id AS snapshot_id, s.campaign_id, s.channel_type, s.members_snapshot, s.created_at AS snapshot_created_at,
+                c.name AS campaign_name, c.campaign_type, c.status AS campaign_status
+         FROM campaign_audience_snapshots s
+         JOIN campaign_studio_campaigns c ON c.organization_id = s.organization_id AND c.id = s.campaign_id
+         WHERE s.organization_id = $1
+           AND (
+             s.members_snapshot @> jsonb_build_array(jsonb_build_object('customerId', $2::text))
+             OR s.members_snapshot @> jsonb_build_array(jsonb_build_object('customer_id', $2::text))
+           )
+         ORDER BY s.created_at DESC LIMIT 15`,
+        [ctx.organizationId, customerId]
+      );
+      const connRes = await queryOptionalPg(
+        db,
+        'sp_c360_connect',
+        `SELECT m.id, m.body_text, m.sender_type, m.sender_id, m.visibility, m.created_at,
+                c.channel_type, c.subject
+         FROM connect_messages m
+         JOIN connect_conversations c ON c.id = m.conversation_id
+         WHERE c.organization_id = $1 AND c.customer_id = $2 AND m.visibility <> 'INTERNAL_NOTE'
+         ORDER BY m.created_at DESC LIMIT 50`,
+        [ctx.organizationId, customerId]
+      );
+      const intelRes = await queryOptionalPg(
+        db,
+        'sp_intel_cfg',
+        `SELECT * FROM org_customer_intelligence_config WHERE organization_id = $1 LIMIT 1`,
+        [ctx.organizationId]
+      );
+
+      return assembleCustomer360PgPayload(
+        customerId,
+        {
+          customer: cRes.rows[0],
+          contacts: contactsRes.rows,
+          purchases: purchasesRes.rows,
+          provenance: provRes.rows,
+          aliases: aliasRes.rows,
+          mergeHistory: mergeRes.rows,
+          qualityIssues: issuesRes.rows,
+          lifecycleEvents: lifecycleRes.rows,
+          activities: actRes.rows,
+          followups: fupRes.rows,
+          recommendations: recRes.rows,
+          preferences: prefRes.rows[0] || null,
+          consents: consentsRes.rows,
+          commMessages: commRes.rows,
+          execItems: execItemsRes.rows,
+          inboundReplies: inboundRes.rows,
+          enquiries: enqRes.rows,
+          matchingRuns: matchRunsRes.rows,
+          campaignSnapshots: campaignSnapsRes.rows,
+          connectInteractions: connRes.rows,
+          intelCfg: parseIntelConfigRow(intelRes.rows[0] || null),
+        },
+        timelinePagination
+      );
+    });
+  }
 }
 
 function buildCustomerWhereSql(
@@ -455,302 +1099,7 @@ export const customerRepository = {
   ) {
     assertStaffContext(ctx);
     if (isPostgresEnabled()) {
-      return runScopedRead(ctx, async db => {
-        const cRes = await db.query<any>(
-          `SELECT * FROM customers WHERE organization_id = $1 AND id = $2`,
-          [ctx.organizationId, customerId]
-        );
-        if (!cRes.rows[0]) return null;
-
-        // Run core guaranteed-schema queries first (all on the single scoped transaction client),
-        // then guard optional module queries with SAVEPOINT so no optional error can ever abort the PG transaction.
-        const contactsRes = await db.query<any>(
-          `SELECT * FROM customer_contacts WHERE organization_id = $1 AND customer_id = $2 ORDER BY is_primary DESC, created_at ASC`,
-          [ctx.organizationId, customerId]
-        );
-        const purchasesRes = await db.query<any>(
-          `SELECT cp.*, p.name AS project_name, p.slug AS project_slug, pr.property_number, pr.status AS property_current_status
-           FROM customer_purchases cp
-           LEFT JOIN projects p ON p.organization_id = cp.organization_id AND p.id = cp.project_id
-           LEFT JOIN properties pr ON pr.organization_id = cp.organization_id AND pr.id = cp.property_id
-           WHERE cp.organization_id = $1 AND cp.customer_id = $2
-           ORDER BY cp.purchase_date DESC NULLS LAST, cp.created_at DESC`,
-          [ctx.organizationId, customerId]
-        );
-        const provRes = await queryOptionalPg(
-          db,
-          'sp_c360_prov',
-          `SELECT * FROM source_provenance
-           WHERE organization_id = $1 AND ((entity_type = 'CUSTOMER' AND entity_id = $2) OR (entity_type = 'PURCHASE' AND entity_id IN (SELECT id FROM customer_purchases WHERE organization_id = $1 AND customer_id = $2)))
-           ORDER BY created_at DESC LIMIT 40`,
-          [ctx.organizationId, customerId]
-        );
-        const aliasRes = await queryOptionalPg(
-          db,
-          'sp_c360_alias',
-          `SELECT * FROM customer_aliases WHERE organization_id = $1 AND customer_id = $2 ORDER BY created_at DESC`,
-          [ctx.organizationId, customerId]
-        );
-        const mergeRes = await queryOptionalPg(
-          db,
-          'sp_c360_merge',
-          `SELECT * FROM entity_merge_history WHERE organization_id = $1 AND (surviving_customer_id = $2 OR merged_customer_id = $2) ORDER BY merged_at DESC LIMIT 20`,
-          [ctx.organizationId, customerId]
-        );
-        const issuesRes = await queryOptionalPg(
-          db,
-          'sp_c360_issues',
-          `SELECT * FROM data_quality_issues WHERE organization_id = $1 AND entity_id = $2 ORDER BY created_at DESC LIMIT 25`,
-          [ctx.organizationId, customerId]
-        );
-        const lifecycleRes = await queryOptionalPg(
-          db,
-          'sp_c360_life',
-          `SELECT * FROM customer_lifecycle_events WHERE organization_id = $1 AND customer_id = $2 ORDER BY occurred_at DESC LIMIT 30`,
-          [ctx.organizationId, customerId]
-        );
-        const actRes = await queryOptionalPg(
-          db,
-          'sp_c360_act',
-          `SELECT * FROM customer_activities WHERE organization_id = $1 AND customer_id = $2 ORDER BY occurred_at DESC LIMIT 50`,
-          [ctx.organizationId, customerId]
-        );
-        const fupRes = await queryOptionalPg(
-          db,
-          'sp_c360_fup',
-          `SELECT * FROM customer_followups WHERE organization_id = $1 AND customer_id = $2 ORDER BY due_at ASC LIMIT 30`,
-          [ctx.organizationId, customerId]
-        );
-        const recRes = await queryOptionalPg(
-          db,
-          'sp_c360_rec',
-          `SELECT * FROM retention_recommendations WHERE organization_id = $1 AND customer_id = $2 ORDER BY created_at DESC LIMIT 20`,
-          [ctx.organizationId, customerId]
-        );
-        const prefRes = await queryOptionalPg(
-          db,
-          'sp_c360_pref',
-          `SELECT * FROM customer_preferences WHERE organization_id = $1 AND customer_id = $2 LIMIT 1`,
-          [ctx.organizationId, customerId]
-        );
-        const consentsRes = await queryOptionalPg(
-          db,
-          'sp_c360_consent',
-          `SELECT * FROM customer_comm_consents WHERE organization_id = $1 AND customer_id = $2 ORDER BY channel_type ASC`,
-          [ctx.organizationId, customerId]
-        );
-        const commRes = await queryOptionalPg(
-          db,
-          'sp_c360_comm',
-          `SELECT * FROM comm_messages WHERE organization_id = $1 AND customer_id = $2 ORDER BY created_at DESC LIMIT 30`,
-          [ctx.organizationId, customerId]
-        );
-        const execItemsRes = await queryOptionalPg(
-          db,
-          'sp_c360_exec',
-          `SELECT id, execution_id AS campaign_id, customer_id, channel_type, masked_recipient AS recipient_address,
-                  rendered_subject AS subject_text, rendered_body AS personalized_body, dispatch_state AS delivery_status,
-                  provider_message_id, submitted_at AS sent_at, created_at
-           FROM comm_execution_items WHERE organization_id = $1 AND customer_id = $2 ORDER BY created_at DESC LIMIT 30`,
-          [ctx.organizationId, customerId]
-        );
-        const inboundRes = await queryOptionalPg(
-          db,
-          'sp_c360_inb',
-          `SELECT id, NULL AS campaign_id, customer_id, channel_type, masked_sender AS recipient_address,
-                  CASE WHEN is_opt_out THEN 'Inbound Opt-Out' ELSE 'Inbound Reply' END AS subject_text,
-                  message_text AS personalized_body, 'DELIVERED' AS delivery_status,
-                  provider_message_id, message_text AS reply_text, received_at AS replied_at, received_at AS created_at
-           FROM comm_inbound_messages WHERE organization_id = $1 AND customer_id = $2 ORDER BY received_at DESC LIMIT 30`,
-          [ctx.organizationId, customerId]
-        );
-        const enqRes = await queryOptionalPg(
-          db,
-          'sp_c360_enq',
-          `SELECT e.*, p.name AS project_name
-           FROM enquiries e
-           LEFT JOIN projects p ON p.organization_id = e.organization_id AND p.id = e.project_id
-           WHERE e.organization_id = $1
-             AND (
-               LOWER(COALESCE(e.customer_email, '')) IN (SELECT LOWER(COALESCE(normalized_value, raw_value)) FROM customer_contacts WHERE organization_id = $1 AND customer_id = $2)
-               OR LOWER(COALESCE(e.customer_phone, '')) IN (SELECT LOWER(COALESCE(normalized_value, raw_value)) FROM customer_contacts WHERE organization_id = $1 AND customer_id = $2)
-             )
-           ORDER BY e.created_at DESC LIMIT 25`,
-          [ctx.organizationId, customerId]
-        );
-        const matchRunsRes = await queryOptionalPg(
-          db,
-          'sp_c360_match',
-          `SELECT id, project_scope_id, algorithm_version, config_version, candidate_count, matched_count, excluded_count, results_snapshot, created_at
-           FROM property_matching_runs
-           WHERE organization_id = $1 AND customer_id = $2
-           ORDER BY created_at DESC LIMIT 15`,
-          [ctx.organizationId, customerId]
-        );
-        const campaignSnapsRes = await queryOptionalPg(
-          db,
-          'sp_c360_camp',
-          `SELECT s.id AS snapshot_id, s.campaign_id, s.channel_type, s.members_snapshot, s.created_at AS snapshot_created_at,
-                  c.name AS campaign_name, c.campaign_type, c.status AS campaign_status
-           FROM campaign_audience_snapshots s
-           JOIN campaign_studio_campaigns c ON c.organization_id = s.organization_id AND c.id = s.campaign_id
-           WHERE s.organization_id = $1
-             AND s.members_snapshot::text LIKE $2
-           ORDER BY s.created_at DESC LIMIT 15`,
-          [ctx.organizationId, `%${customerId}%`]
-        );
-
-        const matchingHistory = (matchRunsRes.rows || []).map((r: any) => {
-          const parsedResults = parseJsonSafe<any[]>(r.results_snapshot, []);
-          return {
-            id: r.id,
-            projectScopeId: r.project_scope_id || null,
-            algorithmVersion: r.algorithm_version || 'stage54-v1.0',
-            configVersion: Number(r.config_version || 1),
-            candidateCount: Number(r.candidate_count || 0),
-            matchedCount: Number(r.matched_count || 0),
-            excludedCount: Number(r.excluded_count || 0),
-            topMatches: parsedResults.slice(0, 3).map((m: any) => ({
-              propertyId: m?.property?.propertyId || m?.propertyId || null,
-              propertyNumber: m?.property?.propertyNumber || m?.propertyNumber || null,
-              projectName: m?.property?.projectName || m?.projectName || null,
-              compatibilityScore: m?.compatibilityScore ?? null,
-            })),
-            createdAt: r.created_at,
-          };
-        });
-
-        const campaignParticipation: any[] = [];
-        for (const snap of campaignSnapsRes.rows || []) {
-          const members = parseJsonSafe<any[]>(snap.members_snapshot, []);
-          const found = members.find((m: any) => m?.customerId === customerId || m?.customer_id === customerId);
-          if (found) {
-            campaignParticipation.push({
-              campaignId: snap.campaign_id,
-              campaignName: snap.campaign_name,
-              campaignType: snap.campaign_type,
-              campaignStatus: snap.campaign_status,
-              channelType: snap.channel_type,
-              snapshotId: snap.snapshot_id,
-              eligibilityStatus: found.eligible === false ? 'EXCLUDED' : 'ELIGIBLE',
-              exclusionReason: found.exclusionReason || found.exclusion_reason || null,
-              snapshotCreatedAt: snap.snapshot_created_at,
-            });
-          }
-        }
-
-        const mergedComms = [...commRes.rows, ...execItemsRes.rows, ...inboundRes.rows];
-        const preferences = prefRes.rows[0] || null;
-        const dataReliability = computeCustomerDataReliability({
-          customer: cRes.rows[0],
-          contacts: contactsRes.rows,
-          provenance: provRes.rows,
-          qualityIssues: issuesRes.rows,
-          preferences,
-        });
-        const connRes = await queryOptionalPg(
-          db,
-          'sp_c360_connect',
-          `SELECT m.id, m.body_text, m.sender_type, m.sender_id, m.visibility, m.created_at,
-                  c.channel_type, c.subject
-           FROM connect_messages m
-           JOIN connect_conversations c ON c.id = m.conversation_id
-           WHERE c.organization_id = $1 AND c.customer_id = $2 AND m.visibility <> 'INTERNAL_NOTE'
-           ORDER BY m.created_at DESC LIMIT 50`,
-          [ctx.organizationId, customerId]
-        );
-        const connectInteractions = connRes.rows || [];
-
-        const relationshipTimeline = buildUnifiedRelationshipTimeline(
-          {
-            customer: cRes.rows[0],
-            purchases: purchasesRes.rows,
-            enquiries: enqRes.rows,
-            activities: actRes.rows,
-            followups: fupRes.rows,
-            lifecycleEvents: lifecycleRes.rows,
-            communications: mergedComms,
-            consents: consentsRes.rows,
-            connectInteractions,
-            campaignInteractions: execItemsRes.rows,
-          },
-          timelinePagination
-        );
-        const { inactivityState, insights: relationshipInsights } = buildRelationshipInsights({
-          customer: cRes.rows[0],
-          contacts: contactsRes.rows,
-          purchases: purchasesRes.rows,
-          enquiries: enqRes.rows,
-          activities: actRes.rows,
-          followups: fupRes.rows,
-          communications: mergedComms,
-          consents: consentsRes.rows,
-          reliability: dataReliability,
-        });
-
-        // Reuse active transaction client `db` directly — NEVER open a nested pool checkout inside runScopedRead!
-        const intelCfg = await customerRepository.getCustomerIntelligenceConfig(ctx, db);
-        const purchaseCohort = classifyPurchaseCohort(
-          purchasesRes.rows.map((p: any) => ({
-            id: p.id,
-            purchaseDate: p.purchase_date ? String(p.purchase_date) : null,
-            purchaseDateRaw: p.purchase_date_raw || null,
-            purchaseDatePrecision: p.purchase_date_precision || null,
-            purchaseYear: p.purchase_year ?? null,
-            purchaseMonth: p.purchase_month ?? null,
-            amount: p.amount ?? null,
-            projectName: p.project_name || p.project_name_raw || null,
-            propertyNumber: p.property_number || p.property_number_raw || null,
-            transactionStatus: p.transaction_status || null,
-          })),
-          intelCfg
-        );
-        const recordedVal = purchasesRes.rows.reduce((s: number, p: any) => s + (Number(p.amount) > 0 ? Number(p.amount) : 0), 0);
-        const relationshipPriority = computeRelationshipPriority(
-          {
-            purchaseCount: purchasesRes.rows.length,
-            totalRecordedPurchaseValue: recordedVal > 0 ? recordedVal : null,
-            hasReliablePurchaseValue: recordedVal > 0,
-            interactionCount: actRes.rows.length,
-            lastInteractionAt: actRes.rows[0]?.occurred_at || null,
-            followupCount: fupRes.rows.length,
-            openFollowupCount: fupRes.rows.filter((f: any) => f.status === 'PENDING').length,
-            campaignReplyCount: inboundRes.rows.length,
-            campaignParticipationCount: campaignParticipation.length,
-            hasRecordedPreferences: Boolean(preferences),
-            verificationStatus: cRes.rows[0]?.verification_status || null,
-            hasProjectAssociation: purchasesRes.rows.some((p: any) => Boolean(p.project_id || p.project_name_raw)),
-          },
-          intelCfg.priorityWeights
-        );
-
-        return {
-          customer: cRes.rows[0],
-          contacts: contactsRes.rows,
-          purchases: purchasesRes.rows,
-          provenance: provRes.rows,
-          aliases: aliasRes.rows,
-          mergeHistory: mergeRes.rows,
-          qualityIssues: issuesRes.rows,
-          lifecycleEvents: lifecycleRes.rows,
-          activities: actRes.rows,
-          followups: fupRes.rows,
-          recommendations: recRes.rows,
-          preferences,
-          consents: consentsRes.rows,
-          communications: mergedComms,
-          inboundReplies: inboundRes.rows,
-          matchingHistory,
-          campaignParticipation,
-          enquiries: enqRes.rows,
-          dataReliability,
-          relationshipTimeline,
-          inactivityState,
-          relationshipInsights,
-          purchaseCohort,
-          relationshipPriority,
-        };
-      });
+      return executeCustomer360Pg(ctx, customerId, timelinePagination);
     }
 
     const db = getDb();

@@ -279,7 +279,7 @@ export interface Customer360PanelProps {
   onAddIdentifier: (e: React.FormEvent) => Promise<void>;
 }
 
-export const Customer360Panel: React.FC<Customer360PanelProps> = props => {
+export const Customer360Panel = React.memo<Customer360PanelProps>(props => {
   const {
     selectedProfile,
     projects,
@@ -2083,4 +2083,5 @@ export const Customer360Panel: React.FC<Customer360PanelProps> = props => {
       )}
     </div>
   );
-};
+});
+Customer360Panel.displayName = 'Customer360Panel';

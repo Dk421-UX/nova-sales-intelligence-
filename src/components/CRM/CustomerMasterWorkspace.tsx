@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Plus,
   RefreshCw,
@@ -9,6 +9,11 @@ import {
   User,
 } from 'lucide-react';
 import { api } from '../../services/api.ts';
+import {
+  createCustomer360LoadCoordinator,
+  ScopedCustomerRecords,
+  selectScopedCustomerRecords,
+} from '../../utils/customer360Loader.ts';
 import {
   buildRelationshipSpaceWhatsAppMessage,
   buildWhatsAppClickToChatUrl,
@@ -65,8 +70,7 @@ export const CustomerMasterWorkspace: React.FC<CustomerMasterWorkspaceProps> = (
   onAskAi,
 }) => {
   const loadEpochRef = useRef(0);
-  const profileEpochRef = useRef(0);
-  const activeCustomerIdRef = useRef<string | null>(null);
+  const profileLoadCoordinatorRef = useRef(createCustomer360LoadCoordinator());
   const [profileLoading, setProfileLoading] = useState(false);
   const [subTab, setSubTab] = useState<'CUSTOMERS' | 'PURCHASES'>(initialSubTab);
   const [customers, setCustomers] = useState<any[]>([]);
@@ -114,7 +118,7 @@ export const CustomerMasterWorkspace: React.FC<CustomerMasterWorkspaceProps> = (
   });
 
   const [selectedCustomerIds, setSelectedCustomerIds] = useState<string[]>([]);
-  const [commHistory, setCommHistory] = useState<any[]>([]);
+  const [commHistory, setCommHistory] = useState<ScopedCustomerRecords<any> | null>(null);
   const [commHistoryLoading, setCommHistoryLoading] = useState(false);
   const [waManualItemId, setWaManualItemId] = useState<string | null>(null);
   const [showNewCustomer, setShowNewCustomer] = useState(false);
@@ -270,12 +274,18 @@ export const CustomerMasterWorkspace: React.FC<CustomerMasterWorkspaceProps> = (
   }, [organizationId, dataVersion]);
 
   useEffect(() => {
+    profileLoadCoordinatorRef.current.activate();
+    return () => {
+      profileLoadCoordinatorRef.current.dispose();
+    };
+  }, []);
+
+  useEffect(() => {
     loadEpochRef.current += 1;
-    profileEpochRef.current += 1;
-    activeCustomerIdRef.current = null;
+    profileLoadCoordinatorRef.current.close();
     setSelectedProfile(null);
     setPersonalSpace(null);
-    setCommHistory([]);
+    setCommHistory(null);
     setWaComposer(null);
     setWaManualItemId(null);
     setIsEditingCustomer(false);
@@ -291,8 +301,9 @@ export const CustomerMasterWorkspace: React.FC<CustomerMasterWorkspaceProps> = (
   const loadPersonalSpaceForCustomer = async (
     customerId: string,
     rotateIfExists = false,
-    expectedEpoch = profileEpochRef.current
+    expectedEpoch = profileLoadCoordinatorRef.current.getEpoch()
   ) => {
+    const coord = profileLoadCoordinatorRef.current;
     setPersonalSpace(prev => ({
       customerId,
       status: prev?.customerId === customerId ? prev.status : 'LOADING',
@@ -312,7 +323,7 @@ export const CustomerMasterWorkspace: React.FC<CustomerMasterWorkspaceProps> = (
     try {
       if (!rotateIfExists) {
         const existing = await api.getCustomerRelationshipSpace(customerId).catch(() => null);
-        if (expectedEpoch !== profileEpochRef.current || activeCustomerIdRef.current !== customerId) return;
+        if (!coord.isCurrent(expectedEpoch, customerId)) return;
         const existingSpace = existing?.relationshipSpace?.space;
         if (existing && existingSpace?.status === 'REVOKED') {
           setPersonalSpace({
@@ -365,7 +376,7 @@ export const CustomerMasterWorkspace: React.FC<CustomerMasterWorkspaceProps> = (
         }
       }
       const res = await api.issueShortRelationshipLink(customerId, rotateIfExists);
-      if (expectedEpoch !== profileEpochRef.current || activeCustomerIdRef.current !== customerId) return;
+      if (!coord.isCurrent(expectedEpoch, customerId)) return;
       const resolvedLocal = res.localPreviewUrl || (res.shortRelationshipPath ? `${window.location.origin}${res.shortRelationshipPath}` : null);
       const resolvedEffective = res.effectiveUrl || res.shareUrl || resolvedLocal;
       setPersonalSpace({
@@ -385,7 +396,7 @@ export const CustomerMasterWorkspace: React.FC<CustomerMasterWorkspaceProps> = (
         loading: false,
       });
     } catch (err: any) {
-      if (expectedEpoch !== profileEpochRef.current || activeCustomerIdRef.current !== customerId) return;
+      if (!coord.isCurrent(expectedEpoch, customerId)) return;
       setPersonalSpace({
         customerId,
         status: 'UNAVAILABLE',
@@ -405,17 +416,21 @@ export const CustomerMasterWorkspace: React.FC<CustomerMasterWorkspaceProps> = (
     }
   };
 
-  const loadCustomerCommHistory = async (customerId: string, expectedEpoch = profileEpochRef.current) => {
+  const loadCustomerCommHistory = async (
+    customerId: string,
+    expectedEpoch = profileLoadCoordinatorRef.current.getEpoch()
+  ) => {
+    const coord = profileLoadCoordinatorRef.current;
     setCommHistoryLoading(true);
     try {
       const res = await api.getCustomerCommunicationHistory(customerId);
-      if (expectedEpoch !== profileEpochRef.current || activeCustomerIdRef.current !== customerId) return;
-      setCommHistory(res.history || []);
+      if (!coord.isCurrent(expectedEpoch, customerId)) return;
+      setCommHistory({ customerId, items: res.history || [] });
     } catch {
-      if (expectedEpoch !== profileEpochRef.current || activeCustomerIdRef.current !== customerId) return;
-      setCommHistory([]);
+      if (!coord.isCurrent(expectedEpoch, customerId)) return;
+      setCommHistory({ customerId, items: [] });
     } finally {
-      if (expectedEpoch === profileEpochRef.current && activeCustomerIdRef.current === customerId) {
+      if (coord.isCurrent(expectedEpoch, customerId)) {
         setCommHistoryLoading(false);
       }
     }
@@ -435,72 +450,96 @@ export const CustomerMasterWorkspace: React.FC<CustomerMasterWorkspaceProps> = (
         loadingLink: boolean;
       } | null;
       keepCurrentTab?: boolean;
+      forceRefresh?: boolean;
     }
   ) => {
-    const isSwitchingCustomer = activeCustomerIdRef.current !== customerId;
-    profileEpochRef.current += 1;
-    const reqEpoch = profileEpochRef.current;
-    activeCustomerIdRef.current = customerId;
+    const coord = profileLoadCoordinatorRef.current;
+    await coord.openCustomer(customerId, {
+      forceRefresh: opts?.forceRefresh,
+      onDuplicateInFlight: () => {
+        if (opts?.initialWaComposer) {
+          setWaComposer(opts.initialWaComposer);
+        }
+      },
+      onStart: ({ isSwitchingCustomer }) => {
+        setProfileLoading(true);
+        setErrorMsg(null);
+        if (isSwitchingCustomer) {
+          setNoticeMsg(null);
+          setPersonalSpace(null);
+          setCommHistory(null);
+          setWaComposer(opts?.initialWaComposer ?? null);
+          setWaManualItemId(null);
+          setDeleteModal({
+            open: false,
+            loading: false,
+            impact: null,
+            confirmName: '',
+            reason: '',
+            permanent: false,
+            submitting: false,
+            error: null,
+          });
+          if (!opts?.keepCurrentTab) {
+            setProfileTab('OVERVIEW');
+          }
+        } else if (opts?.initialWaComposer) {
+          setWaComposer(opts.initialWaComposer);
+        }
 
-    setProfileLoading(true);
-    setErrorMsg(null);
-    if (isSwitchingCustomer) {
-      setNoticeMsg(null);
-      setPersonalSpace(null);
-      setCommHistory([]);
-      setWaComposer(opts?.initialWaComposer ?? null);
-      setWaManualItemId(null);
-      setDeleteModal({
-        open: false,
-        loading: false,
-        impact: null,
-        confirmName: '',
-        reason: '',
-        permanent: false,
-        submitting: false,
-        error: null,
-      });
-      if (!opts?.keepCurrentTab) {
-        setProfileTab('OVERVIEW');
-      }
-    } else if (opts?.initialWaComposer) {
-      setWaComposer(opts.initialWaComposer);
-    }
-
-    setIsEditingCustomer(false);
-    setShowSendUpdate(false);
-    setShowLogInteraction(false);
-    setShowScheduleFollowup(false);
-    setMoreMenuOpen(false);
-    setShowAddContactForm(false);
-    setShowEditPrefsForm(false);
-    setShowRecordPurchaseForm(false);
-    setEditingContactId(null);
-
-    try {
-      const profile = await api.getCustomer360(customerId);
-      if (reqEpoch !== profileEpochRef.current || activeCustomerIdRef.current !== customerId) return;
-      setSelectedProfile(profile);
-      setEditName(profile?.customer?.customer_name || '');
-      setEditCity(profile?.customer?.city || '');
-      setEditAddress(profile?.customer?.address || '');
-      setEditNotes(profile?.customer?.notes || '');
-      setPrefCities(Array.isArray(profile?.preferences?.preferred_cities) ? profile.preferences.preferred_cities.join(', ') : '');
-      setPrefBudgetMax(profile?.preferences?.budget_max != null ? String(profile.preferences.budget_max) : '');
-      setPrefAreaMin(profile?.preferences?.preferred_area_min_sqft != null ? String(profile.preferences.preferred_area_min_sqft) : '');
-      setPrefFacing(profile?.preferences?.preferred_facing || '');
-      setPrefNotes(profile?.preferences?.notes || '');
-      void loadPersonalSpaceForCustomer(customerId, false, reqEpoch);
-      void loadCustomerCommHistory(customerId, reqEpoch);
-    } catch (err: any) {
-      if (reqEpoch !== profileEpochRef.current || activeCustomerIdRef.current !== customerId) return;
-      setErrorMsg(err?.message || 'Failed to load customer 360 profile.');
-    } finally {
-      if (reqEpoch === profileEpochRef.current && activeCustomerIdRef.current === customerId) {
+        setIsEditingCustomer(false);
+        setShowSendUpdate(false);
+        setShowLogInteraction(false);
+        setShowScheduleFollowup(false);
+        setMoreMenuOpen(false);
+        setShowAddContactForm(false);
+        setShowEditPrefsForm(false);
+        setShowRecordPurchaseForm(false);
+        setEditingContactId(null);
+      },
+      // Execute main profile, personal space, and communication history concurrently via Promise.allSettled
+      fetchProfile: cid => api.getCustomer360(cid),
+      fetchPersonalSpace: (cid, reqEpoch) => loadPersonalSpaceForCustomer(cid, false, reqEpoch),
+      fetchCommHistory: (cid, reqEpoch) => loadCustomerCommHistory(cid, reqEpoch),
+      onProfileSuccess: profile => {
+        setSelectedProfile(profile);
+        setEditName(profile?.customer?.customer_name || '');
+        setEditCity(profile?.customer?.city || '');
+        setEditAddress(profile?.customer?.address || '');
+        setEditNotes(profile?.customer?.notes || '');
+        setPrefCities(Array.isArray(profile?.preferences?.preferred_cities) ? profile.preferences.preferred_cities.join(', ') : '');
+        setPrefBudgetMax(profile?.preferences?.budget_max != null ? String(profile.preferences.budget_max) : '');
+        setPrefAreaMin(profile?.preferences?.preferred_area_min_sqft != null ? String(profile.preferences.preferred_area_min_sqft) : '');
+        setPrefFacing(profile?.preferences?.preferred_facing || '');
+        setPrefNotes(profile?.preferences?.notes || '');
+      },
+      onProfileError: (err: any) => {
+        setErrorMsg(err?.message || 'Failed to load customer 360 profile.');
+      },
+      onProfileFinally: () => {
         setProfileLoading(false);
-      }
-    }
+      },
+    });
   };
+
+  const handleCloseProfile = useCallback(() => {
+    profileLoadCoordinatorRef.current.close();
+    setSelectedProfile(null);
+    setPersonalSpace(null);
+    setCommHistory(null);
+    setWaComposer(null);
+    setWaManualItemId(null);
+  }, []);
+
+  const handleNotice = useCallback((msg: string) => setNoticeMsg(msg), []);
+  const handleError = useCallback((msg: string) => setErrorMsg(msg), []);
+  const handleIssueShortLink = useCallback(
+    (cid: string, rotate?: boolean) => api.issueShortRelationshipLink(cid, Boolean(rotate)),
+    []
+  );
+  const handleLogUrlCopied = useCallback(async (cid: string) => {
+    await api.logRelationshipUrlCopied(cid).catch(() => {});
+  }, []);
 
   const handleSelectAllFiltered = async () => {
     setSelectingFiltered(true);
@@ -594,7 +633,7 @@ export const CustomerMasterWorkspace: React.FC<CustomerMasterWorkspaceProps> = (
     try {
       await api.restoreCustomer(selectedProfile.customer.id);
       setNoticeMsg('Soft-deleted customer restored to Active status. Re-issue their Relationship Space link if needed.');
-      await handleOpenProfile(selectedProfile.customer.id);
+      await handleOpenProfile(selectedProfile.customer.id, { forceRefresh: true });
       await loadData();
       onCustomersMutated?.();
     } catch (err: any) {
@@ -612,7 +651,7 @@ export const CustomerMasterWorkspace: React.FC<CustomerMasterWorkspaceProps> = (
       });
       setEditingContactId(null);
       setNoticeMsg('Contact channel updated.');
-      await handleOpenProfile(selectedProfile.customer.id);
+      await handleOpenProfile(selectedProfile.customer.id, { forceRefresh: true });
       await loadData();
     } catch (err: any) {
       setErrorMsg(err?.message || 'Failed to update contact channel.');
@@ -664,7 +703,7 @@ export const CustomerMasterWorkspace: React.FC<CustomerMasterWorkspaceProps> = (
     try {
       await api.updateCustomerFollowup(followupId, { status: 'COMPLETED' });
       setNoticeMsg('Follow-up marked completed.');
-      await handleOpenProfile(selectedProfile.customer.id);
+      await handleOpenProfile(selectedProfile.customer.id, { forceRefresh: true });
     } catch (err: any) {
       setErrorMsg(err?.message || 'Unable to update follow-up.');
     }
@@ -704,7 +743,7 @@ export const CustomerMasterWorkspace: React.FC<CustomerMasterWorkspaceProps> = (
       await api.recordManualDistributionAction(waManualItemId, 'CONFIRM_SENT');
       setWaManualItemId(null);
       setNoticeMsg('Recorded as Employee Confirmed Sent in Customer 360 timeline.');
-      await handleOpenProfile(selectedProfile.customer.id);
+      await handleOpenProfile(selectedProfile.customer.id, { forceRefresh: true });
     } catch (err: any) {
       setErrorMsg(err?.message || 'Unable to confirm manual send.');
     }
@@ -757,7 +796,7 @@ export const CustomerMasterWorkspace: React.FC<CustomerMasterWorkspaceProps> = (
       setUpdTitle('');
       setUpdMessage('');
       setShowSendUpdate(false);
-      await handleOpenProfile(selectedProfile.customer.id);
+      await handleOpenProfile(selectedProfile.customer.id, { forceRefresh: true });
     } catch (err: any) {
       setErrorMsg(err?.message || 'Unable to publish update right now.');
     } finally {
@@ -778,7 +817,7 @@ export const CustomerMasterWorkspace: React.FC<CustomerMasterWorkspaceProps> = (
       });
       setIsEditingCustomer(false);
       setNoticeMsg('Customer profile updated.');
-      await handleOpenProfile(selectedProfile.customer.id, { keepCurrentTab: true });
+      await handleOpenProfile(selectedProfile.customer.id, { keepCurrentTab: true, forceRefresh: true });
       await loadData();
       onCustomersMutated?.();
     } catch (err: any) {
@@ -795,7 +834,7 @@ export const CustomerMasterWorkspace: React.FC<CustomerMasterWorkspaceProps> = (
         customerStatus: isArchived ? 'ACTIVE' : 'ARCHIVED',
       });
       setNoticeMsg(isArchived ? 'Customer restored to ACTIVE.' : 'Customer archived cleanly (records preserved).');
-      await handleOpenProfile(selectedProfile.customer.id, { keepCurrentTab: true });
+      await handleOpenProfile(selectedProfile.customer.id, { keepCurrentTab: true, forceRefresh: true });
       await loadData();
       onCustomersMutated?.();
     } catch (err: any) {
@@ -817,7 +856,7 @@ export const CustomerMasterWorkspace: React.FC<CustomerMasterWorkspaceProps> = (
       setIdValue('');
       setIdSystem('');
       setNoticeMsg('Source identifier saved.');
-      await handleOpenProfile(selectedProfile.customer.id);
+      await handleOpenProfile(selectedProfile.customer.id, { forceRefresh: true });
     } catch (err: any) {
       setErrorMsg(err?.message || 'Failed to add source identifier.');
     }
@@ -838,7 +877,7 @@ export const CustomerMasterWorkspace: React.FC<CustomerMasterWorkspaceProps> = (
       });
       setShowEditPrefsForm(false);
       setNoticeMsg('Recorded customer preferences saved.');
-      await handleOpenProfile(selectedProfile.customer.id);
+      await handleOpenProfile(selectedProfile.customer.id, { forceRefresh: true });
     } catch (err: any) {
       setErrorMsg(err?.message || 'Failed to save customer preferences.');
     }
@@ -892,7 +931,7 @@ export const CustomerMasterWorkspace: React.FC<CustomerMasterWorkspaceProps> = (
       setContactValue('');
       setShowAddContactForm(false);
       setNoticeMsg('Contact channel added.');
-      await handleOpenProfile(selectedProfile.customer.id);
+      await handleOpenProfile(selectedProfile.customer.id, { forceRefresh: true });
       await loadData();
     } catch (err: any) {
       setErrorMsg(err?.message || 'Failed to add contact.');
@@ -916,7 +955,7 @@ export const CustomerMasterWorkspace: React.FC<CustomerMasterWorkspaceProps> = (
       setPurchRef('');
       setShowRecordPurchaseForm(false);
       setNoticeMsg('Purchase recorded.');
-      await handleOpenProfile(selectedProfile.customer.id);
+      await handleOpenProfile(selectedProfile.customer.id, { forceRefresh: true });
       await loadData();
     } catch (err: any) {
       setErrorMsg(err?.message || 'Failed to record purchase.');
@@ -950,7 +989,7 @@ export const CustomerMasterWorkspace: React.FC<CustomerMasterWorkspaceProps> = (
       setInteractionTitle('');
       setShowLogInteraction(false);
       setNoticeMsg('Interaction recorded in customer relationship timeline.');
-      await handleOpenProfile(selectedProfile.customer.id);
+      await handleOpenProfile(selectedProfile.customer.id, { forceRefresh: true });
     } catch (err: any) {
       setErrorMsg(err?.message || 'Failed to log customer interaction.');
     }
@@ -971,11 +1010,111 @@ export const CustomerMasterWorkspace: React.FC<CustomerMasterWorkspaceProps> = (
       setQuickFupNotes('');
       setShowScheduleFollowup(false);
       setNoticeMsg('Follow-up scheduled for this customer.');
-      await handleOpenProfile(selectedProfile.customer.id);
+      await handleOpenProfile(selectedProfile.customer.id, { forceRefresh: true });
     } catch (err: any) {
       setErrorMsg(err?.message || 'Failed to schedule follow-up.');
     }
   };
+
+  const selectedCustomerId = selectedProfile?.customer?.id ?? null;
+  const selectedCustomerIdx = useMemo(
+    () => (selectedCustomerId ? sortedCustomers.findIndex(c => c.id === selectedCustomerId) : -1),
+    [sortedCustomers, selectedCustomerId]
+  );
+  const hasPrevCustomer = selectedCustomerIdx > 0;
+  const hasNextCustomer = selectedCustomerIdx >= 0 && selectedCustomerIdx < sortedCustomers.length - 1;
+  const prevCustomerId = hasPrevCustomer ? sortedCustomers[selectedCustomerIdx - 1]?.id ?? null : null;
+  const nextCustomerId = hasNextCustomer ? sortedCustomers[selectedCustomerIdx + 1]?.id ?? null : null;
+
+  // Keep latest handler closures in a ref and expose referentially stable dispatchers
+  // so React.memo(Customer360Panel) genuinely skips re-renders on unrelated directory
+  // search/selection updates without ever invoking stale closures.
+  const panelHandlersRef = useRef({
+    handleNavigatePrev: () => {
+      if (prevCustomerId) void handleOpenProfile(prevCustomerId);
+    },
+    handleNavigateNext: () => {
+      if (nextCustomerId) void handleOpenProfile(nextCustomerId);
+    },
+    handleOpenPrimaryWhatsApp,
+    handleOpenTrackedWhatsApp,
+    handleConfirmManualWhatsAppSent,
+    loadPersonalSpaceForCustomer,
+    handleRevokePersonalSpace,
+    loadCustomerCommHistory,
+    handleSendIndividualUpdate,
+    handleLogQuickInteraction,
+    handleScheduleQuickFollowup,
+    handleCompleteInlineFollowup,
+    handleSaveCustomerEdit,
+    handleToggleArchiveCustomer,
+    handleOpenDeleteModal,
+    handleConfirmDeleteCustomer,
+    handleRestoreDeletedCustomer,
+    handleAddContact,
+    handleSaveContactEdit,
+    handleRecordPurchase,
+    handleSavePreferences,
+    handleAddIdentifier,
+  });
+  panelHandlersRef.current = {
+    handleNavigatePrev: () => {
+      if (prevCustomerId) void handleOpenProfile(prevCustomerId);
+    },
+    handleNavigateNext: () => {
+      if (nextCustomerId) void handleOpenProfile(nextCustomerId);
+    },
+    handleOpenPrimaryWhatsApp,
+    handleOpenTrackedWhatsApp,
+    handleConfirmManualWhatsAppSent,
+    loadPersonalSpaceForCustomer,
+    handleRevokePersonalSpace,
+    loadCustomerCommHistory,
+    handleSendIndividualUpdate,
+    handleLogQuickInteraction,
+    handleScheduleQuickFollowup,
+    handleCompleteInlineFollowup,
+    handleSaveCustomerEdit,
+    handleToggleArchiveCustomer,
+    handleOpenDeleteModal,
+    handleConfirmDeleteCustomer,
+    handleRestoreDeletedCustomer,
+    handleAddContact,
+    handleSaveContactEdit,
+    handleRecordPurchase,
+    handleSavePreferences,
+    handleAddIdentifier,
+  };
+
+  const stablePanelHandlers = useMemo(
+    () => ({
+      onNavigatePrevCustomer: () => panelHandlersRef.current.handleNavigatePrev(),
+      onNavigateNextCustomer: () => panelHandlersRef.current.handleNavigateNext(),
+      onOpenPrimaryWhatsApp: () => panelHandlersRef.current.handleOpenPrimaryWhatsApp(),
+      onOpenTrackedWhatsApp: (cid: string, name: string, phone: string, msg: string, url: string | null) =>
+        panelHandlersRef.current.handleOpenTrackedWhatsApp(cid, name, phone, msg, url),
+      onConfirmManualWhatsAppSent: () => panelHandlersRef.current.handleConfirmManualWhatsAppSent(),
+      onLoadPersonalSpace: (cid: string, rotate?: boolean) =>
+        panelHandlersRef.current.loadPersonalSpaceForCustomer(cid, rotate),
+      onRevokePersonalSpace: () => panelHandlersRef.current.handleRevokePersonalSpace(),
+      onRefreshCommHistory: (cid: string) => panelHandlersRef.current.loadCustomerCommHistory(cid),
+      onSendIndividualUpdate: (e: React.FormEvent) => panelHandlersRef.current.handleSendIndividualUpdate(e),
+      onLogQuickInteraction: (e: React.FormEvent) => panelHandlersRef.current.handleLogQuickInteraction(e),
+      onScheduleQuickFollowup: (e: React.FormEvent) => panelHandlersRef.current.handleScheduleQuickFollowup(e),
+      onCompleteInlineFollowup: (fid: string) => panelHandlersRef.current.handleCompleteInlineFollowup(fid),
+      onSaveCustomerEdit: (e: React.FormEvent) => panelHandlersRef.current.handleSaveCustomerEdit(e),
+      onToggleArchiveCustomer: () => panelHandlersRef.current.handleToggleArchiveCustomer(),
+      onOpenDeleteModal: () => panelHandlersRef.current.handleOpenDeleteModal(),
+      onConfirmDeleteCustomer: (e: React.FormEvent) => panelHandlersRef.current.handleConfirmDeleteCustomer(e),
+      onRestoreDeletedCustomer: () => panelHandlersRef.current.handleRestoreDeletedCustomer(),
+      onAddContact: (e: React.FormEvent) => panelHandlersRef.current.handleAddContact(e),
+      onSaveContactEdit: (contactId: string) => panelHandlersRef.current.handleSaveContactEdit(contactId),
+      onRecordPurchase: (e: React.FormEvent) => panelHandlersRef.current.handleRecordPurchase(e),
+      onSavePreferences: (e: React.FormEvent) => panelHandlersRef.current.handleSavePreferences(e),
+      onAddIdentifier: (e: React.FormEvent) => panelHandlersRef.current.handleAddIdentifier(e),
+    }),
+    []
+  );
 
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: '1.15rem', minWidth: 0, width: '100%' }}>
@@ -1346,20 +1485,16 @@ export const CustomerMasterWorkspace: React.FC<CustomerMasterWorkspaceProps> = (
             )}
           </div>
 
-          {selectedProfile && (() => {
-            const currentIdx = sortedCustomers.findIndex(c => c.id === selectedProfile.customer.id);
-            const hasPrev = currentIdx > 0;
-            const hasNext = currentIdx >= 0 && currentIdx < sortedCustomers.length - 1;
-            return (
+          {selectedProfile && (
             <Customer360Panel
               key={selectedProfile.customer.id}
               selectedProfile={selectedProfile}
               profileLoading={profileLoading}
-              hasPrevCustomer={hasPrev}
-              hasNextCustomer={hasNext}
-              customerPositionLabel={currentIdx >= 0 ? `${currentIdx + 1} of ${sortedCustomers.length}` : undefined}
-              onNavigatePrevCustomer={hasPrev ? () => void handleOpenProfile(sortedCustomers[currentIdx - 1].id) : undefined}
-              onNavigateNextCustomer={hasNext ? () => void handleOpenProfile(sortedCustomers[currentIdx + 1].id) : undefined}
+              hasPrevCustomer={hasPrevCustomer}
+              hasNextCustomer={hasNextCustomer}
+              customerPositionLabel={selectedCustomerIdx >= 0 ? `${selectedCustomerIdx + 1} of ${sortedCustomers.length}` : undefined}
+              onNavigatePrevCustomer={hasPrevCustomer ? stablePanelHandlers.onNavigatePrevCustomer : undefined}
+              onNavigateNextCustomer={hasNextCustomer ? stablePanelHandlers.onNavigateNextCustomer : undefined}
               projects={projects}
               propertiesEnabled={propertiesEnabled}
               noticeMsg={noticeMsg}
@@ -1368,7 +1503,7 @@ export const CustomerMasterWorkspace: React.FC<CustomerMasterWorkspaceProps> = (
               moreMenuOpen={moreMenuOpen}
               setMoreMenuOpen={setMoreMenuOpen}
               personalSpace={personalSpace?.customerId === selectedProfile.customer.id ? personalSpace : null}
-              commHistory={commHistory}
+              commHistory={selectScopedCustomerRecords(commHistory, selectedProfile.customer.id)}
               commHistoryLoading={commHistoryLoading}
               waComposer={waComposer?.customerId === selectedProfile.customer.id ? waComposer : null}
               setWaComposer={setWaComposer}
@@ -1448,48 +1583,37 @@ export const CustomerMasterWorkspace: React.FC<CustomerMasterWorkspaceProps> = (
               setIdSystem={setIdSystem}
               deleteModal={deleteModal}
               setDeleteModal={setDeleteModal}
-              onClose={() => {
-                profileEpochRef.current += 1;
-                activeCustomerIdRef.current = null;
-                setSelectedProfile(null);
-                setPersonalSpace(null);
-                setCommHistory([]);
-                setWaComposer(null);
-                setWaManualItemId(null);
-              }}
-              onNotice={msg => setNoticeMsg(msg)}
-              onError={msg => setErrorMsg(msg)}
+              onClose={handleCloseProfile}
+              onNotice={handleNotice}
+              onError={handleError}
               onAskAi={onAskAi}
               onFindMatchingProperties={onFindMatchingProperties}
               onOpenCampaigns={onOpenCampaigns}
               onOpenCommunicationCenter={onOpenCommunicationCenter}
-              onOpenPrimaryWhatsApp={handleOpenPrimaryWhatsApp}
-              onOpenTrackedWhatsApp={handleOpenTrackedWhatsApp}
-              onConfirmManualWhatsAppSent={handleConfirmManualWhatsAppSent}
-              onIssueShortLink={(cid, rotate) => api.issueShortRelationshipLink(cid, Boolean(rotate))}
-              onLoadPersonalSpace={loadPersonalSpaceForCustomer}
-              onRevokePersonalSpace={handleRevokePersonalSpace}
-              onLogUrlCopied={async cid => {
-                await api.logRelationshipUrlCopied(cid).catch(() => {});
-              }}
-              onRefreshCommHistory={loadCustomerCommHistory}
-              onSendIndividualUpdate={handleSendIndividualUpdate}
-              onLogQuickInteraction={handleLogQuickInteraction}
-              onScheduleQuickFollowup={handleScheduleQuickFollowup}
-              onCompleteInlineFollowup={handleCompleteInlineFollowup}
-              onSaveCustomerEdit={handleSaveCustomerEdit}
-              onToggleArchiveCustomer={handleToggleArchiveCustomer}
-              onOpenDeleteModal={handleOpenDeleteModal}
-              onConfirmDeleteCustomer={handleConfirmDeleteCustomer}
-              onRestoreDeletedCustomer={handleRestoreDeletedCustomer}
-              onAddContact={handleAddContact}
-              onSaveContactEdit={handleSaveContactEdit}
-              onRecordPurchase={handleRecordPurchase}
-              onSavePreferences={handleSavePreferences}
-              onAddIdentifier={handleAddIdentifier}
+              onOpenPrimaryWhatsApp={stablePanelHandlers.onOpenPrimaryWhatsApp}
+              onOpenTrackedWhatsApp={stablePanelHandlers.onOpenTrackedWhatsApp}
+              onConfirmManualWhatsAppSent={stablePanelHandlers.onConfirmManualWhatsAppSent}
+              onIssueShortLink={handleIssueShortLink}
+              onLoadPersonalSpace={stablePanelHandlers.onLoadPersonalSpace}
+              onRevokePersonalSpace={stablePanelHandlers.onRevokePersonalSpace}
+              onLogUrlCopied={handleLogUrlCopied}
+              onRefreshCommHistory={stablePanelHandlers.onRefreshCommHistory}
+              onSendIndividualUpdate={stablePanelHandlers.onSendIndividualUpdate}
+              onLogQuickInteraction={stablePanelHandlers.onLogQuickInteraction}
+              onScheduleQuickFollowup={stablePanelHandlers.onScheduleQuickFollowup}
+              onCompleteInlineFollowup={stablePanelHandlers.onCompleteInlineFollowup}
+              onSaveCustomerEdit={stablePanelHandlers.onSaveCustomerEdit}
+              onToggleArchiveCustomer={stablePanelHandlers.onToggleArchiveCustomer}
+              onOpenDeleteModal={stablePanelHandlers.onOpenDeleteModal}
+              onConfirmDeleteCustomer={stablePanelHandlers.onConfirmDeleteCustomer}
+              onRestoreDeletedCustomer={stablePanelHandlers.onRestoreDeletedCustomer}
+              onAddContact={stablePanelHandlers.onAddContact}
+              onSaveContactEdit={stablePanelHandlers.onSaveContactEdit}
+              onRecordPurchase={stablePanelHandlers.onRecordPurchase}
+              onSavePreferences={stablePanelHandlers.onSavePreferences}
+              onAddIdentifier={stablePanelHandlers.onAddIdentifier}
             />
-            );
-          })()}
+          )}
         </div>
       ) : (
         <div style={{ background: 'var(--bg-surface)', border: '1px solid var(--border-medium)', borderRadius: 'var(--radius-md)', padding: '1.25rem' }}>

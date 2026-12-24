@@ -1427,4 +1427,1154 @@ export async function runViyaanMasterUpgradeTests(assert: AssertFn) {
       'Stage 1 Patch (Finding 3): RFC 8292 VAPID subject validation accepts mailto:/https:// and rejects invalid schemes early'
     );
   }
+
+  // =========================================================================
+  // STAGE 2A: CUSTOMER 360 POSTGRESQL PERFORMANCE ENGINEERING
+  // =========================================================================
+  {
+    const {
+      CUSTOMER_360_CONSOLIDATED_PG_SQL,
+      executeCustomer360Pg,
+      customerRepository,
+    } = await import('../server/repositories/customerRepository.ts');
+
+    const EXPECTED_24_KEYS = [
+      'customer',
+      'contacts',
+      'purchases',
+      'provenance',
+      'aliases',
+      'mergeHistory',
+      'qualityIssues',
+      'lifecycleEvents',
+      'activities',
+      'followups',
+      'recommendations',
+      'preferences',
+      'consents',
+      'communications',
+      'inboundReplies',
+      'matchingHistory',
+      'campaignParticipation',
+      'enquiries',
+      'dataReliability',
+      'relationshipTimeline',
+      'inactivityState',
+      'relationshipInsights',
+      'purchaseCohort',
+      'relationshipPriority',
+    ].sort();
+
+    // 1. Structural SQL verification (parameterized, native JSONB @>, no ::text LIKE, no SAVEPOINT)
+    assert(
+      !/::text\s+LIKE/i.test(CUSTOMER_360_CONSOLIDATED_PG_SQL) &&
+        !/SAVEPOINT/i.test(CUSTOMER_360_CONSOLIDATED_PG_SQL) &&
+        CUSTOMER_360_CONSOLIDATED_PG_SQL.includes("s.members_snapshot @> jsonb_build_array(jsonb_build_object('customerId', $2::text))") &&
+        CUSTOMER_360_CONSOLIDATED_PG_SQL.includes("s.members_snapshot @> jsonb_build_array(jsonb_build_object('customer_id', $2::text))") &&
+        CUSTOMER_360_CONSOLIDATED_PG_SQL.includes('WHERE c.organization_id = $1 AND c.id = $2'),
+      'Stage 2A: Consolidated PostgreSQL SQL uses native JSONB @> (customerId + customer_id), parameterized tenant predicates, and zero SAVEPOINT / ::text LIKE'
+    );
+
+    const orgA = crypto.randomUUID();
+    const orgB = crypto.randomUUID();
+    const custId = 'cust_stage2a_rich';
+    const ctxOrgA: any = {
+      organizationId: orgA,
+      userId: crypto.randomUUID(),
+      membershipId: crypto.randomUUID(),
+      roleKeys: ['OWNER'],
+      permissions: ['properties:read', 'properties:write', 'org:read'],
+      membershipVersion: 1,
+      requestId: crypto.randomUUID(),
+      source: 'staff',
+    };
+    const ctxOrgB: any = {
+      ...ctxOrgA,
+      organizationId: orgB,
+      requestId: crypto.randomUUID(),
+    };
+
+    const nowIso = '2026-12-20T10:00:00.000Z';
+    const richFixture = {
+      customer: {
+        id: custId,
+        organization_id: orgA,
+        customer_name: 'Arjun Mehta',
+        city: 'Chennai',
+        customer_status: 'ACTIVE',
+        verification_status: 'VERIFIED',
+        created_at: '2025-01-01T00:00:00.000Z',
+        updated_at: nowIso,
+      },
+      contacts: [
+        { id: 'ct1', organization_id: orgA, customer_id: custId, contact_type: 'PHONE', raw_value: '+919876543210', normalized_value: '+919876543210', is_primary: true, verification_status: 'VERIFIED', created_at: '2025-01-01T00:00:00.000Z' },
+        { id: 'ct2', organization_id: orgA, customer_id: custId, contact_type: 'EMAIL', raw_value: 'arjun@example.com', normalized_value: 'arjun@example.com', is_primary: false, verification_status: 'VERIFIED', created_at: '2025-01-02T00:00:00.000Z' },
+      ],
+      purchases: [
+        { id: 'p1', organization_id: orgA, customer_id: custId, project_id: 'proj1', project_name: 'Nova Diya', project_slug: 'nova-diya', property_id: 'prop1', property_number: 'A-101', property_current_status: 'SOLD', purchase_date: '2026-11-10', amount: 2500000, currency: 'INR', transaction_status: 'COMPLETED', created_at: '2026-11-10T09:00:00.000Z' },
+        { id: 'p2', organization_id: orgA, customer_id: custId, project_id: 'proj1', project_name: 'Nova Diya', project_slug: 'nova-diya', property_id: 'prop2', property_number: 'A-102', property_current_status: 'BOOKED', purchase_date: '2025-06-15', amount: 1800000, currency: 'INR', transaction_status: 'BOOKED', created_at: '2025-06-15T09:00:00.000Z' },
+      ],
+      provenance: [{ id: 'prov1', organization_id: orgA, entity_type: 'CUSTOMER', entity_id: custId, source_system: 'EXCEL', created_at: nowIso }],
+      aliases: [{ id: 'al1', organization_id: orgA, customer_id: custId, alias_type: 'EXTERNAL_CODE', raw_value: 'EXT-001', created_at: nowIso }],
+      merge_history: [{ id: 'mh1', organization_id: orgA, surviving_customer_id: custId, merged_customer_id: 'cust_old', merged_at: nowIso }],
+      quality_issues: [{ id: 'qi1', organization_id: orgA, entity_id: custId, severity: 'LOW', status: 'OPEN', created_at: nowIso }],
+      lifecycle_events: [{ id: 'le1', organization_id: orgA, customer_id: custId, event_type: 'STAGE_CHANGE', occurred_at: nowIso }],
+      activities: [
+        { id: 'act1', organization_id: orgA, customer_id: custId, activity_type: 'CALL', title: 'Latest call', occurred_at: '2026-12-19T12:00:00.000Z', created_at: '2026-12-19T12:00:00.000Z' },
+        { id: 'act2', organization_id: orgA, customer_id: custId, activity_type: 'SITE_VISIT', title: 'Site visit', occurred_at: '2026-12-10T12:00:00.000Z', created_at: '2026-12-10T12:00:00.000Z' },
+      ],
+      followups: [{ id: 'fup1', organization_id: orgA, customer_id: custId, title: 'Send brochure', due_at: '2026-12-28T10:00:00.000Z', status: 'PENDING', created_at: nowIso }],
+      recommendations: [{ id: 'rec1', organization_id: orgA, customer_id: custId, title: 'Follow up', created_at: nowIso }],
+      preferences: { id: 'pref1', organization_id: orgA, customer_id: custId, preferred_cities: ['Chennai'], budget_max: 4000000 },
+      consents: [{ id: 'con1', organization_id: orgA, customer_id: custId, channel_type: 'EMAIL', consent_status: 'OPTED_IN' }],
+      comm_messages: [{ id: 'cm1', organization_id: orgA, customer_id: custId, channel_type: 'EMAIL', delivery_status: 'SENT', created_at: '2026-12-15T10:00:00.000Z' }],
+      exec_items: [{ id: 'ex1', campaign_id: 'camp1', customer_id: custId, channel_type: 'WHATSAPP', recipient_address: '+91****3210', subject_text: 'Launch', personalized_body: 'Hi Arjun', delivery_status: 'DELIVERED', provider_message_id: 'wamid.1', sent_at: '2026-12-16T10:00:00.000Z', created_at: '2026-12-16T10:00:00.000Z' }],
+      inbound_replies: [{ id: 'inb1', campaign_id: null, customer_id: custId, channel_type: 'WHATSAPP', recipient_address: '+91****3210', subject_text: 'Inbound Reply', personalized_body: 'Interested!', delivery_status: 'DELIVERED', provider_message_id: 'wamid.2', reply_text: 'Interested!', replied_at: '2026-12-17T10:00:00.000Z', created_at: '2026-12-17T10:00:00.000Z' }],
+      enquiries: [{ id: 'enq1', organization_id: orgA, project_id: 'proj1', project_name: 'Nova Diya', customer_email: 'arjun@example.com', customer_phone: '+919876543210', status: 'NEW', created_at: '2026-12-14T10:00:00.000Z' }],
+      matching_runs: [{
+        id: 'mr1',
+        project_scope_id: 'proj1',
+        algorithm_version: 'stage54-v1.0',
+        config_version: 2,
+        candidate_count: 10,
+        matched_count: 4,
+        excluded_count: 6,
+        results_snapshot: [
+          { property: { propertyId: 'pr1', propertyNumber: 'P-1', projectName: 'Nova Diya' }, compatibilityScore: 95 },
+          { property: { propertyId: 'pr2', propertyNumber: 'P-2', projectName: 'Nova Diya' }, compatibilityScore: 88 },
+          { property: { propertyId: 'pr3', propertyNumber: 'P-3', projectName: 'Nova Diya' }, compatibilityScore: 81 },
+          { property: { propertyId: 'pr4', propertyNumber: 'P-4', projectName: 'Nova Diya' }, compatibilityScore: 70 },
+        ],
+        created_at: '2026-12-18T10:00:00.000Z',
+      }],
+      campaign_snapshots: [
+        {
+          snapshot_id: 'snap1',
+          campaign_id: 'camp1',
+          channel_type: 'WHATSAPP',
+          snapshot_created_at: '2026-12-16T08:00:00.000Z',
+          campaign_name: 'Winter Launch',
+          campaign_type: 'PROMOTIONAL',
+          campaign_status: 'COMPLETED',
+          matched_member: { customerId: custId, eligible: true },
+          members_snapshot: [{ customerId: 'other_1', eligible: true }, { customerId: custId, eligible: true }],
+        },
+        {
+          snapshot_id: 'snap2',
+          campaign_id: 'camp2',
+          channel_type: 'EMAIL',
+          snapshot_created_at: '2026-11-01T08:00:00.000Z',
+          campaign_name: 'Legacy Cohort Blast',
+          campaign_type: 'RETENTION',
+          campaign_status: 'COMPLETED',
+          matched_member: { customer_id: custId, eligible: false, exclusion_reason: 'OPTED_OUT' },
+          members_snapshot: [{ customer_id: custId, eligible: false, exclusion_reason: 'OPTED_OUT' }],
+        },
+      ],
+      connect_interactions: [{ id: 'cn1', body_text: 'Hello from space', sender_type: 'CUSTOMER', sender_id: custId, visibility: 'PUBLIC', created_at: '2026-12-18T15:00:00.000Z', channel_type: 'SPACE', subject: 'Plot query' }],
+      intel_config: null,
+    };
+
+    // Helper simulating runScopedRead with strict PG transaction semantics (BEGIN, set_config, COMMIT/ROLLBACK, 25P02 guard)
+    function createSimulatedScopedRead(opts: {
+      mode: 'NORMAL' | 'EMPTY_PROFILE' | 'NOT_FOUND' | 'MISSING_TABLE_42P01' | 'PERM_DENIED_42501' | 'SYNTAX_42601';
+    }) {
+      const txLog: string[][] = [];
+      let abortedQueryAttempted = false;
+
+      const scopedRead = async <T>(ctx: any, cb: (db: any) => Promise<T>): Promise<T> => {
+        const stmts: string[] = [];
+        txLog.push(stmts);
+        let aborted = false;
+        let savepointDepth = 0;
+
+        stmts.push('BEGIN ISOLATION LEVEL READ COMMITTED READ ONLY');
+        stmts.push(`SELECT set_config('app.organization_id', '${ctx.organizationId}', true)`);
+
+        const db = {
+          query: async (sql: string, params?: any[]) => {
+            const trimmed = sql.trim();
+            if (/^ROLLBACK TO SAVEPOINT/i.test(trimmed)) {
+              stmts.push(trimmed);
+              aborted = false;
+              return { rows: [] };
+            }
+            if (/^RELEASE SAVEPOINT/i.test(trimmed)) {
+              stmts.push(trimmed);
+              savepointDepth = Math.max(0, savepointDepth - 1);
+              return { rows: [] };
+            }
+            if (aborted) {
+              abortedQueryAttempted = true;
+              const e: any = new Error('current transaction is aborted, commands ignored until end of transaction block');
+              e.code = '25P02';
+              throw e;
+            }
+            if (/^SAVEPOINT/i.test(trimmed)) {
+              stmts.push(trimmed);
+              savepointDepth++;
+              return { rows: [] };
+            }
+
+            stmts.push(trimmed);
+
+            // Consolidated query handler
+            if (trimmed === CUSTOMER_360_CONSOLIDATED_PG_SQL) {
+              if (opts.mode === 'PERM_DENIED_42501') {
+                aborted = true;
+                const e: any = new Error('permission denied for table customers');
+                e.code = '42501';
+                throw e;
+              }
+              if (opts.mode === 'SYNTAX_42601') {
+                aborted = true;
+                const e: any = new Error('syntax error');
+                e.code = '42601';
+                throw e;
+              }
+              if (opts.mode === 'MISSING_TABLE_42P01') {
+                aborted = true;
+                const e: any = new Error('relation "connect_messages" does not exist');
+                e.code = '42P01';
+                throw e;
+              }
+              if (opts.mode === 'NOT_FOUND' || params?.[0] !== orgA || params?.[1] !== custId) {
+                return { rows: [] };
+              }
+              if (opts.mode === 'EMPTY_PROFILE') {
+                return {
+                  rows: [{
+                    customer: richFixture.customer,
+                    contacts: [],
+                    purchases: [],
+                    provenance: [],
+                    aliases: [],
+                    merge_history: [],
+                    quality_issues: [],
+                    lifecycle_events: [],
+                    activities: [],
+                    followups: [],
+                    recommendations: [],
+                    preferences: null,
+                    consents: [],
+                    comm_messages: [],
+                    exec_items: [],
+                    inbound_replies: [],
+                    enquiries: [],
+                    matching_runs: [],
+                    campaign_snapshots: [],
+                    connect_interactions: [],
+                    intel_config: null,
+                  }],
+                };
+              }
+              return { rows: [richFixture] };
+            }
+
+            // Legacy fallback query handlers (used ONLY in Tx 2 after 42P01)
+            // Note: Check outer-table queries that contain subqueries (source_provenance, enquiries) before inner tables.
+            if (params?.[0] !== orgA) return { rows: [] };
+            if (/^SELECT \* FROM source_provenance\b/i.test(trimmed)) return { rows: richFixture.provenance };
+            if (/^SELECT e\.\*, p\.name AS project_name\s+FROM enquiries\b/i.test(trimmed)) return { rows: richFixture.enquiries };
+            if (/^SELECT \* FROM customers\b/i.test(trimmed)) return { rows: [richFixture.customer] };
+            if (/^SELECT \* FROM customer_contacts\b/i.test(trimmed)) return { rows: richFixture.contacts };
+            if (/^SELECT cp\.\*,/i.test(trimmed)) return { rows: richFixture.purchases };
+            if (/^SELECT \* FROM customer_aliases\b/i.test(trimmed)) return { rows: richFixture.aliases };
+            if (/^SELECT \* FROM entity_merge_history\b/i.test(trimmed)) return { rows: richFixture.merge_history };
+            if (/^SELECT \* FROM data_quality_issues\b/i.test(trimmed)) return { rows: richFixture.quality_issues };
+            if (/^SELECT \* FROM customer_lifecycle_events\b/i.test(trimmed)) return { rows: richFixture.lifecycle_events };
+            if (/^SELECT \* FROM customer_activities\b/i.test(trimmed)) return { rows: richFixture.activities };
+            if (/^SELECT \* FROM customer_followups\b/i.test(trimmed)) return { rows: richFixture.followups };
+            if (/^SELECT \* FROM retention_recommendations\b/i.test(trimmed)) return { rows: richFixture.recommendations };
+            if (/^SELECT \* FROM customer_preferences\b/i.test(trimmed)) return { rows: [richFixture.preferences] };
+            if (/^SELECT \* FROM customer_comm_consents\b/i.test(trimmed)) return { rows: richFixture.consents };
+            if (/^SELECT \* FROM comm_messages\b/i.test(trimmed)) return { rows: richFixture.comm_messages };
+            if (/FROM comm_execution_items\b/i.test(trimmed)) return { rows: richFixture.exec_items };
+            if (/FROM comm_inbound_messages\b/i.test(trimmed)) return { rows: richFixture.inbound_replies };
+            if (/FROM property_matching_runs\b/i.test(trimmed)) return { rows: richFixture.matching_runs };
+            if (/FROM campaign_audience_snapshots\b/i.test(trimmed)) return { rows: richFixture.campaign_snapshots };
+            if (/FROM connect_messages\b/i.test(trimmed)) {
+              aborted = true;
+              const e: any = new Error('relation "connect_messages" does not exist');
+              e.code = '42P01';
+              throw e;
+            }
+            if (/FROM org_customer_intelligence_config\b/i.test(trimmed)) return { rows: [] };
+            return { rows: [] };
+          },
+        };
+
+        try {
+          const out = await cb(db);
+          stmts.push('COMMIT');
+          return out;
+        } catch (e) {
+          stmts.push('ROLLBACK');
+          throw e;
+        }
+      };
+
+      return { scopedRead, txLog, getAbortedQueryAttempted: () => abortedQueryAttempted };
+    }
+
+    // 2. Normal PG path: EXACT 4 statements (BEGIN, set_config, 1 consolidated SELECT, COMMIT), 0 SAVEPOINTs, all 24 keys
+    const normalSim = createSimulatedScopedRead({ mode: 'NORMAL' });
+    const normalRes = await executeCustomer360Pg(ctxOrgA, custId, { offset: 0, limit: 40 }, normalSim.scopedRead as any);
+    assert(
+      normalSim.txLog.length === 1 &&
+        normalSim.txLog[0].length === 4 &&
+        normalSim.txLog[0][0].startsWith('BEGIN') &&
+        normalSim.txLog[0][1].startsWith('SELECT set_config') &&
+        normalSim.txLog[0][2] === CUSTOMER_360_CONSOLIDATED_PG_SQL &&
+        normalSim.txLog[0][3] === 'COMMIT' &&
+        !normalSim.txLog[0].some(s => /SAVEPOINT/i.test(s)),
+      `Stage 2A: Normal PostgreSQL path executes exactly 4 transaction-level statements (1 consolidated SELECT, 0 SAVEPOINTs) — got ${normalSim.txLog[0]?.length}`
+    );
+    assert(
+      normalRes !== null &&
+        JSON.stringify(Object.keys(normalRes).sort()) === JSON.stringify(EXPECTED_24_KEYS),
+      'Stage 2A: Consolidated PostgreSQL Customer 360 returns all 24 expected response keys'
+    );
+    assert(
+      normalRes!.contacts.length === 2 &&
+        normalRes!.purchases.length === 2 &&
+        normalRes!.activities.length === 2 &&
+        normalRes!.communications.length === 3 &&
+        normalRes!.matchingHistory.length === 1 &&
+        normalRes!.matchingHistory[0].topMatches.length === 3 &&
+        normalRes!.campaignParticipation.length === 2 &&
+        normalRes!.campaignParticipation[0].eligibilityStatus === 'ELIGIBLE' &&
+        normalRes!.campaignParticipation[1].eligibilityStatus === 'EXCLUDED' &&
+        normalRes!.campaignParticipation[1].exclusionReason === 'OPTED_OUT',
+      'Stage 2A: Consolidated PostgreSQL path preserves ordering, top-3 matching slice, duplicate prevention, and both customerId & customer_id campaign snapshot variants'
+    );
+
+    // 3. Pagination check on relationshipTimeline
+    const pagedRes = await executeCustomer360Pg(ctxOrgA, custId, { offset: 1, limit: 2 }, normalSim.scopedRead as any);
+    assert(
+      pagedRes !== null &&
+        pagedRes.relationshipTimeline.events.length === 2 &&
+        pagedRes.relationshipTimeline.total > 2 &&
+        pagedRes.relationshipTimeline.offset === 1 &&
+        pagedRes.relationshipTimeline.limit === 2,
+      'Stage 2A: Customer 360 timeline pagination preserves exact offset, limit, and total'
+    );
+
+    // 4. Empty profile: null preferences vs empty arrays
+    const emptySim = createSimulatedScopedRead({ mode: 'EMPTY_PROFILE' });
+    const emptyRes = await executeCustomer360Pg(ctxOrgA, custId, {}, emptySim.scopedRead as any);
+    assert(
+      emptyRes !== null &&
+        emptyRes.preferences === null &&
+        Array.isArray(emptyRes.contacts) && emptyRes.contacts.length === 0 &&
+        Array.isArray(emptyRes.purchases) && emptyRes.purchases.length === 0 &&
+        Array.isArray(emptyRes.communications) && emptyRes.communications.length === 0 &&
+        Array.isArray(emptyRes.campaignParticipation) && emptyRes.campaignParticipation.length === 0 &&
+        Boolean(emptyRes.dataReliability) &&
+        Boolean(emptyRes.relationshipPriority) &&
+        Boolean(emptyRes.purchaseCohort),
+      'Stage 2A: Empty Customer 360 profile preserves preferences=null, empty arrays for all collections, and derived intelligence'
+    );
+
+    // 5. Cross-organization rejection in PG path
+    const crossOrgRes = await executeCustomer360Pg(ctxOrgB, custId, {}, normalSim.scopedRead as any);
+    assert(
+      crossOrgRes === null,
+      'Stage 2A: Cross-organization Customer 360 request returns null immediately (tenant isolation preserved)'
+    );
+
+    // 6. Transaction-safe 42P01 optional-table fallback (Tx 1 rolls back cleanly, 0 queries on aborted 25P02 tx, Tx 2 recovers)
+    const fallbackSim = createSimulatedScopedRead({ mode: 'MISSING_TABLE_42P01' });
+    const fallbackRes = await executeCustomer360Pg(ctxOrgA, custId, { offset: 0, limit: 40 }, fallbackSim.scopedRead as any);
+    const stripGeneratedAt = (list: any[] | undefined) =>
+      (list || []).map(({ generatedAt: _g, ...rest }) => rest);
+    const fallbackChecks = {
+      txCount2: fallbackSim.txLog.length === 2,
+      tx1Rollback: fallbackSim.txLog[0]?.[fallbackSim.txLog[0].length - 1] === 'ROLLBACK',
+      tx2Commit: fallbackSim.txLog[1]?.[fallbackSim.txLog[1].length - 1] === 'COMMIT',
+      noAbortedQuery: fallbackSim.getAbortedQueryAttempted() === false,
+      hasRes: fallbackRes !== null,
+      sameCust: fallbackRes?.customer?.id === custId,
+      samePurchases: fallbackRes?.purchases?.length === 2,
+      sameCamp: fallbackRes?.campaignParticipation?.length === 2,
+      sameMatch: fallbackRes?.matchingHistory?.length === 1,
+      sameRel: JSON.stringify(fallbackRes?.dataReliability) === JSON.stringify(normalRes!.dataReliability),
+      sameCohort: JSON.stringify(fallbackRes?.purchaseCohort) === JSON.stringify(normalRes!.purchaseCohort),
+      samePriority: JSON.stringify(fallbackRes?.relationshipPriority) === JSON.stringify(normalRes!.relationshipPriority),
+      sameInact: JSON.stringify(fallbackRes?.inactivityState) === JSON.stringify(normalRes!.inactivityState),
+      sameInsights:
+        JSON.stringify(stripGeneratedAt(fallbackRes?.relationshipInsights)) ===
+        JSON.stringify(stripGeneratedAt(normalRes!.relationshipInsights)),
+      sameCampJson: JSON.stringify(fallbackRes?.campaignParticipation) === JSON.stringify(normalRes!.campaignParticipation),
+      sameMatchJson: JSON.stringify(fallbackRes?.matchingHistory) === JSON.stringify(normalRes!.matchingHistory),
+    };
+    assert(
+      Object.values(fallbackChecks).every(Boolean),
+      'Stage 2A: Missing optional table (42P01) rolls back Tx 1 cleanly without 25P02 queries, recovers in Tx 2, and maintains derived intelligence parity',
+      fallbackChecks
+    );
+
+    // 7. Permission denied (42501) and syntax errors (42601) propagate and are NEVER hidden
+    const permSim = createSimulatedScopedRead({ mode: 'PERM_DENIED_42501' });
+    let permErrCode: string | null = null;
+    try {
+      await executeCustomer360Pg(ctxOrgA, custId, {}, permSim.scopedRead as any);
+    } catch (e: any) {
+      permErrCode = e?.code || null;
+    }
+    const syntaxSim = createSimulatedScopedRead({ mode: 'SYNTAX_42601' });
+    let syntaxErrCode: string | null = null;
+    try {
+      await executeCustomer360Pg(ctxOrgA, custId, {}, syntaxSim.scopedRead as any);
+    } catch (e: any) {
+      syntaxErrCode = e?.code || null;
+    }
+    assert(
+      permErrCode === '42501' &&
+        permSim.txLog.length === 1 &&
+        syntaxErrCode === '42601' &&
+        syntaxSim.txLog.length === 1,
+      'Stage 2A: Permission errors (42501) and SQL syntax errors (42601) propagate directly without triggering fallback'
+    );
+
+    // 8. SQLite compatibility + cross-org isolation via real customerRepository.getCustomer360
+    const createdSqlite = await customerRepository.createCustomer(ctxOrgA, {
+      customerName: 'Stage2A SQLite Customer',
+      city: 'Bengaluru',
+      contacts: [{ contactType: 'PHONE', value: '+919900112233', isPrimary: true }],
+    });
+    const sqliteProfileA = await customerRepository.getCustomer360(ctxOrgA, createdSqlite.customer.id);
+    const sqliteProfileB = await customerRepository.getCustomer360(ctxOrgB, createdSqlite.customer.id);
+    assert(
+      sqliteProfileA !== null &&
+        sqliteProfileA.customer.id === createdSqlite.customer.id &&
+        sqliteProfileA.contacts.length === 1 &&
+        sqliteProfileB === null,
+      'Stage 2A: SQLite getCustomer360 remains intact and enforces strict tenant isolation'
+    );
+  }
+
+  // =========================================================================
+  // STAGE 2B: CUSTOMER 360 FRONTEND PARALLEL LOADING & RACE-CONDITION GUARDS
+  // =========================================================================
+  {
+    const { createCustomer360LoadCoordinator } = await import('../src/utils/customer360Loader.ts');
+
+    const createDeferred = <T,>() => {
+      let resolve!: (v: T) => void;
+      let reject!: (e: any) => void;
+      const promise = new Promise<T>((res, rej) => {
+        resolve = res;
+        reject = rej;
+      });
+      return { promise, resolve, reject };
+    };
+
+    // 1. Normal parallel loading + progressive non-blocking main profile commit
+    {
+      const coord = createCustomer360LoadCoordinator();
+      const dProf = createDeferred<{ customer: { id: string } }>();
+      const dSpace = createDeferred<{ status: string }>();
+      const dComm = createDeferred<any[]>();
+      const events: string[] = [];
+
+      const runPromise = coord.openCustomer('cust_A', {
+        fetchProfile: () => { events.push('start:profile'); return dProf.promise; },
+        fetchPersonalSpace: () => { events.push('start:space'); return dSpace.promise; },
+        fetchCommHistory: () => { events.push('start:comm'); return dComm.promise; },
+        onProfileSuccess: p => events.push(`ok:profile:${p.customer.id}`),
+        onProfileError: () => events.push('err:profile'),
+        onProfileFinally: () => events.push('fin:profile'),
+        onPersonalSpaceSuccess: () => events.push('ok:space'),
+        onCommHistorySuccess: () => events.push('ok:comm'),
+      });
+
+      // Allow microtasks for all 3 fetches to dispatch concurrently
+      await Promise.resolve();
+      const allStartedConcurrently =
+        events.includes('start:profile') && events.includes('start:space') && events.includes('start:comm');
+
+      // Resolve profile BEFORE space & comm — main profile must commit immediately
+      dProf.resolve({ customer: { id: 'cust_A' } });
+      await new Promise(r => setTimeout(r, 5));
+      const profileCommittedEarly =
+        events.includes('ok:profile:cust_A') &&
+        events.includes('fin:profile') &&
+        !events.includes('ok:space') &&
+        !events.includes('ok:comm');
+
+      dSpace.resolve({ status: 'ACTIVE' });
+      dComm.resolve([{ id: 'c1' }]);
+      const res = await runPromise;
+
+      assert(
+        allStartedConcurrently &&
+          profileCommittedEarly &&
+          events.includes('ok:space') &&
+          events.includes('ok:comm') &&
+          res.skippedDuplicate === false &&
+          res.profile?.status === 'fulfilled',
+        'Stage 2B: Main profile, personal space, and comm history execute concurrently via Promise.allSettled and main profile commits without waiting for optional requests'
+      );
+    }
+
+    // 2. Rapid A -> B customer switching (slow Customer A never overwrites Customer B)
+    {
+      const coord = createCustomer360LoadCoordinator();
+      const aProf = createDeferred<any>();
+      const aSpace = createDeferred<any>();
+      const aComm = createDeferred<any>();
+      const bProf = createDeferred<any>();
+      const bSpace = createDeferred<any>();
+      const bComm = createDeferred<any>();
+
+      let committedProfileId: string | null = null;
+      let committedSpaceId: string | null = null;
+      let committedCommId: string | null = null;
+      const staleWrites: string[] = [];
+
+      const pA = coord.openCustomer('cust_A', {
+        fetchProfile: () => aProf.promise,
+        fetchPersonalSpace: () => aSpace.promise,
+        fetchCommHistory: () => aComm.promise,
+        onProfileSuccess: p => { committedProfileId = p.id; staleWrites.push(`A:prof`); },
+        onProfileError: () => staleWrites.push('A:err'),
+        onPersonalSpaceSuccess: () => { committedSpaceId = 'cust_A'; staleWrites.push('A:space'); },
+        onCommHistorySuccess: () => { committedCommId = 'cust_A'; staleWrites.push('A:comm'); },
+      });
+
+      const pB = coord.openCustomer('cust_B', {
+        fetchProfile: () => bProf.promise,
+        fetchPersonalSpace: () => bSpace.promise,
+        fetchCommHistory: () => bComm.promise,
+        onProfileSuccess: p => { committedProfileId = p.id; },
+        onProfileError: () => {},
+        onPersonalSpaceSuccess: () => { committedSpaceId = 'cust_B'; },
+        onCommHistorySuccess: () => { committedCommId = 'cust_B'; },
+      });
+
+      // Customer B resolves first
+      bProf.resolve({ id: 'cust_B' });
+      bSpace.resolve({ status: 'ACTIVE' });
+      bComm.resolve([]);
+      await pB;
+
+      // Now slow Customer A resolves AFTER Customer B
+      aProf.resolve({ id: 'cust_A' });
+      aSpace.resolve({ status: 'ACTIVE' });
+      aComm.resolve([{ id: 'old' }]);
+      await pA;
+
+      assert(
+        committedProfileId === 'cust_B' &&
+          committedSpaceId === 'cust_B' &&
+          committedCommId === 'cust_B' &&
+          staleWrites.length === 0,
+        'Stage 2B: Rapid A-to-B switching prevents slow Customer A responses from overwriting Customer B state'
+      );
+    }
+
+    // 3. Partial-failure resilience: Personal space fails, Comm history fails, Main profile fails, Simultaneous failures
+    {
+      const coord = createCustomer360LoadCoordinator();
+
+      // 3a. Personal space failure does not block main profile or comm history
+      let mainOkA = false;
+      let commOkA = false;
+      let spaceErrA = false;
+      await coord.openCustomer('cust_partial_1', {
+        fetchProfile: async () => ({ customer: { id: 'cust_partial_1' }, contacts: [], purchases: [], preferences: null }),
+        fetchPersonalSpace: async () => { throw new Error('Space 503'); },
+        fetchCommHistory: async () => [{ id: 'ch1' }],
+        onProfileSuccess: () => { mainOkA = true; },
+        onProfileError: () => {},
+        onPersonalSpaceError: () => { spaceErrA = true; },
+        onCommHistorySuccess: () => { commOkA = true; },
+      });
+
+      // 3b. Comm history failure does not block main profile or personal space
+      let mainOkB = false;
+      let spaceOkB = false;
+      let commErrB = false;
+      await coord.openCustomer('cust_partial_2', {
+        fetchProfile: async () => ({ customer: { id: 'cust_partial_2' } }),
+        fetchPersonalSpace: async () => ({ status: 'ACTIVE' }),
+        fetchCommHistory: async () => { throw new Error('Comm 500'); },
+        onProfileSuccess: () => { mainOkB = true; },
+        onProfileError: () => {},
+        onPersonalSpaceSuccess: () => { spaceOkB = true; },
+        onCommHistoryError: () => { commErrB = true; },
+      });
+
+      // 3c. Main API failure + simultaneous failures handled cleanly & retryable
+      let mainErrC = false;
+      let mainFinC = false;
+      let spaceErrC = false;
+      let commErrC = false;
+      await coord.openCustomer('cust_all_fail', {
+        fetchProfile: async () => { throw new Error('Profile 500'); },
+        fetchPersonalSpace: async () => { throw new Error('Space 500'); },
+        fetchCommHistory: async () => { throw new Error('Comm 500'); },
+        onProfileSuccess: () => {},
+        onProfileError: () => { mainErrC = true; },
+        onProfileFinally: () => { mainFinC = true; },
+        onPersonalSpaceError: () => { spaceErrC = true; },
+        onCommHistoryError: () => { commErrC = true; },
+      });
+
+      // Retry after simultaneous failure succeeds
+      let retryOk = false;
+      await coord.openCustomer('cust_all_fail', {
+        forceRefresh: true,
+        fetchProfile: async () => ({ customer: { id: 'cust_all_fail' }, contacts: [], preferences: null }),
+        fetchPersonalSpace: async () => ({ status: 'ACTIVE' }),
+        fetchCommHistory: async () => [],
+        onProfileSuccess: p => { retryOk = p.customer.id === 'cust_all_fail' && p.preferences === null; },
+        onProfileError: () => {},
+      });
+
+      assert(
+        mainOkA && commOkA && spaceErrA &&
+          mainOkB && spaceOkB && commErrB &&
+          mainErrC && mainFinC && spaceErrC && commErrC &&
+          retryOk,
+        'Stage 2B: Partial failures (personal space, comm history, main API, simultaneous failures) degrade gracefully and remain retryable'
+      );
+    }
+
+    // 4. Component unmount during in-flight requests cancels all state updates
+    {
+      const coord = createCustomer360LoadCoordinator();
+      const dProf = createDeferred<any>();
+      const dSpace = createDeferred<any>();
+      const dComm = createDeferred<any>();
+      let callbacksAfterUnmount = 0;
+
+      const p = coord.openCustomer('cust_unmount', {
+        fetchProfile: () => dProf.promise,
+        fetchPersonalSpace: () => dSpace.promise,
+        fetchCommHistory: () => dComm.promise,
+        onProfileSuccess: () => { callbacksAfterUnmount++; },
+        onProfileError: () => { callbacksAfterUnmount++; },
+        onProfileFinally: () => { callbacksAfterUnmount++; },
+        onPersonalSpaceSuccess: () => { callbacksAfterUnmount++; },
+        onCommHistorySuccess: () => { callbacksAfterUnmount++; },
+      });
+
+      coord.dispose();
+      dProf.resolve({ id: 'cust_unmount' });
+      dSpace.resolve({ status: 'ACTIVE' });
+      dComm.resolve([]);
+      await p;
+
+      assert(
+        coord.isDisposed() === true && callbacksAfterUnmount === 0,
+        'Stage 2B: Component unmount (dispose) prevents all in-flight responses from updating state'
+      );
+    }
+
+    // 5. Repeated same-customer click deduplication vs forceRefresh after mutation
+    {
+      const coord = createCustomer360LoadCoordinator();
+      const dProf = createDeferred<any>();
+      const dSpace = createDeferred<any>();
+      const dComm = createDeferred<any>();
+      let profileCalls = 0;
+
+      const p1 = coord.openCustomer('cust_same', {
+        fetchProfile: () => { profileCalls++; return dProf.promise; },
+        fetchPersonalSpace: () => dSpace.promise,
+        fetchCommHistory: () => dComm.promise,
+        onProfileSuccess: () => {},
+        onProfileError: () => {},
+      });
+
+      // Duplicate click while already in-flight must be skipped
+      const p2 = await coord.openCustomer('cust_same', {
+        fetchProfile: async () => { profileCalls++; return {}; },
+        fetchPersonalSpace: async () => ({}),
+        fetchCommHistory: async () => [],
+        onProfileSuccess: () => {},
+        onProfileError: () => {},
+      });
+
+      dProf.resolve({ id: 'cust_same' });
+      dSpace.resolve({});
+      dComm.resolve([]);
+      await p1;
+
+      // Explicit forceRefresh after mutation must execute fresh load
+      const p3 = await coord.openCustomer('cust_same', {
+        forceRefresh: true,
+        fetchProfile: async () => { profileCalls++; return { id: 'cust_same', refreshed: true }; },
+        fetchPersonalSpace: async () => ({}),
+        fetchCommHistory: async () => [],
+        onProfileSuccess: () => {},
+        onProfileError: () => {},
+      });
+
+      assert(
+        p2.skippedDuplicate === true && p3.skippedDuplicate === false && profileCalls === 2,
+        'Stage 2B: Rapid duplicate same-customer clicks are deduplicated while forceRefresh reloads cleanly after mutations'
+      );
+    }
+
+    // 6. Finding 1 (P0): React StrictMode lifecycle (activate -> dispose -> activate -> openCustomer)
+    {
+      const coord = createCustomer360LoadCoordinator();
+      coord.activate();
+      const preProf = createDeferred<any>();
+      const preSpace = createDeferred<any>();
+      const preComm = createDeferred<any>();
+      let preCallbacks = 0;
+
+      const prePromise = coord.openCustomer('cust_pre_cleanup', {
+        fetchProfile: () => preProf.promise,
+        fetchPersonalSpace: () => preSpace.promise,
+        fetchCommHistory: () => preComm.promise,
+        onProfileSuccess: () => { preCallbacks++; },
+        onProfileError: () => { preCallbacks++; },
+        onPersonalSpaceSuccess: () => { preCallbacks++; },
+        onCommHistorySuccess: () => { preCallbacks++; },
+      });
+
+      // StrictMode cleanup followed by remount activate
+      coord.dispose();
+      const disposedDuringCleanup = coord.isDisposed();
+      coord.activate();
+      const activeAfterRemount = !coord.isDisposed();
+
+      // Remounted component opens Customer 360
+      let remountCommittedId: string | null = null;
+      const postRes = await coord.openCustomer('cust_after_remount', {
+        fetchProfile: async () => ({ id: 'cust_after_remount' }),
+        fetchPersonalSpace: async () => ({ status: 'ACTIVE' }),
+        fetchCommHistory: async () => [{ id: 'm1' }],
+        onProfileSuccess: p => { remountCommittedId = p.id; },
+        onProfileError: () => {},
+      });
+
+      // Now resolve the stale pre-cleanup requests — they must remain invalidated
+      preProf.resolve({ id: 'cust_pre_cleanup' });
+      preSpace.resolve({ status: 'ACTIVE' });
+      preComm.resolve([{ id: 'stale' }]);
+      await prePromise;
+
+      assert(
+        disposedDuringCleanup === true &&
+          activeAfterRemount === true &&
+          postRes.skippedDuplicate === false &&
+          remountCommittedId === 'cust_after_remount' &&
+          preCallbacks === 0,
+        'Stage 2B Patch (Finding 1): React StrictMode activate -> dispose -> activate keeps prior requests invalidated and allows remounted Customer 360 loads'
+      );
+    }
+
+    // 7. Finding 2 (P1): Privacy-critical cross-customer commHistory isolation when B's main profile fails
+    {
+      const { selectScopedCustomerRecords } = await import('../src/utils/customer360Loader.ts');
+      const coord = createCustomer360LoadCoordinator();
+      coord.activate();
+
+      const uiState: {
+        selectedProfile: { customer: { id: string } } | null;
+        scopedCommHistory: { customerId: string; items: Array<{ id: string; title: string }> } | null;
+        profileFailedB: boolean;
+      } = {
+        selectedProfile: null,
+        scopedCommHistory: null,
+        profileFailedB: false,
+      };
+
+      // Step 1: Open Customer A successfully
+      await coord.openCustomer('cust_A', {
+        onStart: ({ isSwitchingCustomer }) => {
+          if (isSwitchingCustomer) uiState.scopedCommHistory = null;
+        },
+        fetchProfile: async () => ({ customer: { id: 'cust_A' } }),
+        fetchPersonalSpace: async () => ({ customerId: 'cust_A', status: 'ACTIVE' }),
+        fetchCommHistory: async () => [{ id: 'msg_A_1', title: 'Customer A email' }],
+        onProfileSuccess: p => { uiState.selectedProfile = p; },
+        onProfileError: () => {},
+        onCommHistorySuccess: items => { uiState.scopedCommHistory = { customerId: 'cust_A', items }; },
+      });
+      const visibleForA = selectScopedCustomerRecords(uiState.scopedCommHistory, uiState.selectedProfile?.customer.id);
+
+      // Step 2-4: Switch to Customer B, B's main profile fails, B's commHistory succeeds
+      await coord.openCustomer('cust_B', {
+        onStart: ({ isSwitchingCustomer }) => {
+          if (isSwitchingCustomer) uiState.scopedCommHistory = null;
+        },
+        fetchProfile: async () => { throw new Error('Customer B 500'); },
+        fetchPersonalSpace: async () => ({ customerId: 'cust_B', status: 'ACTIVE' }),
+        fetchCommHistory: async () => [{ id: 'msg_B_secret', title: 'Customer B confidential message' }],
+        onProfileSuccess: p => { uiState.selectedProfile = p; },
+        onProfileError: () => { uiState.profileFailedB = true; },
+        onCommHistorySuccess: items => { uiState.scopedCommHistory = { customerId: 'cust_B', items }; },
+      });
+
+      // Step 5: Verify Customer B's history is NEVER exposed inside Customer A's still-open profile
+      const visibleAfterBFail = selectScopedCustomerRecords(uiState.scopedCommHistory, uiState.selectedProfile?.customer.id);
+      const emptyRef1 = selectScopedCustomerRecords(uiState.scopedCommHistory, 'cust_A');
+      const emptyRef2 = selectScopedCustomerRecords(null, 'cust_A');
+
+      assert(
+        visibleForA.length === 1 &&
+          visibleForA[0].id === 'msg_A_1' &&
+          uiState.profileFailedB === true &&
+          uiState.selectedProfile?.customer.id === 'cust_A' &&
+          uiState.scopedCommHistory?.customerId === 'cust_B' &&
+          visibleAfterBFail.length === 0 &&
+          emptyRef1 === emptyRef2,
+        'Stage 2B Patch (Finding 2): Customer B commHistory is never rendered inside Customer A profile when B profile load fails'
+      );
+    }
+
+    // 8. Finding 3 (P2): React.memo on Customer360Panel + stable ref-backed callbacks skip unrelated parent re-renders
+    {
+      const panelSrc = fs.readFileSync(
+        path.resolve(process.cwd(), 'src/components/CRM/Customer360Panel.tsx'),
+        'utf8'
+      );
+      const workspaceSrc = fs.readFileSync(
+        path.resolve(process.cwd(), 'src/components/CRM/CustomerMasterWorkspace.tsx'),
+        'utf8'
+      );
+      // Verify standard React.memo wrapper + ref-backed stablePanelHandlers + zero inline arrow callbacks on Customer360Panel
+      const panelJsxStart = workspaceSrc.indexOf('<Customer360Panel');
+      const panelJsxEnd = workspaceSrc.indexOf('/>', panelJsxStart);
+      const panelJsx = workspaceSrc.slice(panelJsxStart, panelJsxEnd);
+      const hasInlineArrowCallback = /=\{\s*\([^)]*\)\s*=>|hasPrev\s*\?\s*\(\)\s*=>/m.test(panelJsx);
+
+      assert(
+        panelSrc.includes('React.memo<Customer360PanelProps>') &&
+          workspaceSrc.includes('const stablePanelHandlers = useMemo(') &&
+          workspaceSrc.includes('selectScopedCustomerRecords(commHistory, selectedProfile.customer.id)') &&
+          !hasInlineArrowCallback,
+        'Stage 2B Patch (Finding 3): Customer360Panel uses React.memo with stable ref-backed handlers and zero inline arrow callbacks so unrelated directory search updates skip re-renders'
+      );
+    }
+
+    // 9. Finding 4 (P3): initialWaComposer is applied on deduplicated in-flight open without duplicate network call
+    {
+      const coord = createCustomer360LoadCoordinator();
+      coord.activate();
+      const dProf = createDeferred<any>();
+      const dSpace = createDeferred<any>();
+      const dComm = createDeferred<any>();
+      let networkCalls = 0;
+      let waComposerPayload: any = null;
+
+      const p1 = coord.openCustomer('cust_wa', {
+        fetchProfile: () => { networkCalls++; return dProf.promise; },
+        fetchPersonalSpace: () => dSpace.promise,
+        fetchCommHistory: () => dComm.promise,
+        onProfileSuccess: () => {},
+        onProfileError: () => {},
+      });
+
+      const waIntent = { customerId: 'cust_wa', rawPhone: '+919876543210', message: 'Hi!' };
+      const p2 = await coord.openCustomer('cust_wa', {
+        onDuplicateInFlight: () => { waComposerPayload = waIntent; },
+        fetchProfile: async () => { networkCalls++; return {}; },
+        fetchPersonalSpace: async () => ({}),
+        fetchCommHistory: async () => [],
+        onProfileSuccess: () => {},
+        onProfileError: () => {},
+      });
+
+      dProf.resolve({ id: 'cust_wa' });
+      dSpace.resolve({});
+      dComm.resolve([]);
+      await p1;
+
+      assert(
+        p2.skippedDuplicate === true &&
+          networkCalls === 1 &&
+          waComposerPayload?.customerId === 'cust_wa',
+        'Stage 2B Patch (Finding 4): initialWaComposer applies immediately on deduplicated in-flight click with zero duplicate network requests'
+      );
+    }
+  }
+
+  // =========================================================================
+  // STAGE 2C: EMAIL CAMPAIGN PROVIDER ROUTING, SQLITE CONFIG & UNCERTAIN SAFETY
+  // =========================================================================
+  {
+    const { universalCommEngine } = await import('../server/services/communications/universalCommEngine.ts');
+    const { encryptProviderSecret } = await import('../server/services/communications/providers/credentialVault.ts');
+    const { getDb } = await import('../server/db/database.ts');
+    const db = getDb();
+
+    const makeTenantCtx = (orgId: string): any => ({
+      organizationId: orgId,
+      userId: crypto.randomUUID(),
+      membershipId: crypto.randomUUID(),
+      roleKeys: ['OWNER'],
+      permissions: ['org:read', 'org:manage', 'properties:read', 'properties:write'],
+      membershipVersion: 1,
+      requestId: crypto.randomUUID(),
+      source: 'staff',
+    });
+
+    const upsertSqliteEmailConfig = (input: {
+      orgId: string;
+      vendor: string;
+      sender: string;
+      secret: string;
+      endpointUrl?: string | null;
+      metadata?: Record<string, unknown>;
+      providerName?: string;
+    }) => {
+      const now = new Date().toISOString();
+      const enc = encryptProviderSecret(input.secret);
+      db.prepare(
+        `INSERT INTO comm_provider_configs (
+           id, organization_id, channel_type, provider_name, display_label, is_enabled,
+           sender_identifier, sender_verified, endpoint_url, encrypted_secret, secret_key_id,
+           secret_masked_hint, metadata_json, updated_at, created_at
+         ) VALUES (?, ?, 'EMAIL_SMTP', ?, ?, 1, ?, 1, ?, ?, ?, '****', ?, ?, ?)
+         ON CONFLICT(organization_id, channel_type) DO UPDATE SET
+           provider_name = excluded.provider_name,
+           display_label = excluded.display_label,
+           is_enabled = 1,
+           sender_identifier = excluded.sender_identifier,
+           endpoint_url = excluded.endpoint_url,
+           encrypted_secret = excluded.encrypted_secret,
+           metadata_json = excluded.metadata_json,
+           updated_at = excluded.updated_at`
+      ).run(
+        `pc_${crypto.randomUUID().slice(0, 10)}`,
+        input.orgId,
+        input.providerName || 'configurable_email',
+        `${input.vendor.toUpperCase()} Email`,
+        input.sender,
+        input.endpointUrl ?? null,
+        enc.ciphertext,
+        enc.keyId,
+        JSON.stringify({ emailVendor: input.vendor, senderName: `${input.vendor.toUpperCase()} Team`, ...(input.metadata || {}) }),
+        now,
+        now
+      );
+    };
+
+    const enqueueEmailForDispatch = async (orgId: string, recipient: string, idemKey: string, subject = 'Campaign Update') => {
+      const enq = await universalCommEngine.enqueueMessage(makeTenantCtx(orgId), {
+        channel: 'EMAIL',
+        providerName: 'configurable_email',
+        messageCategory: 'CAMPAIGN',
+        recipientAddress: recipient,
+        subject,
+        bodyText: 'Hello customer, check our latest launch. Reply STOP to unsubscribe.',
+        payload: { html: '<p>Hello customer</p>' },
+        idempotencyKey: idemKey,
+        nowDate: new Date('2026-12-24T11:00:00.000Z'),
+        maxAttempts: 3,
+      });
+      return enq;
+    };
+
+    // 1. All 6 provider routes (Resend, Brevo, SendGrid, Amazon SES, SMTP, Custom Relay) + SQLite encrypted_secret decryption
+    const orgResend = crypto.randomUUID();
+    const orgBrevo = crypto.randomUUID();
+    const orgSendGrid = crypto.randomUUID();
+    const orgSes = crypto.randomUUID();
+    const orgSmtp = crypto.randomUUID();
+    const orgRelay = crypto.randomUUID();
+
+    upsertSqliteEmailConfig({ orgId: orgResend, vendor: 'resend', sender: 'news@resend-tenant.example', secret: 're_secret_alpha_123' });
+    upsertSqliteEmailConfig({ orgId: orgBrevo, vendor: 'brevo', sender: 'news@brevo-tenant.example', secret: 'xkeysib_secret_beta_456' });
+    upsertSqliteEmailConfig({ orgId: orgSendGrid, vendor: 'sendgrid', sender: 'news@sg-tenant.example', secret: 'SG.secret_gamma_789' });
+    upsertSqliteEmailConfig({ orgId: orgSes, vendor: 'ses', sender: 'news@ses-tenant.example', secret: 'ses_smtp_pass_1', metadata: { smtpHost: 'email-smtp.ap-south-1.amazonaws.com', smtpPort: 587, smtpUser: 'AKIA_TEST' } });
+    upsertSqliteEmailConfig({ orgId: orgSmtp, vendor: 'smtp', sender: 'news@smtp-tenant.example', secret: 'smtp_pass_2', metadata: { smtpHost: 'smtp.example.org', smtpPort: 587, smtpUser: 'mailer' } });
+    upsertSqliteEmailConfig({ orgId: orgRelay, vendor: 'custom_relay', sender: 'news@relay-tenant.example', secret: 'relay_tok_3', endpointUrl: 'https://relay.example.org/v1/send' });
+
+    const captured: Array<{ url: string; headers: Record<string, string>; body: any }> = [];
+    const mockFetch: typeof fetch = (async (url: any, init: any) => {
+      captured.push({
+        url: String(url),
+        headers: (init?.headers || {}) as Record<string, string>,
+        body: init?.body ? JSON.parse(String(init.body)) : null,
+      });
+      return new Response(JSON.stringify({ id: `prov_msg_${captured.length}` }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+    }) as any;
+
+    const rResend = await universalCommEngine.dispatchClaimedMessage((await enqueueEmailForDispatch(orgResend, 'a@cust.test', `s2c_resend_${Date.now()}`)).message, { fetchImpl: mockFetch });
+    const rBrevo = await universalCommEngine.dispatchClaimedMessage((await enqueueEmailForDispatch(orgBrevo, 'b@cust.test', `s2c_brevo_${Date.now()}`)).message, { fetchImpl: mockFetch });
+    const rSg = await universalCommEngine.dispatchClaimedMessage((await enqueueEmailForDispatch(orgSendGrid, 'c@cust.test', `s2c_sg_${Date.now()}`)).message, { fetchImpl: mockFetch });
+    const rSes = await universalCommEngine.dispatchClaimedMessage((await enqueueEmailForDispatch(orgSes, 'd@cust.test', `s2c_ses_${Date.now()}`)).message, { fetchImpl: mockFetch });
+    const rSmtp = await universalCommEngine.dispatchClaimedMessage((await enqueueEmailForDispatch(orgSmtp, 'e@cust.test', `s2c_smtp_${Date.now()}`)).message, { fetchImpl: mockFetch });
+    const rRelay = await universalCommEngine.dispatchClaimedMessage((await enqueueEmailForDispatch(orgRelay, 'f@cust.test', `s2c_relay_${Date.now()}`)).message, { fetchImpl: mockFetch });
+
+    const resendCall = captured[0];
+    const brevoCall = captured[1];
+    const sgCall = captured[2];
+    const relayCall = captured[3];
+
+    assert(
+      rResend.finalStatus === 'SENT' &&
+        resendCall?.url === 'https://api.resend.com/emails' &&
+        resendCall?.headers?.Authorization === 'Bearer re_secret_alpha_123' &&
+        Boolean(resendCall?.headers?.['Idempotency-Key']) &&
+        Array.isArray(resendCall?.body?.to) && resendCall.body.to[0] === 'a@cust.test' &&
+        rBrevo.finalStatus === 'SENT' &&
+        brevoCall?.url === 'https://api.brevo.com/v3/smtp/email' &&
+        brevoCall?.headers?.['api-key'] === 'xkeysib_secret_beta_456' &&
+        brevoCall?.body?.to?.[0]?.email === 'b@cust.test' &&
+        rSg.finalStatus === 'SENT' &&
+        sgCall?.url === 'https://api.sendgrid.com/v3/mail/send' &&
+        sgCall?.headers?.Authorization === 'Bearer SG.secret_gamma_789' &&
+        sgCall?.body?.personalizations?.[0]?.to?.[0]?.email === 'c@cust.test' &&
+        rSes.finalStatus === 'SENT' && String(rSes.providerMessageId || '').startsWith('ses_mock_') &&
+        rSmtp.finalStatus === 'SENT' && String(rSmtp.providerMessageId || '').startsWith('smtp_mock_') &&
+        rRelay.finalStatus === 'SENT' &&
+        relayCall?.url === 'https://relay.example.org/v1/send' &&
+        relayCall?.headers?.Authorization === 'Bearer relay_tok_3',
+      'Stage 2C: universalCommEngine routes all 6 email vendors (Resend, Brevo, SendGrid, SES, SMTP, Custom Relay) with decrypted SQLite secrets, vendor headers/payloads, and tenant isolation'
+    );
+
+    // 2. SSRF protection enforced on Custom Relay email endpoint
+    const orgSsrf = crypto.randomUUID();
+    upsertSqliteEmailConfig({ orgId: orgSsrf, vendor: 'custom_relay', sender: 'news@ssrf.example', secret: 'tok', endpointUrl: 'http://169.254.169.254/latest/meta-data' });
+    const ssrfMsg = (await enqueueEmailForDispatch(orgSsrf, 'ssrf@cust.test', `s2c_ssrf_${Date.now()}`)).message;
+    const rSsrf = await universalCommEngine.dispatchClaimedMessage(ssrfMsg, { fetchImpl: mockFetch });
+    const ssrfRow = db.prepare(`SELECT status, error_class, error_code FROM comm_outbox_messages WHERE id = ?`).get(ssrfMsg.id) as any;
+    assert(
+      rSsrf.finalStatus === 'FAILED' && ssrfRow?.error_class === 'NON_RETRYABLE' && ssrfRow?.error_code === 'PROVIDER_SSRF_BLOCKED',
+      'Stage 2C: Email campaign dispatch enforces SSRF protection on outbound HTTP endpoints'
+    );
+
+    // 3. Missing tenant configuration fails closed with EMAIL_PROVIDER_NOT_CONFIGURED (never falls back to global SMTP)
+    const orgUnconfigured = crypto.randomUUID();
+    const uncfgMsg = (await enqueueEmailForDispatch(orgUnconfigured, 'uncfg@cust.test', `s2c_uncfg_${Date.now()}`)).message;
+    const rUncfg = await universalCommEngine.dispatchClaimedMessage(uncfgMsg, { forceLiveEvaluation: true });
+    const uncfgRow = db.prepare(`SELECT status, error_class, error_code FROM comm_outbox_messages WHERE id = ?`).get(uncfgMsg.id) as any;
+    assert(
+      rUncfg.finalStatus === 'FAILED' &&
+        uncfgRow?.error_class === 'NON_RETRYABLE' &&
+        uncfgRow?.error_code === 'EMAIL_PROVIDER_NOT_CONFIGURED',
+      'Stage 2C: Unconfigured tenant fails closed with EMAIL_PROVIDER_NOT_CONFIGURED instead of falling back to global SMTP'
+    );
+
+    // 4. Test-mode guard blocks accidental live email delivery when no fetchImpl is injected
+    const liveBlockedMsg = (await enqueueEmailForDispatch(orgResend, 'live@cust.test', `s2c_liveblock_${Date.now()}`)).message;
+    const rLiveBlocked = await universalCommEngine.dispatchClaimedMessage(liveBlockedMsg);
+    const liveBlockedRow = db.prepare(`SELECT status, error_class, error_code FROM comm_outbox_messages WHERE id = ?`).get(liveBlockedMsg.id) as any;
+    assert(
+      rLiveBlocked.finalStatus === 'FAILED' &&
+        liveBlockedRow?.error_class === 'NON_RETRYABLE' &&
+        liveBlockedRow?.error_code === 'LIVE_DISPATCH_BLOCKED_IN_TEST',
+      'Stage 2C: Test-mode guard blocks accidental live email delivery unless mock_email or injected fetchImpl is used'
+    );
+
+    // 5. Retryable (429), Non-retryable (400), UNCERTAIN (never retried), and duplicate idempotency key deduplication
+    const retryMsg = (await enqueueEmailForDispatch(orgResend, 'retry@cust.test', `s2c_retry_${Date.now()}`)).message;
+    const rRetry = await universalCommEngine.dispatchClaimedMessage(retryMsg, {
+      fetchImpl: (async () => new Response('rate limited', { status: 429 })) as any,
+    });
+    const retryRow = db.prepare(`SELECT status, error_class, next_retry_at FROM comm_outbox_messages WHERE id = ?`).get(retryMsg.id) as any;
+
+    const nonRetryMsg = (await enqueueEmailForDispatch(orgResend, 'bad@cust.test', `s2c_400_${Date.now()}`)).message;
+    const rNonRetry = await universalCommEngine.dispatchClaimedMessage(nonRetryMsg, {
+      fetchImpl: (async () => new Response('bad request', { status: 400 })) as any,
+    });
+    const nonRetryRow = db.prepare(`SELECT status, error_class, next_retry_at FROM comm_outbox_messages WHERE id = ?`).get(nonRetryMsg.id) as any;
+
+    const uncertainMsg = (await enqueueEmailForDispatch(orgResend, 'uncertain@cust.test', `s2c_uncertain_${Date.now()}`)).message;
+    const rUncertain = await universalCommEngine.dispatchClaimedMessage(uncertainMsg, { simulateFailure: 'UNCERTAIN' });
+    const uncertainRow = db.prepare(`SELECT status, error_class, error_code, next_retry_at, dead_lettered_at FROM comm_outbox_messages WHERE id = ?`).get(uncertainMsg.id) as any;
+
+    const dupKey = `s2c_dup_${Date.now()}`;
+    const firstEnq = await enqueueEmailForDispatch(orgResend, 'dup@cust.test', dupKey);
+    const secondEnq = await enqueueEmailForDispatch(orgResend, 'dup@cust.test', dupKey);
+
+    assert(
+      rRetry.finalStatus === 'RETRY_WAIT' &&
+        retryRow?.error_class === 'RETRYABLE' &&
+        Boolean(retryRow?.next_retry_at) &&
+        rNonRetry.finalStatus === 'FAILED' &&
+        nonRetryRow?.error_class === 'NON_RETRYABLE' &&
+        nonRetryRow?.next_retry_at === null &&
+        rUncertain.finalStatus === 'FAILED' &&
+        uncertainRow?.error_class === 'UNCERTAIN' &&
+        uncertainRow?.next_retry_at === null &&
+        Boolean(uncertainRow?.dead_lettered_at) &&
+        firstEnq.deduplicated === false &&
+        secondEnq.deduplicated === true &&
+        firstEnq.message.id === secondEnq.message.id,
+      'Stage 2C: Retryable (429) schedules RETRY_WAIT, Non-retryable (400) dead-letters, UNCERTAIN never blind-resends, and duplicate idempotency keys deduplicate'
+    );
+  }
+
+  // =========================================================================
+  // STAGE 2D: VERCEL FRONTEND <-> RENDER BACKEND ARCHITECTURE ALIGNMENT
+  // =========================================================================
+  {
+    const { resolveApiBaseUrl, resolveApiUrl, resolveWebSocketUrl } = await import('../src/utils/runtimeUrls.ts');
+    const { parseConfiguredCorsOrigins } = await import('../server/utils/corsPolicy.ts');
+    const { buildRefreshCookieHeader } = await import('../server/services/tenant/sessionStore.ts');
+
+    const vercelRaw = fs.readFileSync(path.resolve(process.cwd(), 'vercel.json'), 'utf8');
+    const vercelCfg = JSON.parse(vercelRaw);
+    const rewrites: Array<{ source: string; destination: string }> = vercelCfg.rewrites || [];
+    const apiRewrite = rewrites.find(r => r.source === '/api/:path*');
+    const layoutsRewrite = rewrites.find(r => r.source === '/layouts/:path*');
+    const uploadsRewrite = rewrites.find(r => r.source === '/uploads/:path*');
+    const spaFallback = rewrites.find(r => r.destination === '/index.html');
+
+    assert(
+      !vercelRaw.includes('/api/index.ts') &&
+        !fs.existsSync(path.resolve(process.cwd(), 'api/index.ts')) &&
+        apiRewrite?.destination === 'https://nova-property-explorer.onrender.com/api/:path*' &&
+        layoutsRewrite?.destination === 'https://nova-property-explorer.onrender.com/layouts/:path*' &&
+        uploadsRewrite?.destination === 'https://nova-property-explorer.onrender.com/uploads/:path*' &&
+        spaFallback?.source === '/((?!api|layouts|uploads).*)',
+      'Stage 2D: vercel.json proxies /api, /layouts, and protected /uploads to Render, removes obsolete api/index.ts, and preserves SPA fallback'
+    );
+
+    // Shared API URL resolution + refresh endpoint consistency
+    const authRefreshSrc = fs.readFileSync(path.resolve(process.cwd(), 'src/services/authRefresh.ts'), 'utf8');
+    const apiClientSrc = fs.readFileSync(path.resolve(process.cwd(), 'src/services/api.ts'), 'utf8');
+    assert(
+      resolveApiBaseUrl('') === '/api' &&
+        resolveApiUrl('/saas/auth/refresh', '') === '/api/saas/auth/refresh' &&
+        resolveApiUrl('saas/auth/refresh', 'https://nova-property-explorer.onrender.com/') === 'https://nova-property-explorer.onrender.com/api/saas/auth/refresh' &&
+        resolveApiUrl('/crm/customers', 'https://nova-property-explorer.onrender.com/api/') === 'https://nova-property-explorer.onrender.com/api/crm/customers' &&
+        resolveApiUrl('https://other.example/x', '') === 'https://other.example/x' &&
+        authRefreshSrc.includes("resolveApiUrl('/saas/auth/refresh')") &&
+        apiClientSrc.includes('resolveApiUrl(endpoint)'),
+      'Stage 2D: Shared API URL resolver defaults to /api, supports VITE_API_BASE_URL, and keeps api.ts and authRefresh.ts consistent'
+    );
+
+    // WebSocket URL resolution (VITE_WS_BASE_URL vs same-origin fallback)
+    const wsProd = resolveWebSocketUrl('/ws/connect', 'tkt+1/2', { wsBaseUrl: 'wss://nova-property-explorer.onrender.com/' });
+    const wsFromHttps = resolveWebSocketUrl('/ws/connect', 'abc', { wsBaseUrl: 'https://nova-property-explorer.onrender.com' });
+    const wsSameOrigin = resolveWebSocketUrl('/ws/connect', 'abc', { wsBaseUrl: '', locationProtocol: 'https:', locationHost: 'nova-property-explorer.onrender.com' });
+    const wsLocalDev = resolveWebSocketUrl('/ws/connect', 'abc', { wsBaseUrl: '', locationProtocol: 'http:', locationHost: 'localhost:5173' });
+    assert(
+      wsProd === 'wss://nova-property-explorer.onrender.com/ws/connect?ticket=tkt%2B1%2F2' &&
+        wsFromHttps === 'wss://nova-property-explorer.onrender.com/ws/connect?ticket=abc' &&
+        wsSameOrigin === 'wss://nova-property-explorer.onrender.com/ws/connect?ticket=abc' &&
+        wsLocalDev === 'ws://localhost:5173/ws/connect?ticket=abc',
+      'Stage 2D: WebSocket URL resolver supports VITE_WS_BASE_URL and preserves same-origin fallback'
+    );
+
+    // CORS multi-origin parsing (Render + Vercel) + SameSite=Lax refresh cookie security preserved
+    const parsedCors = parseConfiguredCorsOrigins(
+      'https://nova-property-explorer.onrender.com, https://viyaan-ai.vercel.app',
+      'https://nova-property-explorer.onrender.com',
+      true
+    );
+    const cookieHeader = buildRefreshCookieHeader('sample_refresh_tok', true);
+    assert(
+      parsedCors.allowedOrigins.includes('https://nova-property-explorer.onrender.com') &&
+        parsedCors.allowedOrigins.includes('https://viyaan-ai.vercel.app') &&
+        parsedCors.invalidEntries.length === 0 &&
+        cookieHeader.includes('HttpOnly') &&
+        cookieHeader.includes('SameSite=Lax') &&
+        cookieHeader.includes('Secure') &&
+        !cookieHeader.includes('SameSite=None'),
+      'Stage 2D: Render CORS parses comma-separated Render + Vercel origins and refresh cookie preserves HttpOnly + SameSite=Lax + Secure'
+    );
+  }
 }

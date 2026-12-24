@@ -1,7 +1,8 @@
 import { Project, Property, LayoutPlan, Building, User, AuditLog, OrganizationSummary, TenantContextSummary } from '../types/models.ts';
 import { isExpiredAccessTokenResponse, refreshStaffAccessToken } from './authRefresh.ts';
+import { resolveApiBaseUrl, resolveApiUrl } from '../utils/runtimeUrls.ts';
 
-const API_BASE = '/api';
+const API_BASE = resolveApiBaseUrl();
 const AUTH_TOKEN_KEY = 'nova_auth_token';
 const ACTIVE_ORG_KEY = 'nova_active_org_id';
 const PUBLIC_WORKSPACE_KEY = 'nova_public_workspace_slug';
@@ -51,9 +52,7 @@ async function request<T = any>(
   retryCount = 0,
   didRefreshAuth = false
 ): Promise<T> {
-  const url = endpoint.startsWith('http') 
-    ? endpoint 
-    : `${API_BASE}${endpoint.startsWith('/') ? '' : '/'}${endpoint}`;
+  const url = resolveApiUrl(endpoint);
 
   const dedupeKey = retryCount === 0 && !didRefreshAuth ? buildInFlightGetKey(url, options) : null;
   if (dedupeKey) {

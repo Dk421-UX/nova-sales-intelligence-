@@ -17,6 +17,7 @@ import {
   X,
 } from 'lucide-react';
 import { portalApi } from '../../services/portalApi.ts';
+import { resolveWebSocketUrl } from '../../utils/runtimeUrls.ts';
 
 interface CustomerPortalViewProps {
   orgSlug: string;
@@ -123,8 +124,7 @@ export const CustomerPortalView: React.FC<CustomerPortalViewProps> = ({ orgSlug 
       try {
         const ticketRes = await portalApi.getWsTicket(orgSlug);
         if (cancelled) return;
-        const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-        const ws = new WebSocket(`${proto}//${window.location.host}${ticketRes.wsPath}?ticket=${encodeURIComponent(ticketRes.ticket)}`);
+        const ws = new WebSocket(resolveWebSocketUrl(ticketRes.wsPath, ticketRes.ticket));
         wsRef.current = ws;
         ws.onopen = () => { if (!cancelled) setWsConnected(true); };
         ws.onclose = () => {

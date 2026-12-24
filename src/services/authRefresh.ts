@@ -2,6 +2,8 @@
 // Uses the HttpOnly `viyaan_refresh_token` cookie via `credentials: 'include'` (never persists
 // staff refresh tokens in localStorage).
 
+import { resolveApiUrl } from '../utils/runtimeUrls.ts';
+
 const AUTH_TOKEN_KEY = 'nova_auth_token';
 let inFlightStaffRefresh: Promise<string | null> | null = null;
 
@@ -27,7 +29,7 @@ export async function refreshStaffAccessToken(): Promise<string | null> {
 
   inFlightStaffRefresh = (async () => {
     try {
-      const res = await fetch('/api/saas/auth/refresh', {
+      const res = await fetch(resolveApiUrl('/saas/auth/refresh'), {
         method: 'POST',
         credentials: 'include',
         headers: { 'Content-Type': 'application/json' },

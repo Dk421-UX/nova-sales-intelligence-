@@ -14,6 +14,7 @@ import {
 } from 'lucide-react';
 import { api } from '../../services/api.ts';
 import { connectApi } from '../../services/connectApi.ts';
+import { resolveWebSocketUrl } from '../../utils/runtimeUrls.ts';
 
 interface SharedInboxWorkspaceProps {
   organizationId?: string;
@@ -130,8 +131,7 @@ export const SharedInboxWorkspace: React.FC<SharedInboxWorkspaceProps> = ({
       try {
         const ticketRes = await connectApi.getWsTicket();
         if (cancelled || epoch !== epochRef.current) return;
-        const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-        const ws = new WebSocket(`${proto}//${window.location.host}${ticketRes.wsPath}?ticket=${encodeURIComponent(ticketRes.ticket)}`);
+        const ws = new WebSocket(resolveWebSocketUrl(ticketRes.wsPath, ticketRes.ticket));
         wsRef.current = ws;
         ws.onopen = () => {
           if (!cancelled) setWsConnected(true);
