@@ -8,7 +8,7 @@
     "dev:server": "cross-env NODE_ENV=development tsx watch server/index.ts",
     "dev:client": "vite",
     "build": "tsc && vite build",
-    "start": "cross-env NODE_ENV=production tsx server/index.ts",
+    "start": "NODE_ENV=production tsx server/index.ts",
     "worker:comm": "tsx server/workers/commWorker.ts",
     "test": "cross-env NODE_ENV=test tsx tests/runAllTests.ts",
     "postgres:migrate": "tsx scripts/postgres/migrate.ts",
