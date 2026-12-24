@@ -137,6 +137,66 @@ export function detectDeviceLabel(): string {
   return `${browser} on ${os}`;
 }
 
+export interface IosPushGuidanceState {
+  isIos: boolean;
+  isStandalone: boolean;
+  requiresHomeScreenInstall: boolean;
+}
+
+/**
+ * Detects iOS/iPadOS browsers that are NOT running as an installed Home Screen web app.
+ * Apple requires iOS/iPadOS web push to be enabled from an installed Home Screen PWA (iOS 16.4+).
+ * Returns `requiresHomeScreenInstall: false` on Android, desktop browsers, and installed iOS PWAs.
+ */
+export function detectIosPushGuidanceState(env?: {
+  userAgent?: string;
+  platform?: string;
+  maxTouchPoints?: number;
+  standalone?: boolean;
+  displayModeStandalone?: boolean;
+}): IosPushGuidanceState {
+  const ua =
+    env?.userAgent !== undefined
+      ? env.userAgent
+      : typeof navigator !== 'undefined'
+        ? navigator.userAgent || ''
+        : '';
+  const platform =
+    env?.platform !== undefined
+      ? env.platform
+      : typeof navigator !== 'undefined'
+        ? navigator.platform || ''
+        : '';
+  const maxTouchPoints =
+    env?.maxTouchPoints !== undefined
+      ? env.maxTouchPoints
+      : typeof navigator !== 'undefined'
+        ? Number(navigator.maxTouchPoints || 0)
+        : 0;
+
+  const isIosUa = /iPhone|iPad|iPod/i.test(ua);
+  const isIpadOsDesktopUa = platform === 'MacIntel' && maxTouchPoints > 1;
+  const isIos = isIosUa || isIpadOsDesktopUa;
+
+  const navStandalone =
+    env?.standalone !== undefined
+      ? Boolean(env.standalone)
+      : typeof navigator !== 'undefined' && Boolean((navigator as any).standalone === true);
+  const mediaStandalone =
+    env?.displayModeStandalone !== undefined
+      ? Boolean(env.displayModeStandalone)
+      : typeof window !== 'undefined' &&
+        typeof window.matchMedia === 'function' &&
+        window.matchMedia('(display-mode: standalone)').matches;
+
+  const isStandalone = navStandalone || mediaStandalone;
+  return {
+    isIos,
+    isStandalone,
+    requiresHomeScreenInstall: isIos && !isStandalone,
+  };
+}
+
 export async function registerNotificationServiceWorker(): Promise<ServiceWorkerRegistration> {
   if (!isWebPushSupported()) {
     throw new Error('This browser does not support Web Push Notifications (Service Worker + PushManager required).');
@@ -148,7 +208,9 @@ export async function registerNotificationServiceWorker(): Promise<ServiceWorker
 
 export async function getCurrentBrowserPushSubscription(): Promise<PushSubscription | null> {
   if (!isWebPushSupported()) return null;
-  const reg = await navigator.serviceWorker.getRegistration('/sw.js');
+  const reg =
+    (await navigator.serviceWorker.getRegistration('/')) ||
+    (await navigator.serviceWorker.getRegistration('/sw.js'));
   if (!reg?.pushManager) return null;
   return reg.pushManager.getSubscription();
 }

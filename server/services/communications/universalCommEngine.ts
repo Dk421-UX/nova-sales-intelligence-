@@ -12,7 +12,7 @@ import { TenantDomainError } from '../tenant/types.ts';
 import { decryptProviderSecret } from './providers/credentialVault.ts';
 import { getProviderAdapter, resolveProviderForDispatch } from './providers/providerRegistry.ts';
 import { DecryptedProviderRuntimeConfig, ExecutionChannelType, ProviderName } from './providers/types.ts';
-import { webPushService } from './webPushService.ts';
+import { issuePushTelemetryToken, webPushService } from './webPushService.ts';
 
 export type UniversalCommChannel = 'WHATSAPP' | 'SMS' | 'TELEGRAM' | 'EMAIL' | 'WEB_PUSH';
 export type OutboxMessageStatus =
@@ -811,6 +811,13 @@ export const universalCommEngine = {
             : 'SIMULATED_REJECTED';
       errorMessage = `Simulated ${opts.simulateFailure} provider error.`;
     } else if (msg.channel === 'WEB_PUSH') {
+      let telemetryToken: string | null = null;
+      try {
+        telemetryToken = issuePushTelemetryToken({
+          organizationId: msg.organizationId,
+          messageId: msg.id,
+        });
+      } catch {}
       const res = await webPushService.dispatchWebPush({
         organizationId: msg.organizationId,
         endpoint: msg.recipientAddress,
@@ -824,7 +831,10 @@ export const universalCommEngine = {
         icon: typeof msg.payload?.icon === 'string' ? msg.payload.icon : null,
         category: typeof msg.payload?.category === 'string' ? msg.payload.category : null,
         playSound: Boolean(msg.payload?.playSound),
-        isMock: process.env.NODE_ENV === 'test' || msg.providerName.includes('mock'),
+        urgency: 'high',
+        telemetryToken,
+        isMock: (process.env.NODE_ENV === 'test' && !opts?.fetchImpl) || msg.providerName.includes('mock'),
+        fetchImpl: opts?.fetchImpl,
       });
       accepted = res.accepted;
       pushExpired = Boolean(res.invalidSubscription || res.pushDeliveryStatus === 'EXPIRED');
@@ -964,14 +974,21 @@ export const universalCommEngine = {
                WHERE id = $4 AND organization_id = $5::uuid`,
               [nextAttempt, providerMessageId, now, msg.id, msg.organizationId]
             );
+            const acceptedMeta =
+              msg.channel === 'WEB_PUSH'
+                ? JSON.stringify({ telemetryEvent: 'PUSH_PROVIDER_ACCEPTED', providerMessageId })
+                : '{}';
             await db.query(
               `INSERT INTO comm_outbox_events (id, organization_id, message_id, previous_status, new_status, event_source, detail, metadata_json, created_at)
-               VALUES ($1, $2::uuid, $3, 'PROCESSING', 'SENT', 'WORKER_DISPATCH', $4, '{}'::jsonb, $5::timestamptz)`,
+               VALUES ($1, $2::uuid, $3, 'PROCESSING', 'SENT', 'WORKER_DISPATCH', $4, $5::jsonb, $6::timestamptz)`,
               [
                 `coev_${crypto.randomUUID().slice(0, 12)}`,
                 msg.organizationId,
                 msg.id,
-                `Provider accepted submission (providerMessageId=${providerMessageId || 'n/a'}). Awaiting delivery receipt.`,
+                msg.channel === 'WEB_PUSH'
+                  ? `Push provider accepted request (providerMessageId=${providerMessageId || 'n/a'}). Actual display awaits service worker delivery.`
+                  : `Provider accepted submission (providerMessageId=${providerMessageId || 'n/a'}). Awaiting delivery receipt.`,
+                acceptedMeta,
                 now,
               ]
             );
@@ -1049,9 +1066,13 @@ export const universalCommEngine = {
               msg.organizationId,
             ]
           );
+          const rejectedMeta =
+            msg.channel === 'WEB_PUSH'
+              ? JSON.stringify({ telemetryEvent: 'PUSH_PROVIDER_REJECTED', errorCode, expired: pushExpired })
+              : '{}';
           await db.query(
             `INSERT INTO comm_outbox_events (id, organization_id, message_id, previous_status, new_status, event_source, detail, metadata_json, created_at)
-             VALUES ($1, $2::uuid, $3, 'PROCESSING', $4, 'WORKER_DISPATCH', $5, '{}'::jsonb, $6::timestamptz)`,
+             VALUES ($1, $2::uuid, $3, 'PROCESSING', $4, 'WORKER_DISPATCH', $5, $6::jsonb, $7::timestamptz)`,
             [
               `coev_${crypto.randomUUID().slice(0, 12)}`,
               msg.organizationId,
@@ -1060,6 +1081,7 @@ export const universalCommEngine = {
               canRetry
                 ? `Retryable failure (${errorCode}); scheduled retry #${nextAttempt} at ${nextRetryAt}`
                 : `Dead-lettered after ${nextAttempt} attempt(s): ${errorMessage}`,
+              rejectedMeta,
               now,
             ]
           );
@@ -1115,7 +1137,11 @@ export const universalCommEngine = {
           previousStatus: 'PROCESSING',
           newStatus: 'SENT',
           eventSource: 'WORKER_DISPATCH',
-          detail: `Provider accepted submission (providerMessageId=${providerMessageId || 'n/a'}). Awaiting delivery receipt.`,
+          detail:
+            msg.channel === 'WEB_PUSH'
+              ? `Push provider accepted request (providerMessageId=${providerMessageId || 'n/a'}). Actual display awaits service worker delivery.`
+              : `Provider accepted submission (providerMessageId=${providerMessageId || 'n/a'}). Awaiting delivery receipt.`,
+          metadata: msg.channel === 'WEB_PUSH' ? { telemetryEvent: 'PUSH_PROVIDER_ACCEPTED', providerMessageId } : undefined,
         });
 
         // Synchronize linked business_update_deliveries & Customer 360 timeline without duplicating events
@@ -1202,6 +1228,10 @@ export const universalCommEngine = {
         detail: canRetry
           ? `Retryable failure (${errorCode}); scheduled retry #${nextAttempt} at ${nextRetryAt}`
           : `Dead-lettered after ${nextAttempt} attempt(s): ${errorMessage}`,
+        metadata:
+          msg.channel === 'WEB_PUSH'
+            ? { telemetryEvent: 'PUSH_PROVIDER_REJECTED', errorCode, expired: pushExpired }
+            : undefined,
       });
 
       try {

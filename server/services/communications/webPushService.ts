@@ -10,12 +10,235 @@
  * - Supports both Customer Relationship Space subscriptions and Staff CRM multi-device subscriptions.
  */
 import crypto from 'crypto';
+import { config } from '../../config.ts';
 import { getDb } from '../../db/database.ts';
 import { isPostgresEnabled } from '../../db/postgres/pool.ts';
 import { withPostgresTransaction } from '../../db/postgres/transaction.ts';
 import { assertStaffContext, runScopedRead, runScopedWrite, ScopeContext } from '../../repositories/types.ts';
-import { TenantDomainError } from '../tenant/types.ts';
+import { isValidUuid, TenantDomainError } from '../tenant/types.ts';
 import { assertSsrfSafeOutboundUrl, validateOutboundUrlSyntax } from '../../utils/ssrfGuard.ts';
+
+export type WebPushUrgency = 'very-low' | 'low' | 'normal' | 'high';
+
+export type PushTelemetryEventType =
+  | 'PUSH_PROVIDER_ACCEPTED'
+  | 'PUSH_PROVIDER_REJECTED'
+  | 'SERVICE_WORKER_RECEIVED'
+  | 'NOTIFICATION_DISPLAY_REQUEST_SUCCEEDED'
+  | 'NOTIFICATION_CLICKED';
+
+export type ClientPushTelemetryEventType =
+  | 'SERVICE_WORKER_RECEIVED'
+  | 'NOTIFICATION_DISPLAY_REQUEST_SUCCEEDED'
+  | 'NOTIFICATION_CLICKED';
+
+export const ALLOWED_CLIENT_PUSH_TELEMETRY_EVENTS: ReadonlySet<ClientPushTelemetryEventType> = new Set([
+  'SERVICE_WORKER_RECEIVED',
+  'NOTIFICATION_DISPLAY_REQUEST_SUCCEEDED',
+  'NOTIFICATION_CLICKED',
+]);
+
+export const DEFAULT_PUBLIC_NOTIFICATION_ICON = '/viyaan-ai-logo.png';
+export const DEFAULT_PUBLIC_NOTIFICATION_BADGE = '/push-badge.png';
+export const MAX_WEB_PUSH_ENCRYPTED_BYTES = 4096;
+const MAX_WEB_PUSH_PLAINTEXT_BYTES = 3600;
+
+/**
+ * Ensures notification icons always resolve to safe, publicly accessible assets.
+ * Explicitly blocks `/uploads/*` (which returns HTTP 403), `javascript:`, `data:`, and non-HTTPS URLs.
+ */
+export function sanitizePublicNotificationIconUrl(rawUrl?: string | null): string {
+  const raw = String(rawUrl || '').trim();
+  if (!raw || /[\r\n\0]/.test(raw) || raw.length > 300) {
+    return DEFAULT_PUBLIC_NOTIFICATION_ICON;
+  }
+  if (raw.startsWith('/')) {
+    if (raw.startsWith('//') || /^\/uploads(?:\/|$)/i.test(raw)) {
+      return DEFAULT_PUBLIC_NOTIFICATION_ICON;
+    }
+    return raw;
+  }
+  try {
+    const parsed = new URL(raw);
+    if (parsed.protocol !== 'https:' || /^\/uploads(?:\/|$)/i.test(parsed.pathname)) {
+      return DEFAULT_PUBLIC_NOTIFICATION_ICON;
+    }
+    return parsed.href;
+  } catch {
+    return DEFAULT_PUBLIC_NOTIFICATION_ICON;
+  }
+}
+
+/**
+ * Strips secrets, URLs, tokens, and newlines from upstream push provider error bodies.
+ */
+export function sanitizePushProviderError(rawBody: string, status: number): string {
+  const cleaned = String(rawBody || '')
+    .replace(/[\r\n\t]+/g, ' ')
+    .replace(/https?:\/\/\S+/gi, '[redacted-url]')
+    .replace(/\b(Bearer|vapid)\s+\S+/gi, '[redacted-auth]')
+    .replace(/[A-Za-z0-9_-]{48,}/g, '[redacted-token]')
+    .replace(/\s{2,}/g, ' ')
+    .trim()
+    .slice(0, 160);
+  return cleaned
+    ? `Web Push endpoint returned HTTP ${status}: ${cleaned}`
+    : `Web Push endpoint returned HTTP ${status}.`;
+}
+
+function truncateUtf8ToBytes(str: string, maxBytes: number): string {
+  if (maxBytes <= 0) return '';
+  if (Buffer.byteLength(str, 'utf8') <= maxBytes) return str;
+  const ellipsis = '…';
+  const target = Math.max(0, maxBytes - Buffer.byteLength(ellipsis, 'utf8'));
+  let out = '';
+  let used = 0;
+  for (const ch of str) {
+    const b = Buffer.byteLength(ch, 'utf8');
+    if (used + b > target) break;
+    out += ch;
+    used += b;
+  }
+  return out + ellipsis;
+}
+
+/**
+ * Builds a Web Push JSON payload guaranteed to stay within safe plaintext bounds
+ * so the RFC 8291 `aes128gcm` ciphertext stays strictly <= 4096 bytes.
+ */
+export function buildSafeWebPushPayloadJson(input: {
+  title: string;
+  body: string;
+  url?: string | null;
+  tag?: string | null;
+  icon?: string | null;
+  badge?: string | null;
+  category?: string | null;
+  playSound?: boolean;
+  telemetryToken?: string | null;
+}): string {
+  const safeIcon = sanitizePublicNotificationIconUrl(input.icon);
+  const safeBadge = sanitizePublicNotificationIconUrl(input.badge || DEFAULT_PUBLIC_NOTIFICATION_BADGE);
+  const baseObj: Record<string, unknown> = {
+    title: String(input.title || 'VIYAAN AI Notification').slice(0, 180),
+    body: String(input.body || ''),
+    url: typeof input.url === 'string' && input.url.trim() ? input.url.trim().slice(0, 300) : '/',
+    icon: safeIcon,
+    badge: safeBadge,
+    category: input.category || 'systemAlert',
+    playSound: Boolean(input.playSound),
+    sentAt: new Date().toISOString(),
+  };
+  if (input.tag) baseObj.tag = String(input.tag).slice(0, 120);
+  if (input.telemetryToken) baseObj.telemetryToken = String(input.telemetryToken);
+
+  let serialized = JSON.stringify(baseObj);
+  if (Buffer.byteLength(serialized, 'utf8') <= MAX_WEB_PUSH_PLAINTEXT_BYTES) {
+    return serialized;
+  }
+
+  // Fit body cleanly within remaining byte budget
+  const overheadBytes = Buffer.byteLength(JSON.stringify({ ...baseObj, body: '' }), 'utf8');
+  const bodyBudget = Math.max(0, MAX_WEB_PUSH_PLAINTEXT_BYTES - overheadBytes);
+  baseObj.body = truncateUtf8ToBytes(String(baseObj.body || ''), bodyBudget);
+  serialized = JSON.stringify(baseObj);
+  if (Buffer.byteLength(serialized, 'utf8') <= MAX_WEB_PUSH_PLAINTEXT_BYTES) {
+    return serialized;
+  }
+
+  // Last resort: truncate title as well
+  const titleOverhead = Buffer.byteLength(JSON.stringify({ ...baseObj, title: '' }), 'utf8');
+  baseObj.title = truncateUtf8ToBytes(String(baseObj.title || ''), Math.max(16, MAX_WEB_PUSH_PLAINTEXT_BYTES - titleOverhead));
+  return JSON.stringify(baseObj);
+}
+
+function getPushTelemetrySigningKey(): Buffer {
+  const rawSecret = String(process.env.RELATIONSHIP_LINK_SECRET || config.jwtSecret || '').trim();
+  if (!rawSecret) {
+    throw new Error('Push telemetry signing secret is not configured.');
+  }
+  return crypto.createHash('sha256').update('viyaan_push_telemetry_v1:').update(rawSecret).digest();
+}
+
+/**
+ * Issues a short-lived, opaque, HMAC-SHA256 signed receipt token for service-worker telemetry.
+ * Contains ONLY messageId, organizationId, expiry, and random nonce — ZERO customer IDs or endpoints.
+ */
+export function issuePushTelemetryToken(input: {
+  organizationId: string;
+  messageId: string;
+  ttlSeconds?: number;
+  nowSec?: number;
+}): string {
+  const nowSec = input.nowSec ?? Math.floor(Date.now() / 1000);
+  const ttl = Math.min(72 * 3600, Math.max(60, input.ttlSeconds ?? 48 * 3600));
+  const payload = {
+    m: String(input.messageId),
+    o: String(input.organizationId),
+    exp: nowSec + ttl,
+    jti: crypto.randomBytes(12).toString('base64url'),
+  };
+  const payloadB64 = Buffer.from(JSON.stringify(payload), 'utf8').toString('base64url');
+  const sig = crypto
+    .createHmac('sha256', getPushTelemetrySigningKey())
+    .update(payloadB64)
+    .digest('base64url');
+  return `${payloadB64}.${sig}`;
+}
+
+export function verifyPushTelemetryToken(
+  token: string,
+  nowSec = Math.floor(Date.now() / 1000)
+):
+  | { valid: true; messageId: string; organizationId: string; jti: string; exp: number }
+  | { valid: false; reason: string } {
+  const raw = String(token || '').trim();
+  const dot = raw.indexOf('.');
+  if (dot <= 0 || dot === raw.length - 1 || raw.indexOf('.', dot + 1) !== -1) {
+    return { valid: false, reason: 'MALFORMED_TOKEN' };
+  }
+  const payloadB64 = raw.slice(0, dot);
+  const sigB64 = raw.slice(dot + 1);
+  let expectedSig: Buffer;
+  let actualSig: Buffer;
+  try {
+    expectedSig = crypto.createHmac('sha256', getPushTelemetrySigningKey()).update(payloadB64).digest();
+    actualSig = Buffer.from(sigB64, 'base64url');
+  } catch {
+    return { valid: false, reason: 'INVALID_SIGNATURE_ENCODING' };
+  }
+  if (expectedSig.length !== actualSig.length || !crypto.timingSafeEqual(expectedSig, actualSig)) {
+    return { valid: false, reason: 'INVALID_SIGNATURE' };
+  }
+  let parsed: any;
+  try {
+    parsed = JSON.parse(Buffer.from(payloadB64, 'base64url').toString('utf8'));
+  } catch {
+    return { valid: false, reason: 'INVALID_PAYLOAD' };
+  }
+  if (
+    !parsed ||
+    typeof parsed.m !== 'string' ||
+    !parsed.m ||
+    typeof parsed.o !== 'string' ||
+    !isValidUuid(parsed.o) ||
+    typeof parsed.jti !== 'string' ||
+    !parsed.jti ||
+    typeof parsed.exp !== 'number'
+  ) {
+    return { valid: false, reason: 'INVALID_CLAIMS' };
+  }
+  if (parsed.exp <= nowSec) {
+    return { valid: false, reason: 'TOKEN_EXPIRED' };
+  }
+  return {
+    valid: true,
+    messageId: parsed.m,
+    organizationId: parsed.o,
+    jti: parsed.jti,
+    exp: parsed.exp,
+  };
+}
 
 export interface VapidKeyPair {
   publicKeyBase64Url: string;
@@ -1039,6 +1262,152 @@ export const webPushService = {
     return next;
   },
 
+  async touchSubscriptionDelivered(organizationId: string, endpoint: string) {
+    const now = new Date().toISOString();
+    if (isPostgresEnabled()) {
+      try {
+        await withPostgresTransaction({ tenantContext: { organizationId, source: 'system' } }, async db => {
+          await db.query(
+            `UPDATE customer_web_push_subscriptions
+             SET last_delivered_at = $3::timestamptz, last_error = NULL, updated_at = $3::timestamptz
+             WHERE organization_id = $1::uuid AND endpoint = $2 AND status = 'ACTIVE'`,
+            [organizationId, endpoint, now]
+          );
+          try {
+            await db.query(`SAVEPOINT sp_staff_push_deliv`);
+            await db.query(
+              `UPDATE staff_web_push_subscriptions
+               SET last_delivered_at = $3::timestamptz, last_error = NULL, updated_at = $3::timestamptz
+               WHERE organization_id = $1::uuid AND endpoint = $2 AND status = 'ACTIVE'`,
+              [organizationId, endpoint, now]
+            );
+            await db.query(`RELEASE SAVEPOINT sp_staff_push_deliv`);
+          } catch {
+            try { await db.query(`ROLLBACK TO SAVEPOINT sp_staff_push_deliv`); } catch {}
+          }
+        });
+      } catch {}
+      return;
+    }
+    try {
+      const db = getDb();
+      db.prepare(
+        `UPDATE customer_web_push_subscriptions
+         SET last_delivered_at = ?, last_error = NULL, updated_at = ?
+         WHERE organization_id = ? AND endpoint = ? AND status = 'ACTIVE'`
+      ).run(now, now, organizationId, endpoint);
+      try {
+        db.prepare(
+          `UPDATE staff_web_push_subscriptions
+           SET last_delivered_at = ?, last_error = NULL, updated_at = ?
+           WHERE organization_id = ? AND endpoint = ? AND status = 'ACTIVE'`
+        ).run(now, now, organizationId, endpoint);
+      } catch {}
+    } catch {}
+  },
+
+  /**
+   * Records authenticated, replay-protected client/service-worker push telemetry events
+   * (`SERVICE_WORKER_RECEIVED`, `NOTIFICATION_DISPLAY_REQUEST_SUCCEEDED`, `NOTIFICATION_CLICKED`).
+   * Strictly scoped to the organizationId & messageId signed inside the receipt token.
+   */
+  async recordClientPushTelemetry(input: {
+    receiptToken: string;
+    event: string;
+    nowSec?: number;
+  }): Promise<{
+    accepted: boolean;
+    deduplicated: boolean;
+    event?: ClientPushTelemetryEventType;
+    reason?: string;
+  }> {
+    if (!ALLOWED_CLIENT_PUSH_TELEMETRY_EVENTS.has(input.event as ClientPushTelemetryEventType)) {
+      return { accepted: false, deduplicated: false, reason: 'UNSUPPORTED_TELEMETRY_EVENT' };
+    }
+    const verified = verifyPushTelemetryToken(input.receiptToken, input.nowSec);
+    if (!verified.valid) {
+      return { accepted: false, deduplicated: false, reason: verified.reason };
+    }
+
+    const eventType = input.event as ClientPushTelemetryEventType;
+    const providerEventId = `ptel:${verified.jti}:${eventType}`;
+    const now = new Date().toISOString();
+    const detail =
+      eventType === 'SERVICE_WORKER_RECEIVED'
+        ? 'Service worker received push payload.'
+        : eventType === 'NOTIFICATION_DISPLAY_REQUEST_SUCCEEDED'
+          ? 'Service worker showNotification() request resolved (OS banner visibility depends on device settings).'
+          : 'Recipient clicked the browser notification.';
+
+    if (isPostgresEnabled()) {
+      return withPostgresTransaction(
+        { tenantContext: { organizationId: verified.organizationId, source: 'system' } },
+        async db => {
+          const msgRes = await db.query<{ status: string }>(
+            `SELECT status FROM comm_outbox_messages WHERE id = $1 AND organization_id = $2::uuid LIMIT 1`,
+            [verified.messageId, verified.organizationId]
+          );
+          if (!msgRes.rows[0]) {
+            return { accepted: false, deduplicated: false, reason: 'MESSAGE_NOT_FOUND' };
+          }
+          const insRes = await db.query<{ id: string }>(
+            `INSERT INTO comm_outbox_events (
+               id, organization_id, message_id, previous_status, new_status, event_source, provider_event_id, detail, metadata_json, created_at
+             ) VALUES ($1, $2::uuid, $3, $4, $5, 'SERVICE_WORKER', $6, $7, $8::jsonb, $9::timestamptz)
+             ON CONFLICT (organization_id, provider_event_id) WHERE provider_event_id IS NOT NULL DO NOTHING
+             RETURNING id`,
+            [
+              `coev_${crypto.randomUUID().slice(0, 12)}`,
+              verified.organizationId,
+              verified.messageId,
+              msgRes.rows[0].status,
+              eventType,
+              providerEventId,
+              detail,
+              JSON.stringify({ telemetryEvent: eventType }),
+              now,
+            ]
+          );
+          return { accepted: true, deduplicated: insRes.rows.length === 0, event: eventType };
+        }
+      );
+    }
+
+    const db = getDb();
+    const msgRow = db
+      .prepare(`SELECT status FROM comm_outbox_messages WHERE id = ? AND organization_id = ? LIMIT 1`)
+      .get(verified.messageId, verified.organizationId) as { status: string } | undefined;
+    if (!msgRow) {
+      return { accepted: false, deduplicated: false, reason: 'MESSAGE_NOT_FOUND' };
+    }
+    const existing = db
+      .prepare(
+        `SELECT id FROM comm_outbox_events
+         WHERE organization_id = ? AND message_id = ? AND provider_event_id = ?
+         LIMIT 1`
+      )
+      .get(verified.organizationId, verified.messageId, providerEventId);
+    if (existing) {
+      return { accepted: true, deduplicated: true, event: eventType };
+    }
+    db.prepare(
+      `INSERT INTO comm_outbox_events (
+         id, organization_id, message_id, previous_status, new_status, event_source, provider_event_id, detail, metadata_json, created_at
+       ) VALUES (?, ?, ?, ?, ?, 'SERVICE_WORKER', ?, ?, ?, ?)`
+    ).run(
+      `coev_${crypto.randomUUID().slice(0, 12)}`,
+      verified.organizationId,
+      verified.messageId,
+      msgRow.status,
+      eventType,
+      providerEventId,
+      detail,
+      JSON.stringify({ telemetryEvent: eventType }),
+      now
+    );
+    return { accepted: true, deduplicated: false, event: eventType };
+  },
+
   // =========================================================================
   // ENCRYPTED RFC 8291 + VAPID WEB PUSH DISPATCH
   // =========================================================================
@@ -1054,13 +1423,17 @@ export const webPushService = {
     url?: string | null;
     tag?: string | null;
     icon?: string | null;
+    badge?: string | null;
     category?: string | null;
     playSound?: boolean;
+    urgency?: WebPushUrgency;
+    telemetryToken?: string | null;
     isMock?: boolean;
     fetchImpl?: typeof fetch;
   }): Promise<{
     accepted: boolean;
     pushDeliveryStatus: 'ACCEPTED_BY_PUSH_SERVICE' | 'EXPIRED' | 'FAILED';
+    telemetryEvent: 'PUSH_PROVIDER_ACCEPTED' | 'PUSH_PROVIDER_REJECTED';
     providerMessageId: string | null;
     invalidSubscription?: boolean;
     failureClass?: 'RETRYABLE' | 'NON_RETRYABLE';
@@ -1073,6 +1446,7 @@ export const webPushService = {
         return {
           accepted: false,
           pushDeliveryStatus: 'EXPIRED',
+          telemetryEvent: 'PUSH_PROVIDER_REJECTED',
           providerMessageId: null,
           invalidSubscription: true,
           failureClass: 'NON_RETRYABLE',
@@ -1083,6 +1457,7 @@ export const webPushService = {
       return {
         accepted: true,
         pushDeliveryStatus: 'ACCEPTED_BY_PUSH_SERVICE',
+        telemetryEvent: 'PUSH_PROVIDER_ACCEPTED',
         providerMessageId: `wpush_mock_${crypto.randomUUID().slice(0, 10)}`,
       };
     }
@@ -1092,6 +1467,7 @@ export const webPushService = {
       return {
         accepted: false,
         pushDeliveryStatus: 'FAILED',
+        telemetryEvent: 'PUSH_PROVIDER_REJECTED',
         providerMessageId: null,
         failureClass: 'NON_RETRYABLE',
         errorCode: 'VAPID_NOT_CONFIGURED',
@@ -1099,7 +1475,7 @@ export const webPushService = {
       };
     }
 
-    // Resolve client encryption keys (p256dh + authSecret) if caller didn't pass them directly
+    // Resolve client encryption keys (p256dh + authSecret) from subscription store when not passed directly
     let p256dh = input.p256dh || null;
     let authSecret = input.authSecret || null;
     if (!p256dh || !authSecret) {
@@ -1114,6 +1490,7 @@ export const webPushService = {
       return {
         accepted: false,
         pushDeliveryStatus: 'FAILED',
+        telemetryEvent: 'PUSH_PROVIDER_REJECTED',
         providerMessageId: null,
         failureClass: 'NON_RETRYABLE',
         errorCode: 'PUSH_ENCRYPTION_KEYS_MISSING',
@@ -1121,15 +1498,16 @@ export const webPushService = {
       };
     }
 
-    const payloadJson = JSON.stringify({
+    const payloadJson = buildSafeWebPushPayloadJson({
       title: input.title,
       body: input.body,
-      url: input.url || '/',
-      tag: input.tag || undefined,
-      icon: input.icon || '/viyaan-ai-logo.png',
-      category: input.category || 'systemAlert',
-      playSound: Boolean(input.playSound),
-      sentAt: new Date().toISOString(),
+      url: input.url,
+      tag: input.tag,
+      icon: input.icon,
+      badge: input.badge,
+      category: input.category,
+      playSound: input.playSound,
+      telemetryToken: input.telemetryToken,
     });
 
     let encryptedBody: Buffer;
@@ -1143,10 +1521,23 @@ export const webPushService = {
       return {
         accepted: false,
         pushDeliveryStatus: 'FAILED',
+        telemetryEvent: 'PUSH_PROVIDER_REJECTED',
         providerMessageId: null,
         failureClass: 'NON_RETRYABLE',
         errorCode: 'PUSH_ENCRYPTION_ERROR',
         errorMessage: String(encErr?.message || 'Failed to encrypt Web Push payload.').slice(0, 180),
+      };
+    }
+
+    if (encryptedBody.length > MAX_WEB_PUSH_ENCRYPTED_BYTES) {
+      return {
+        accepted: false,
+        pushDeliveryStatus: 'FAILED',
+        telemetryEvent: 'PUSH_PROVIDER_REJECTED',
+        providerMessageId: null,
+        failureClass: 'NON_RETRYABLE',
+        errorCode: 'PUSH_PAYLOAD_TOO_LARGE',
+        errorMessage: `Encrypted Web Push payload (${encryptedBody.length} bytes) exceeds 4096-byte RFC 8291 limit.`,
       };
     }
 
@@ -1156,6 +1547,7 @@ export const webPushService = {
       publicKeyBase64Url: vapid.publicKey,
       privateKeyPem: vapid.privateKeyPem,
     });
+    const urgency: WebPushUrgency = input.urgency || 'high';
     const doFetch = input.fetchImpl || fetch;
     try {
       await assertSsrfSafeOutboundUrl(input.endpoint, {
@@ -1170,7 +1562,7 @@ export const webPushService = {
         signal: AbortSignal.timeout(8000),
         headers: {
           TTL: '86400',
-          Urgency: 'normal',
+          Urgency: urgency,
           Authorization: authHeader,
           'Content-Encoding': 'aes128gcm',
           'Content-Type': 'application/octet-stream',
@@ -1180,36 +1572,45 @@ export const webPushService = {
       });
 
       if (res.status === 404 || res.status === 410) {
-        await this.markSubscriptionInvalid(input.organizationId, input.endpoint, `Push service returned HTTP ${res.status}`);
+        const rawErr = await res.text().catch(() => '');
+        const safeErr = sanitizePushProviderError(rawErr, res.status);
+        await this.markSubscriptionInvalid(input.organizationId, input.endpoint, safeErr);
         return {
           accepted: false,
           pushDeliveryStatus: 'EXPIRED',
+          telemetryEvent: 'PUSH_PROVIDER_REJECTED',
           providerMessageId: null,
           invalidSubscription: true,
           failureClass: 'NON_RETRYABLE',
           errorCode: `PUSH_HTTP_${res.status}`,
-          errorMessage: `Subscription expired or invalid (HTTP ${res.status}); marked INVALID.`,
+          errorMessage: safeErr,
         };
       }
       if (!res.ok) {
+        const rawErr = await res.text().catch(() => '');
+        const safeErr = sanitizePushProviderError(rawErr, res.status);
         return {
           accepted: false,
           pushDeliveryStatus: 'FAILED',
+          telemetryEvent: 'PUSH_PROVIDER_REJECTED',
           providerMessageId: null,
           failureClass: res.status === 429 || res.status >= 500 ? 'RETRYABLE' : 'NON_RETRYABLE',
           errorCode: `PUSH_HTTP_${res.status}`,
-          errorMessage: `Web Push endpoint returned HTTP ${res.status}.`,
+          errorMessage: safeErr,
         };
       }
+      await this.touchSubscriptionDelivered(input.organizationId, input.endpoint);
       return {
         accepted: true,
         pushDeliveryStatus: 'ACCEPTED_BY_PUSH_SERVICE',
+        telemetryEvent: 'PUSH_PROVIDER_ACCEPTED',
         providerMessageId: res.headers.get('location') || `wpush_${Date.now()}`,
       };
     } catch (err: any) {
       return {
         accepted: false,
         pushDeliveryStatus: 'FAILED',
+        telemetryEvent: 'PUSH_PROVIDER_REJECTED',
         providerMessageId: null,
         failureClass: 'RETRYABLE',
         errorCode: 'PUSH_NETWORK_ERROR',

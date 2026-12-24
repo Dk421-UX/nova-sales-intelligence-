@@ -21,8 +21,10 @@ import { api } from '../../services/api.ts';
 import {
   createPushOperationCoordinator,
   detectDeviceLabel,
+  detectIosPushGuidanceState,
   ensureBrowserPushSubscription,
   getBrowserNotificationPermission,
+  getCurrentBrowserPushSubscription,
   isWebPushSupported,
   reconcileBrowserPushSubscription,
   syncRotatedPushSubscription,
@@ -78,6 +80,7 @@ export const CustomerRelationshipSpaceView: React.FC<CustomerRelationshipSpaceVi
   const [pushMessage, setPushMessage] = useState<string | null>(null);
   const [pushMessageTone, setPushMessageTone] = useState<'info' | 'success' | 'warning' | 'error'>('info');
   const [browserSupported] = useState<boolean>(() => isWebPushSupported());
+  const [iosPushGuidance] = useState(() => detectIosPushGuidanceState());
   const [browserPermission, setBrowserPermission] = useState<NotificationPermission | 'unsupported'>(() =>
     getBrowserNotificationPermission()
   );
@@ -363,13 +366,10 @@ export const CustomerRelationshipSpaceView: React.FC<CustomerRelationshipSpaceVi
     try {
       const { isLatest } = await pushCoordinatorRef.current.run(async () => {
         let endpoint: string | undefined;
-        if (typeof navigator !== 'undefined' && 'serviceWorker' in navigator) {
-          const reg = await navigator.serviceWorker.getRegistration('/sw.js');
-          const sub = await reg?.pushManager?.getSubscription();
-          if (sub) {
-            endpoint = sub.endpoint;
-            await sub.unsubscribe().catch(() => {});
-          }
+        const sub = await getCurrentBrowserPushSubscription();
+        if (sub) {
+          endpoint = sub.endpoint;
+          await sub.unsubscribe().catch(() => {});
         }
         await api.unsubscribePublicSpacePush(token, endpoint);
         sessionSyncedEndpointRef.current = null;
@@ -610,13 +610,38 @@ export const CustomerRelationshipSpaceView: React.FC<CustomerRelationshipSpaceVi
             <p style={{ margin: 0, fontSize: '0.84rem', color: '#cbd5e1', lineHeight: 1.5 }}>
               {pushActive
                 ? `You will receive important updates from ${org.displayName} directly on your subscribed device (${activeDeviceCount} active).`
-                : !browserSupported
-                  ? `Your current browser does not support push alerts, but all updates from ${org.displayName} will always appear right here.`
-                  : !vapidPublicKey || vapidPublicKey.trim().length < 80
-                    ? `Browser push alerts are currently unavailable for this workspace. You can check all updates from ${org.displayName} right here anytime.`
-                    : `Receive important updates from ${org.displayName} about your projects, bookings and other information relevant to you.`}
+                : iosPushGuidance.requiresHomeScreenInstall
+                  ? `On iPhone and iPad, browser notifications work after adding your personal space to the Home Screen.`
+                  : !browserSupported
+                    ? `Your current browser does not support push alerts, but all updates from ${org.displayName} will always appear right here.`
+                    : !vapidPublicKey || vapidPublicKey.trim().length < 80
+                      ? `Browser push alerts are currently unavailable for this workspace. You can check all updates from ${org.displayName} right here anytime.`
+                      : `Receive important updates from ${org.displayName} about your projects, bookings and other information relevant to you.`}
             </p>
-            {browserSupported && vapidPublicKey.trim().length >= 80 && !pushActive && (
+            {iosPushGuidance.requiresHomeScreenInstall && !pushActive && (
+              <div
+                style={{
+                  marginTop: '0.55rem',
+                  padding: '0.65rem 0.8rem',
+                  borderRadius: 10,
+                  background: 'rgba(15,23,42,0.75)',
+                  border: '1px solid rgba(56,189,248,0.28)',
+                  fontSize: '0.8rem',
+                  color: '#e2e8f0',
+                  lineHeight: 1.55,
+                }}
+              >
+                <strong style={{ color: '#7dd3fc', display: 'block', marginBottom: 3 }}>
+                  How to enable notifications on iPhone / iPad:
+                </strong>
+                1. Tap the browser <strong>Share</strong> button, then choose <strong>Add to Home Screen</strong>.
+                <br />
+                2. Open your installed personal space from your Home Screen.
+                <br />
+                3. Tap <strong>Enable Notifications</strong> inside the installed web app to grant notification permission.
+              </div>
+            )}
+            {browserSupported && !iosPushGuidance.requiresHomeScreenInstall && vapidPublicKey.trim().length >= 80 && !pushActive && (
               <p style={{ margin: '0.3rem 0 0', fontSize: '0.75rem', color: '#94a3b8' }}>
                 Browser permission:{' '}
                 <strong style={{ color: browserPermission === 'granted' ? '#34d399' : browserPermission === 'denied' ? '#fbbf24' : '#cbd5e1' }}>
@@ -654,14 +679,16 @@ export const CustomerRelationshipSpaceView: React.FC<CustomerRelationshipSpaceVi
           </div>
           <div style={{ display: 'flex', gap: '0.5rem', flexWrap: 'wrap' }}>
             {!pushActive ? (
-              <button
-                type="button"
-                className="btn btn-primary btn-sm"
-                disabled={pushWorking || !browserSupported || !vapidPublicKey || vapidPublicKey.trim().length < 80}
-                onClick={() => void handleEnableBrowserPush()}
-              >
-                <Bell size={14} /> {pushWorking ? 'Enabling…' : 'Enable Notifications'}
-              </button>
+              !iosPushGuidance.requiresHomeScreenInstall ? (
+                <button
+                  type="button"
+                  className="btn btn-primary btn-sm"
+                  disabled={pushWorking || !browserSupported || !vapidPublicKey || vapidPublicKey.trim().length < 80}
+                  onClick={() => void handleEnableBrowserPush()}
+                >
+                  <Bell size={14} /> {pushWorking ? 'Enabling…' : 'Enable Notifications'}
+                </button>
+              ) : null
             ) : (
               <button
                 type="button"

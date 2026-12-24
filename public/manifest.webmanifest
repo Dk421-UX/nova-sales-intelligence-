@@ -1,0 +1,25 @@
+{
+  "name": "Viyaan AI",
+  "short_name": "Viyaan AI",
+  "description": "Private customer relationship spaces and real-time updates powered by Viyaan AI.",
+  "start_url": "/",
+  "scope": "/",
+  "display": "standalone",
+  "orientation": "any",
+  "theme_color": "#0a0d12",
+  "background_color": "#0a0d12",
+  "icons": [
+    {
+      "src": "/viyaan-ai-logo.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "any"
+    },
+    {
+      "src": "/push-badge.png",
+      "sizes": "96x96",
+      "type": "image/png",
+      "purpose": "monochrome"
+    }
+  ]
+}

@@ -2577,4 +2577,480 @@ export async function runViyaanMasterUpgradeTests(assert: AssertFn) {
       'Stage 2D: Render CORS parses comma-separated Render + Vercel origins and refresh cookie preserves HttpOnly + SameSite=Lax + Secure'
     );
   }
+
+  // =========================================================================
+  // STAGE 3A: CUSTOMER BROWSER PUSH RELIABILITY, PWA, TELEMETRY & IOS GUIDANCE
+  // =========================================================================
+  {
+    const vm = await import('vm');
+    const {
+      webPushService,
+      generateVapidKeyPair,
+      sanitizePublicNotificationIconUrl,
+      sanitizePushProviderError,
+      buildSafeWebPushPayloadJson,
+      encryptWebPushPayloadAes128Gcm,
+      issuePushTelemetryToken,
+      verifyPushTelemetryToken,
+      MAX_WEB_PUSH_ENCRYPTED_BYTES,
+      DEFAULT_PUBLIC_NOTIFICATION_ICON,
+      DEFAULT_PUBLIC_NOTIFICATION_BADGE,
+    } = await import('../server/services/communications/webPushService.ts');
+    const { universalCommEngine } = await import('../server/services/communications/universalCommEngine.ts');
+    const { detectIosPushGuidanceState } = await import('../src/utils/webPushClient.ts');
+
+    // 1. Safe public icon fallback (blocks /uploads/*, http://, javascript:, data:, protocol-relative)
+    assert(
+      sanitizePublicNotificationIconUrl('/uploads/org-logo.png') === DEFAULT_PUBLIC_NOTIFICATION_ICON &&
+        sanitizePublicNotificationIconUrl('https://nova-property-explorer.onrender.com/uploads/logo.png') === DEFAULT_PUBLIC_NOTIFICATION_ICON &&
+        sanitizePublicNotificationIconUrl('http://insecure.example/logo.png') === DEFAULT_PUBLIC_NOTIFICATION_ICON &&
+        sanitizePublicNotificationIconUrl('javascript:alert(1)') === DEFAULT_PUBLIC_NOTIFICATION_ICON &&
+        sanitizePublicNotificationIconUrl('data:image/png;base64,AAAA') === DEFAULT_PUBLIC_NOTIFICATION_ICON &&
+        sanitizePublicNotificationIconUrl('//evil.example/logo.png') === DEFAULT_PUBLIC_NOTIFICATION_ICON &&
+        sanitizePublicNotificationIconUrl('/viyaan-ai-logo.png') === '/viyaan-ai-logo.png' &&
+        sanitizePublicNotificationIconUrl('https://viyaan-ai.vercel.app/brand.png') === 'https://viyaan-ai.vercel.app/brand.png',
+      'Stage 3A: sanitizePublicNotificationIconUrl blocks /uploads/* and unsafe schemes, falling back to /viyaan-ai-logo.png'
+    );
+
+    // 2. Payload-size truncation & RFC 8291 encrypted size <= 4096 bytes
+    const clientEcdh = crypto.createECDH('prime256v1');
+    clientEcdh.generateKeys();
+    const clientP256dh = clientEcdh.getPublicKey().toString('base64url');
+    const clientAuth = crypto.randomBytes(16).toString('base64url');
+
+    const hugePayloadJson = buildSafeWebPushPayloadJson({
+      title: 'Important Project Milestone '.repeat(20),
+      body: 'Update details with unicode ₹🏡 '.repeat(600),
+      url: '/r/sample_customer_token',
+      icon: '/uploads/forbidden.png',
+      telemetryToken: 'opaque.token',
+    });
+    const parsedHuge = JSON.parse(hugePayloadJson);
+    const encHuge = encryptWebPushPayloadAes128Gcm({
+      plaintext: hugePayloadJson,
+      p256dhBase64Url: clientP256dh,
+      authSecretBase64Url: clientAuth,
+    });
+    assert(
+      encHuge.body.length <= MAX_WEB_PUSH_ENCRYPTED_BYTES &&
+        parsedHuge.icon === DEFAULT_PUBLIC_NOTIFICATION_ICON &&
+        parsedHuge.badge === DEFAULT_PUBLIC_NOTIFICATION_BADGE &&
+        parsedHuge.telemetryToken === 'opaque.token' &&
+        !encHuge.body.toString('utf8').includes('Update details'),
+      'Stage 3A: Oversized push payloads are safely truncated, encrypted with RFC 8291 aes128gcm <= 4096 bytes, and never contain plaintext'
+    );
+
+    // 3. Sanitized provider error diagnostics (strips URLs, auth headers, and long tokens)
+    const cleanErr = sanitizePushProviderError(
+      'InvalidRegistration\nBearer secret_tok_12345 https://fcm.googleapis.com/fcm/send/abc ' + 'A'.repeat(64),
+      400
+    );
+    assert(
+      cleanErr.includes('HTTP 400') &&
+        cleanErr.includes('InvalidRegistration') &&
+        !cleanErr.includes('secret_tok_12345') &&
+        !cleanErr.includes('fcm.googleapis.com') &&
+        !cleanErr.includes('A'.repeat(48)),
+      'Stage 3A: sanitizePushProviderError preserves safe diagnostics while stripping URLs and secrets'
+    );
+
+    // 4. End-to-end dispatchWebPush: Urgency=high, VAPID header, aes128gcm, last_delivered_at on 2xx,
+    //    410 invalidation, and non-2xx rejection diagnostics + multi-device & cross-customer ownership protection
+    const prevPub = process.env.VAPID_PUBLIC_KEY;
+    const prevPriv = process.env.VAPID_PRIVATE_KEY_PEM;
+    const prevSub = process.env.VAPID_SUBJECT;
+    const testVapid = generateVapidKeyPair();
+    process.env.VAPID_PUBLIC_KEY = testVapid.publicKeyBase64Url;
+    process.env.VAPID_PRIVATE_KEY_PEM = testVapid.privateKeyPem;
+    process.env.VAPID_SUBJECT = 'mailto:push-test@viyaan.ai';
+
+    const s3OrgA = crypto.randomUUID();
+    const s3OrgB = crypto.randomUUID();
+    const s3CustA = `cust_s3a_${Date.now()}`;
+    const s3CustB = `cust_s3b_${Date.now()}`;
+    const s3Ep1 = `https://fcm.googleapis.com/fcm/send/s3a_dev1_${Date.now()}`;
+    const s3Ep2 = `https://updates.push.services.mozilla.com/wpush/v2/s3a_dev2_${Date.now()}`;
+
+    try {
+      const ctxOrgA = {
+        organizationId: s3OrgA,
+        userId: crypto.randomUUID(),
+        membershipId: crypto.randomUUID(),
+        membershipVersion: 1,
+        requestId: 'req_s3a',
+        roleKeys: ['ORG_ADMIN'],
+        permissions: ['org:manage'],
+        source: 'staff' as const,
+      };
+      const ctxOrgB = {
+        organizationId: s3OrgB,
+        userId: crypto.randomUUID(),
+        membershipId: crypto.randomUUID(),
+        membershipVersion: 1,
+        requestId: 'req_s3b',
+        roleKeys: ['ORG_ADMIN'],
+        permissions: ['org:manage'],
+        source: 'staff' as const,
+      };
+
+      await webPushService.registerSubscription(ctxOrgA, {
+        customerId: s3CustA,
+        endpoint: s3Ep1,
+        p256dh: clientP256dh,
+        authSecret: clientAuth,
+        deviceLabel: 'Chrome on Android',
+      });
+      await webPushService.registerSubscription(ctxOrgA, {
+        customerId: s3CustA,
+        endpoint: s3Ep2,
+        p256dh: clientP256dh,
+        authSecret: clientAuth,
+        deviceLabel: 'Safari on iOS',
+      });
+      const multiSubs = await webPushService.listActiveSubscriptions(ctxOrgA, s3CustA);
+
+      let hijackBlocked = false;
+      try {
+        await webPushService.registerSubscription(ctxOrgA, {
+          customerId: s3CustB,
+          endpoint: s3Ep1,
+          p256dh: clientP256dh,
+          authSecret: clientAuth,
+        });
+      } catch (err: any) {
+        hijackBlocked = err?.statusCode === 409 && err?.code === 'SUBSCRIPTION_OWNED_BY_OTHER_CUSTOMER';
+      }
+      // Cross-tenant isolation: Org B cannot see or unsubscribe Org A's customer subscriptions
+      const crossTenantSubs = await webPushService.listActiveSubscriptions(ctxOrgB, s3CustA);
+      await webPushService.unsubscribe(ctxOrgB, { customerId: s3CustA, endpoint: s3Ep1 });
+      const orgASubsAfterOrgBUnsub = await webPushService.listActiveSubscriptions(ctxOrgA, s3CustA);
+
+      assert(
+        multiSubs.length === 2 &&
+          hijackBlocked &&
+          crossTenantSubs.length === 0 &&
+          orgASubsAfterOrgBUnsub.length === 2,
+        'Stage 3A: Multiple devices per customer are supported, same-tenant endpoint hijacking returns 409, and cross-tenant list/unsubscribe isolation is enforced'
+      );
+
+      // Enqueue outbox WEB_PUSH message WITHOUT duplicating p256dh/authSecret in payload
+      const enqPush = await universalCommEngine.enqueueMessage(ctxOrgA, {
+        customerId: s3CustA,
+        channel: 'WEB_PUSH',
+        providerName: 'web_push_vapid',
+        recipientAddress: s3Ep1,
+        subject: 'Site Visit Reminder',
+        bodyText: 'Your site visit is confirmed for tomorrow at 10 AM.',
+        payload: { deepLink: '/r/cust_s3_tok', icon: '/uploads/private-logo.png' },
+        idempotencyKey: `s3a_push_ok_${Date.now()}`,
+      });
+
+      const capturedReq: Array<{ url: string; headers: Record<string, string>; bodyLen: number }> = [];
+      const pushOkFetch = (async (url: any, init: any) => {
+        const hdrs: Record<string, string> = {};
+        for (const [k, v] of Object.entries(init?.headers || {})) hdrs[k.toLowerCase()] = String(v);
+        capturedReq.push({
+          url: String(url),
+          headers: hdrs,
+          bodyLen: init?.body?.byteLength || init?.body?.length || 0,
+        });
+        return new Response('', { status: 201, headers: { location: 'https://fcm.googleapis.com/m/ok_1' } });
+      }) as any;
+
+      const dispatchOk = await universalCommEngine.dispatchClaimedMessage(enqPush.message, { fetchImpl: pushOkFetch });
+      const subAfterOk = db
+        .prepare(`SELECT status, last_delivered_at, last_error FROM customer_web_push_subscriptions WHERE organization_id = ? AND endpoint = ?`)
+        .get(s3OrgA, s3Ep1) as any;
+      const acceptedEvt = db
+        .prepare(`SELECT detail, metadata_json FROM comm_outbox_events WHERE organization_id = ? AND message_id = ? AND event_source = 'WORKER_DISPATCH' ORDER BY created_at DESC LIMIT 1`)
+        .get(s3OrgA, enqPush.message.id) as any;
+
+      assert(
+        dispatchOk.finalStatus === 'SENT' &&
+          capturedReq.length === 1 &&
+          capturedReq[0].headers['urgency'] === 'high' &&
+          capturedReq[0].headers['content-encoding'] === 'aes128gcm' &&
+          capturedReq[0].headers['authorization']?.startsWith('vapid t=') &&
+          capturedReq[0].bodyLen > 0 &&
+          capturedReq[0].bodyLen <= MAX_WEB_PUSH_ENCRYPTED_BYTES &&
+          !('p256dh' in (enqPush.message.payload || {})) &&
+          Boolean(subAfterOk?.last_delivered_at) &&
+          subAfterOk?.status === 'ACTIVE' &&
+          JSON.parse(acceptedEvt?.metadata_json || '{}').telemetryEvent === 'PUSH_PROVIDER_ACCEPTED',
+        'Stage 3A: WEB_PUSH dispatch sends Urgency: high + VAPID + aes128gcm without duplicating keys in outbox payload, updates last_delivered_at, and records PUSH_PROVIDER_ACCEPTED'
+      );
+
+      // 410 Gone invalidates subscription and records PUSH_PROVIDER_REJECTED
+      const enqGone = await universalCommEngine.enqueueMessage(ctxOrgA, {
+        customerId: s3CustA,
+        channel: 'WEB_PUSH',
+        providerName: 'web_push_vapid',
+        recipientAddress: s3Ep2,
+        subject: 'Expired Sub Test',
+        bodyText: 'Should invalidate expired endpoint',
+        idempotencyKey: `s3a_push_410_${Date.now()}`,
+      });
+      const dispatchGone = await universalCommEngine.dispatchClaimedMessage(enqGone.message, {
+        fetchImpl: (async () => new Response('NotRegistered https://fcm.googleapis.com/secret', { status: 410 })) as any,
+      });
+      const subAfter410 = db
+        .prepare(`SELECT status, last_error FROM customer_web_push_subscriptions WHERE organization_id = ? AND endpoint = ?`)
+        .get(s3OrgA, s3Ep2) as any;
+      const rejectedEvt = db
+        .prepare(`SELECT metadata_json FROM comm_outbox_events WHERE organization_id = ? AND message_id = ? AND event_source = 'WORKER_DISPATCH' ORDER BY created_at DESC LIMIT 1`)
+        .get(s3OrgA, enqGone.message.id) as any;
+
+      assert(
+        dispatchGone.finalStatus === 'FAILED' &&
+          subAfter410?.status === 'INVALID' &&
+          String(subAfter410?.last_error || '').includes('HTTP 410') &&
+          !String(subAfter410?.last_error || '').includes('fcm.googleapis.com') &&
+          JSON.parse(rejectedEvt?.metadata_json || '{}').telemetryEvent === 'PUSH_PROVIDER_REJECTED',
+        'Stage 3A: HTTP 410 marks subscription INVALID with sanitized error and records PUSH_PROVIDER_REJECTED'
+      );
+
+      // 5. Telemetry token signing, expiry, tampering, event authorization, replay protection, and tenant isolation
+      const nowSec = Math.floor(Date.now() / 1000);
+      const receiptTok = issuePushTelemetryToken({
+        organizationId: s3OrgA,
+        messageId: enqPush.message.id,
+        ttlSeconds: 300,
+        nowSec,
+      });
+      const decodedB64 = Buffer.from(receiptTok.split('.')[0], 'base64url').toString('utf8');
+      const tamperedTok = receiptTok.slice(0, -2) + (receiptTok.endsWith('aa') ? 'bb' : 'aa');
+      const expiredTok = issuePushTelemetryToken({
+        organizationId: s3OrgA,
+        messageId: enqPush.message.id,
+        ttlSeconds: 60,
+        nowSec: nowSec - 120,
+      });
+      const wrongOrgTok = issuePushTelemetryToken({
+        organizationId: s3OrgB,
+        messageId: enqPush.message.id,
+        ttlSeconds: 300,
+        nowSec,
+      });
+
+      const tRecv1 = await webPushService.recordClientPushTelemetry({ receiptToken: receiptTok, event: 'SERVICE_WORKER_RECEIVED', nowSec });
+      const tRecvDup = await webPushService.recordClientPushTelemetry({ receiptToken: receiptTok, event: 'SERVICE_WORKER_RECEIVED', nowSec });
+      const tDisp = await webPushService.recordClientPushTelemetry({ receiptToken: receiptTok, event: 'NOTIFICATION_DISPLAY_REQUEST_SUCCEEDED', nowSec });
+      const tClick = await webPushService.recordClientPushTelemetry({ receiptToken: receiptTok, event: 'NOTIFICATION_CLICKED', nowSec });
+      const tBadSig = await webPushService.recordClientPushTelemetry({ receiptToken: tamperedTok, event: 'SERVICE_WORKER_RECEIVED', nowSec });
+      const tExpired = await webPushService.recordClientPushTelemetry({ receiptToken: expiredTok, event: 'SERVICE_WORKER_RECEIVED', nowSec });
+      const tForgedProvider = await webPushService.recordClientPushTelemetry({ receiptToken: receiptTok, event: 'PUSH_PROVIDER_ACCEPTED', nowSec });
+      const tCrossTenant = await webPushService.recordClientPushTelemetry({ receiptToken: wrongOrgTok, event: 'SERVICE_WORKER_RECEIVED', nowSec });
+      const swEventCount = (
+        db
+          .prepare(`SELECT COUNT(*) AS c FROM comm_outbox_events WHERE organization_id = ? AND message_id = ? AND event_source = 'SERVICE_WORKER'`)
+          .get(s3OrgA, enqPush.message.id) as any
+      )?.c;
+
+      assert(
+        !decodedB64.includes(s3CustA) &&
+          !decodedB64.includes(s3Ep1) &&
+          verifyPushTelemetryToken(receiptTok, nowSec).valid === true &&
+          tRecv1.accepted === true && tRecv1.deduplicated === false &&
+          tRecvDup.accepted === true && tRecvDup.deduplicated === true &&
+          tDisp.accepted === true && tDisp.deduplicated === false &&
+          tClick.accepted === true && tClick.deduplicated === false &&
+          swEventCount === 3 &&
+          tBadSig.accepted === false && tBadSig.reason === 'INVALID_SIGNATURE' &&
+          tExpired.accepted === false && tExpired.reason === 'TOKEN_EXPIRED' &&
+          tForgedProvider.accepted === false && tForgedProvider.reason === 'UNSUPPORTED_TELEMETRY_EVENT' &&
+          tCrossTenant.accepted === false && tCrossTenant.reason === 'MESSAGE_NOT_FOUND',
+        'Stage 3A: Signed push telemetry tokens are opaque, expire cleanly, reject tampering/forged events/cross-tenant IDs, and deduplicate replays'
+      );
+    } finally {
+      if (prevPub === undefined) delete process.env.VAPID_PUBLIC_KEY;
+      else process.env.VAPID_PUBLIC_KEY = prevPub;
+      if (prevPriv === undefined) delete process.env.VAPID_PRIVATE_KEY_PEM;
+      else process.env.VAPID_PRIVATE_KEY_PEM = prevPriv;
+      if (prevSub === undefined) delete process.env.VAPID_SUBJECT;
+      else process.env.VAPID_SUBJECT = prevSub;
+    }
+
+    // 6. Service Worker (public/sw.js) runtime tests: push display, fallback on display error, telemetry isolation, and click navigation
+    {
+      const swSource = fs.readFileSync(path.resolve(process.cwd(), 'public/sw.js'), 'utf8');
+      const listeners: Record<string, (ev: any) => void> = {};
+      const shownCalls: Array<{ title: string; options: any }> = [];
+      const telemetryCalls: Array<{ url: string; body: any }> = [];
+      const openedUrls: string[] = [];
+      let failFirstShow = false;
+      let failTelemetryFetch = false;
+
+      const swContext: any = {
+        URL,
+        Promise,
+        fetch: async (url: string, init: any) => {
+          telemetryCalls.push({ url, body: JSON.parse(init?.body || '{}') });
+          if (failTelemetryFetch) throw new Error('telemetry offline');
+          return { ok: true, status: 202 };
+        },
+        self: {
+          location: { origin: 'https://viyaan-ai.vercel.app' },
+          addEventListener: (name: string, fn: (ev: any) => void) => {
+            listeners[name] = fn;
+          },
+          skipWaiting: () => {},
+          clients: {
+            claim: async () => {},
+            matchAll: async () => [],
+            openWindow: async (url: string) => {
+              openedUrls.push(url);
+            },
+          },
+          registration: {
+            showNotification: async (title: string, options: any) => {
+              shownCalls.push({ title, options });
+              if (failFirstShow && shownCalls.length === 1) {
+                throw new Error('Image decode failed');
+              }
+            },
+          },
+        },
+      };
+      vm.runInNewContext(swSource, swContext);
+
+      // Push event with /uploads/* icon -> sanitized to default icon + monochrome badge + telemetry
+      let waitPromise: Promise<any> = Promise.resolve();
+      listeners['push']({
+        data: {
+          json: () => ({
+            title: 'Booking Confirmed',
+            body: 'Plot #14 allotment letter is ready.',
+            url: '/r/cust_space_abc',
+            icon: '/uploads/forbidden-logo.png',
+            telemetryToken: 'tok_abc.sig_xyz',
+          }),
+        },
+        waitUntil: (p: Promise<any>) => {
+          waitPromise = p;
+        },
+      });
+      await waitPromise;
+
+      const firstShown = shownCalls[0];
+      const swTelemetryEvents = telemetryCalls.map(c => c.body.event);
+
+      // Display failure fallback + telemetry failure isolation (neither prevents display)
+      shownCalls.length = 0;
+      telemetryCalls.length = 0;
+      failFirstShow = true;
+      failTelemetryFetch = true;
+      listeners['push']({
+        data: {
+          json: () => ({
+            title: 'Fallback Display',
+            body: 'Must still display when full options fail and telemetry is offline.',
+            url: '/r/cust_space_abc',
+            telemetryToken: 'tok_fallback.sig',
+          }),
+        },
+        waitUntil: (p: Promise<any>) => {
+          waitPromise = p;
+        },
+      });
+      await waitPromise;
+
+      // Notification click navigation must succeed even when telemetry fetch fails
+      listeners['notificationclick']({
+        notification: {
+          close: () => {},
+          data: { url: '/r/cust_space_abc', telemetryToken: 'tok_fallback.sig' },
+        },
+        waitUntil: (p: Promise<any>) => {
+          waitPromise = p;
+        },
+      });
+      await waitPromise;
+
+      assert(
+        firstShown?.options?.icon === '/viyaan-ai-logo.png' &&
+          firstShown?.options?.badge === '/push-badge.png' &&
+          firstShown?.options?.data?.url === '/r/cust_space_abc' &&
+          swTelemetryEvents.includes('SERVICE_WORKER_RECEIVED') &&
+          swTelemetryEvents.includes('NOTIFICATION_DISPLAY_REQUEST_SUCCEEDED') &&
+          shownCalls.length === 2 &&
+          shownCalls[1].title === 'Fallback Display' &&
+          openedUrls[0] === 'https://viyaan-ai.vercel.app/r/cust_space_abc' &&
+          telemetryCalls.some(c => c.body.event === 'NOTIFICATION_CLICKED'),
+        'Stage 3A: sw.js sanitizes icons, applies monochrome badge, falls back cleanly on showNotification error, isolates telemetry failures, and navigates to customer Relationship Space'
+      );
+    }
+
+    // 7. iOS Home Screen installation guidance detection (ONLY non-standalone iOS/iPadOS)
+    const iosSafari = detectIosPushGuidanceState({
+      userAgent: 'Mozilla/5.0 (iPhone; CPU iPhone OS 17_5 like Mac OS X) AppleWebKit/605.1.15 Mobile/15E148 Safari/604.1',
+      platform: 'iPhone',
+      maxTouchPoints: 5,
+      standalone: false,
+      displayModeStandalone: false,
+    });
+    const ipadDesktopUa = detectIosPushGuidanceState({
+      userAgent: 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 Version/17.5 Safari/605.1.15',
+      platform: 'MacIntel',
+      maxTouchPoints: 5,
+      standalone: false,
+      displayModeStandalone: false,
+    });
+    const iosInstalledPwa = detectIosPushGuidanceState({
+      userAgent: 'Mozilla/5.0 (iPhone; CPU iPhone OS 17_5 like Mac OS X) AppleWebKit/605.1.15',
+      platform: 'iPhone',
+      maxTouchPoints: 5,
+      standalone: true,
+      displayModeStandalone: true,
+    });
+    const androidChrome = detectIosPushGuidanceState({
+      userAgent: 'Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 Chrome/126.0.0.0 Mobile Safari/537.36',
+      platform: 'Linux armv81',
+      maxTouchPoints: 5,
+      standalone: false,
+      displayModeStandalone: false,
+    });
+    const macDesktopSafari = detectIosPushGuidanceState({
+      userAgent: 'Mozilla/5.0 (Macintosh; Intel Mac OS X 14_5) AppleWebKit/605.1.15 Version/17.5 Safari/605.1.15',
+      platform: 'MacIntel',
+      maxTouchPoints: 0,
+      standalone: false,
+      displayModeStandalone: false,
+    });
+    assert(
+      iosSafari.requiresHomeScreenInstall === true &&
+        ipadDesktopUa.requiresHomeScreenInstall === true &&
+        iosInstalledPwa.requiresHomeScreenInstall === false &&
+        androidChrome.requiresHomeScreenInstall === false &&
+        macDesktopSafari.requiresHomeScreenInstall === false,
+      'Stage 3A: iOS Home Screen guidance triggers strictly on non-standalone iOS/iPadOS browsers and never on Android, desktop, or installed iOS PWAs'
+    );
+
+    // 8. PWA manifest, monochrome badge PNG, index.html links, and Vercel /sw.js no-cache headers
+    const manifestRaw = fs.readFileSync(path.resolve(process.cwd(), 'public/manifest.webmanifest'), 'utf8');
+    const manifestJson = JSON.parse(manifestRaw);
+    const badgeBuf = fs.readFileSync(path.resolve(process.cwd(), 'public/push-badge.png'));
+    const indexHtml = fs.readFileSync(path.resolve(process.cwd(), 'index.html'), 'utf8');
+    const vercelStage3 = JSON.parse(fs.readFileSync(path.resolve(process.cwd(), 'vercel.json'), 'utf8'));
+    const swHeaderRule = (vercelStage3.headers || []).find((h: any) => h.source === '/sw.js');
+    const swCacheHeader = swHeaderRule?.headers?.find((h: any) => h.key.toLowerCase() === 'cache-control');
+    const swScopeHeader = swHeaderRule?.headers?.find((h: any) => h.key.toLowerCase() === 'service-worker-allowed');
+
+    assert(
+      manifestJson.start_url === '/' &&
+        manifestJson.scope === '/' &&
+        manifestJson.display === 'standalone' &&
+        Array.isArray(manifestJson.icons) &&
+        manifestJson.icons.some((i: any) => i.src === '/viyaan-ai-logo.png') &&
+        manifestJson.icons.some((i: any) => i.src === '/push-badge.png' && i.purpose === 'monochrome') &&
+        badgeBuf.subarray(0, 8).equals(Buffer.from([137, 80, 78, 71, 13, 10, 26, 10])) &&
+        badgeBuf.readUInt32BE(16) === 96 &&
+        badgeBuf.readUInt32BE(20) === 96 &&
+        indexHtml.includes('rel="manifest" href="/manifest.webmanifest"') &&
+        indexHtml.includes('apple-mobile-web-app-capable') &&
+        indexHtml.includes('rel="apple-touch-icon"') &&
+        String(swCacheHeader?.value || '').includes('no-cache') &&
+        swScopeHeader?.value === '/',
+      'Stage 3A: PWA manifest, 96x96 monochrome push-badge.png, index.html Apple PWA tags, and Vercel /sw.js no-cache headers are validly configured'
+    );
+  }
 }

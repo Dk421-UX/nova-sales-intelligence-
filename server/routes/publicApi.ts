@@ -106,6 +106,46 @@ async function resolvePublicWorkspace(req: PublicRequest, res: Response, next: N
   }
 }
 
+// Best-effort, HMAC-signed Service Worker Web Push Delivery Telemetry
+// Mounted before resolvePublicWorkspace so signed receipt tokens work for every tenant
+// regardless of default public catalog settings (zero customerId or endpoint in URL).
+const pushTelemetrySchema = z
+  .object({
+    receiptToken: z.string().trim().min(20).max(512),
+    event: z.enum([
+      'SERVICE_WORKER_RECEIVED',
+      'NOTIFICATION_DISPLAY_REQUEST_SUCCEEDED',
+      'NOTIFICATION_CLICKED',
+    ]),
+  })
+  .strict();
+
+publicRouter.post(
+  '/push-telemetry',
+  validateBody(pushTelemetrySchema),
+  async (req: PublicRequest, res: Response) => {
+    try {
+      const { webPushService } = await import('../services/communications/webPushService.ts');
+      const result = await webPushService.recordClientPushTelemetry({
+        receiptToken: req.body.receiptToken,
+        event: req.body.event,
+      });
+      if (!result.accepted) {
+        const status =
+          result.reason === 'TOKEN_EXPIRED' || result.reason === 'INVALID_SIGNATURE' ? 401 : 400;
+        return res.status(status).json({ success: false, code: result.reason || 'INVALID_TELEMETRY' });
+      }
+      return res.status(result.deduplicated ? 200 : 202).json({
+        success: true,
+        event: result.event,
+        deduplicated: result.deduplicated,
+      });
+    } catch {
+      return res.status(500).json({ success: false, code: 'TELEMETRY_ERROR' });
+    }
+  }
+);
+
 publicRouter.use(resolvePublicWorkspace);
 
 // 0. Public storefront brand metadata (safe public fields only; zero employee/private data)
