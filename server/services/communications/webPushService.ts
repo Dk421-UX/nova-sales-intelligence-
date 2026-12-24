@@ -106,6 +106,166 @@ export function generateVapidKeyPair(): VapidKeyPair {
 }
 
 let cachedDevVapid: VapidKeyPair | null = null;
+let cachedValidatedKey: { fingerprint: string; keyObject: crypto.KeyObject; format: 'pem' | 'raw_base64url' } | null = null;
+
+const BASE64URL_WITH_OPT_PAD_RE = /^[A-Za-z0-9_-]+={0,2}$/;
+
+/**
+ * Validates RFC 8292 VAPID subject (`mailto:<email>` or `https://<host>`).
+ * Returns trimmed subject or throws an actionable, secret-free error.
+ */
+export function validateVapidSubject(rawSubject: string): string {
+  const subject = String(rawSubject || '').trim().replace(/^["']|["']$/g, '');
+  if (!subject) {
+    throw new Error('VAPID_SUBJECT is required and must be a valid mailto: or https:// URI (RFC 8292).');
+  }
+  if (/^mailto:/i.test(subject)) {
+    const addr = subject.slice(7).trim();
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(addr)) {
+      throw new Error('VAPID_SUBJECT with mailto: scheme must contain a valid contact email (e.g. mailto:alerts@yourdomain.com).');
+    }
+    return `mailto:${addr}`;
+  }
+  if (/^https:\/\//i.test(subject)) {
+    let parsed: URL;
+    try {
+      parsed = new URL(subject);
+    } catch {
+      throw new Error('VAPID_SUBJECT with https:// scheme must be a valid HTTPS URL (e.g. https://yourdomain.com).');
+    }
+    if (parsed.protocol !== 'https:' || !parsed.hostname) {
+      throw new Error('VAPID_SUBJECT must use https:// with a valid hostname (http:// is not permitted by RFC 8292).');
+    }
+    return subject;
+  }
+  throw new Error('VAPID_SUBJECT must start with mailto: or https:// (RFC 8292, e.g. mailto:alerts@yourdomain.com).');
+}
+
+function normalizeAndDecodeBase64Url(raw: string, label: string): { unpadded: string; bytes: Buffer } {
+  const trimmed = String(raw || '').trim().replace(/^["']|["']$/g, '');
+  if (!trimmed || !BASE64URL_WITH_OPT_PAD_RE.test(trimmed)) {
+    throw new Error(`${label} contains invalid base64url characters or malformed padding.`);
+  }
+  if (trimmed.includes('=') && trimmed.length % 4 !== 0) {
+    throw new Error(`${label} has invalid base64url padding length.`);
+  }
+  const unpadded = trimmed.replace(/=+$/, '');
+  const bytes = Buffer.from(unpadded, 'base64url');
+  // Reject non-canonical trailing bits / invalid base64url length (mod 4 === 1)
+  if (unpadded.length % 4 === 1 || bytes.toString('base64url') !== unpadded) {
+    throw new Error(`${label} is not a valid canonical base64url value.`);
+  }
+  return { unpadded, bytes };
+}
+
+/**
+ * Parses and validates a VAPID P-256 key pair from either:
+ * - PKCS#8 / SEC1 PEM (`-----BEGIN ... PRIVATE KEY-----`), OR
+ * - Standard 32-byte raw P-256 private scalar encoded in base64url (43 chars unpadded or 44 chars with `=` padding).
+ * Cryptographically verifies that the private key derives the exact 65-byte uncompressed `publicKeyBase64Url`.
+ * Never includes key material in error messages.
+ */
+export function loadAndValidateVapidKeyPair(input: {
+  publicKeyBase64Url: string;
+  privateKeyInput: string;
+}): { keyObject: crypto.KeyObject; format: 'pem' | 'raw_base64url'; publicKeyBase64Url: string } {
+  const { unpadded: pubClean, bytes: expectedPubBytes } = normalizeAndDecodeBase64Url(
+    input.publicKeyBase64Url,
+    'VAPID_PUBLIC_KEY'
+  );
+  if (expectedPubBytes.length !== 65 || expectedPubBytes[0] !== 0x04) {
+    throw new Error('VAPID_PUBLIC_KEY must decode to a 65-byte uncompressed P-256 public key starting with 0x04.');
+  }
+
+  const privRaw = String(input.privateKeyInput || '').trim().replace(/^["']|["']$/g, '');
+  const privNormalized = privRaw.replace(/\\r\\n/g, '\n').replace(/\\n/g, '\n').replace(/\r\n/g, '\n').trim();
+  if (!privNormalized) {
+    throw new Error('VAPID_PRIVATE_KEY_PEM is empty.');
+  }
+
+  const fingerprint = crypto
+    .createHash('sha256')
+    .update(pubClean)
+    .update('|')
+    .update(privNormalized)
+    .digest('hex');
+  if (cachedValidatedKey && cachedValidatedKey.fingerprint === fingerprint) {
+    return {
+      keyObject: cachedValidatedKey.keyObject,
+      format: cachedValidatedKey.format,
+      publicKeyBase64Url: pubClean,
+    };
+  }
+
+  let keyObject: crypto.KeyObject;
+  let format: 'pem' | 'raw_base64url';
+
+  if (privNormalized.includes('-----BEGIN')) {
+    format = 'pem';
+    try {
+      keyObject = crypto.createPrivateKey({ key: privNormalized, format: 'pem' });
+    } catch {
+      throw new Error('VAPID_PRIVATE_KEY_PEM could not be parsed as a valid PEM private key.');
+    }
+    if (keyObject.asymmetricKeyType !== 'ec' || keyObject.asymmetricKeyDetails?.namedCurve !== 'prime256v1') {
+      throw new Error('VAPID_PRIVATE_KEY_PEM must be an elliptic-curve P-256 (prime256v1) private key.');
+    }
+  } else {
+    format = 'raw_base64url';
+    const { bytes: privBytes } = normalizeAndDecodeBase64Url(privNormalized, 'VAPID_PRIVATE_KEY_PEM');
+    if (privBytes.length !== 32 || privBytes.every(b => b === 0)) {
+      throw new Error('Raw base64url VAPID private key must decode to a non-zero 32-byte P-256 scalar.');
+    }
+    // Mathematically derive d*G on prime256v1 via ECDH (never trust caller-supplied x/y in JWK!)
+    let ecdhDerivedPub: Buffer;
+    try {
+      const ecdh = crypto.createECDH('prime256v1');
+      ecdh.setPrivateKey(privBytes);
+      ecdhDerivedPub = ecdh.getPublicKey();
+    } catch {
+      throw new Error('VAPID raw base64url private key is invalid or out of range for P-256.');
+    }
+    if (
+      ecdhDerivedPub.length !== 65 ||
+      ecdhDerivedPub[0] !== 0x04 ||
+      !crypto.timingSafeEqual(ecdhDerivedPub, expectedPubBytes)
+    ) {
+      throw new Error('Configured VAPID_PUBLIC_KEY and VAPID_PRIVATE_KEY_PEM do not form a matching P-256 key pair.');
+    }
+    const x = ecdhDerivedPub.subarray(1, 33).toString('base64url');
+    const y = ecdhDerivedPub.subarray(33, 65).toString('base64url');
+    const d = privBytes.toString('base64url');
+    try {
+      keyObject = crypto.createPrivateKey({
+        key: { kty: 'EC', crv: 'P-256', x, y, d },
+        format: 'jwk',
+      });
+    } catch {
+      throw new Error('VAPID raw base64url private key is invalid or does not form a valid P-256 key.');
+    }
+  }
+
+  // Cryptographic key-pair consistency check (derive uncompressed public point from private key and compare)
+  let derivedPubBytes: Buffer;
+  try {
+    const derivedPub = crypto.createPublicKey(keyObject);
+    const spkiDer = derivedPub.export({ type: 'spki', format: 'der' }) as Buffer;
+    derivedPubBytes = spkiDer.subarray(spkiDer.length - 65);
+  } catch {
+    throw new Error('Failed to derive public key from configured VAPID private key.');
+  }
+
+  if (
+    derivedPubBytes.length !== 65 ||
+    derivedPubBytes[0] !== 0x04 ||
+    !crypto.timingSafeEqual(derivedPubBytes, expectedPubBytes)
+  ) {
+    throw new Error('Configured VAPID_PUBLIC_KEY and VAPID_PRIVATE_KEY_PEM do not form a matching P-256 key pair.');
+  }
+
+  cachedValidatedKey = { fingerprint, keyObject, format };
+  return { keyObject, format, publicKeyBase64Url: pubClean };
+}
 
 export function getRuntimeVapidKeys(): {
   publicKey: string;
@@ -113,21 +273,39 @@ export function getRuntimeVapidKeys(): {
   subject: string;
   configuredViaEnv: boolean;
   productionReady: boolean;
+  keyFormat?: 'pem' | 'raw_base64url';
   diagnosticMessage?: string;
 } {
   const envPub = (process.env.VAPID_PUBLIC_KEY || '').trim();
   const envPrivRaw = (process.env.VAPID_PRIVATE_KEY_PEM || '').trim();
-  const envPriv = envPrivRaw ? envPrivRaw.replace(/\\n/g, '\n') : '';
+  const envPriv = envPrivRaw ? envPrivRaw.replace(/\\r\\n/g, '\n').replace(/\\n/g, '\n') : '';
   const subject = (process.env.VAPID_SUBJECT || 'mailto:notifications@viyaan.ai').trim();
 
   if (envPub && envPriv) {
-    return {
-      publicKey: envPub,
-      privateKeyPem: envPriv,
-      subject,
-      configuredViaEnv: true,
-      productionReady: true,
-    };
+    try {
+      const validatedSubject = validateVapidSubject(subject);
+      const validated = loadAndValidateVapidKeyPair({
+        publicKeyBase64Url: envPub,
+        privateKeyInput: envPriv,
+      });
+      return {
+        publicKey: validated.publicKeyBase64Url,
+        privateKeyPem: envPriv,
+        subject: validatedSubject,
+        configuredViaEnv: true,
+        productionReady: true,
+        keyFormat: validated.format,
+      };
+    } catch (err: any) {
+      return {
+        publicKey: '',
+        privateKeyPem: null,
+        subject,
+        configuredViaEnv: true,
+        productionReady: false,
+        diagnosticMessage: String(err?.message || 'Configured VAPID key pair or subject is invalid.'),
+      };
+    }
   }
 
   // NEVER silently generate ephemeral VAPID keys in production — restarts would break all browser subscriptions
@@ -152,6 +330,7 @@ export function getRuntimeVapidKeys(): {
     subject,
     configuredViaEnv: false,
     productionReady: false,
+    keyFormat: 'pem',
     diagnosticMessage: 'Using local development VAPID keypair (set VAPID_PUBLIC_KEY & VAPID_PRIVATE_KEY_PEM for persistence).',
   };
 }
@@ -263,16 +442,21 @@ export function buildVapidAuthHeader(input: {
   privateKeyPem: string;
   ttlSeconds?: number;
 }): string {
+  const validatedSubject = validateVapidSubject(input.subject);
+  const { keyObject, publicKeyBase64Url } = loadAndValidateVapidKeyPair({
+    publicKeyBase64Url: input.publicKeyBase64Url,
+    privateKeyInput: input.privateKeyPem,
+  });
   const url = new URL(input.endpoint);
   const aud = `${url.protocol}//${url.host}`;
   const exp = Math.floor(Date.now() / 1000) + Math.min(86400, Math.max(60, input.ttlSeconds ?? 3600));
   const headerB64 = Buffer.from(JSON.stringify({ typ: 'JWT', alg: 'ES256' })).toString('base64url');
-  const payloadB64 = Buffer.from(JSON.stringify({ aud, exp, sub: input.subject })).toString('base64url');
+  const payloadB64 = Buffer.from(JSON.stringify({ aud, exp, sub: validatedSubject })).toString('base64url');
   const unsigned = `${headerB64}.${payloadB64}`;
   const signature = crypto
-    .sign('sha256', Buffer.from(unsigned), { key: input.privateKeyPem, dsaEncoding: 'ieee-p1363' })
+    .sign('sha256', Buffer.from(unsigned), { key: keyObject, dsaEncoding: 'ieee-p1363' })
     .toString('base64url');
-  return `vapid t=${unsigned}.${signature}, k=${input.publicKeyBase64Url}`;
+  return `vapid t=${unsigned}.${signature}, k=${publicKeyBase64Url}`;
 }
 
 function mapSubRow(r: any): WebPushSubscriptionRecord {

@@ -96,22 +96,42 @@ self.addEventListener('pushsubscriptionchange', event => {
   event.waitUntil(
     (async () => {
       try {
-        const appServerKey = event.oldSubscription?.options?.applicationServerKey;
-        const newSub = appServerKey
-          ? await self.registration.pushManager.subscribe({
-              userVisibleOnly: true,
-              applicationServerKey: appServerKey,
-            })
-          : null;
+        const appServerKey = event.oldSubscription?.options?.applicationServerKey || null;
+        let serializedSub = null;
+        if (appServerKey) {
+          const newSub = await self.registration.pushManager.subscribe({
+            userVisibleOnly: true,
+            applicationServerKey: appServerKey,
+          });
+          if (newSub) {
+            const json = newSub.toJSON();
+            serializedSub = {
+              endpoint: json.endpoint || newSub.endpoint,
+              keys: json.keys || {},
+              p256dh: (json.keys && json.keys.p256dh) || '',
+              authSecret: (json.keys && json.keys.auth) || '',
+            };
+          }
+        }
         const clients = await self.clients.matchAll({ type: 'window', includeUncontrolled: true });
         for (const client of clients) {
           client.postMessage({
             type: 'VIYAAN_PUSH_SUBSCRIPTION_CHANGED',
-            subscription: newSub ? newSub.toJSON() : null,
+            subscription: serializedSub,
+            requiresResubscribe: !serializedSub,
           });
         }
       } catch {
-        // Browser will prompt re-subscription on next open
+        try {
+          const clients = await self.clients.matchAll({ type: 'window', includeUncontrolled: true });
+          for (const client of clients) {
+            client.postMessage({
+              type: 'VIYAAN_PUSH_SUBSCRIPTION_CHANGED',
+              subscription: null,
+              requiresResubscribe: true,
+            });
+          }
+        } catch {}
       }
     })()
   );

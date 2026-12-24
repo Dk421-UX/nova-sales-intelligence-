@@ -16,8 +16,19 @@ import {
   buildVapidAuthHeader,
   encryptWebPushPayloadAes128Gcm,
   decryptWebPushPayloadAes128Gcm,
+  generateVapidKeyPair,
   getRuntimeVapidKeys,
+  loadAndValidateVapidKeyPair,
+  validateVapidSubject,
 } from '../server/services/communications/webPushService.ts';
+import {
+  createPushOperationCoordinator,
+  doesSubscriptionMatchVapidKey,
+  ensureBrowserPushSubscription,
+  reconcileBrowserPushSubscription,
+  syncRotatedPushSubscription,
+  urlBase64ToUint8Array,
+} from '../src/utils/webPushClient.ts';
 import {
   calculateSmsSegments,
   fetchMetaWhatsAppTemplates,
@@ -773,5 +784,647 @@ export async function runViyaanMasterUpgradeTests(assert: AssertFn) {
         else (process.env as any)[k] = v;
       }
     }
+  }
+
+  // =========================================================================
+  // 10. Stage 1: Dual-Format VAPID Cryptography & Customer Subscription Lifecycle
+  // =========================================================================
+  {
+    // Helper to extract raw 32-byte base64url private scalar from a generated P-256 PEM key
+    const pair1 = generateVapidKeyPair();
+    const pair2 = generateVapidKeyPair();
+    const pair1Jwk = crypto.createPrivateKey(pair1.privateKeyPem).export({ format: 'jwk' }) as { d: string; x: string; y: string };
+    const pair2Jwk = crypto.createPrivateKey(pair2.privateKeyPem).export({ format: 'jwk' }) as { d: string };
+    const rawPriv1 = pair1Jwk.d; // 43-char base64url P-256 scalar
+    const rawPriv2 = pair2Jwk.d;
+
+    // 10a. Valid PEM keypair loads and produces cryptographically verifiable ES256 VAPID JWT
+    const pemLoaded = loadAndValidateVapidKeyPair({
+      publicKeyBase64Url: pair1.publicKeyBase64Url,
+      privateKeyInput: pair1.privateKeyPem,
+    });
+    const pemAuth = buildVapidAuthHeader({
+      endpoint: 'https://fcm.googleapis.com/fcm/send/stage1-pem',
+      subject: 'mailto:alerts@viyaan.ai',
+      publicKeyBase64Url: pair1.publicKeyBase64Url,
+      privateKeyPem: pair1.privateKeyPem,
+    });
+    const pemJwt = pemAuth.split('t=')[1].split(',')[0];
+    const [pH, pP, pS] = pemJwt.split('.');
+    const pubKeyObj1 = crypto.createPublicKey(pemLoaded.keyObject);
+    const pemSigValid = crypto.verify(
+      'sha256',
+      Buffer.from(`${pH}.${pP}`),
+      { key: pubKeyObj1, dsaEncoding: 'ieee-p1363' },
+      Buffer.from(pS, 'base64url')
+    );
+    assert(
+      pemLoaded.format === 'pem' && pemSigValid === true,
+      'Stage 1: Valid PKCS#8 PEM VAPID keypair loads and produces cryptographically valid ES256 JWT'
+    );
+
+    // 10b. Valid raw 32-byte base64url (43-char) private key loads and produces verifiable ES256 VAPID JWT
+    const rawLoaded = loadAndValidateVapidKeyPair({
+      publicKeyBase64Url: pair1.publicKeyBase64Url,
+      privateKeyInput: rawPriv1,
+    });
+    const rawAuth = buildVapidAuthHeader({
+      endpoint: 'https://fcm.googleapis.com/fcm/send/stage1-raw',
+      subject: 'mailto:alerts@viyaan.ai',
+      publicKeyBase64Url: pair1.publicKeyBase64Url,
+      privateKeyPem: rawPriv1,
+    });
+    const rawJwt = rawAuth.split('t=')[1].split(',')[0];
+    const [rH, rP, rS] = rawJwt.split('.');
+    const rawSigValid = crypto.verify(
+      'sha256',
+      Buffer.from(`${rH}.${rP}`),
+      { key: pubKeyObj1, dsaEncoding: 'ieee-p1363' },
+      Buffer.from(rS, 'base64url')
+    );
+    assert(
+      rawPriv1.length === 43 && rawLoaded.format === 'raw_base64url' && rawSigValid === true,
+      'Stage 1: Valid 43-char raw base64url VAPID private key loads via JWK and produces cryptographically valid ES256 JWT'
+    );
+
+    // 10c. Invalid private key rejected safely without leaking key material
+    let invalidRejected = false;
+    let leakedSecret = false;
+    const fakeSecret = 'SUPER_SECRET_INVALID_KEY_VALUE_12345';
+    try {
+      loadAndValidateVapidKeyPair({ publicKeyBase64Url: pair1.publicKeyBase64Url, privateKeyInput: fakeSecret });
+    } catch (err: any) {
+      invalidRejected = true;
+      leakedSecret = String(err?.message || '').includes(fakeSecret);
+    }
+    assert(invalidRejected && !leakedSecret, 'Stage 1: Malformed VAPID private key is rejected safely without exposing input');
+
+    // 10d. Mismatched public/private key pairs (both PEM and raw base64url) rejected safely
+    let pemMismatchRejected = false;
+    let rawMismatchRejected = false;
+    try {
+      loadAndValidateVapidKeyPair({ publicKeyBase64Url: pair1.publicKeyBase64Url, privateKeyInput: pair2.privateKeyPem });
+    } catch (err: any) {
+      pemMismatchRejected = String(err?.message || '').includes('matching P-256 key pair');
+    }
+    try {
+      loadAndValidateVapidKeyPair({ publicKeyBase64Url: pair1.publicKeyBase64Url, privateKeyInput: rawPriv2 });
+    } catch (err: any) {
+      rawMismatchRejected = String(err?.message || '').includes('matching P-256 key pair');
+    }
+    assert(
+      pemMismatchRejected && rawMismatchRejected,
+      'Stage 1: Mismatched PEM and raw base64url VAPID keypairs are both rejected safely'
+    );
+
+    // 10e. getRuntimeVapidKeys fails closed on mismatched env keys
+    const prevPub = process.env.VAPID_PUBLIC_KEY;
+    const prevPriv = process.env.VAPID_PRIVATE_KEY_PEM;
+    try {
+      process.env.VAPID_PUBLIC_KEY = pair1.publicKeyBase64Url;
+      process.env.VAPID_PRIVATE_KEY_PEM = rawPriv2;
+      const badRuntime = getRuntimeVapidKeys();
+      assert(
+        badRuntime.productionReady === false && badRuntime.publicKey === '' && badRuntime.privateKeyPem === null,
+        'Stage 1: getRuntimeVapidKeys fails closed when env VAPID public/private keys do not match'
+      );
+    } finally {
+      if (prevPub === undefined) delete process.env.VAPID_PUBLIC_KEY;
+      else process.env.VAPID_PUBLIC_KEY = prevPub;
+      if (prevPriv === undefined) delete process.env.VAPID_PRIVATE_KEY_PEM;
+      else process.env.VAPID_PRIVATE_KEY_PEM = prevPriv;
+    }
+
+    // 10f. Browser subscription lifecycle: first-time, reuse matching, replace mismatched, denied, unsupported
+    const key1Bytes = urlBase64ToUint8Array(pair1.publicKeyBase64Url);
+    const key2Bytes = urlBase64ToUint8Array(pair2.publicKeyBase64Url);
+    const makeFakeSub = (endpoint: string, appKey: Uint8Array<ArrayBuffer>) => {
+      let unsubscribed = false;
+      return {
+        endpoint,
+        options: { applicationServerKey: appKey.buffer },
+        toJSON: () => ({ endpoint, keys: { p256dh: 'B'.repeat(87), auth: 'A'.repeat(22) } }),
+        unsubscribe: async () => {
+          unsubscribed = true;
+          return true;
+        },
+        wasUnsubscribed: () => unsubscribed,
+      };
+    };
+
+    // First-time subscribe
+    let subscribeCalls = 0;
+    const firstRes = await ensureBrowserPushSubscription(pair1.publicKeyBase64Url, {
+      isSupported: () => true,
+      requestPermission: async () => 'granted',
+      getRegistration: async () => ({
+        pushManager: {
+          getSubscription: async () => null,
+          subscribe: async opts => {
+            subscribeCalls++;
+            return makeFakeSub('https://fcm.googleapis.com/fcm/send/new_1', opts.applicationServerKey);
+          },
+        },
+      }),
+      detectLabel: () => 'Chrome on Windows',
+      getUserAgent: () => 'TestUA',
+    });
+    assert(
+      subscribeCalls === 1 && firstRes.reusedExisting === false && firstRes.replacedStaleSubscription === false,
+      'Stage 1: First-time browser subscription creates and extracts keys cleanly'
+    );
+
+    // Existing valid matching subscription is reused without redundant subscribe()
+    const matchingSub = makeFakeSub('https://fcm.googleapis.com/fcm/send/existing_match', key1Bytes);
+    let reuseSubCalls = 0;
+    const reuseRes = await ensureBrowserPushSubscription(pair1.publicKeyBase64Url, {
+      isSupported: () => true,
+      requestPermission: async () => 'granted',
+      getRegistration: async () => ({
+        pushManager: {
+          getSubscription: async () => matchingSub,
+          subscribe: async opts => {
+            reuseSubCalls++;
+            return makeFakeSub('https://fcm.googleapis.com/fcm/send/should_not_run', opts.applicationServerKey);
+          },
+        },
+      }),
+    });
+    assert(
+      doesSubscriptionMatchVapidKey(matchingSub, pair1.publicKeyBase64Url) &&
+        reuseRes.reusedExisting === true &&
+        reuseRes.replacedStaleSubscription === false &&
+        reuseSubCalls === 0 &&
+        !matchingSub.wasUnsubscribed(),
+      'Stage 1: Existing matching VAPID subscription is reused cleanly without duplicate subscribe calls'
+    );
+
+    // Mismatched VAPID public key triggers unsubscribe + fresh re-subscribe
+    const staleSub = makeFakeSub('https://fcm.googleapis.com/fcm/send/stale_old_key', key1Bytes);
+    let replaceSubCalls = 0;
+    const replacedRes = await ensureBrowserPushSubscription(pair2.publicKeyBase64Url, {
+      isSupported: () => true,
+      requestPermission: async () => 'granted',
+      getRegistration: async () => ({
+        pushManager: {
+          getSubscription: async () => staleSub,
+          subscribe: async opts => {
+            replaceSubCalls++;
+            return makeFakeSub('https://fcm.googleapis.com/fcm/send/fresh_new_key', opts.applicationServerKey);
+          },
+        },
+      }),
+    });
+    assert(
+      !doesSubscriptionMatchVapidKey(staleSub, pair2.publicKeyBase64Url) &&
+        staleSub.wasUnsubscribed() &&
+        replaceSubCalls === 1 &&
+        replacedRes.replacedStaleSubscription === true &&
+        replacedRes.endpoint.includes('fresh_new_key'),
+      'Stage 1: Stale VAPID public-key mismatch unsubscribes old subscription and creates fresh subscription'
+    );
+
+    // Permission denied & unsupported browser
+    let deniedErr = '';
+    try {
+      await ensureBrowserPushSubscription(pair1.publicKeyBase64Url, {
+        isSupported: () => true,
+        requestPermission: async () => 'denied',
+      });
+    } catch (e: any) {
+      deniedErr = String(e?.message || '');
+    }
+    let unsupportedErr = '';
+    try {
+      await ensureBrowserPushSubscription(pair1.publicKeyBase64Url, { isSupported: () => false });
+    } catch (e: any) {
+      unsupportedErr = String(e?.message || '');
+    }
+    assert(
+      deniedErr.toLowerCase().includes('blocked') && unsupportedErr.toLowerCase().includes('does not support'),
+      'Stage 1: Permission denied and unsupported browser fail with clear customer-friendly messages'
+    );
+
+    // 10g. Service Worker rotation sync + deduplication + persistence failure propagation
+    let persistedPayloads: any[] = [];
+    const rot1 = await syncRotatedPushSubscription(
+      {
+        type: 'VIYAAN_PUSH_SUBSCRIPTION_CHANGED',
+        subscription: {
+          endpoint: 'https://fcm.googleapis.com/fcm/send/rotated_1',
+          keys: { p256dh: 'B'.repeat(87), auth: 'A'.repeat(22) },
+        },
+      },
+      {
+        vapidPublicKey: pair1.publicKeyBase64Url,
+        permission: 'granted',
+        lastSyncedEndpoint: null,
+        persistSubscription: async p => {
+          persistedPayloads.push(p);
+        },
+      }
+    );
+    const rotDup = await syncRotatedPushSubscription(
+      {
+        type: 'VIYAAN_PUSH_SUBSCRIPTION_CHANGED',
+        subscription: {
+          endpoint: 'https://fcm.googleapis.com/fcm/send/rotated_1',
+          keys: { p256dh: 'B'.repeat(87), auth: 'A'.repeat(22) },
+        },
+      },
+      {
+        vapidPublicKey: pair1.publicKeyBase64Url,
+        permission: 'granted',
+        lastSyncedEndpoint: rot1.endpoint,
+        persistSubscription: async p => {
+          persistedPayloads.push(p);
+        },
+      }
+    );
+    let persistErrCaught = false;
+    try {
+      await syncRotatedPushSubscription(
+        {
+          type: 'VIYAAN_PUSH_SUBSCRIPTION_CHANGED',
+          subscription: {
+            endpoint: 'https://fcm.googleapis.com/fcm/send/rotated_fail',
+            keys: { p256dh: 'B'.repeat(87), auth: 'A'.repeat(22) },
+          },
+        },
+        {
+          vapidPublicKey: pair1.publicKeyBase64Url,
+          permission: 'granted',
+          persistSubscription: async () => {
+            throw new Error('Backend persistence failed');
+          },
+        }
+      );
+    } catch {
+      persistErrCaught = true;
+    }
+    assert(
+      rot1.synced === true &&
+        persistedPayloads.length === 1 &&
+        rotDup.synced === false &&
+        rotDup.reason === 'ALREADY_SYNCED' &&
+        persistErrCaught === true,
+      'Stage 1: Service worker subscription rotation persists once, deduplicates repeats, and surfaces persistence errors'
+    );
+
+    // 10h. End-to-end Customer Relationship Space push payload & /r/:token destination verification
+    const custUaEcdh = crypto.createECDH('prime256v1');
+    custUaEcdh.generateKeys();
+    const custP256dh = custUaEcdh.getPublicKey().toString('base64url');
+    const custAuthSecret = crypto.randomBytes(16).toString('base64url');
+    const custDeepLink = '/r/cust_rel_token_stage1';
+    let capturedCiphertext: Buffer | null = null;
+    let capturedAuth = '';
+    const custPushFetch = makeMockFetch((_url, init) => {
+      const h = (init?.headers || {}) as Record<string, string>;
+      capturedAuth = h.Authorization || h.authorization || '';
+      capturedCiphertext = init?.body ? Buffer.from(init.body as Uint8Array) : null;
+      return { status: 201, body: '' };
+    });
+
+    const prevPub2 = process.env.VAPID_PUBLIC_KEY;
+    const prevPriv2 = process.env.VAPID_PRIVATE_KEY_PEM;
+    try {
+      process.env.VAPID_PUBLIC_KEY = pair1.publicKeyBase64Url;
+      process.env.VAPID_PRIVATE_KEY_PEM = rawPriv1;
+      const custDispatch = await webPushService.dispatchWebPush({
+        organizationId: orgA,
+        endpoint: 'https://fcm.googleapis.com/fcm/send/customer_rel_sub_1',
+        p256dh: custP256dh,
+        authSecret: custAuthSecret,
+        title: 'Plot 101 Update',
+        body: 'Your booking document is ready in your Relationship Space.',
+        url: custDeepLink,
+        fetchImpl: custPushFetch,
+      });
+      const decryptedCustPayload = capturedCiphertext
+        ? JSON.parse(
+            decryptWebPushPayloadAes128Gcm({
+              encryptedBody: capturedCiphertext,
+              uaPrivateKeyEcdh: custUaEcdh,
+              authSecretBase64Url: custAuthSecret,
+            }).toString('utf8')
+          )
+        : null;
+      const swSrc = fs.readFileSync(path.resolve('public', 'sw.js'), 'utf8');
+      assert(
+        custDispatch.accepted === true &&
+          capturedAuth.startsWith('vapid t=') &&
+          decryptedCustPayload?.url === custDeepLink &&
+          decryptedCustPayload?.title === 'Plot 101 Update' &&
+          swSrc.includes('VIYAAN_PUSH_SUBSCRIPTION_CHANGED') &&
+          swSrc.includes('new URL(rawTarget, self.location.origin)'),
+        'Stage 1: Customer Web Push signs with raw base64url VAPID key, encrypts /r/:token deep link in aes128gcm, and sw.js resolves click navigation'
+      );
+    } finally {
+      if (prevPub2 === undefined) delete process.env.VAPID_PUBLIC_KEY;
+      else process.env.VAPID_PUBLIC_KEY = prevPub2;
+      if (prevPriv2 === undefined) delete process.env.VAPID_PRIVATE_KEY_PEM;
+      else process.env.VAPID_PRIVATE_KEY_PEM = prevPriv2;
+    }
+
+    // 10i. Stage 1 Corrective Patch — Findings 1, 2, 3 & Final Findings A & B Regression Tests
+    // Finding 1 + A: Closed-tab rotation followed by customer revisit + old endpoint cleaned up
+    const rotatedSubClosedTab = makeFakeSub('https://fcm.googleapis.com/fcm/send/closed_tab_rotated_new', key1Bytes);
+    const persistedCalls: string[] = [];
+    const cleanedCalls: string[] = [];
+    const revisitRes = await reconcileBrowserPushSubscription({
+      vapidPublicKey: pair1.publicKeyBase64Url,
+      permission: 'granted',
+      sessionSyncedEndpoint: null,
+      previousKnownEndpoint: 'https://fcm.googleapis.com/fcm/send/closed_tab_old',
+      getExistingSubscription: async () => rotatedSubClosedTab,
+      persistSubscription: async p => {
+        persistedCalls.push(p.endpoint);
+      },
+      cleanupPreviousEndpoint: async oldEp => {
+        cleanedCalls.push(oldEp);
+      },
+    });
+    assert(
+      revisitRes.action === 'SYNCED_EXISTING' &&
+        revisitRes.endpoint === 'https://fcm.googleapis.com/fcm/send/closed_tab_rotated_new' &&
+        persistedCalls.length === 1 &&
+        cleanedCalls.length === 1 &&
+        cleanedCalls[0] === 'https://fcm.googleapis.com/fcm/send/closed_tab_old',
+      'Stage 1 Patch (Finding 1): Closed-tab subscription rotation is synchronized on next customer visit and old endpoint cleaned up'
+    );
+
+    // Same-session duplicate synchronization safety (once confirmed in THIS page load)
+    const dupCheckRes = await reconcileBrowserPushSubscription({
+      vapidPublicKey: pair1.publicKeyBase64Url,
+      permission: 'granted',
+      sessionSyncedEndpoint: 'https://fcm.googleapis.com/fcm/send/closed_tab_rotated_new',
+      previousKnownEndpoint: 'https://fcm.googleapis.com/fcm/send/closed_tab_rotated_new',
+      getExistingSubscription: async () => rotatedSubClosedTab,
+      persistSubscription: async p => {
+        persistedCalls.push(p.endpoint);
+      },
+    });
+    assert(
+      dupCheckRes.action === 'ALREADY_SYNCED' && persistedCalls.length === 1,
+      'Stage 1 Patch (Finding 1): Already-synchronized subscription skips redundant writes within the same page session'
+    );
+
+    // Finding A: Multi-device / stale localStorage marker NEVER suppresses authoritative sync on a new page load
+    // (even when another device is active on the backend and previousKnownEndpoint matches existing.endpoint!)
+    const multiDeviceSub = makeFakeSub('https://fcm.googleapis.com/fcm/send/device_b_missing_on_backend', key1Bytes);
+    const newPageLoadRes = await reconcileBrowserPushSubscription({
+      vapidPublicKey: pair1.publicKeyBase64Url,
+      permission: 'granted',
+      sessionSyncedEndpoint: null, // Fresh page load!
+      previousKnownEndpoint: 'https://fcm.googleapis.com/fcm/send/device_b_missing_on_backend', // Stale localStorage marker!
+      getExistingSubscription: async () => multiDeviceSub,
+      persistSubscription: async p => {
+        persistedCalls.push(p.endpoint);
+      },
+    });
+    assert(
+      newPageLoadRes.action === 'SYNCED_EXISTING' &&
+        newPageLoadRes.endpoint === 'https://fcm.googleapis.com/fcm/send/device_b_missing_on_backend' &&
+        persistedCalls.length === 2,
+      'Stage 1 Patch (Finding A): Fresh page load authoritatively syncs current browser endpoint even when localStorage marker matches and another device is active'
+    );
+
+    // Failed synchronization followed by successful retry
+    let failOnce = true;
+    let firstSyncFailed = false;
+    try {
+      await reconcileBrowserPushSubscription({
+        vapidPublicKey: pair1.publicKeyBase64Url,
+        permission: 'granted',
+        sessionSyncedEndpoint: null,
+        previousKnownEndpoint: null,
+        getExistingSubscription: async () => rotatedSubClosedTab,
+        persistSubscription: async () => {
+          if (failOnce) {
+            failOnce = false;
+            throw new Error('Transient 503');
+          }
+        },
+      });
+    } catch {
+      firstSyncFailed = true;
+    }
+    const retryRes = await reconcileBrowserPushSubscription({
+      vapidPublicKey: pair1.publicKeyBase64Url,
+      permission: 'granted',
+      sessionSyncedEndpoint: null,
+      previousKnownEndpoint: null,
+      getExistingSubscription: async () => rotatedSubClosedTab,
+      persistSubscription: async () => {},
+    });
+    assert(
+      firstSyncFailed === true && retryRes.action === 'SYNCED_EXISTING',
+      'Stage 1 Patch (Finding 1/A): Failed synchronization surfaces error and succeeds cleanly on subsequent retry'
+    );
+
+    // Finding 2: Stale VAPID-key replacement cleans up previous endpoint AFTER persisting new; cleanup failure preserves new subscription
+    const staleOldSub = makeFakeSub('https://fcm.googleapis.com/fcm/send/stale_vapid_old', key1Bytes);
+    const callOrder: string[] = [];
+    const replaceWithCleanup = await reconcileBrowserPushSubscription({
+      vapidPublicKey: pair2.publicKeyBase64Url,
+      permission: 'granted',
+      sessionSyncedEndpoint: null,
+      previousKnownEndpoint: staleOldSub.endpoint,
+      getExistingSubscription: async () => staleOldSub,
+      ensureSubscription: async () => ({
+        endpoint: 'https://fcm.googleapis.com/fcm/send/replacement_vapid_new',
+        p256dh: 'B'.repeat(87),
+        authSecret: 'A'.repeat(22),
+        deviceLabel: 'Chrome on Windows',
+        userAgent: 'TestUA',
+        replacedStaleSubscription: true,
+        reusedExisting: false,
+        previousEndpoint: staleOldSub.endpoint,
+      }),
+      persistSubscription: async p => {
+        callOrder.push(`persist:${p.endpoint}`);
+      },
+      cleanupPreviousEndpoint: async oldEp => {
+        callOrder.push(`cleanup:${oldEp}`);
+      },
+    });
+    assert(
+      replaceWithCleanup.action === 'REPLACED_STALE' &&
+        replaceWithCleanup.cleanedPreviousEndpoint === true &&
+        callOrder[0] === 'persist:https://fcm.googleapis.com/fcm/send/replacement_vapid_new' &&
+        callOrder[1] === 'cleanup:https://fcm.googleapis.com/fcm/send/stale_vapid_old',
+      'Stage 1 Patch (Finding 2): Stale VAPID replacement persists new endpoint first and removes previous endpoint after'
+    );
+
+    const replaceCleanupFail = await reconcileBrowserPushSubscription({
+      vapidPublicKey: pair2.publicKeyBase64Url,
+      permission: 'granted',
+      sessionSyncedEndpoint: null,
+      previousKnownEndpoint: staleOldSub.endpoint,
+      getExistingSubscription: async () => staleOldSub,
+      ensureSubscription: async () => ({
+        endpoint: 'https://fcm.googleapis.com/fcm/send/replacement_survives_cleanup_err',
+        p256dh: 'B'.repeat(87),
+        authSecret: 'A'.repeat(22),
+        deviceLabel: 'Chrome on Windows',
+        userAgent: 'TestUA',
+        replacedStaleSubscription: true,
+        reusedExisting: false,
+        previousEndpoint: staleOldSub.endpoint,
+      }),
+      persistSubscription: async () => {},
+      cleanupPreviousEndpoint: async () => {
+        throw new Error('Cleanup HTTP 500');
+      },
+    });
+    assert(
+      replaceCleanupFail.action === 'REPLACED_STALE' &&
+        replaceCleanupFail.endpoint === 'https://fcm.googleapis.com/fcm/send/replacement_survives_cleanup_err' &&
+        replaceCleanupFail.cleanedPreviousEndpoint === false &&
+        Boolean(replaceCleanupFail.cleanupError),
+      'Stage 1 Patch (Finding 2): Old endpoint cleanup failure does not lose the newly persisted subscription'
+    );
+
+    // Finding B: Shared concurrency coordinator serializes simultaneous reconcile + manual enable + SW rotation
+    const coord = createPushOperationCoordinator();
+    let inFlightNow = 0;
+    let maxConcurrent = 0;
+    const timeline: string[] = [];
+    let sessionEp: string | null = null;
+    const persistedEndpoints: string[] = [];
+    const deletedEndpoints: string[] = [];
+
+    const delay = (ms: number) => new Promise<void>(r => setTimeout(r, ms));
+    const pReconcile = coord.run(async () => {
+      inFlightNow++;
+      maxConcurrent = Math.max(maxConcurrent, inFlightNow);
+      timeline.push('reconcile:start');
+      await delay(25);
+      persistedEndpoints.push('https://fcm.googleapis.com/fcm/send/ep_1');
+      sessionEp = 'https://fcm.googleapis.com/fcm/send/ep_1';
+      timeline.push('reconcile:end');
+      inFlightNow--;
+      return 'reconciled';
+    });
+    const pManual = coord.run(async () => {
+      inFlightNow++;
+      maxConcurrent = Math.max(maxConcurrent, inFlightNow);
+      timeline.push('manual:start');
+      // Sees sessionEp already synced by reconcile — skips duplicate write!
+      if (sessionEp !== 'https://fcm.googleapis.com/fcm/send/ep_1') {
+        persistedEndpoints.push('https://fcm.googleapis.com/fcm/send/ep_1');
+      }
+      timeline.push('manual:end');
+      inFlightNow--;
+      return 'manual_reused';
+    });
+    const pRotation = coord.run(async () => {
+      inFlightNow++;
+      maxConcurrent = Math.max(maxConcurrent, inFlightNow);
+      timeline.push('rotation:start');
+      const prev = sessionEp;
+      const next = 'https://fcm.googleapis.com/fcm/send/ep_2_rotated';
+      persistedEndpoints.push(next);
+      sessionEp = next;
+      if (prev && prev !== next) deletedEndpoints.push(prev);
+      timeline.push('rotation:end');
+      inFlightNow--;
+      return 'rotated';
+    });
+    const [r1, r2, r3] = await Promise.all([pReconcile, pManual, pRotation]);
+    assert(
+      maxConcurrent === 1 &&
+        coord.isBusy() === false &&
+        timeline.join(',') === 'reconcile:start,reconcile:end,manual:start,manual:end,rotation:start,rotation:end' &&
+        r1.isLatest() === false &&
+        r2.isLatest() === false &&
+        r3.isLatest() === true &&
+        persistedEndpoints.length === 2 &&
+        deletedEndpoints.length === 1 &&
+        deletedEndpoints[0] === 'https://fcm.googleapis.com/fcm/send/ep_1' &&
+        !deletedEndpoints.includes('https://fcm.googleapis.com/fcm/send/ep_2_rotated'),
+      'Stage 1 Patch (Finding B): Shared coordinator serializes simultaneous reconcile + manual enable + SW rotation with zero overlap, stale-epoch detection, and safe cleanup'
+    );
+
+    // Coordinator releases lock cleanly after error so subsequent retries succeed without deadlocking
+    let errThrown = false;
+    try {
+      await coord.run(async () => {
+        throw new Error('Simulated failure');
+      });
+    } catch {
+      errThrown = true;
+    }
+    const afterErr = await coord.run(async () => 'recovered');
+    assert(
+      errThrown === true && afterErr.result === 'recovered' && coord.isBusy() === false,
+      'Stage 1 Patch (Finding B): Coordinator releases lock on failure so subsequent retries never deadlock'
+    );
+
+    // Multi-customer isolation & cross-customer 409 ownership protection preserved on backend upsert
+    const cust1 = await customerRepository.createCustomer(ctxA1, { customerName: 'Customer One', city: 'Chennai', customerStatus: 'ACTIVE' });
+    const cust2 = await customerRepository.createCustomer(ctxA1, { customerName: 'Customer Two', city: 'Chennai', customerStatus: 'ACTIVE' });
+    const sharedEp = `https://fcm.googleapis.com/fcm/send/iso_${crypto.randomUUID().slice(0, 8)}`;
+    await webPushService.registerSubscription(ctxA1, {
+      customerId: cust1.customer.id,
+      endpoint: sharedEp,
+      p256dh: 'B'.repeat(87),
+      authSecret: 'A'.repeat(22),
+      deviceLabel: 'Customer 1 Phone',
+    });
+    let crossCustBlocked = false;
+    try {
+      await webPushService.registerSubscription(ctxA1, {
+        customerId: cust2.customer.id,
+        endpoint: sharedEp,
+        p256dh: 'B'.repeat(87),
+        authSecret: 'A'.repeat(22),
+        deviceLabel: 'Customer 2 Hijack',
+      });
+    } catch (e: any) {
+      crossCustBlocked = e?.statusCode === 409 && e?.code === 'SUBSCRIPTION_OWNED_BY_OTHER_CUSTOMER';
+    }
+    assert(
+      crossCustBlocked === true,
+      'Stage 1 Patch: Multi-customer subscription isolation blocks cross-customer endpoint hijacking (HTTP 409)'
+    );
+
+    // Finding 3 (7, 8): Padded base64url key acceptance & invalid padding rejection
+    const paddedLoaded = loadAndValidateVapidKeyPair({
+      publicKeyBase64Url: `${pair1.publicKeyBase64Url}=`,
+      privateKeyInput: `${rawPriv1}=`,
+    });
+    let invalidDoublePadRejected = false;
+    let invalidTriplePadRejected = false;
+    let invalidMidPadRejected = false;
+    try { loadAndValidateVapidKeyPair({ publicKeyBase64Url: pair1.publicKeyBase64Url, privateKeyInput: `${rawPriv1}==` }); } catch { invalidDoublePadRejected = true; }
+    try { loadAndValidateVapidKeyPair({ publicKeyBase64Url: pair1.publicKeyBase64Url, privateKeyInput: `${rawPriv1}===` }); } catch { invalidTriplePadRejected = true; }
+    try { loadAndValidateVapidKeyPair({ publicKeyBase64Url: pair1.publicKeyBase64Url, privateKeyInput: `${rawPriv1.slice(0, 10)}=${rawPriv1.slice(11)}` }); } catch { invalidMidPadRejected = true; }
+    assert(
+      paddedLoaded.format === 'raw_base64url' &&
+        invalidDoublePadRejected &&
+        invalidTriplePadRejected &&
+        invalidMidPadRejected,
+      'Stage 1 Patch (Finding 3): Valid padded base64url VAPID keys are accepted and malformed padding is rejected'
+    );
+
+    // Finding 3 (9, 10, 11): Valid mailto:/https:// subjects accepted; invalid subjects rejected early
+    const okMailto = validateVapidSubject('mailto:alerts@viyaan.ai');
+    const okHttps = validateVapidSubject('https://nova-property-explorer.onrender.com');
+    let httpRejected = false;
+    let bareEmailRejected = false;
+    let emptySubRejected = false;
+    try { validateVapidSubject('http://insecure.example.com'); } catch { httpRejected = true; }
+    try { validateVapidSubject('alerts@viyaan.ai'); } catch { bareEmailRejected = true; }
+    try { validateVapidSubject(''); } catch { emptySubRejected = true; }
+    assert(
+      okMailto === 'mailto:alerts@viyaan.ai' &&
+        okHttps === 'https://nova-property-explorer.onrender.com' &&
+        httpRejected &&
+        bareEmailRejected &&
+        emptySubRejected,
+      'Stage 1 Patch (Finding 3): RFC 8292 VAPID subject validation accepts mailto:/https:// and rejects invalid schemes early'
+    );
   }
 }

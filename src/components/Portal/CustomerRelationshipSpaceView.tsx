@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   Bell,
   BellOff,
@@ -18,6 +18,15 @@ import {
   Sparkles,
 } from 'lucide-react';
 import { api } from '../../services/api.ts';
+import {
+  createPushOperationCoordinator,
+  detectDeviceLabel,
+  ensureBrowserPushSubscription,
+  getBrowserNotificationPermission,
+  isWebPushSupported,
+  reconcileBrowserPushSubscription,
+  syncRotatedPushSubscription,
+} from '../../utils/webPushClient.ts';
 
 interface CustomerRelationshipSpaceViewProps {
   token: string;
@@ -26,26 +35,6 @@ interface CustomerRelationshipSpaceViewProps {
 }
 
 type SpaceSection = 'updates' | 'projects' | 'bookings' | 'documents' | 'contact' | 'notifications' | 'settings';
-
-function urlBase64ToUint8Array(base64String: string): Uint8Array<ArrayBuffer> {
-  const padding = '='.repeat((4 - (base64String.length % 4)) % 4);
-  const base64 = (base64String + padding).replace(/-/g, '+').replace(/_/g, '/');
-  const rawData = window.atob(base64);
-  const buffer = new ArrayBuffer(rawData.length);
-  const outputArray = new Uint8Array(buffer);
-  for (let i = 0; i < rawData.length; ++i) {
-    outputArray[i] = rawData.charCodeAt(i);
-  }
-  return outputArray;
-}
-
-function arrayBufferToBase64Url(buf: ArrayBuffer | null): string {
-  if (!buf) return '';
-  const bytes = new Uint8Array(buf);
-  let bin = '';
-  for (let i = 0; i < bytes.byteLength; i++) bin += String.fromCharCode(bytes[i]);
-  return window.btoa(bin).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
-}
 
 function formatCategoryLabel(cat: string): string {
   const map: Record<string, string> = {
@@ -87,10 +76,38 @@ export const CustomerRelationshipSpaceView: React.FC<CustomerRelationshipSpaceVi
   });
   const [pushWorking, setPushWorking] = useState(false);
   const [pushMessage, setPushMessage] = useState<string | null>(null);
+  const [pushMessageTone, setPushMessageTone] = useState<'info' | 'success' | 'warning' | 'error'>('info');
+  const [browserSupported] = useState<boolean>(() => isWebPushSupported());
+  const [browserPermission, setBrowserPermission] = useState<NotificationPermission | 'unsupported'>(() =>
+    getBrowserNotificationPermission()
+  );
   const [pushDenied, setPushDenied] = useState(
     () => typeof Notification !== 'undefined' && Notification.permission === 'denied'
   );
+  const [pushSyncFailed, setPushSyncFailed] = useState(false);
+  const [notificationsLoaded, setNotificationsLoaded] = useState(false);
   const [savingPrefs, setSavingPrefs] = useState(false);
+  // localStorage remembers only the previous endpoint for best-effort cleanup after closed-tab rotation;
+  // it NEVER suppresses authoritative once-per-page-load backend synchronization.
+  const storageMarkerKey = `viyaan_push_ep_${token.slice(-12)}`;
+  const readPreviousEndpointHint = (): string | null => {
+    try {
+      return localStorage.getItem(storageMarkerKey);
+    } catch {
+      return null;
+    }
+  };
+  const writePreviousEndpointHint = (endpoint: string | null) => {
+    try {
+      if (endpoint) localStorage.setItem(storageMarkerKey, endpoint);
+      else localStorage.removeItem(storageMarkerKey);
+    } catch {}
+  };
+  // In-memory endpoint confirmed persisted to backend during THIS page load (always starts null on load).
+  const sessionSyncedEndpointRef = useRef<string | null>(null);
+  const previousEndpointHintRef = useRef<string | null>(readPreviousEndpointHint());
+  const reconciledSessionKeyRef = useRef<string | null>(null);
+  const pushCoordinatorRef = useRef(createPushOperationCoordinator());
 
   // Contact the Company request state
   const [reqSubject, setReqSubject] = useState('');
@@ -104,6 +121,7 @@ export const CustomerRelationshipSpaceView: React.FC<CustomerRelationshipSpaceVi
       if (res.vapidPublicKey) setVapidPublicKey(res.vapidPublicKey);
       setActiveDeviceCount(Number(res.activeDeviceCount || 0));
       if (res.preferences) setPrefs(res.preferences);
+      setNotificationsLoaded(true);
     } catch {
       // Non-blocking fallback
     }
@@ -136,61 +154,206 @@ export const CustomerRelationshipSpaceView: React.FC<CustomerRelationshipSpaceVi
     };
   }, [token]);
 
+  // Listen for Service Worker subscription rotation (`VIYAAN_PUSH_SUBSCRIPTION_CHANGED`)
+  // serialized through the shared push operation coordinator.
+  useEffect(() => {
+    if (typeof navigator === 'undefined' || !('serviceWorker' in navigator)) return;
+    const onSwMessage = (event: MessageEvent) => {
+      const msg = event.data;
+      if (!msg || typeof msg !== 'object') return;
+      if (msg.type === 'VIYAAN_PUSH_SUBSCRIPTION_CHANGED') {
+        setPushWorking(true);
+        void pushCoordinatorRef.current
+          .run(async () =>
+            syncRotatedPushSubscription(msg, {
+              vapidPublicKey,
+              permission: getBrowserNotificationPermission(),
+              lastSyncedEndpoint: sessionSyncedEndpointRef.current,
+              persistSubscription: async payload => {
+                const prevEp = sessionSyncedEndpointRef.current || previousEndpointHintRef.current;
+                await api.subscribePublicSpacePush(token, {
+                  endpoint: payload.endpoint,
+                  p256dh: payload.p256dh,
+                  authSecret: payload.authSecret,
+                  deviceLabel: payload.deviceLabel || detectDeviceLabel(),
+                });
+                sessionSyncedEndpointRef.current = payload.endpoint;
+                previousEndpointHintRef.current = payload.endpoint;
+                writePreviousEndpointHint(payload.endpoint);
+                if (prevEp && prevEp !== payload.endpoint) {
+                  await api.unsubscribePublicSpacePush(token, prevEp).catch(() => {});
+                }
+              },
+            })
+          )
+          .then(async ({ result, isLatest }) => {
+            if (!isLatest()) return;
+            if (result.synced) {
+              setPushSyncFailed(false);
+              await refreshNotificationState();
+            }
+          })
+          .catch(() => {
+            setPushSyncFailed(true);
+            setPushMessageTone('warning');
+            setPushMessage('Your browser refreshed its notification registration, but we could not save it yet. Click "Enable Notifications" to retry.');
+          })
+          .finally(() => {
+            if (!pushCoordinatorRef.current.isBusy()) {
+              setPushWorking(false);
+            }
+          });
+      }
+    };
+    navigator.serviceWorker.addEventListener('message', onSwMessage);
+    return () => navigator.serviceWorker.removeEventListener('message', onSwMessage);
+  }, [token, vapidPublicKey]);
+
+  // Authoritative once-per-page-load reconciliation serialized through the shared coordinator.
+  // Never skips based on activeDeviceCount > 0 or localStorage; remains retryable on failure.
+  useEffect(() => {
+    const cleanKey = vapidPublicKey.trim();
+    if (!notificationsLoaded || !browserSupported || cleanKey.length < 80) return;
+    if (getBrowserNotificationPermission() !== 'granted' || prefs?.optedOutAll) return;
+    const sessionKey = `${token}:${cleanKey}`;
+    if (reconciledSessionKeyRef.current === sessionKey) return;
+    reconciledSessionKeyRef.current = sessionKey;
+
+    setPushWorking(true);
+    void pushCoordinatorRef.current
+      .run(async () =>
+        reconcileBrowserPushSubscription({
+          vapidPublicKey: cleanKey,
+          permission: getBrowserNotificationPermission(),
+          optedOutAll: Boolean(prefs?.optedOutAll),
+          sessionSyncedEndpoint: sessionSyncedEndpointRef.current,
+          previousKnownEndpoint: previousEndpointHintRef.current,
+          persistSubscription: async payload => {
+            await api.subscribePublicSpacePush(token, {
+              endpoint: payload.endpoint,
+              p256dh: payload.p256dh,
+              authSecret: payload.authSecret,
+              deviceLabel: payload.deviceLabel || detectDeviceLabel(),
+            });
+            sessionSyncedEndpointRef.current = payload.endpoint;
+            previousEndpointHintRef.current = payload.endpoint;
+            writePreviousEndpointHint(payload.endpoint);
+          },
+          cleanupPreviousEndpoint: async oldEndpoint => {
+            await api.unsubscribePublicSpacePush(token, oldEndpoint);
+          },
+        })
+      )
+      .then(async ({ result, isLatest }) => {
+        if (!isLatest()) return;
+        if (result.action === 'SYNCED_EXISTING' || result.action === 'REPLACED_STALE') {
+          setPushSyncFailed(false);
+          await refreshNotificationState();
+        }
+      })
+      .catch(() => {
+        // Release guard so manual enable or next reload retries cleanly
+        reconciledSessionKeyRef.current = null;
+        setPushSyncFailed(true);
+        setPushMessageTone('warning');
+        setPushMessage('We could not verify your browser notification registration with the server. Click "Enable Notifications" to retry.');
+      })
+      .finally(() => {
+        if (!pushCoordinatorRef.current.isBusy()) {
+          setPushWorking(false);
+        }
+      });
+  }, [token, vapidPublicKey, browserSupported, notificationsLoaded, prefs?.optedOutAll]);
+
   const handleEnableBrowserPush = async () => {
     setPushWorking(true);
     setPushMessage(null);
+    setPushMessageTone('info');
     try {
-      if (typeof window === 'undefined' || !('Notification' in window) || !('serviceWorker' in navigator)) {
-        setPushMessage('Browser notifications are not supported on this device. All your updates remain safely saved right here in your personal space.');
-        return;
-      }
-      if (Notification.permission === 'denied') {
-        setPushDenied(true);
-        setPushMessage('Notifications are currently blocked in your browser settings. You can enable them anytime in your browser site settings; all updates still appear here.');
-        return;
-      }
-      const permission = await Notification.requestPermission();
-      if (permission !== 'granted') {
-        if (permission === 'denied') setPushDenied(true);
-        setPushMessage('Browser notifications remain off. You can always check your latest updates here anytime.');
-        return;
-      }
+      const { result, isLatest } = await pushCoordinatorRef.current.run(async () => {
+        if (!isWebPushSupported()) {
+          return { outcome: 'UNSUPPORTED' as const };
+        }
+        if (Notification.permission === 'denied') {
+          return { outcome: 'DENIED' as const };
+        }
+        if (!vapidPublicKey || vapidPublicKey.trim().length < 80) {
+          return { outcome: 'UNCONFIGURED' as const };
+        }
 
-      const reg = await navigator.serviceWorker.register('/sw.js');
-      await navigator.serviceWorker.ready;
-      if (!('pushManager' in reg) || !vapidPublicKey) {
-        await api.updatePublicSpaceNotificationPrefs(token, { webPushEnabled: true });
-        setPushMessage('Notification preference saved. Push alerts will activate automatically on a secure HTTPS origin.');
-        await refreshNotificationState();
-        return;
-      }
+        const subResult = await ensureBrowserPushSubscription(vapidPublicKey);
+        const prevEp =
+          subResult.previousEndpoint ||
+          (previousEndpointHintRef.current && previousEndpointHintRef.current !== subResult.endpoint
+            ? previousEndpointHintRef.current
+            : null);
 
-      let sub = await reg.pushManager.getSubscription();
-      if (!sub) {
-        sub = await reg.pushManager.subscribe({
-          userVisibleOnly: true,
-          applicationServerKey: urlBase64ToUint8Array(vapidPublicKey),
-        });
-      }
+        // Reuse if already confirmed persisted to backend in this session (e.g. by just-completed reconciliation)
+        if (sessionSyncedEndpointRef.current !== subResult.endpoint) {
+          await api.subscribePublicSpacePush(token, {
+            endpoint: subResult.endpoint,
+            p256dh: subResult.p256dh,
+            authSecret: subResult.authSecret,
+            deviceLabel: subResult.deviceLabel,
+          });
+          sessionSyncedEndpointRef.current = subResult.endpoint;
+          previousEndpointHintRef.current = subResult.endpoint;
+          writePreviousEndpointHint(subResult.endpoint);
+        }
 
-      const p256dh = arrayBufferToBase64Url(sub.getKey('p256dh'));
-      const authSecret = arrayBufferToBase64Url(sub.getKey('auth'));
-      if (!sub.endpoint || !p256dh || !authSecret) {
-        throw new Error('Browser did not provide complete push subscription keys.');
-      }
-
-      await api.subscribePublicSpacePush(token, {
-        endpoint: sub.endpoint,
-        p256dh,
-        authSecret,
-        deviceLabel: `${navigator.platform || 'Web'} Browser`,
+        // Safe ordering: clean up stale backend endpoint ONLY AFTER new subscription is persisted
+        if (prevEp && prevEp !== subResult.endpoint) {
+          await api.unsubscribePublicSpacePush(token, prevEp).catch(() => {});
+        }
+        return { outcome: 'ENABLED' as const, replaced: subResult.replacedStaleSubscription };
       });
-      setPushMessage('Notifications are now active on this device. Important updates will reach you even when this page is closed.');
+
+      if (!isLatest()) return;
+
+      if (result.outcome === 'UNSUPPORTED') {
+        setBrowserPermission('unsupported');
+        setPushMessageTone('warning');
+        setPushMessage('This browser or device does not support browser notifications. All of your updates remain safely saved right here in your personal space.');
+        return;
+      }
+      if (result.outcome === 'DENIED') {
+        setBrowserPermission('denied');
+        setPushDenied(true);
+        setPushMessageTone('warning');
+        setPushMessage('Notifications are blocked in your browser settings. Allow notifications for this site in your browser settings, then try again.');
+        return;
+      }
+      if (result.outcome === 'UNCONFIGURED') {
+        setPushMessageTone('warning');
+        setPushMessage('Browser push alerts are not enabled for this workspace yet. All of your updates will still appear right here in your personal space.');
+        return;
+      }
+
+      const permNow = getBrowserNotificationPermission();
+      setBrowserPermission(permNow);
+      setPushDenied(permNow === 'denied');
+      setPushSyncFailed(false);
+      setPushMessageTone('success');
+      setPushMessage(
+        result.replaced
+          ? 'Your notification registration was refreshed and is now active on this device.'
+          : 'Notifications are now active on this device. Important updates will reach you even when this page is closed.'
+      );
       await refreshNotificationState();
     } catch (err: any) {
-      setPushMessage(err?.message || 'Could not activate push alerts on this browser, but your updates will always appear here.');
+      const permNow = getBrowserNotificationPermission();
+      setBrowserPermission(permNow);
+      if (permNow === 'denied') setPushDenied(true);
+      setPushSyncFailed(true);
+      setPushMessageTone('error');
+      setPushMessage(
+        err?.message ||
+          'We could not turn on browser notifications on this device right now. Please check your browser settings and try again.'
+      );
     } finally {
-      setPushWorking(false);
+      if (!pushCoordinatorRef.current.isBusy()) {
+        setPushWorking(false);
+      }
     }
   };
 
@@ -198,22 +361,33 @@ export const CustomerRelationshipSpaceView: React.FC<CustomerRelationshipSpaceVi
     setPushWorking(true);
     setPushMessage(null);
     try {
-      let endpoint: string | undefined;
-      if (typeof navigator !== 'undefined' && 'serviceWorker' in navigator) {
-        const reg = await navigator.serviceWorker.getRegistration('/sw.js');
-        const sub = await reg?.pushManager?.getSubscription();
-        if (sub) {
-          endpoint = sub.endpoint;
-          await sub.unsubscribe().catch(() => {});
+      const { isLatest } = await pushCoordinatorRef.current.run(async () => {
+        let endpoint: string | undefined;
+        if (typeof navigator !== 'undefined' && 'serviceWorker' in navigator) {
+          const reg = await navigator.serviceWorker.getRegistration('/sw.js');
+          const sub = await reg?.pushManager?.getSubscription();
+          if (sub) {
+            endpoint = sub.endpoint;
+            await sub.unsubscribe().catch(() => {});
+          }
         }
-      }
-      await api.unsubscribePublicSpacePush(token, endpoint);
+        await api.unsubscribePublicSpacePush(token, endpoint);
+        sessionSyncedEndpointRef.current = null;
+        previousEndpointHintRef.current = null;
+        writePreviousEndpointHint(null);
+      });
+      if (!isLatest()) return;
+      setPushSyncFailed(false);
+      setPushMessageTone('info');
       setPushMessage('Browser notifications have been turned off for this device.');
       await refreshNotificationState();
     } catch (err: any) {
+      setPushMessageTone('error');
       setPushMessage(err?.message || 'Unable to update notification settings right now.');
     } finally {
-      setPushWorking(false);
+      if (!pushCoordinatorRef.current.isBusy()) {
+        setPushWorking(false);
+      }
     }
   };
 
@@ -297,7 +471,7 @@ export const CustomerRelationshipSpaceView: React.FC<CustomerRelationshipSpaceVi
   const bookings: any[] = Array.isArray(dashboard.purchasesAndBookings) ? dashboard.purchasesAndBookings : [];
   const documents: any[] = Array.isArray(dashboard.authorizedDocuments) ? dashboard.authorizedDocuments : [];
   const latestUpdate = updates[0] || null;
-  const pushActive = activeDeviceCount > 0 && Boolean(prefs?.webPushEnabled);
+  const pushActive = activeDeviceCount > 0 && Boolean(prefs?.webPushEnabled) && !pushSyncFailed;
 
   return (
     <div
@@ -436,15 +610,46 @@ export const CustomerRelationshipSpaceView: React.FC<CustomerRelationshipSpaceVi
             <p style={{ margin: 0, fontSize: '0.84rem', color: '#cbd5e1', lineHeight: 1.5 }}>
               {pushActive
                 ? `You will receive important updates from ${org.displayName} directly on your subscribed device (${activeDeviceCount} active).`
-                : `Receive important updates from ${org.displayName} about your projects, bookings and other information relevant to you.`}
+                : !browserSupported
+                  ? `Your current browser does not support push alerts, but all updates from ${org.displayName} will always appear right here.`
+                  : !vapidPublicKey || vapidPublicKey.trim().length < 80
+                    ? `Browser push alerts are currently unavailable for this workspace. You can check all updates from ${org.displayName} right here anytime.`
+                    : `Receive important updates from ${org.displayName} about your projects, bookings and other information relevant to you.`}
             </p>
+            {browserSupported && vapidPublicKey.trim().length >= 80 && !pushActive && (
+              <p style={{ margin: '0.3rem 0 0', fontSize: '0.75rem', color: '#94a3b8' }}>
+                Browser permission:{' '}
+                <strong style={{ color: browserPermission === 'granted' ? '#34d399' : browserPermission === 'denied' ? '#fbbf24' : '#cbd5e1' }}>
+                  {browserPermission === 'granted'
+                    ? 'Granted (click Enable to register this device)'
+                    : browserPermission === 'denied'
+                      ? 'Blocked in browser settings'
+                      : 'Not requested yet'}
+                </strong>
+              </p>
+            )}
             {pushDenied && !pushActive && (
               <p style={{ margin: '0.35rem 0 0', fontSize: '0.78rem', color: '#fbbf24' }}>
-                Browser notifications are currently blocked in your browser settings. You can enable them later anytime—your dashboard remains fully available.
+                Browser notifications are currently blocked in your browser settings. Allow notifications for this site in your browser settings to turn them on.
               </p>
             )}
             {pushMessage && (
-              <p style={{ margin: '0.35rem 0 0', fontSize: '0.8rem', color: '#7dd3fc' }}>{pushMessage}</p>
+              <p
+                style={{
+                  margin: '0.35rem 0 0',
+                  fontSize: '0.8rem',
+                  color:
+                    pushMessageTone === 'success'
+                      ? '#6ee7b7'
+                      : pushMessageTone === 'error'
+                        ? '#fca5a5'
+                        : pushMessageTone === 'warning'
+                          ? '#fde68a'
+                          : '#7dd3fc',
+                }}
+              >
+                {pushMessage}
+              </p>
             )}
           </div>
           <div style={{ display: 'flex', gap: '0.5rem', flexWrap: 'wrap' }}>
@@ -452,7 +657,7 @@ export const CustomerRelationshipSpaceView: React.FC<CustomerRelationshipSpaceVi
               <button
                 type="button"
                 className="btn btn-primary btn-sm"
-                disabled={pushWorking}
+                disabled={pushWorking || !browserSupported || !vapidPublicKey || vapidPublicKey.trim().length < 80}
                 onClick={() => void handleEnableBrowserPush()}
               >
                 <Bell size={14} /> {pushWorking ? 'Enabling…' : 'Enable Notifications'}

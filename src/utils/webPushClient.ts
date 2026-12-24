@@ -21,13 +21,94 @@ export function getBrowserNotificationPermission(): NotificationPermission | 'un
 export function urlBase64ToUint8Array(base64String: string): Uint8Array<ArrayBuffer> {
   const padding = '='.repeat((4 - (base64String.length % 4)) % 4);
   const base64 = (base64String + padding).replace(/-/g, '+').replace(/_/g, '/');
-  const rawData = window.atob(base64);
+  const rawData = typeof atob === 'function' ? atob(base64) : Buffer.from(base64, 'base64').toString('binary');
   const outputBuffer = new ArrayBuffer(rawData.length);
   const outputArray = new Uint8Array(outputBuffer);
   for (let i = 0; i < rawData.length; ++i) {
     outputArray[i] = rawData.charCodeAt(i);
   }
   return outputArray;
+}
+
+export function arrayBufferToBase64Url(buf: ArrayBuffer | ArrayBufferView | null | undefined): string {
+  if (!buf) return '';
+  const bytes =
+    buf instanceof ArrayBuffer
+      ? new Uint8Array(buf)
+      : new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength);
+  let bin = '';
+  for (let i = 0; i < bytes.byteLength; i++) {
+    bin += String.fromCharCode(bytes[i]);
+  }
+  const b64 = typeof btoa === 'function' ? btoa(bin) : Buffer.from(bytes).toString('base64');
+  return b64.replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+}
+
+/**
+ * Compares a browser PushSubscription's `options.applicationServerKey` against the
+ * server's currently configured base64url VAPID public key.
+ */
+export function doesSubscriptionMatchVapidKey(
+  sub: { options?: { applicationServerKey?: ArrayBuffer | ArrayBufferView | null } } | null | undefined,
+  expectedVapidPublicKey: string
+): boolean {
+  if (!sub || !expectedVapidPublicKey || !expectedVapidPublicKey.trim()) return false;
+  const currentKey = sub.options?.applicationServerKey;
+  if (!currentKey) return false;
+  try {
+    const currentBytes =
+      currentKey instanceof ArrayBuffer
+        ? new Uint8Array(currentKey)
+        : new Uint8Array(currentKey.buffer, currentKey.byteOffset, currentKey.byteLength);
+    const expectedBytes = urlBase64ToUint8Array(expectedVapidPublicKey.trim());
+    if (currentBytes.byteLength !== expectedBytes.byteLength || currentBytes.byteLength === 0) {
+      return false;
+    }
+    for (let i = 0; i < currentBytes.byteLength; i++) {
+      if (currentBytes[i] !== expectedBytes[i]) return false;
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Extracts `{ endpoint, p256dh, authSecret }` from either a live `PushSubscription`
+ * or a serialized `VIYAAN_PUSH_SUBSCRIPTION_CHANGED` message payload.
+ */
+export function extractPushSubscriptionKeys(sub: any): {
+  endpoint: string;
+  p256dh: string;
+  authSecret: string;
+} | null {
+  if (!sub || typeof sub !== 'object') return null;
+  const endpoint = typeof sub.endpoint === 'string' ? sub.endpoint.trim() : '';
+  if (!endpoint) return null;
+
+  let p256dh = '';
+  let authSecret = '';
+
+  if (typeof sub.toJSON === 'function') {
+    try {
+      const json = sub.toJSON();
+      p256dh = typeof json?.keys?.p256dh === 'string' ? json.keys.p256dh.trim() : '';
+      authSecret = typeof json?.keys?.auth === 'string' ? json.keys.auth.trim() : '';
+    } catch {}
+  }
+  if ((!p256dh || !authSecret) && typeof sub.getKey === 'function') {
+    try {
+      p256dh = p256dh || arrayBufferToBase64Url(sub.getKey('p256dh'));
+      authSecret = authSecret || arrayBufferToBase64Url(sub.getKey('auth'));
+    } catch {}
+  }
+  if (!p256dh && typeof sub.keys?.p256dh === 'string') p256dh = sub.keys.p256dh.trim();
+  if (!authSecret && typeof sub.keys?.auth === 'string') authSecret = sub.keys.auth.trim();
+  if (!p256dh && typeof sub.p256dh === 'string') p256dh = sub.p256dh.trim();
+  if (!authSecret && typeof sub.authSecret === 'string') authSecret = sub.authSecret.trim();
+
+  if (!p256dh || !authSecret) return null;
+  return { endpoint, p256dh, authSecret };
 }
 
 export function detectDeviceLabel(): string {
@@ -72,6 +153,344 @@ export async function getCurrentBrowserPushSubscription(): Promise<PushSubscript
   return reg.pushManager.getSubscription();
 }
 
+export interface PushSubscriptionLifecycleDeps {
+  isSupported?: () => boolean;
+  requestPermission?: () => Promise<NotificationPermission>;
+  getRegistration?: () => Promise<{
+    pushManager: {
+      getSubscription: () => Promise<any>;
+      subscribe: (opts: { userVisibleOnly: boolean; applicationServerKey: Uint8Array<ArrayBuffer> }) => Promise<any>;
+    };
+  }>;
+  detectLabel?: () => string;
+  getUserAgent?: () => string;
+}
+
+export interface EnsurePushSubscriptionResult {
+  endpoint: string;
+  p256dh: string;
+  authSecret: string;
+  deviceLabel: string;
+  userAgent: string;
+  replacedStaleSubscription: boolean;
+  reusedExisting: boolean;
+  previousEndpoint: string | null;
+}
+
+/**
+ * Ensures the browser has an active PushSubscription matching the currently configured VAPID public key.
+ * - Detects stale/mismatched `applicationServerKey` subscriptions, safely unsubscribes them, and re-subscribes.
+ * - Avoids duplicate subscriptions by reusing a valid matching subscription.
+ */
+export async function ensureBrowserPushSubscription(
+  vapidPublicKey: string,
+  deps: PushSubscriptionLifecycleDeps = {}
+): Promise<EnsurePushSubscriptionResult> {
+  const supported = deps.isSupported ? deps.isSupported() : isWebPushSupported();
+  if (!supported) {
+    throw new Error('This browser or device does not support push notifications.');
+  }
+  const cleanKey = String(vapidPublicKey || '').trim();
+  if (!cleanKey || cleanKey.length < 80) {
+    throw new Error('Browser push notifications are not configured on the server yet.');
+  }
+
+  let appServerKeyBytes: Uint8Array<ArrayBuffer>;
+  try {
+    appServerKeyBytes = urlBase64ToUint8Array(cleanKey);
+    if (appServerKeyBytes.byteLength !== 65 || appServerKeyBytes[0] !== 0x04) {
+      throw new Error('Invalid VAPID public key length');
+    }
+  } catch {
+    throw new Error('Server push notification key is invalid. Please contact support.');
+  }
+
+  const permission = deps.requestPermission
+    ? await deps.requestPermission()
+    : await Notification.requestPermission();
+  if (permission !== 'granted') {
+    throw new Error(
+      permission === 'denied'
+        ? 'Notifications are blocked in your browser settings. Allow notifications for this site to turn them on.'
+        : 'Notification permission was not granted.'
+    );
+  }
+
+  const reg = deps.getRegistration ? await deps.getRegistration() : await registerNotificationServiceWorker();
+  if (!reg?.pushManager) {
+    throw new Error('This browser does not support background push subscriptions.');
+  }
+
+  let sub = await reg.pushManager.getSubscription();
+  let replacedStaleSubscription = false;
+  let reusedExisting = false;
+  let previousEndpoint: string | null = null;
+
+  if (sub) {
+    const existingKeys = extractPushSubscriptionKeys(sub);
+    const keyMatches = doesSubscriptionMatchVapidKey(sub, cleanKey);
+    if (keyMatches && existingKeys) {
+      reusedExisting = true;
+    } else {
+      // Capture old endpoint BEFORE replacing so the caller can clean up the stale backend row
+      // AFTER the replacement subscription is safely persisted.
+      previousEndpoint = typeof sub.endpoint === 'string' && sub.endpoint.trim() ? sub.endpoint.trim() : null;
+      try {
+        if (typeof sub.unsubscribe === 'function') {
+          await sub.unsubscribe();
+        }
+      } catch {
+        // Proceed with fresh subscribe even if old unsubscribe fails
+      }
+      sub = null;
+      replacedStaleSubscription = true;
+    }
+  }
+
+  if (!sub) {
+    sub = await reg.pushManager.subscribe({
+      userVisibleOnly: true,
+      applicationServerKey: appServerKeyBytes,
+    });
+  }
+
+  const extracted = extractPushSubscriptionKeys(sub);
+  if (!extracted) {
+    throw new Error('Browser returned an incomplete push subscription (missing encryption keys).');
+  }
+
+  return {
+    endpoint: extracted.endpoint,
+    p256dh: extracted.p256dh,
+    authSecret: extracted.authSecret,
+    deviceLabel: deps.detectLabel ? deps.detectLabel() : detectDeviceLabel(),
+    userAgent: deps.getUserAgent
+      ? deps.getUserAgent()
+      : typeof navigator !== 'undefined'
+        ? navigator.userAgent.slice(0, 240)
+        : '',
+    replacedStaleSubscription,
+    reusedExisting,
+    previousEndpoint: previousEndpoint && previousEndpoint !== extracted.endpoint ? previousEndpoint : null,
+  };
+}
+
+/**
+ * Shared FIFO concurrency coordinator for all browser push subscription mutations
+ * (background reconciliation, manual enable/disable, and SW rotation messages).
+ * - Guarantees only one subscription mutation/persist/cleanup executes at a time.
+ * - Releases the lock in `finally` so errors never deadlock or block future retries.
+ * - Tracks monotonic operation epochs so stale async completions never overwrite newer UI state.
+ */
+export function createPushOperationCoordinator() {
+  let tail: Promise<void> = Promise.resolve();
+  let activeCount = 0;
+  let opEpoch = 0;
+
+  return {
+    isBusy: () => activeCount > 0,
+    getEpoch: () => opEpoch,
+    async run<T>(
+      task: (epoch: number) => Promise<T>
+    ): Promise<{ result: T; epoch: number; isLatest: () => boolean }> {
+      const myEpoch = ++opEpoch;
+      const prev = tail;
+      let release!: () => void;
+      tail = new Promise<void>(resolve => {
+        release = resolve;
+      });
+      activeCount++;
+      try {
+        await prev.catch(() => {});
+        const result = await task(myEpoch);
+        return {
+          result,
+          epoch: myEpoch,
+          isLatest: () => myEpoch === opEpoch,
+        };
+      } finally {
+        activeCount = Math.max(0, activeCount - 1);
+        release();
+      }
+    },
+  };
+}
+
+/**
+ * Reconciles the browser's current PushSubscription authoritatively with the backend.
+ * - Performs one idempotent synchronization per page load (`sessionSyncedEndpoint`) whenever
+ *   permission is granted and a valid browser subscription exists.
+ * - NEVER uses `activeDeviceCount > 0` or a `localStorage` marker to skip required backend sync
+ *   (fixes multi-device gap where another device is active while this device is missing on backend).
+ * - Replaces mismatched VAPID-key subscriptions using safe ordering (persist NEW first, cleanup OLD after).
+ * - Failed synchronization never marks `sessionSyncedEndpoint`, keeping retries clean.
+ */
+export async function reconcileBrowserPushSubscription(opts: {
+  vapidPublicKey: string;
+  permission?: NotificationPermission | 'unsupported';
+  optedOutAll?: boolean;
+  /** Endpoint already confirmed persisted to the backend during THIS page load/session. */
+  sessionSyncedEndpoint?: string | null;
+  /** Optional previously known endpoint (e.g., from prior session) used ONLY for best-effort cleanup after rotation, NEVER to skip sync. */
+  previousKnownEndpoint?: string | null;
+  getExistingSubscription?: () => Promise<any>;
+  ensureSubscription?: (vapidPublicKey: string) => Promise<EnsurePushSubscriptionResult>;
+  persistSubscription: (payload: {
+    endpoint: string;
+    p256dh: string;
+    authSecret: string;
+    deviceLabel?: string;
+  }) => Promise<unknown>;
+  cleanupPreviousEndpoint?: (oldEndpoint: string) => Promise<unknown>;
+  detectLabel?: () => string;
+}): Promise<{
+  action: 'NO_SUBSCRIPTION' | 'ALREADY_SYNCED' | 'SYNCED_EXISTING' | 'REPLACED_STALE' | 'SKIPPED';
+  endpoint: string | null;
+  cleanedPreviousEndpoint: boolean;
+  cleanupError?: string;
+}> {
+  const cleanKey = String(opts.vapidPublicKey || '').trim();
+  const perm = opts.permission ?? getBrowserNotificationPermission();
+  if (opts.optedOutAll || perm !== 'granted' || cleanKey.length < 80) {
+    return { action: 'SKIPPED', endpoint: null, cleanedPreviousEndpoint: false };
+  }
+
+  const existing = opts.getExistingSubscription
+    ? await opts.getExistingSubscription()
+    : await getCurrentBrowserPushSubscription();
+  if (!existing) {
+    return { action: 'NO_SUBSCRIPTION', endpoint: null, cleanedPreviousEndpoint: false };
+  }
+
+  const existingKeys = extractPushSubscriptionKeys(existing);
+  const keyMatches = doesSubscriptionMatchVapidKey(existing, cleanKey);
+
+  // Case 1: VAPID key mismatch or incomplete keys -> replace locally, persist NEW first, then best-effort cleanup OLD
+  if (!keyMatches || !existingKeys) {
+    const refreshed = opts.ensureSubscription
+      ? await opts.ensureSubscription(cleanKey)
+      : await ensureBrowserPushSubscription(cleanKey, { requestPermission: async () => 'granted' });
+    await opts.persistSubscription({
+      endpoint: refreshed.endpoint,
+      p256dh: refreshed.p256dh,
+      authSecret: refreshed.authSecret,
+      deviceLabel: refreshed.deviceLabel,
+    });
+    const oldEp =
+      refreshed.previousEndpoint ||
+      (opts.previousKnownEndpoint && opts.previousKnownEndpoint !== refreshed.endpoint
+        ? opts.previousKnownEndpoint
+        : null);
+    let cleanedPreviousEndpoint = false;
+    let cleanupError: string | undefined;
+    if (oldEp && oldEp !== refreshed.endpoint && opts.cleanupPreviousEndpoint) {
+      try {
+        await opts.cleanupPreviousEndpoint(oldEp);
+        cleanedPreviousEndpoint = true;
+      } catch (err: any) {
+        cleanupError = String(err?.message || 'Old subscription cleanup failed.');
+      }
+    }
+    return {
+      action: 'REPLACED_STALE',
+      endpoint: refreshed.endpoint,
+      cleanedPreviousEndpoint,
+      ...(cleanupError ? { cleanupError } : {}),
+    };
+  }
+
+  // Case 2: Matching VAPID key — skip ONLY if THIS exact endpoint was already confirmed persisted
+  // during THIS page load/session. Never trust activeDeviceCount > 0 or localStorage alone.
+  if (opts.sessionSyncedEndpoint && opts.sessionSyncedEndpoint === existingKeys.endpoint) {
+    return { action: 'ALREADY_SYNCED', endpoint: existingKeys.endpoint, cleanedPreviousEndpoint: false };
+  }
+
+  await opts.persistSubscription({
+    endpoint: existingKeys.endpoint,
+    p256dh: existingKeys.p256dh,
+    authSecret: existingKeys.authSecret,
+    deviceLabel: opts.detectLabel ? opts.detectLabel() : detectDeviceLabel(),
+  });
+
+  // If this device previously synced a different endpoint (closed-tab rotation), best-effort remove the old endpoint
+  let cleanedPreviousEndpoint = false;
+  let cleanupError: string | undefined;
+  if (
+    opts.previousKnownEndpoint &&
+    opts.previousKnownEndpoint !== existingKeys.endpoint &&
+    opts.cleanupPreviousEndpoint
+  ) {
+    try {
+      await opts.cleanupPreviousEndpoint(opts.previousKnownEndpoint);
+      cleanedPreviousEndpoint = true;
+    } catch (err: any) {
+      cleanupError = String(err?.message || 'Previous rotated endpoint cleanup failed.');
+    }
+  }
+
+  return {
+    action: 'SYNCED_EXISTING',
+    endpoint: existingKeys.endpoint,
+    cleanedPreviousEndpoint,
+    ...(cleanupError ? { cleanupError } : {}),
+  };
+}
+
+/**
+ * Handles `VIYAAN_PUSH_SUBSCRIPTION_CHANGED` messages from `/sw.js` and persists
+ * the rotated subscription to the backend without duplicate calls.
+ */
+export async function syncRotatedPushSubscription(
+  message: { type?: string; subscription?: any; requiresResubscribe?: boolean } | null | undefined,
+  opts: {
+    vapidPublicKey: string;
+    permission?: NotificationPermission | 'unsupported';
+    lastSyncedEndpoint?: string | null;
+    persistSubscription: (payload: {
+      endpoint: string;
+      p256dh: string;
+      authSecret: string;
+      deviceLabel?: string;
+    }) => Promise<unknown>;
+    resubscribe?: (vapidPublicKey: string) => Promise<EnsurePushSubscriptionResult>;
+    detectLabel?: () => string;
+  }
+): Promise<{ synced: boolean; endpoint: string | null; reason: string }> {
+  if (!message || message.type !== 'VIYAAN_PUSH_SUBSCRIPTION_CHANGED') {
+    return { synced: false, endpoint: null, reason: 'IGNORED_MESSAGE' };
+  }
+
+  const extracted = extractPushSubscriptionKeys(message.subscription);
+  if (extracted) {
+    if (opts.lastSyncedEndpoint && opts.lastSyncedEndpoint === extracted.endpoint) {
+      return { synced: false, endpoint: extracted.endpoint, reason: 'ALREADY_SYNCED' };
+    }
+    await opts.persistSubscription({
+      endpoint: extracted.endpoint,
+      p256dh: extracted.p256dh,
+      authSecret: extracted.authSecret,
+      deviceLabel: opts.detectLabel ? opts.detectLabel() : detectDeviceLabel(),
+    });
+    return { synced: true, endpoint: extracted.endpoint, reason: 'PERSISTED_ROTATED_SUBSCRIPTION' };
+  }
+
+  const perm = opts.permission ?? getBrowserNotificationPermission();
+  if (message.requiresResubscribe && perm === 'granted' && opts.vapidPublicKey.trim().length >= 80) {
+    const fresh = opts.resubscribe
+      ? await opts.resubscribe(opts.vapidPublicKey)
+      : await ensureBrowserPushSubscription(opts.vapidPublicKey);
+    await opts.persistSubscription({
+      endpoint: fresh.endpoint,
+      p256dh: fresh.p256dh,
+      authSecret: fresh.authSecret,
+      deviceLabel: fresh.deviceLabel,
+    });
+    return { synced: true, endpoint: fresh.endpoint, reason: 'RESUBSCRIBED_AND_PERSISTED' };
+  }
+
+  return { synced: false, endpoint: null, reason: 'NO_USABLE_SUBSCRIPTION' };
+}
+
 export async function subscribeCurrentBrowserToPush(vapidPublicKey: string): Promise<{
   endpoint: string;
   p256dh: string;
@@ -79,42 +498,13 @@ export async function subscribeCurrentBrowserToPush(vapidPublicKey: string): Pro
   deviceLabel: string;
   userAgent: string;
 }> {
-  if (!isWebPushSupported()) {
-    throw new Error('Browser push notifications are not supported in this browser.');
-  }
-  if (!vapidPublicKey || vapidPublicKey.trim().length < 20) {
-    throw new Error('Server VAPID public key is not configured yet. Configure VAPID_PUBLIC_KEY and VAPID_PRIVATE_KEY_PEM on the server.');
-  }
-  const permission = await Notification.requestPermission();
-  if (permission !== 'granted') {
-    throw new Error(
-      permission === 'denied'
-        ? 'Browser notifications are blocked in browser site settings. Re-enable notifications for this site to subscribe.'
-        : 'Browser notification permission was dismissed.'
-    );
-  }
-
-  const reg = await registerNotificationServiceWorker();
-  let sub = await reg.pushManager.getSubscription();
-  if (!sub) {
-    sub = await reg.pushManager.subscribe({
-      userVisibleOnly: true,
-      applicationServerKey: urlBase64ToUint8Array(vapidPublicKey.trim()),
-    });
-  }
-  const json = sub.toJSON();
-  const p256dh = json.keys?.p256dh || '';
-  const authSecret = json.keys?.auth || '';
-  if (!sub.endpoint || !p256dh || !authSecret) {
-    throw new Error('Browser returned an incomplete push subscription (missing p256dh or auth key).');
-  }
-
+  const res = await ensureBrowserPushSubscription(vapidPublicKey);
   return {
-    endpoint: sub.endpoint,
-    p256dh,
-    authSecret,
-    deviceLabel: detectDeviceLabel(),
-    userAgent: typeof navigator !== 'undefined' ? navigator.userAgent.slice(0, 240) : '',
+    endpoint: res.endpoint,
+    p256dh: res.p256dh,
+    authSecret: res.authSecret,
+    deviceLabel: res.deviceLabel,
+    userAgent: res.userAgent,
   };
 }
 
