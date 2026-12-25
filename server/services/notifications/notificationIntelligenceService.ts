@@ -115,6 +115,8 @@ export const notificationIntelligenceService = {
     notification: NotificationRecord;
     deduplicated: boolean;
     webPushQueued: boolean;
+    queuedDeviceCount?: number;
+    queuedOutboxMessageIds?: string[];
     fallbackReason?: string | null;
   }> {
     assertStaffContext(ctx);
@@ -181,6 +183,17 @@ export const notificationIntelligenceService = {
         } else {
           // Never duplicate raw p256dh/authSecret into comm_outbox_messages.payload_json;
           // live encryption keys are resolved from the subscription table at dispatch time.
+          const customerTag = normalizedDedupeKey
+            ? `ntf:${normalizedDedupeKey.slice(0, 80)}`
+            : `notif:${id}`;
+          const customerRequireInteraction =
+            priority === 'CRITICAL' ||
+            ['APPOINTMENT_REMINDER', 'BOOKING_CONFIRMED', 'BOOKING_UPDATE'].includes(normalizedEventType);
+          const createdEpochMs = Date.parse(now) || Date.now();
+          const linkedUpdateId =
+            input.metadata && typeof input.metadata.updateId === 'string' && input.metadata.updateId.trim()
+              ? input.metadata.updateId.trim()
+              : null;
           for (const sub of subs.slice(0, 5)) {
             pushTargets.push({
               customerId: input.customerId,
@@ -189,7 +202,12 @@ export const notificationIntelligenceService = {
               payload: {
                 deepLink: input.deepLink || null,
                 notificationId: id,
+                ...(linkedUpdateId ? { updateId: linkedUpdateId } : {}),
                 priority,
+                category: normalizedEventType,
+                tag: customerTag,
+                timestamp: createdEpochMs,
+                requireInteraction: customerRequireInteraction,
                 subscriptionId: sub.id,
                 audienceType: 'CUSTOMER',
               },
@@ -244,6 +262,7 @@ export const notificationIntelligenceService = {
     let notification: NotificationRecord;
     let deduplicated = false;
     let webPushQueued = false;
+    let queuedOutboxMessageIds: string[] = [];
 
     if (isPostgresEnabled()) {
       // Single atomic PostgreSQL transaction:
@@ -297,6 +316,8 @@ export const notificationIntelligenceService = {
         let deliveryChannel: 'IN_APP' | 'WEB_PUSH' = 'IN_APP';
         let outboxMessageId: string | null = null;
         let queued = false;
+        const queuedIds: string[] = [];
+        let suppressedReason: string | null = null;
 
         for (const target of pushTargets) {
           const enq = await universalCommEngine.enqueueMessage(ctx, {
@@ -314,8 +335,11 @@ export const notificationIntelligenceService = {
           });
           if (!enq.suppressed) {
             deliveryChannel = 'WEB_PUSH';
-            outboxMessageId = enq.message.id;
+            if (!outboxMessageId) outboxMessageId = enq.message.id;
+            queuedIds.push(enq.message.id);
             queued = true;
+          } else if (!suppressedReason) {
+            suppressedReason = enq.message.errorMessage || enq.message.errorCode || 'Push notification suppressed by delivery policy.';
           }
         }
 
@@ -334,12 +358,18 @@ export const notificationIntelligenceService = {
           notification: mapNotifRow(row),
           deduplicated: false,
           webPushQueued: queued,
+          queuedOutboxMessageIds: queuedIds,
+          suppressedReason: !queued ? suppressedReason : null,
         };
       });
 
       notification = txResult.notification;
       deduplicated = txResult.deduplicated;
       webPushQueued = txResult.webPushQueued;
+      queuedOutboxMessageIds = txResult.queuedOutboxMessageIds || [];
+      if (!webPushQueued && !fallbackReason && txResult.suppressedReason) {
+        fallbackReason = txResult.suppressedReason;
+      }
     } else {
       // Pre-evaluate read-only send policies so SQLite write transaction remains 100% synchronous & atomic.
       const sqliteTargetsWithPolicies: Array<{
@@ -402,6 +432,8 @@ export const notificationIntelligenceService = {
         let deliveryChannel: 'IN_APP' | 'WEB_PUSH' = 'IN_APP';
         let outboxMessageId: string | null = null;
         let queued = false;
+        const queuedIds: string[] = [];
+        let suppressedReason: string | null = null;
 
         for (const { target, policy } of sqliteTargetsWithPolicies) {
           const enq = universalCommEngine.enqueueMessageInSqliteTx(
@@ -420,8 +452,11 @@ export const notificationIntelligenceService = {
           );
           if (!enq.suppressed) {
             deliveryChannel = 'WEB_PUSH';
-            outboxMessageId = enq.message.id;
+            if (!outboxMessageId) outboxMessageId = enq.message.id;
+            queuedIds.push(enq.message.id);
             queued = true;
+          } else if (!suppressedReason) {
+            suppressedReason = enq.message.errorMessage || enq.message.errorCode || 'Push notification suppressed by delivery policy.';
           }
         }
 
@@ -438,12 +473,18 @@ export const notificationIntelligenceService = {
           notification: mapNotifRow(row),
           deduplicated: false,
           webPushQueued: queued,
+          queuedOutboxMessageIds: queuedIds,
+          suppressedReason: !queued ? suppressedReason : null,
         };
       })();
 
       notification = txResult.notification;
       deduplicated = txResult.deduplicated;
       webPushQueued = txResult.webPushQueued;
+      queuedOutboxMessageIds = txResult.queuedOutboxMessageIds || [];
+      if (!webPushQueued && !fallbackReason && txResult.suppressedReason) {
+        fallbackReason = txResult.suppressedReason;
+      }
     }
 
     if (deduplicated) {
@@ -478,6 +519,8 @@ export const notificationIntelligenceService = {
       notification,
       deduplicated: false,
       webPushQueued,
+      queuedDeviceCount: queuedOutboxMessageIds.length,
+      queuedOutboxMessageIds,
       fallbackReason,
     };
   },

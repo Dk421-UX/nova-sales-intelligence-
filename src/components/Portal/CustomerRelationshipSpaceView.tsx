@@ -28,13 +28,20 @@ import {
 import { resolveWebSocketUrl } from '../../utils/runtimeUrls.ts';
 import {
   createPushOperationCoordinator,
+  CustomerPushServerDiagnostics,
+  deriveWebPushDiagnosticState,
   detectDeviceLabel,
   detectIosPushGuidanceState,
   ensureBrowserPushSubscription,
   getBrowserNotificationPermission,
+  getBrowserPermissionRecoveryInstructions,
   getCurrentBrowserPushSubscription,
+  getServiceWorkerReadyStatus,
+  isPushInviteDismissedForSession,
   isWebPushSupported,
   reconcileBrowserPushSubscription,
+  resolveSmartNotificationPromptView,
+  setPushInviteDismissedForSession,
   syncRotatedPushSubscription,
 } from '../../utils/webPushClient.ts';
 
@@ -137,6 +144,10 @@ export const CustomerRelationshipSpaceView: React.FC<CustomerRelationshipSpaceVi
     () => typeof Notification !== 'undefined' && Notification.permission === 'denied'
   );
   const [pushSyncFailed, setPushSyncFailed] = useState(false);
+  const [thisDeviceSubscribed, setThisDeviceSubscribed] = useState(false);
+  const [swActive, setSwActive] = useState(false);
+  const [pushDiagnostics, setPushDiagnostics] = useState<CustomerPushServerDiagnostics | null>(null);
+  const [inviteDismissed, setInviteDismissed] = useState<boolean>(() => isPushInviteDismissedForSession(token));
   const [notificationsLoaded, setNotificationsLoaded] = useState(false);
   const [savingPrefs, setSavingPrefs] = useState(false);
 
@@ -199,6 +210,7 @@ export const CustomerRelationshipSpaceView: React.FC<CustomerRelationshipSpaceVi
         if (res.vapidPublicKey) setVapidPublicKey(res.vapidPublicKey);
         setActiveDeviceCount(Number(res.activeDeviceCount || 0));
         if (res.preferences) setPrefs(res.preferences);
+        if (res.pushDiagnostics) setPushDiagnostics(res.pushDiagnostics);
         const list = Array.isArray(res.notifications) ? res.notifications : [];
         dispatchNotif({
           type: 'FETCH_SUCCESS',
@@ -437,6 +449,12 @@ export const CustomerRelationshipSpaceView: React.FC<CustomerRelationshipSpaceVi
         void refreshNotificationState();
         return;
       }
+      if (msg.type === 'VIYAAN_NOTIFICATION_CLICKED') {
+        const nav = resolveSafeSpaceNavigation(msg.deepLink || msg.url);
+        if (nav.section) setActiveSection(nav.section);
+        void refreshNotificationState();
+        return;
+      }
       if (msg.type === 'VIYAAN_PUSH_SUBSCRIPTION_CHANGED') {
         setPushWorking(true);
         void pushCoordinatorRef.current
@@ -465,6 +483,8 @@ export const CustomerRelationshipSpaceView: React.FC<CustomerRelationshipSpaceVi
           .then(async ({ result, isLatest }) => {
             if (!isLatest()) return;
             if (result.synced) {
+              setThisDeviceSubscribed(true);
+              setSwActive(true);
               setPushSyncFailed(false);
               await refreshNotificationState();
             }
@@ -485,12 +505,80 @@ export const CustomerRelationshipSpaceView: React.FC<CustomerRelationshipSpaceVi
     return () => navigator.serviceWorker.removeEventListener('message', onSwMessage);
   }, [token, vapidPublicKey]);
 
+  // Inspect local Service Worker readiness, browser permission changes, and subscription presence
+  // strictly for THIS browser (never inferred from server activeDeviceCount).
+  useEffect(() => {
+    setInviteDismissed(isPushInviteDismissedForSession(token));
+    if (!browserSupported) return;
+    let mounted = true;
+    let permStatus: PermissionStatus | null = null;
+
+    const inspectLocalBrowserPushState = async () => {
+      const permNow = getBrowserNotificationPermission();
+      const swStatus = await getServiceWorkerReadyStatus();
+      const currentSub = await getCurrentBrowserPushSubscription();
+      if (!mounted) return;
+      setSwActive(swStatus.active);
+      setBrowserPermission(permNow);
+      setPushDenied(permNow === 'denied');
+      if (permNow !== 'granted' || !currentSub) {
+        setThisDeviceSubscribed(false);
+      }
+    };
+
+    void inspectLocalBrowserPushState();
+
+    const onWindowFocus = () => {
+      void inspectLocalBrowserPushState();
+    };
+    if (typeof window !== 'undefined') {
+      window.addEventListener('focus', onWindowFocus);
+    }
+
+    if (typeof navigator !== 'undefined' && navigator.permissions && typeof navigator.permissions.query === 'function') {
+      navigator.permissions
+        .query({ name: 'notifications' as PermissionName })
+        .then(status => {
+          if (!mounted) return;
+          permStatus = status;
+          status.onchange = () => {
+            if (!mounted) return;
+            const nextPerm = getBrowserNotificationPermission();
+            setBrowserPermission(nextPerm);
+            setPushDenied(nextPerm === 'denied');
+            if (nextPerm === 'denied') {
+              setThisDeviceSubscribed(false);
+              reconciledSessionKeyRef.current = null;
+            } else if (nextPerm === 'granted') {
+              setPushMessage(null);
+              reconciledSessionKeyRef.current = null;
+              void inspectLocalBrowserPushState();
+            }
+          };
+        })
+        .catch(() => {});
+    }
+
+    return () => {
+      mounted = false;
+      if (typeof window !== 'undefined') {
+        window.removeEventListener('focus', onWindowFocus);
+      }
+      if (permStatus) {
+        permStatus.onchange = null;
+      }
+    };
+  }, [browserSupported, token]);
+
   // Authoritative once-per-page-load reconciliation serialized through the shared coordinator.
   // Never skips based on activeDeviceCount > 0 or localStorage; remains retryable on failure.
   useEffect(() => {
     const cleanKey = vapidPublicKey.trim();
     if (!notificationsLoaded || !browserSupported || cleanKey.length < 80) return;
-    if (getBrowserNotificationPermission() !== 'granted' || prefs?.optedOutAll) return;
+    if (getBrowserNotificationPermission() !== 'granted' || prefs?.optedOutAll) {
+      setThisDeviceSubscribed(false);
+      return;
+    }
     const sessionKey = `${token}:${cleanKey}`;
     if (reconciledSessionKeyRef.current === sessionKey) return;
     reconciledSessionKeyRef.current = sessionKey;
@@ -522,14 +610,22 @@ export const CustomerRelationshipSpaceView: React.FC<CustomerRelationshipSpaceVi
       )
       .then(async ({ result, isLatest }) => {
         if (!isLatest()) return;
-        if (result.action === 'SYNCED_EXISTING' || result.action === 'REPLACED_STALE') {
+        const swStatus = await getServiceWorkerReadyStatus();
+        setSwActive(swStatus.active);
+        if (result.action === 'SYNCED_EXISTING' || result.action === 'REPLACED_STALE' || result.action === 'ALREADY_SYNCED') {
+          setThisDeviceSubscribed(true);
           setPushSyncFailed(false);
-          await refreshNotificationState();
+          if (result.action !== 'ALREADY_SYNCED') {
+            await refreshNotificationState();
+          }
+        } else {
+          setThisDeviceSubscribed(false);
         }
       })
       .catch(() => {
         // Release guard so manual enable or next reload retries cleanly
         reconciledSessionKeyRef.current = null;
+        setThisDeviceSubscribed(false);
         setPushSyncFailed(true);
         setPushMessageTone('warning');
         setPushMessage('We could not verify your browser notification registration with the server. Click "Enable Notifications" to retry.');
@@ -539,7 +635,38 @@ export const CustomerRelationshipSpaceView: React.FC<CustomerRelationshipSpaceVi
           setPushWorking(false);
         }
       });
-  }, [token, vapidPublicKey, browserSupported, notificationsLoaded, prefs?.optedOutAll]);
+  }, [token, vapidPublicKey, browserSupported, notificationsLoaded, prefs?.optedOutAll, browserPermission]);
+
+  const handleDismissPushInvite = () => {
+    setPushInviteDismissedForSession(token, true);
+    setInviteDismissed(true);
+  };
+
+  // Safe permission re-check after the user adjusts browser site settings (never triggers requestPermission)
+  const handleRecheckBrowserPermission = async () => {
+    const permNow = getBrowserNotificationPermission();
+    const swStatus = await getServiceWorkerReadyStatus();
+    const currentSub = await getCurrentBrowserPushSubscription();
+    setSwActive(swStatus.active);
+    setBrowserPermission(permNow);
+    setPushDenied(permNow === 'denied');
+    if (permNow === 'denied') {
+      setThisDeviceSubscribed(false);
+      setPushMessageTone('warning');
+      setPushMessage('Notifications are still blocked in your browser settings. Allow notifications for this site, then try Check Permission again.');
+      return;
+    }
+    setPushInviteDismissedForSession(token, false);
+    setInviteDismissed(false);
+    if (permNow === 'granted' && currentSub) {
+      reconciledSessionKeyRef.current = null;
+      setPushMessageTone('info');
+      setPushMessage('Permission detected — verifying your device notification subscription…');
+    } else {
+      setPushMessageTone('info');
+      setPushMessage('Permission updated. Click "Enable Notifications" to activate alerts on this device.');
+    }
+  };
 
   const handleEnableBrowserPush = async () => {
     setPushWorking(true);
@@ -606,14 +733,26 @@ export const CustomerRelationshipSpaceView: React.FC<CustomerRelationshipSpaceVi
       }
 
       const permNow = getBrowserNotificationPermission();
+      const swStatus = await getServiceWorkerReadyStatus();
+      const verifiedSub = await getCurrentBrowserPushSubscription();
+      const verifiedActive =
+        permNow === 'granted' &&
+        Boolean(sessionSyncedEndpointRef.current) &&
+        (!verifiedSub || verifiedSub.endpoint === sessionSyncedEndpointRef.current);
+      setSwActive(swStatus.active);
       setBrowserPermission(permNow);
       setPushDenied(permNow === 'denied');
-      setPushSyncFailed(false);
-      setPushMessageTone('success');
+      setThisDeviceSubscribed(verifiedActive);
+      setPushSyncFailed(!verifiedActive);
+      setPushInviteDismissedForSession(token, false);
+      setInviteDismissed(false);
+      setPushMessageTone(verifiedActive ? 'success' : 'warning');
       setPushMessage(
-        result.replaced
-          ? 'Your notification registration was refreshed and is now active on this device.'
-          : 'Notifications are now active on this device. Important updates will reach you even when this page is closed.'
+        !verifiedActive
+          ? 'Subscription was created, but this browser could not verify it yet. Click Enable Notifications to retry.'
+          : result.replaced
+            ? 'Notifications refreshed and active on this device.'
+            : 'Notifications enabled! Important updates will now reach this device with your default notification sound.'
       );
       await refreshNotificationState();
     } catch (err: any) {
@@ -650,6 +789,7 @@ export const CustomerRelationshipSpaceView: React.FC<CustomerRelationshipSpaceVi
         writePreviousEndpointHint(null);
       });
       if (!isLatest()) return;
+      setThisDeviceSubscribed(false);
       setPushSyncFailed(false);
       setPushMessageTone('info');
       setPushMessage('Browser notifications have been turned off for this device.');
@@ -744,7 +884,31 @@ export const CustomerRelationshipSpaceView: React.FC<CustomerRelationshipSpaceVi
   const bookings: any[] = Array.isArray(dashboard.purchasesAndBookings) ? dashboard.purchasesAndBookings : [];
   const documents: any[] = Array.isArray(dashboard.authorizedDocuments) ? dashboard.authorizedDocuments : [];
   const latestUpdate = updates[0] || null;
-  const pushActive = activeDeviceCount > 0 && Boolean(prefs?.webPushEnabled) && !pushSyncFailed;
+  const vapidReady = Boolean(vapidPublicKey && vapidPublicKey.trim().length >= 80 && (pushDiagnostics ? pushDiagnostics.vapidReady : true));
+  const pushDiag = deriveWebPushDiagnosticState({
+    browserSupported,
+    permission: browserPermission,
+    serviceWorkerActive: swActive,
+    thisDeviceSubscribed,
+    webPushEnabled: Boolean(prefs?.webPushEnabled),
+    optedOutAll: Boolean(prefs?.optedOutAll),
+    syncFailed: pushSyncFailed,
+    vapidReady,
+    serverDiagnostics: pushDiagnostics,
+  });
+  const pushActive = pushDiag.setupStatus === 'SUBSCRIPTION_ACTIVE';
+  const promptView = resolveSmartNotificationPromptView({
+    diagnostics: pushDiag,
+    browserSupported,
+    permission: browserPermission,
+    vapidReady,
+    requiresHomeScreenInstall: iosPushGuidance.requiresHomeScreenInstall,
+    dismissedForSession: inviteDismissed,
+    thisDeviceSubscribed,
+    activeDeviceCount,
+  });
+  const currentDeviceLabel = detectDeviceLabel();
+  const browserRecoveryInfo = getBrowserPermissionRecoveryInstructions();
 
   return (
     <div
@@ -926,122 +1090,253 @@ export const CustomerRelationshipSpaceView: React.FC<CustomerRelationshipSpaceVi
           )}
         </header>
 
-        {/* Stay Connected — Customer Browser Notification Onboarding Card */}
-        <section
-          className="card"
-          style={{
-            padding: '1.15rem 1.35rem',
-            borderRadius: 14,
-            background: pushActive ? 'rgba(16,185,129,0.08)' : 'rgba(56,189,248,0.08)',
-            border: pushActive ? '1px solid rgba(52,211,153,0.35)' : '1px solid rgba(56,189,248,0.28)',
-            display: 'flex',
-            justifyContent: 'space-between',
-            alignItems: 'center',
-            flexWrap: 'wrap',
-            gap: '0.85rem',
-          }}
-        >
-          <div style={{ flex: '1 1 280px' }}>
-            <div style={{ display: 'flex', alignItems: 'center', gap: '0.45rem', marginBottom: '0.25rem' }}>
-              <Bell size={16} color={pushActive ? '#34d399' : '#38bdf8'} />
-              <strong style={{ color: '#fff', fontSize: '0.96rem' }}>
-                {pushActive ? 'Stay Connected — Notifications Active' : 'Stay Connected'}
-              </strong>
-            </div>
-            <p style={{ margin: 0, fontSize: '0.84rem', color: '#cbd5e1', lineHeight: 1.5 }}>
-              {pushActive
-                ? `You will receive important updates from ${org.displayName} directly on your subscribed device (${activeDeviceCount} active).`
-                : iosPushGuidance.requiresHomeScreenInstall
-                  ? `On iPhone and iPad, browser notifications work after adding your personal space to the Home Screen.`
-                  : !browserSupported
-                    ? `Your current browser does not support push alerts, but all updates from ${org.displayName} will always appear right here.`
-                    : !vapidPublicKey || vapidPublicKey.trim().length < 80
-                      ? `Browser push alerts are currently unavailable for this workspace. You can check all updates from ${org.displayName} right here anytime.`
-                      : `Receive important updates from ${org.displayName} about your projects, bookings and other information relevant to you.`}
-            </p>
-            {iosPushGuidance.requiresHomeScreenInstall && !pushActive && (
-              <div
-                style={{
-                  marginTop: '0.55rem',
-                  padding: '0.65rem 0.8rem',
-                  borderRadius: 10,
-                  background: 'rgba(15,23,42,0.75)',
-                  border: '1px solid rgba(56,189,248,0.28)',
-                  fontSize: '0.8rem',
-                  color: '#e2e8f0',
-                  lineHeight: 1.55,
-                }}
-              >
-                <strong style={{ color: '#7dd3fc', display: 'block', marginBottom: 3 }}>
-                  How to enable notifications on iPhone / iPad:
+        {/* Stage 2 — Smart Notification Permission Experience (Compact, Non-Intrusive, Device-Independent) */}
+        {promptView.mode === 'INVITATION' && (
+          <section
+            role="region"
+            aria-label="Enable notifications invitation"
+            className="card"
+            style={{
+              padding: '1rem 1.25rem',
+              borderRadius: 14,
+              background: 'linear-gradient(135deg, rgba(15,23,42,0.92), rgba(30,41,59,0.72))',
+              border: '1px solid rgba(56,189,248,0.32)',
+              display: 'flex',
+              justifyContent: 'space-between',
+              alignItems: 'center',
+              flexWrap: 'wrap',
+              gap: '0.85rem',
+            }}
+          >
+            <div style={{ flex: '1 1 280px', display: 'flex', flexDirection: 'column', gap: '0.3rem' }}>
+              <div style={{ display: 'flex', alignItems: 'center', gap: '0.45rem', flexWrap: 'wrap' }}>
+                <strong style={{ color: '#ffffff', fontSize: '0.96rem', letterSpacing: '-0.01em' }}>
+                  {promptView.title}
                 </strong>
-                1. Tap the browser <strong>Share</strong> button, then choose <strong>Add to Home Screen</strong>.
-                <br />
-                2. Open your installed personal space from your Home Screen.
-                <br />
-                3. Tap <strong>Enable Notifications</strong> inside the installed web app to grant notification permission.
+                <span
+                  style={{
+                    fontSize: '0.67rem',
+                    fontWeight: 600,
+                    padding: '0.12rem 0.45rem',
+                    borderRadius: 999,
+                    background: 'rgba(56,189,248,0.14)',
+                    color: '#7dd3fc',
+                    border: '1px solid rgba(56,189,248,0.28)',
+                  }}
+                >
+                  {currentDeviceLabel}
+                </span>
               </div>
-            )}
-            {browserSupported && !iosPushGuidance.requiresHomeScreenInstall && vapidPublicKey.trim().length >= 80 && !pushActive && (
-              <p style={{ margin: '0.3rem 0 0', fontSize: '0.75rem', color: '#94a3b8' }}>
-                Browser permission:{' '}
-                <strong style={{ color: browserPermission === 'granted' ? '#34d399' : browserPermission === 'denied' ? '#fbbf24' : '#cbd5e1' }}>
-                  {browserPermission === 'granted'
-                    ? 'Granted (click Enable to register this device)'
-                    : browserPermission === 'denied'
-                      ? 'Blocked in browser settings'
-                      : 'Not requested yet'}
-                </strong>
+              <p style={{ margin: 0, fontSize: '0.84rem', color: '#cbd5e1', lineHeight: 1.5 }}>
+                {promptView.description}
               </p>
-            )}
-            {pushDenied && !pushActive && (
-              <p style={{ margin: '0.35rem 0 0', fontSize: '0.78rem', color: '#fbbf24' }}>
-                Browser notifications are currently blocked in your browser settings. Allow notifications for this site in your browser settings to turn them on.
-              </p>
-            )}
-            {pushMessage && (
-              <p
-                style={{
-                  margin: '0.35rem 0 0',
-                  fontSize: '0.8rem',
-                  color:
-                    pushMessageTone === 'success'
-                      ? '#6ee7b7'
-                      : pushMessageTone === 'error'
+              {promptView.multiDeviceHint && (
+                <p style={{ margin: 0, fontSize: '0.76rem', color: '#94a3b8' }}>
+                  {promptView.multiDeviceHint}
+                </p>
+              )}
+              {pushMessage && (
+                <p
+                  role={pushMessageTone === 'error' ? 'alert' : 'status'}
+                  aria-live="polite"
+                  style={{
+                    margin: '0.15rem 0 0',
+                    fontSize: '0.79rem',
+                    color:
+                      pushMessageTone === 'error'
                         ? '#fca5a5'
                         : pushMessageTone === 'warning'
                           ? '#fde68a'
                           : '#7dd3fc',
-                }}
-              >
-                {pushMessage}
-              </p>
-            )}
-          </div>
-          <div style={{ display: 'flex', gap: '0.5rem', flexWrap: 'wrap' }}>
-            {!pushActive ? (
-              !iosPushGuidance.requiresHomeScreenInstall ? (
-                <button
-                  type="button"
-                  className="btn btn-primary btn-sm"
-                  disabled={pushWorking || !browserSupported || !vapidPublicKey || vapidPublicKey.trim().length < 80}
-                  onClick={() => void handleEnableBrowserPush()}
+                  }}
                 >
-                  <Bell size={14} /> {pushWorking ? 'Enabling…' : 'Enable Notifications'}
-                </button>
-              ) : null
-            ) : (
+                  {pushMessage}
+                </p>
+              )}
+              {pushDiag.errorMessage && !pushMessage && (
+                <p role="status" style={{ margin: '0.15rem 0 0', fontSize: '0.76rem', color: '#fde68a' }}>
+                  {pushDiag.errorMessage}
+                </p>
+              )}
+            </div>
+            <div style={{ display: 'flex', gap: '0.5rem', alignItems: 'center', flexWrap: 'wrap' }}>
+              <button
+                type="button"
+                className="btn btn-primary btn-sm"
+                disabled={pushWorking}
+                onClick={() => void handleEnableBrowserPush()}
+              >
+                <Bell size={14} aria-hidden="true" />{' '}
+                {pushWorking ? 'Enabling…' : pushSyncFailed ? 'Retry Enable' : 'Enable Notifications'}
+              </button>
               <button
                 type="button"
                 className="btn btn-secondary btn-sm"
                 disabled={pushWorking}
-                onClick={() => void handleDisableBrowserPush()}
+                onClick={handleDismissPushInvite}
               >
-                <BellOff size={14} /> Disable on This Device
+                Maybe Later
               </button>
+            </div>
+          </section>
+        )}
+
+        {promptView.mode === 'ACTIVE_SUBTLE' && (
+          <section
+            role="status"
+            aria-live="polite"
+            className="card"
+            style={{
+              padding: '0.68rem 1.05rem',
+              borderRadius: 12,
+              background: 'rgba(16,185,129,0.07)',
+              border: '1px solid rgba(52,211,153,0.28)',
+              display: 'flex',
+              justifyContent: 'space-between',
+              alignItems: 'center',
+              flexWrap: 'wrap',
+              gap: '0.6rem',
+            }}
+          >
+            <div style={{ display: 'flex', flexDirection: 'column', gap: '0.2rem', flex: '1 1 260px' }}>
+              <div style={{ display: 'flex', alignItems: 'center', gap: '0.45rem', flexWrap: 'wrap' }}>
+                <CheckCircle2 size={15} color="#34d399" aria-hidden="true" />
+                <strong style={{ color: '#d1fae5', fontSize: '0.86rem' }}>Notifications Active</strong>
+                <span style={{ fontSize: '0.74rem', color: '#94a3b8' }}>
+                  · {currentDeviceLabel}
+                  {activeDeviceCount > 1 ? ` (${activeDeviceCount} devices)` : ''}
+                </span>
+                {pushDiag.deliveryStatus !== 'NONE' && (
+                  <span
+                    style={{
+                      fontSize: '0.66rem',
+                      fontWeight: 600,
+                      padding: '0.1rem 0.44rem',
+                      borderRadius: 999,
+                      background:
+                        pushDiag.deliveryStatus === 'DELIVERY_FAILED'
+                          ? 'rgba(239,68,68,0.16)'
+                          : 'rgba(16,185,129,0.14)',
+                      color: pushDiag.deliveryStatus === 'DELIVERY_FAILED' ? '#fca5a5' : '#6ee7b7',
+                      border: `1px solid ${pushDiag.deliveryStatus === 'DELIVERY_FAILED' ? 'rgba(239,68,68,0.34)' : 'rgba(16,185,129,0.3)'}`,
+                    }}
+                  >
+                    {pushDiag.deliveryStatus}
+                  </span>
+                )}
+              </div>
+              {pushMessage && (
+                <span style={{ fontSize: '0.78rem', color: pushMessageTone === 'success' ? '#6ee7b7' : '#fde68a' }}>
+                  {pushMessage}
+                </span>
+              )}
+              {!pushMessage && pushDiag.deliveryNote && (
+                <span style={{ fontSize: '0.74rem', color: '#94a3b8' }}>{pushDiag.deliveryNote}</span>
+              )}
+            </div>
+            <button
+              type="button"
+              className="btn btn-secondary btn-sm"
+              onClick={() => setActiveSection('settings')}
+              style={{ fontSize: '0.75rem', padding: '0.25rem 0.65rem' }}
+            >
+              <Settings size={12} aria-hidden="true" /> Manage
+            </button>
+          </section>
+        )}
+
+        {promptView.mode === 'DENIED_RECOVERY' && promptView.recovery && (
+          <section
+            role="region"
+            aria-label="Notification permission blocked recovery instructions"
+            className="card"
+            style={{
+              padding: '0.95rem 1.2rem',
+              borderRadius: 14,
+              background: 'rgba(245,158,11,0.08)',
+              border: '1px solid rgba(251,191,36,0.32)',
+              display: 'flex',
+              flexDirection: 'column',
+              gap: '0.5rem',
+            }}
+          >
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '0.5rem' }}>
+              <div style={{ display: 'flex', alignItems: 'center', gap: '0.45rem', flexWrap: 'wrap' }}>
+                <BellOff size={15} color="#fbbf24" aria-hidden="true" />
+                <strong style={{ color: '#fef3c7', fontSize: '0.9rem' }}>{promptView.recovery.headline}</strong>
+                <span
+                  style={{
+                    fontSize: '0.66rem',
+                    fontWeight: 600,
+                    padding: '0.1rem 0.44rem',
+                    borderRadius: 999,
+                    background: 'rgba(239,68,68,0.16)',
+                    color: '#fca5a5',
+                    border: '1px solid rgba(239,68,68,0.35)',
+                  }}
+                >
+                  PERMISSION_DENIED
+                </span>
+              </div>
+              <div style={{ display: 'flex', gap: '0.45rem', flexWrap: 'wrap' }}>
+                <button
+                  type="button"
+                  className="btn btn-secondary btn-sm"
+                  onClick={() => void handleRecheckBrowserPermission()}
+                >
+                  <RefreshCw size={12} aria-hidden="true" /> Check Permission
+                </button>
+                <button
+                  type="button"
+                  className="btn btn-secondary btn-sm"
+                  onClick={handleDismissPushInvite}
+                >
+                  Maybe Later
+                </button>
+              </div>
+            </div>
+            <p style={{ margin: 0, fontSize: '0.8rem', color: '#fde68a', lineHeight: 1.45 }}>
+              {promptView.description}
+            </p>
+            <ol style={{ margin: 0, paddingLeft: '1.2rem', fontSize: '0.79rem', color: '#e2e8f0', lineHeight: 1.55 }}>
+              {promptView.recovery.steps.map(step => (
+                <li key={step}>{step}</li>
+              ))}
+            </ol>
+            {pushMessage && (
+              <p role="status" style={{ margin: 0, fontSize: '0.77rem', color: '#fde68a' }}>
+                {pushMessage}
+              </p>
             )}
-          </div>
-        </section>
+          </section>
+        )}
+
+        {promptView.mode === 'IOS_INSTALL_GUIDE' && (
+          <section
+            role="region"
+            aria-label="iPhone and iPad notification setup instructions"
+            className="card"
+            style={{
+              padding: '0.95rem 1.2rem',
+              borderRadius: 14,
+              background: 'rgba(56,189,248,0.08)',
+              border: '1px solid rgba(56,189,248,0.28)',
+              display: 'flex',
+              flexDirection: 'column',
+              gap: '0.45rem',
+            }}
+          >
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '0.5rem', flexWrap: 'wrap' }}>
+              <strong style={{ color: '#fff', fontSize: '0.92rem' }}>{promptView.title}</strong>
+              <button type="button" className="btn btn-secondary btn-sm" onClick={handleDismissPushInvite}>
+                Maybe Later
+              </button>
+            </div>
+            <p style={{ margin: 0, fontSize: '0.82rem', color: '#cbd5e1', lineHeight: 1.5 }}>
+              On iPhone and iPad, tap <strong>Share → Add to Home Screen</strong>, open your installed personal space from your Home Screen, and tap <strong>Enable Notifications</strong>.
+            </p>
+          </section>
+        )}
 
         {/* Clean Mobile-First Section Navigation */}
         <nav
@@ -1544,8 +1839,128 @@ export const CustomerRelationshipSpaceView: React.FC<CustomerRelationshipSpaceVi
 
         {/* SECTION: Personal Space Settings */}
         {activeSection === 'settings' && (
-          <section className="card" style={{ padding: '1.35rem', borderRadius: 14, display: 'flex', flexDirection: 'column', gap: '0.8rem' }}>
+          <section className="card" style={{ padding: '1.35rem', borderRadius: 14, display: 'flex', flexDirection: 'column', gap: '0.9rem' }}>
             <h2 style={{ margin: 0, fontSize: '1.08rem', color: '#fff' }}>Personal Space Settings</h2>
+
+            {/* Always-accessible Device Notification Control (even after "Maybe Later" dismissal) */}
+            <div
+              style={{
+                padding: '0.95rem 1.05rem',
+                borderRadius: 12,
+                background: 'rgba(15,23,42,0.85)',
+                border: pushActive ? '1px solid rgba(52,211,153,0.3)' : '1px solid rgba(56,189,248,0.24)',
+                display: 'flex',
+                flexDirection: 'column',
+                gap: '0.6rem',
+              }}
+            >
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '0.6rem' }}>
+                <div>
+                  <strong style={{ color: '#fff', fontSize: '0.92rem', display: 'inline-flex', alignItems: 'center', gap: '0.4rem' }}>
+                    <Bell size={14} color={pushActive ? '#34d399' : '#38bdf8'} aria-hidden="true" />
+                    Browser Notifications ({currentDeviceLabel})
+                  </strong>
+                  <div style={{ fontSize: '0.79rem', color: '#94a3b8', marginTop: 2 }}>
+                    {pushDiag.summary}
+                  </div>
+                </div>
+                <div style={{ display: 'flex', gap: '0.45rem', flexWrap: 'wrap' }}>
+                  {pushActive ? (
+                    <button
+                      type="button"
+                      className="btn btn-secondary btn-sm"
+                      disabled={pushWorking}
+                      onClick={() => void handleDisableBrowserPush()}
+                    >
+                      <BellOff size={13} aria-hidden="true" /> {pushWorking ? 'Updating…' : 'Disable on This Device'}
+                    </button>
+                  ) : browserPermission === 'denied' ? (
+                    <button
+                      type="button"
+                      className="btn btn-secondary btn-sm"
+                      onClick={() => void handleRecheckBrowserPermission()}
+                    >
+                      <RefreshCw size={13} aria-hidden="true" /> Check Permission
+                    </button>
+                  ) : (
+                    <button
+                      type="button"
+                      className="btn btn-primary btn-sm"
+                      disabled={pushWorking || !browserSupported || !vapidReady || iosPushGuidance.requiresHomeScreenInstall}
+                      onClick={() => void handleEnableBrowserPush()}
+                    >
+                      <Bell size={13} aria-hidden="true" />{' '}
+                      {pushWorking ? 'Enabling…' : pushSyncFailed ? 'Retry Enable' : 'Enable Notifications'}
+                    </button>
+                  )}
+                </div>
+              </div>
+
+              <div style={{ display: 'flex', gap: '0.4rem', flexWrap: 'wrap', alignItems: 'center' }}>
+                {pushDiag.activeCodes.map(code => {
+                  const isGood = code === 'SUBSCRIPTION_ACTIVE' || code === 'SERVICE_WORKER_READY' || code === 'DELIVERY_ACCEPTED';
+                  const isBad = code === 'PERMISSION_DENIED' || code === 'DELIVERY_FAILED';
+                  return (
+                    <span
+                      key={code}
+                      style={{
+                        fontSize: '0.68rem',
+                        fontWeight: 600,
+                        letterSpacing: '0.02em',
+                        padding: '0.14rem 0.48rem',
+                        borderRadius: 999,
+                        background: isBad
+                          ? 'rgba(239,68,68,0.16)'
+                          : isGood
+                            ? 'rgba(16,185,129,0.14)'
+                            : 'rgba(148,163,184,0.15)',
+                        color: isBad ? '#fca5a5' : isGood ? '#6ee7b7' : '#cbd5e1',
+                        border: `1px solid ${isBad ? 'rgba(239,68,68,0.35)' : isGood ? 'rgba(16,185,129,0.32)' : 'rgba(148,163,184,0.28)'}`,
+                      }}
+                    >
+                      {code}
+                    </span>
+                  );
+                })}
+              </div>
+
+              {browserPermission === 'denied' && (
+                <div style={{ fontSize: '0.79rem', color: '#fde68a', lineHeight: 1.5 }}>
+                  <strong>{browserRecoveryInfo.headline}:</strong>
+                  <ol style={{ margin: '0.25rem 0 0', paddingLeft: '1.15rem', color: '#e2e8f0' }}>
+                    {browserRecoveryInfo.steps.map(step => (
+                      <li key={step}>{step}</li>
+                    ))}
+                  </ol>
+                </div>
+              )}
+
+              {pushMessage && (
+                <div
+                  role={pushMessageTone === 'error' ? 'alert' : 'status'}
+                  style={{
+                    fontSize: '0.79rem',
+                    color:
+                      pushMessageTone === 'success'
+                        ? '#6ee7b7'
+                        : pushMessageTone === 'error'
+                          ? '#fca5a5'
+                          : pushMessageTone === 'warning'
+                            ? '#fde68a'
+                            : '#7dd3fc',
+                  }}
+                >
+                  {pushMessage}
+                </div>
+              )}
+              {pushDiag.deliveryNote && (
+                <div style={{ fontSize: '0.76rem', color: '#94a3b8' }}>{pushDiag.deliveryNote}</div>
+              )}
+              {pushDiag.errorMessage && !pushMessage && (
+                <div style={{ fontSize: '0.76rem', color: '#fde68a' }}>{pushDiag.errorMessage}</div>
+              )}
+            </div>
+
             <div style={{ display: 'flex', alignItems: 'flex-start', gap: '0.6rem', padding: '0.85rem', borderRadius: 10, background: 'rgba(15,23,42,0.85)' }}>
               <ShieldCheck size={18} color="#34d399" style={{ flexShrink: 0, marginTop: 2 }} />
               <div style={{ fontSize: '0.85rem', color: '#cbd5e1', lineHeight: 1.55 }}>
@@ -1555,6 +1970,20 @@ export const CustomerRelationshipSpaceView: React.FC<CustomerRelationshipSpaceVi
             </div>
             <div style={{ fontSize: '0.84rem', color: '#94a3b8' }}>
               Active notification devices connected to this space: <strong style={{ color: '#fff' }}>{activeDeviceCount}</strong>
+              {pushDiagnostics && pushDiagnostics.invalidDeviceCount > 0 ? (
+                <span style={{ marginLeft: 8, color: '#fde68a' }}>
+                  ({pushDiagnostics.invalidDeviceCount} expired registration{pushDiagnostics.invalidDeviceCount === 1 ? '' : 's'} cleaned up)
+                </span>
+              ) : null}
+            </div>
+            <div style={{ padding: '0.85rem', borderRadius: 10, background: 'rgba(15,23,42,0.85)', fontSize: '0.82rem', color: '#cbd5e1', lineHeight: 1.55 }}>
+              <strong style={{ color: '#fff', display: 'block', marginBottom: 4 }}>Browser &amp; OS Notification Sound</strong>
+              Notifications use your device&apos;s default browser/OS notification sound (never silently muted by the app). If alerts arrive silently on Android Chrome, Windows Chrome, or Microsoft Edge, check:
+              <ul style={{ margin: '0.35rem 0 0 1.1rem', padding: 0 }}>
+                <li>Site notification permission is set to <strong>Allow</strong> (not muted).</li>
+                <li>Windows <strong>Focus Assist / Do Not Disturb</strong> is off and Chrome/Edge is allowed in Windows Notifications settings.</li>
+                <li>On Android Chrome, the site&apos;s notification channel sound and importance are enabled (not set to Silent).</li>
+              </ul>
             </div>
           </section>
         )}

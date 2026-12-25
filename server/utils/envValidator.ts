@@ -1,6 +1,7 @@
 import { config } from '../config.ts';
 import { resolvePostgresTlsCaConfig, validatePostgresConnectionString } from '../db/postgres/pool.ts';
 import { isMasterEncryptionKeyConfigured } from '../services/communications/providers/credentialVault.ts';
+import { getRuntimeVapidKeys } from '../services/communications/webPushService.ts';
 import { validatePublicOrigin } from '../services/relationship/publicUrlPolicy.ts';
 
 export interface EnvValidationResult {
@@ -21,6 +22,8 @@ export interface EnvValidationResult {
     officialWebsiteUrl: boolean;
     publicAppUrlValid: boolean;
     publicAppUrlStatus: string;
+    vapidConfigured: boolean;
+    vapidProductionReady: boolean;
   };
   warnings: string[];
   errors: string[];
@@ -38,6 +41,7 @@ export function validateEnvironment(): EnvValidationResult {
   const hasRelationshipLinkSecret = Boolean(process.env.RELATIONSHIP_LINK_SECRET && process.env.RELATIONSHIP_LINK_SECRET.trim().length >= 32);
   const hasOfficialUrl = Boolean(config.officialWebsiteUrl);
   const publicOriginCheck = validatePublicOrigin(config.publicAppUrl || undefined);
+  const vapidStatus = getRuntimeVapidKeys();
 
   const isProduction = config.nodeEnv === 'production';
   const remoteSupabaseExplicitlyAllowed = isProduction || process.env.ALLOW_REMOTE_DEV_SUPABASE === 'true';
@@ -166,6 +170,13 @@ export function validateEnvironment(): EnvValidationResult {
     );
   }
 
+  if (isProduction && !vapidStatus.productionReady) {
+    warnings.push(
+      vapidStatus.diagnosticMessage ||
+        'Web Push VAPID keys are not configured for production (VAPID_PUBLIC_KEY, VAPID_PRIVATE_KEY_PEM, VAPID_SUBJECT). Customer browser push delivery will remain inactive until persistent keys are configured.'
+    );
+  }
+
   const databaseProvider: 'postgresql' | 'supabase' | 'local-relational' = postgresEnabled
     ? 'postgresql'
     : isSupabaseFullyConfigured
@@ -189,7 +200,9 @@ export function validateEnvironment(): EnvValidationResult {
       relationshipLinkSecret: hasRelationshipLinkSecret,
       officialWebsiteUrl: hasOfficialUrl,
       publicAppUrlValid: publicOriginCheck.externalShareSafe,
-      publicAppUrlStatus: publicOriginCheck.status
+      publicAppUrlStatus: publicOriginCheck.status,
+      vapidConfigured: vapidStatus.configuredViaEnv,
+      vapidProductionReady: vapidStatus.productionReady
     },
     warnings,
     errors
@@ -217,6 +230,7 @@ export function printStartupStatus(validation: EnvValidationResult) {
   console.log(` Public App Origin:        ${validation.configuredItems.publicAppUrlValid ? `✓ Configured (${config.publicAppUrl})` : config.nodeEnv === 'production' ? `⚠ ${validation.configuredItems.publicAppUrlStatus} (External Relationship Space links disabled)` : `⚠ ${validation.configuredItems.publicAppUrlStatus} (Local testing only)`}`);
   console.log(` Allowed CORS Origins:     ${config.corsOrigins.length > 0 ? `✓ ${config.corsOrigins.length} normalized origin(s)` : '⚠ None explicitly configured'}`);
   console.log(` Trust Proxy Hops:         ${config.trustProxyHops > 0 ? `✓ ${config.trustProxyHops}` : '⚠ Disabled'}`);
+  console.log(` Web Push VAPID Keys:      ${validation.configuredItems.vapidProductionReady ? '✓ Configured & Validated' : validation.configuredItems.vapidConfigured ? '⚠ Configured (Key/Subject Invalid)' : '⚠ Not Configured via Env'}`);
   console.log(` Local Storage Fallback:   ${config.dbPath}`);
 
   if (validation.warnings.length > 0) {

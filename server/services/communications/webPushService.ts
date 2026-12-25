@@ -70,6 +70,82 @@ export function sanitizePublicNotificationIconUrl(rawUrl?: string | null): strin
 }
 
 /**
+ * Parses an HTTP `Retry-After` response header (delta-seconds or IMF-fixdate / HTTP-date)
+ * into a safe bounded retry delay in seconds `[1, 3600]`. Returns `null` if absent or invalid.
+ */
+export function parseRetryAfterSeconds(rawHeader: string | null | undefined, nowMs = Date.now()): number | null {
+  const raw = String(rawHeader || '').trim();
+  if (!raw) return null;
+  if (/^\d+$/.test(raw)) {
+    const secs = Number.parseInt(raw, 10);
+    if (!Number.isFinite(secs) || secs <= 0) return 1;
+    return Math.min(3600, Math.max(1, secs));
+  }
+  const parsedDateMs = Date.parse(raw);
+  if (!Number.isNaN(parsedDateMs)) {
+    const deltaSecs = Math.ceil((parsedDateMs - nowMs) / 1000);
+    if (deltaSecs <= 0) return 1;
+    return Math.min(3600, Math.max(1, deltaSecs));
+  }
+  return null;
+}
+
+/**
+ * Pure customer-level aggregation semantics across multiple independent device deliveries:
+ * - DELIVERY_ACCEPTED if at least 1 eligible device was accepted by its push service
+ *   (`partialFailure = true` if another device failed or expired for the same logical event).
+ * - DELIVERY_PENDING if 0 devices accepted yet and at least 1 device is pending/retrying.
+ * - DELIVERY_FAILED only if all attempted devices failed terminally with 0 acceptances and 0 pending.
+ * - NONE if no push delivery attempts exist.
+ */
+export function aggregateCustomerDeliveryStatus(counts: {
+  accepted: number;
+  pending: number;
+  failed: number;
+}): {
+  deliveryStatus: 'DELIVERY_PENDING' | 'DELIVERY_ACCEPTED' | 'DELIVERY_FAILED' | 'NONE';
+  partialFailure: boolean;
+} {
+  if (counts.accepted > 0) {
+    return { deliveryStatus: 'DELIVERY_ACCEPTED', partialFailure: counts.failed > 0 };
+  }
+  if (counts.pending > 0) {
+    return { deliveryStatus: 'DELIVERY_PENDING', partialFailure: false };
+  }
+  if (counts.failed > 0) {
+    return { deliveryStatus: 'DELIVERY_FAILED', partialFailure: false };
+  }
+  return { deliveryStatus: 'NONE', partialFailure: false };
+}
+
+export interface PerDevicePushDiagnostic {
+  subscriptionId: string | null;
+  deviceLabel: string;
+  subscriptionStatus: 'ACTIVE' | 'INVALID' | 'OPTED_OUT' | 'UNKNOWN';
+  deliveryStatus: 'DELIVERY_PENDING' | 'DELIVERY_ACCEPTED' | 'DELIVERY_FAILED' | 'NONE';
+  attemptCount: number;
+  lastAttemptAt: string | null;
+  lastAcceptedAt: string | null;
+  lastErrorCode: string | null;
+  lastError: string | null;
+  swReceived: boolean;
+  displayRequested: boolean;
+  clicked: boolean;
+}
+
+export interface NotificationLifecycleStages {
+  notificationId: string;
+  notificationCreated: boolean;
+  outboxQueued: boolean;
+  deliveryAttempted: boolean;
+  pushProviderAccepted: boolean;
+  browserReceiptConfirmed: boolean;
+  notificationClicked: boolean;
+  notificationRead: boolean;
+  displayVerifiedByOs: false;
+}
+
+/**
  * Strips secrets, URLs, tokens, and newlines from upstream push provider error bodies.
  */
 export function sanitizePushProviderError(rawBody: string, status: number): string {
@@ -102,9 +178,16 @@ function truncateUtf8ToBytes(str: string, maxBytes: number): string {
   return out + ellipsis;
 }
 
+function truncateCodePoints(str: string, maxCodePoints: number): string {
+  const chars = Array.from(str);
+  if (chars.length <= maxCodePoints) return str;
+  return chars.slice(0, Math.max(0, maxCodePoints - 1)).join('') + '…';
+}
+
 /**
  * Builds a Web Push JSON payload guaranteed to stay within safe plaintext bounds
  * so the RFC 8291 `aes128gcm` ciphertext stays strictly <= 4096 bytes.
+ * Uses Unicode code-point-safe truncation so emojis are never corrupted.
  */
 export function buildSafeWebPushPayloadJson(input: {
   title: string;
@@ -115,19 +198,27 @@ export function buildSafeWebPushPayloadJson(input: {
   badge?: string | null;
   category?: string | null;
   playSound?: boolean;
+  requireInteraction?: boolean;
+  timestamp?: number | null;
   telemetryToken?: string | null;
 }): string {
   const safeIcon = sanitizePublicNotificationIconUrl(input.icon);
   const safeBadge = sanitizePublicNotificationIconUrl(input.badge || DEFAULT_PUBLIC_NOTIFICATION_BADGE);
+  const resolvedTimestamp =
+    typeof input.timestamp === 'number' && Number.isFinite(input.timestamp) && input.timestamp > 0
+      ? Math.floor(input.timestamp)
+      : Date.now();
   const baseObj: Record<string, unknown> = {
-    title: String(input.title || 'VIYAAN AI Notification').slice(0, 180),
+    title: truncateCodePoints(String(input.title || 'VIYAAN AI Notification'), 180),
     body: String(input.body || ''),
     url: typeof input.url === 'string' && input.url.trim() ? input.url.trim().slice(0, 300) : '/',
     icon: safeIcon,
     badge: safeBadge,
     category: input.category || 'systemAlert',
     playSound: Boolean(input.playSound),
-    sentAt: new Date().toISOString(),
+    requireInteraction: Boolean(input.requireInteraction),
+    timestamp: resolvedTimestamp,
+    sentAt: new Date(resolvedTimestamp).toISOString(),
   };
   if (input.tag) baseObj.tag = String(input.tag).slice(0, 120);
   if (input.telemetryToken) baseObj.telemetryToken = String(input.telemetryToken);
@@ -1468,6 +1559,643 @@ export const webPushService = {
     return { accepted: true, deduplicated: false, event: eventType };
   },
 
+  async recordSubscriptionDeliveryError(organizationId: string, endpoint: string, errorMessage: string) {
+    const now = new Date().toISOString();
+    const safeErr = errorMessage.slice(0, 240);
+    if (isPostgresEnabled()) {
+      try {
+        await withPostgresTransaction({ tenantContext: { organizationId, source: 'system' } }, async db => {
+          await db.query(
+            `UPDATE customer_web_push_subscriptions SET last_error = $3, updated_at = $4::timestamptz
+             WHERE organization_id = $1::uuid AND endpoint = $2 AND status = 'ACTIVE'`,
+            [organizationId, endpoint, safeErr, now]
+          );
+        });
+      } catch {}
+      return;
+    }
+    try {
+      getDb()
+        .prepare(
+          `UPDATE customer_web_push_subscriptions SET last_error = ?, updated_at = ?
+           WHERE organization_id = ? AND endpoint = ? AND status = 'ACTIVE'`
+        )
+        .run(safeErr, now, organizationId, endpoint);
+    } catch {}
+  },
+
+  /**
+   * Returns truthful, secret-free customer push delivery diagnostics scoped strictly to
+   * `(ctx.organizationId, customerId)`. Never exposes endpoints, p256dh/auth keys, or VAPID secrets.
+   * Tracks every registered device independently and aggregates customer-level status truthfully:
+   * - DELIVERY_ACCEPTED when >=1 device accepted (with `partialFailure: true` if another device failed)
+   * - DELIVERY_PENDING when 0 accepted and >=1 pending/retrying
+   * - DELIVERY_FAILED when all devices failed terminally
+   * Explicitly distinguishes `DELIVERY_ACCEPTED` (push service HTTP 2xx) from OS display confirmation.
+   */
+  async getCustomerPushDiagnostics(
+    ctx: ScopeContext,
+    customerId: string
+  ): Promise<{
+    vapidConfigured: boolean;
+    vapidReady: boolean;
+    vapidDiagnostic: string | null;
+    activeDeviceCount: number;
+    invalidDeviceCount: number;
+    optedOutDeviceCount: number;
+    totalEligibleDevices: number;
+    successfulProviderAcceptances: number;
+    failedDevices: number;
+    pendingRetries: number;
+    expiredSubscriptions: number;
+    fallbackAttempts: { total: number; pending: number; accepted: number; failed: number };
+    terminalFailures: number;
+    partialFailure: boolean;
+    lastSubscriptionError: string | null;
+    deliveryStatus: 'DELIVERY_PENDING' | 'DELIVERY_ACCEPTED' | 'DELIVERY_FAILED' | 'NONE';
+    deliveryCounts: { pending: number; accepted: number; failed: number };
+    displayVerifiedByOs: false;
+    lastAttemptAt: string | null;
+    lastAcceptedAt: string | null;
+    lastDeliveryErrorCode: string | null;
+    lastDeliveryError: string | null;
+    devices: PerDevicePushDiagnostic[];
+    latestNotificationLifecycle: NotificationLifecycleStages | null;
+    telemetry: {
+      swReceivedCount: number;
+      displayRequestSucceededCount: number;
+      clickedCount: number;
+    };
+  }> {
+    assertStaffContext(ctx);
+    const vapid = getRuntimeVapidKeys();
+    const isProd = process.env.NODE_ENV === 'production';
+    const vapidReady = isProd ? vapid.productionReady : Boolean(vapid.publicKey && vapid.privateKeyPem);
+
+    let activeDeviceCount = 0;
+    let invalidDeviceCount = 0;
+    let optedOutDeviceCount = 0;
+    let lastSubscriptionError: string | null = null;
+    let subRows: Array<{
+      id: string;
+      endpoint: string;
+      device_label: string | null;
+      status: string;
+      last_delivered_at: string | null;
+      last_error: string | null;
+      updated_at: string | null;
+    }> = [];
+    let recentMsgs: Array<{
+      id: string;
+      channel: string;
+      recipient_address: string;
+      payload_json: any;
+      status: string;
+      attempt_count: number;
+      error_code: string | null;
+      error_message: string | null;
+      sent_at: string | null;
+      updated_at: string | null;
+      created_at: string | null;
+    }> = [];
+    let latestNotifRow: {
+      id: string;
+      is_read: boolean | number;
+      outbox_message_id: string | null;
+      created_at: string;
+    } | null = null;
+    const swEventsByMessageId = new Map<string, Set<string>>();
+    let swReceivedCount = 0;
+    let displayRequestSucceededCount = 0;
+    let clickedCount = 0;
+
+    if (isPostgresEnabled()) {
+      await runScopedRead(ctx, async db => {
+        const subRes = await db.query<any>(
+          `SELECT id, endpoint, device_label, status, last_delivered_at, last_error, updated_at
+           FROM customer_web_push_subscriptions
+           WHERE organization_id = $1::uuid AND customer_id = $2
+           ORDER BY updated_at DESC LIMIT 25`,
+          [ctx.organizationId, customerId]
+        );
+        subRows = subRes.rows;
+
+        const msgRes = await db.query<any>(
+          `SELECT id, channel, recipient_address, payload_json, status, attempt_count, error_code, error_message, sent_at, updated_at, created_at
+           FROM comm_outbox_messages
+           WHERE organization_id = $1::uuid AND customer_id = $2
+             AND (channel = 'WEB_PUSH' OR payload_json->>'isFallback' = 'true')
+           ORDER BY created_at DESC LIMIT 40`,
+          [ctx.organizationId, customerId]
+        );
+        recentMsgs = msgRes.rows;
+
+        const notifRes = await db.query<any>(
+          `SELECT id, is_read, outbox_message_id, created_at
+           FROM viyaan_notifications
+           WHERE organization_id = $1::uuid AND audience_type = 'CUSTOMER' AND customer_id = $2
+           ORDER BY created_at DESC LIMIT 1`,
+          [ctx.organizationId, customerId]
+        );
+        latestNotifRow = notifRes.rows[0] || null;
+
+        const pushMsgIds = recentMsgs.filter(m => m.channel === 'WEB_PUSH').map(m => m.id);
+        if (pushMsgIds.length > 0) {
+          const evRes = await db.query<{ message_id: string; new_status: string }>(
+            `SELECT message_id, new_status
+             FROM comm_outbox_events
+             WHERE organization_id = $1::uuid
+               AND message_id = ANY($2::text[])
+               AND event_source = 'SERVICE_WORKER'`,
+            [ctx.organizationId, pushMsgIds]
+          );
+          for (const ev of evRes.rows) {
+            if (!swEventsByMessageId.has(ev.message_id)) swEventsByMessageId.set(ev.message_id, new Set());
+            swEventsByMessageId.get(ev.message_id)!.add(ev.new_status);
+            if (ev.new_status === 'SERVICE_WORKER_RECEIVED') swReceivedCount++;
+            if (ev.new_status === 'NOTIFICATION_DISPLAY_REQUEST_SUCCEEDED') displayRequestSucceededCount++;
+            if (ev.new_status === 'NOTIFICATION_CLICKED') clickedCount++;
+          }
+        }
+      });
+    } else {
+      const db = getDb();
+      subRows = db
+        .prepare(
+          `SELECT id, endpoint, device_label, status, last_delivered_at, last_error, updated_at
+           FROM customer_web_push_subscriptions
+           WHERE organization_id = ? AND customer_id = ?
+           ORDER BY updated_at DESC LIMIT 25`
+        )
+        .all(ctx.organizationId, customerId) as any[];
+
+      recentMsgs = db
+        .prepare(
+          `SELECT id, channel, recipient_address, payload_json, status, attempt_count, error_code, error_message, sent_at, updated_at, created_at
+           FROM comm_outbox_messages
+           WHERE organization_id = ? AND customer_id = ?
+             AND (channel = 'WEB_PUSH' OR payload_json LIKE '%"isFallback":true%')
+           ORDER BY created_at DESC LIMIT 40`
+        )
+        .all(ctx.organizationId, customerId) as any[];
+
+      latestNotifRow = (db
+        .prepare(
+          `SELECT id, is_read, outbox_message_id, created_at
+           FROM viyaan_notifications
+           WHERE organization_id = ? AND audience_type = 'CUSTOMER' AND customer_id = ?
+           ORDER BY created_at DESC LIMIT 1`
+        )
+        .get(ctx.organizationId, customerId) as any) || null;
+
+      const pushMsgIds = recentMsgs.filter(m => m.channel === 'WEB_PUSH').map(m => m.id);
+      if (pushMsgIds.length > 0) {
+        const ph = pushMsgIds.map(() => '?').join(',');
+        const evRows = db
+          .prepare(
+            `SELECT message_id, new_status
+             FROM comm_outbox_events
+             WHERE organization_id = ? AND message_id IN (${ph}) AND event_source = 'SERVICE_WORKER'`
+          )
+          .all(ctx.organizationId, ...pushMsgIds) as Array<{ message_id: string; new_status: string }>;
+        for (const ev of evRows) {
+          if (!swEventsByMessageId.has(ev.message_id)) swEventsByMessageId.set(ev.message_id, new Set());
+          swEventsByMessageId.get(ev.message_id)!.add(ev.new_status);
+          if (ev.new_status === 'SERVICE_WORKER_RECEIVED') swReceivedCount++;
+          if (ev.new_status === 'NOTIFICATION_DISPLAY_REQUEST_SUCCEEDED') displayRequestSucceededCount++;
+          if (ev.new_status === 'NOTIFICATION_CLICKED') clickedCount++;
+        }
+      }
+    }
+
+    const subById = new Map<string, (typeof subRows)[number]>();
+    const subByEndpoint = new Map<string, (typeof subRows)[number]>();
+    for (const r of subRows) {
+      subById.set(String(r.id), r);
+      subByEndpoint.set(String(r.endpoint), r);
+      const st = String(r.status || '').toUpperCase();
+      if (st === 'ACTIVE') activeDeviceCount++;
+      else if (st === 'INVALID') invalidDeviceCount++;
+      else if (st === 'OPTED_OUT') optedOutDeviceCount++;
+      if (!lastSubscriptionError && r.last_error) {
+        lastSubscriptionError = sanitizePushProviderError(String(r.last_error), 0).replace(/^Web Push endpoint returned HTTP 0:\s*/, '');
+      }
+    }
+
+    const parseMsgPayload = (raw: any): Record<string, any> => {
+      if (raw && typeof raw === 'object') return raw;
+      if (typeof raw === 'string') {
+        try { return JSON.parse(raw); } catch { return {}; }
+      }
+      return {};
+    };
+
+    const pushMsgs: Array<(typeof recentMsgs)[number] & { parsedPayload: Record<string, any> }> = [];
+    const fallbackAttempts = { total: 0, pending: 0, accepted: 0, failed: 0 };
+
+    for (const m of recentMsgs) {
+      const parsedPayload = parseMsgPayload(m.payload_json);
+      if (m.channel !== 'WEB_PUSH' && parsedPayload.isFallback === true) {
+        fallbackAttempts.total++;
+        const st = String(m.status || '').toUpperCase();
+        if (st === 'PENDING' || st === 'PROCESSING' || st === 'RETRY_WAIT') fallbackAttempts.pending++;
+        else if (st === 'SENT' || st === 'DELIVERED') fallbackAttempts.accepted++;
+        else if (st === 'FAILED' || st === 'SUPPRESSED') fallbackAttempts.failed++;
+        continue;
+      }
+      if (m.channel === 'WEB_PUSH') {
+        pushMsgs.push({ ...m, parsedPayload });
+      }
+    }
+
+    let pending = 0;
+    let pendingRetries = 0;
+    let accepted = 0;
+    let failed = 0;
+    let terminalFailures = 0;
+    let lastAttemptAt: string | null = null;
+    let lastAcceptedAt: string | null = null;
+    let lastDeliveryErrorCode: string | null = null;
+    let lastDeliveryError: string | null = null;
+
+    // Track latest per-device delivery independently (keyed by subscriptionId when available, else fallback bucket)
+    const latestMsgBySubId = new Map<string, (typeof pushMsgs)[number]>();
+    for (const m of pushMsgs) {
+      const st = String(m.status || '').toUpperCase();
+      if (st === 'PENDING' || st === 'PROCESSING' || st === 'RETRY_WAIT') {
+        pending++;
+        if (st === 'RETRY_WAIT') pendingRetries++;
+      } else if (st === 'SENT' || st === 'DELIVERED') {
+        accepted++;
+        if (!lastAcceptedAt && (m.sent_at || m.updated_at)) {
+          lastAcceptedAt = String(m.sent_at || m.updated_at);
+        }
+      } else if (st === 'FAILED' || st === 'SUPPRESSED') {
+        failed++;
+        if (st === 'FAILED') terminalFailures++;
+        if (!lastDeliveryError && (m.error_message || m.error_code)) {
+          lastDeliveryErrorCode = m.error_code ? String(m.error_code) : null;
+          lastDeliveryError = sanitizePushProviderError(String(m.error_message || m.error_code || ''), 0)
+            .replace(/^Web Push endpoint returned HTTP 0:\s*/, '');
+        }
+      }
+      if (!lastAttemptAt && (m.updated_at || m.created_at)) {
+        lastAttemptAt = String(m.updated_at || m.created_at);
+      }
+
+      const matchedSub =
+        (typeof m.parsedPayload.subscriptionId === 'string' && subById.get(m.parsedPayload.subscriptionId)) ||
+        subByEndpoint.get(String(m.recipient_address)) ||
+        null;
+      const devKey = matchedSub ? String(matchedSub.id) : `unmatched:${m.id}`;
+      if (!latestMsgBySubId.has(devKey)) {
+        latestMsgBySubId.set(devKey, m);
+      }
+    }
+
+    // Build secret-free independent per-device diagnostics (ZERO raw endpoints or keys)
+    const devices: PerDevicePushDiagnostic[] = subRows.map(sub => {
+      const subId = String(sub.id);
+      const latestDevMsg = latestMsgBySubId.get(subId) || null;
+      const st = latestDevMsg ? String(latestDevMsg.status || '').toUpperCase() : '';
+      const devDeliveryStatus: PerDevicePushDiagnostic['deliveryStatus'] = !latestDevMsg
+        ? 'NONE'
+        : st === 'SENT' || st === 'DELIVERED'
+          ? 'DELIVERY_ACCEPTED'
+          : st === 'PENDING' || st === 'PROCESSING' || st === 'RETRY_WAIT'
+            ? 'DELIVERY_PENDING'
+            : 'DELIVERY_FAILED';
+      const swEvs = latestDevMsg ? swEventsByMessageId.get(latestDevMsg.id) : undefined;
+      const rawErr = latestDevMsg?.error_message || sub.last_error || null;
+      return {
+        subscriptionId: subId,
+        deviceLabel: sub.device_label ? String(sub.device_label) : 'Browser Device',
+        subscriptionStatus: (['ACTIVE', 'INVALID', 'OPTED_OUT'].includes(String(sub.status || '').toUpperCase())
+          ? String(sub.status).toUpperCase()
+          : 'UNKNOWN') as PerDevicePushDiagnostic['subscriptionStatus'],
+        deliveryStatus: devDeliveryStatus,
+        attemptCount: latestDevMsg ? Number(latestDevMsg.attempt_count || 0) : 0,
+        lastAttemptAt: latestDevMsg ? String(latestDevMsg.updated_at || latestDevMsg.created_at || '') || null : null,
+        lastAcceptedAt:
+          (latestDevMsg && (st === 'SENT' || st === 'DELIVERED') && (latestDevMsg.sent_at || latestDevMsg.updated_at))
+            ? String(latestDevMsg.sent_at || latestDevMsg.updated_at)
+            : sub.last_delivered_at
+              ? String(sub.last_delivered_at)
+              : null,
+        lastErrorCode: latestDevMsg?.error_code ? String(latestDevMsg.error_code) : null,
+        lastError: rawErr
+          ? sanitizePushProviderError(String(rawErr), 0).replace(/^Web Push endpoint returned HTTP 0:\s*/, '')
+          : null,
+        swReceived: Boolean(swEvs?.has('SERVICE_WORKER_RECEIVED')),
+        displayRequested: Boolean(swEvs?.has('NOTIFICATION_DISPLAY_REQUEST_SUCCEEDED')),
+        clicked: Boolean(swEvs?.has('NOTIFICATION_CLICKED')),
+      };
+    });
+
+    const failedDevices = devices.filter(
+      d => d.deliveryStatus === 'DELIVERY_FAILED' || d.subscriptionStatus === 'INVALID'
+    ).length;
+
+    // Aggregate customer-level status across ALL sibling device deliveries of the latest logical notification
+    // (so Android succeeding + Windows failing truthfully reports DELIVERY_ACCEPTED + partialFailure: true)
+    let aggCounts = { accepted: 0, pending: 0, failed: 0 };
+    if (pushMsgs.length > 0) {
+      const latestLogicalNotifId =
+        typeof pushMsgs[0].parsedPayload.notificationId === 'string' && pushMsgs[0].parsedPayload.notificationId
+          ? pushMsgs[0].parsedPayload.notificationId
+          : typeof pushMsgs[0].parsedPayload.updateId === 'string' && pushMsgs[0].parsedPayload.updateId
+            ? pushMsgs[0].parsedPayload.updateId
+            : null;
+      const latestGroup = latestLogicalNotifId
+        ? pushMsgs.filter(
+            m =>
+              m.parsedPayload.notificationId === latestLogicalNotifId ||
+              m.parsedPayload.updateId === latestLogicalNotifId
+          )
+        : [pushMsgs[0]];
+      for (const gm of latestGroup) {
+        const st = String(gm.status || '').toUpperCase();
+        if (st === 'SENT' || st === 'DELIVERED') aggCounts.accepted++;
+        else if (st === 'PENDING' || st === 'PROCESSING' || st === 'RETRY_WAIT') aggCounts.pending++;
+        else if (st === 'FAILED' || st === 'SUPPRESSED') aggCounts.failed++;
+      }
+    }
+    const aggregated = aggregateCustomerDeliveryStatus(aggCounts);
+
+    // Truthful lifecycle stages for the customer's latest notification
+    let latestNotificationLifecycle: NotificationLifecycleStages | null = null;
+    if (latestNotifRow) {
+      const nId = String(latestNotifRow.id);
+      const linkedPushMsgs = pushMsgs.filter(
+        m => m.parsedPayload.notificationId === nId || m.id === latestNotifRow!.outbox_message_id
+      );
+      const anyAttempted = linkedPushMsgs.some(
+        m => Number(m.attempt_count || 0) > 0 || ['SENT', 'DELIVERED', 'FAILED', 'RETRY_WAIT'].includes(String(m.status).toUpperCase())
+      );
+      const anyAccepted = linkedPushMsgs.some(m => ['SENT', 'DELIVERED'].includes(String(m.status).toUpperCase()));
+      const anySwReceived = linkedPushMsgs.some(m => swEventsByMessageId.get(m.id)?.has('SERVICE_WORKER_RECEIVED'));
+      const anyClicked = linkedPushMsgs.some(m => swEventsByMessageId.get(m.id)?.has('NOTIFICATION_CLICKED'));
+      latestNotificationLifecycle = {
+        notificationId: nId,
+        notificationCreated: true,
+        outboxQueued: linkedPushMsgs.length > 0 || Boolean(latestNotifRow.outbox_message_id),
+        deliveryAttempted: anyAttempted,
+        pushProviderAccepted: anyAccepted,
+        browserReceiptConfirmed: anySwReceived,
+        notificationClicked: anyClicked,
+        notificationRead: Boolean(latestNotifRow.is_read),
+        displayVerifiedByOs: false,
+      };
+    }
+
+    return {
+      vapidConfigured: vapid.configuredViaEnv,
+      vapidReady,
+      vapidDiagnostic: vapidReady ? null : (vapid.diagnosticMessage || 'Server Web Push keys are not configured.'),
+      activeDeviceCount,
+      invalidDeviceCount,
+      optedOutDeviceCount,
+      totalEligibleDevices: activeDeviceCount,
+      successfulProviderAcceptances: accepted,
+      failedDevices,
+      pendingRetries,
+      expiredSubscriptions: invalidDeviceCount,
+      fallbackAttempts,
+      terminalFailures,
+      partialFailure: aggregated.partialFailure,
+      lastSubscriptionError,
+      deliveryStatus: aggregated.deliveryStatus,
+      deliveryCounts: { pending, accepted, failed },
+      displayVerifiedByOs: false,
+      lastAttemptAt,
+      lastAcceptedAt,
+      lastDeliveryErrorCode,
+      lastDeliveryError,
+      devices,
+      latestNotificationLifecycle,
+      telemetry: {
+        swReceivedCount,
+        displayRequestSucceededCount,
+        clickedCount,
+      },
+    };
+  },
+
+  /**
+   * Returns strictly tenant-scoped per-notification delivery diagnostics (lifecycle stages,
+   * independent per-device push outcomes, and any fallback attempts) with ZERO raw endpoints or secrets.
+   */
+  async getNotificationDeliveryDiagnostics(
+    ctx: ScopeContext,
+    notificationId: string
+  ): Promise<{
+    notificationId: string;
+    customerId: string | null;
+    lifecycle: NotificationLifecycleStages;
+    aggregatedStatus: 'DELIVERY_PENDING' | 'DELIVERY_ACCEPTED' | 'DELIVERY_FAILED' | 'NONE';
+    partialFailure: boolean;
+    devices: PerDevicePushDiagnostic[];
+    fallbacks: Array<{
+      outboxMessageId: string;
+      channel: string;
+      status: string;
+      attemptCount: number;
+      errorCode: string | null;
+      createdAt: string;
+    }>;
+  }> {
+    assertStaffContext(ctx);
+    let notifRow: any = null;
+    let linkedMsgs: any[] = [];
+    let subRows: any[] = [];
+    const swEventsByMsg = new Map<string, Set<string>>();
+
+    if (isPostgresEnabled()) {
+      await runScopedRead(ctx, async db => {
+        const nRes = await db.query<any>(
+          `SELECT id, customer_id, is_read, outbox_message_id, created_at
+           FROM viyaan_notifications
+           WHERE organization_id = $1::uuid AND id = $2 LIMIT 1`,
+          [ctx.organizationId, notificationId]
+        );
+        notifRow = nRes.rows[0] || null;
+        if (!notifRow) return;
+        const mRes = await db.query<any>(
+          `SELECT id, channel, recipient_address, payload_json, status, attempt_count, error_code, error_message, sent_at, updated_at, created_at
+           FROM comm_outbox_messages
+           WHERE organization_id = $1::uuid
+             AND (payload_json->>'notificationId' = $2 OR payload_json->>'fallbackForNotificationId' = $2 OR id = $3)
+           ORDER BY created_at ASC`,
+          [ctx.organizationId, notificationId, notifRow.outbox_message_id || '']
+        );
+        linkedMsgs = mRes.rows;
+        if (notifRow.customer_id) {
+          const sRes = await db.query<any>(
+            `SELECT id, endpoint, device_label, status, last_delivered_at, last_error
+             FROM customer_web_push_subscriptions
+             WHERE organization_id = $1::uuid AND customer_id = $2`,
+            [ctx.organizationId, notifRow.customer_id]
+          );
+          subRows = sRes.rows;
+        }
+        if (linkedMsgs.length > 0) {
+          const eRes = await db.query<{ message_id: string; new_status: string }>(
+            `SELECT message_id, new_status FROM comm_outbox_events
+             WHERE organization_id = $1::uuid AND message_id = ANY($2::text[]) AND event_source = 'SERVICE_WORKER'`,
+            [ctx.organizationId, linkedMsgs.map((m: any) => m.id)]
+          );
+          for (const ev of eRes.rows) {
+            if (!swEventsByMsg.has(ev.message_id)) swEventsByMsg.set(ev.message_id, new Set());
+            swEventsByMsg.get(ev.message_id)!.add(ev.new_status);
+          }
+        }
+      });
+    } else {
+      const db = getDb();
+      notifRow = db
+        .prepare(`SELECT id, customer_id, is_read, outbox_message_id, created_at FROM viyaan_notifications WHERE organization_id = ? AND id = ? LIMIT 1`)
+        .get(ctx.organizationId, notificationId);
+      if (notifRow) {
+        linkedMsgs = db
+          .prepare(
+            `SELECT id, channel, recipient_address, payload_json, status, attempt_count, error_code, error_message, sent_at, updated_at, created_at
+             FROM comm_outbox_messages
+             WHERE organization_id = ?
+               AND (payload_json LIKE ? OR payload_json LIKE ? OR id = ?)
+             ORDER BY created_at ASC`
+          )
+          .all(
+            ctx.organizationId,
+            `%"notificationId":"${notificationId}"%`,
+            `%"fallbackForNotificationId":"${notificationId}"%`,
+            notifRow.outbox_message_id || ''
+          ) as any[];
+        if (notifRow.customer_id) {
+          subRows = db
+            .prepare(`SELECT id, endpoint, device_label, status, last_delivered_at, last_error FROM customer_web_push_subscriptions WHERE organization_id = ? AND customer_id = ?`)
+            .all(ctx.organizationId, notifRow.customer_id) as any[];
+        }
+        if (linkedMsgs.length > 0) {
+          const ph = linkedMsgs.map(() => '?').join(',');
+          const eRows = db
+            .prepare(
+              `SELECT message_id, new_status FROM comm_outbox_events
+               WHERE organization_id = ? AND message_id IN (${ph}) AND event_source = 'SERVICE_WORKER'`
+            )
+            .all(ctx.organizationId, ...linkedMsgs.map((m: any) => m.id)) as Array<{ message_id: string; new_status: string }>;
+          for (const ev of eRows) {
+            if (!swEventsByMsg.has(ev.message_id)) swEventsByMsg.set(ev.message_id, new Set());
+            swEventsByMsg.get(ev.message_id)!.add(ev.new_status);
+          }
+        }
+      }
+    }
+
+    if (!notifRow) {
+      throw new TenantDomainError(404, 'NOTIFICATION_NOT_FOUND', 'Notification not found in this organization.');
+    }
+
+    const subById = new Map<string, any>();
+    const subByEp = new Map<string, any>();
+    for (const s of subRows) {
+      subById.set(String(s.id), s);
+      subByEp.set(String(s.endpoint), s);
+    }
+
+    const devices: PerDevicePushDiagnostic[] = [];
+    const fallbacks: Array<{
+      outboxMessageId: string;
+      channel: string;
+      status: string;
+      attemptCount: number;
+      errorCode: string | null;
+      createdAt: string;
+    }> = [];
+    const counts = { accepted: 0, pending: 0, failed: 0 };
+    let anyAttempted = false;
+    let anySwReceived = false;
+    let anyClicked = false;
+
+    for (const m of linkedMsgs) {
+      const payload =
+        m.payload_json && typeof m.payload_json === 'object'
+          ? m.payload_json
+          : typeof m.payload_json === 'string'
+            ? (() => { try { return JSON.parse(m.payload_json); } catch { return {}; } })()
+            : {};
+      if (m.channel !== 'WEB_PUSH' && payload.isFallback === true) {
+        fallbacks.push({
+          outboxMessageId: String(m.id),
+          channel: String(m.channel),
+          status: String(m.status),
+          attemptCount: Number(m.attempt_count || 0),
+          errorCode: m.error_code ? String(m.error_code) : null,
+          createdAt: String(m.created_at),
+        });
+        continue;
+      }
+      if (m.channel !== 'WEB_PUSH') continue;
+      const st = String(m.status || '').toUpperCase();
+      if (Number(m.attempt_count || 0) > 0 || ['SENT', 'DELIVERED', 'FAILED', 'RETRY_WAIT'].includes(st)) {
+        anyAttempted = true;
+      }
+      let dStatus: PerDevicePushDiagnostic['deliveryStatus'] = 'NONE';
+      if (st === 'SENT' || st === 'DELIVERED') {
+        counts.accepted++;
+        dStatus = 'DELIVERY_ACCEPTED';
+      } else if (st === 'PENDING' || st === 'PROCESSING' || st === 'RETRY_WAIT') {
+        counts.pending++;
+        dStatus = 'DELIVERY_PENDING';
+      } else {
+        counts.failed++;
+        dStatus = 'DELIVERY_FAILED';
+      }
+      const evs = swEventsByMsg.get(m.id);
+      if (evs?.has('SERVICE_WORKER_RECEIVED')) anySwReceived = true;
+      if (evs?.has('NOTIFICATION_CLICKED')) anyClicked = true;
+      const sub = (typeof payload.subscriptionId === 'string' && subById.get(payload.subscriptionId)) || subByEp.get(String(m.recipient_address)) || null;
+      devices.push({
+        subscriptionId: sub ? String(sub.id) : (typeof payload.subscriptionId === 'string' ? payload.subscriptionId : null),
+        deviceLabel: sub?.device_label ? String(sub.device_label) : 'Browser Device',
+        subscriptionStatus: (sub && ['ACTIVE', 'INVALID', 'OPTED_OUT'].includes(String(sub.status).toUpperCase())
+          ? String(sub.status).toUpperCase()
+          : 'UNKNOWN') as PerDevicePushDiagnostic['subscriptionStatus'],
+        deliveryStatus: dStatus,
+        attemptCount: Number(m.attempt_count || 0),
+        lastAttemptAt: String(m.updated_at || m.created_at || '') || null,
+        lastAcceptedAt: st === 'SENT' || st === 'DELIVERED' ? String(m.sent_at || m.updated_at || '') || null : null,
+        lastErrorCode: m.error_code ? String(m.error_code) : null,
+        lastError: m.error_message
+          ? sanitizePushProviderError(String(m.error_message), 0).replace(/^Web Push endpoint returned HTTP 0:\s*/, '')
+          : null,
+        swReceived: Boolean(evs?.has('SERVICE_WORKER_RECEIVED')),
+        displayRequested: Boolean(evs?.has('NOTIFICATION_DISPLAY_REQUEST_SUCCEEDED')),
+        clicked: Boolean(evs?.has('NOTIFICATION_CLICKED')),
+      });
+    }
+
+    const agg = aggregateCustomerDeliveryStatus(counts);
+    return {
+      notificationId: String(notifRow.id),
+      customerId: notifRow.customer_id ? String(notifRow.customer_id) : null,
+      lifecycle: {
+        notificationId: String(notifRow.id),
+        notificationCreated: true,
+        outboxQueued: devices.length > 0 || Boolean(notifRow.outbox_message_id),
+        deliveryAttempted: anyAttempted,
+        pushProviderAccepted: counts.accepted > 0,
+        browserReceiptConfirmed: anySwReceived,
+        notificationClicked: anyClicked,
+        notificationRead: Boolean(notifRow.is_read),
+        displayVerifiedByOs: false,
+      },
+      aggregatedStatus: agg.deliveryStatus,
+      partialFailure: agg.partialFailure,
+      devices,
+      fallbacks,
+    };
+  },
+
   // =========================================================================
   // ENCRYPTED RFC 8291 + VAPID WEB PUSH DISPATCH
   // =========================================================================
@@ -1490,6 +2218,8 @@ export const webPushService = {
     badge?: string | null;
     category?: string | null;
     playSound?: boolean;
+    requireInteraction?: boolean;
+    timestamp?: number | null;
     urgency?: WebPushUrgency;
     telemetryToken?: string | null;
     isMock?: boolean;
@@ -1501,6 +2231,7 @@ export const webPushService = {
     providerMessageId: string | null;
     invalidSubscription?: boolean;
     failureClass?: 'RETRYABLE' | 'NON_RETRYABLE';
+    retryAfterSeconds?: number | null;
     errorCode?: string;
     errorMessage?: string;
   }> {
@@ -1576,6 +2307,8 @@ export const webPushService = {
       badge: input.badge,
       category: input.category,
       playSound: input.playSound,
+      requireInteraction: input.requireInteraction,
+      timestamp: input.timestamp,
       telemetryToken: input.telemetryToken,
     });
 
@@ -1658,12 +2391,20 @@ export const webPushService = {
       if (!res.ok) {
         const rawErr = await res.text().catch(() => '');
         const safeErr = sanitizePushProviderError(rawErr, res.status);
+        const retryAfterSeconds =
+          res.status === 429 || res.status === 503
+            ? parseRetryAfterSeconds(res.headers.get('retry-after'))
+            : null;
+        if (res.status === 400 || res.status === 401 || res.status === 403) {
+          await this.recordSubscriptionDeliveryError(input.organizationId, input.endpoint, safeErr);
+        }
         return {
           accepted: false,
           pushDeliveryStatus: 'FAILED',
           telemetryEvent: 'PUSH_PROVIDER_REJECTED',
           providerMessageId: null,
           failureClass: res.status === 429 || res.status >= 500 ? 'RETRYABLE' : 'NON_RETRYABLE',
+          retryAfterSeconds,
           errorCode: `PUSH_HTTP_${res.status}`,
           errorMessage: safeErr,
         };
@@ -1676,14 +2417,17 @@ export const webPushService = {
         providerMessageId: res.headers.get('location') || `wpush_${Date.now()}`,
       };
     } catch (err: any) {
+      const errName = String(err?.name || '');
+      const rawMsg = String(err?.message || 'Web Push delivery failed.');
+      const isTimeout = errName === 'TimeoutError' || errName === 'AbortError' || /timeout|timed out|aborted/i.test(rawMsg);
       return {
         accepted: false,
         pushDeliveryStatus: 'FAILED',
         telemetryEvent: 'PUSH_PROVIDER_REJECTED',
         providerMessageId: null,
         failureClass: 'RETRYABLE',
-        errorCode: 'PUSH_NETWORK_ERROR',
-        errorMessage: String(err?.message || 'Web Push delivery failed.').slice(0, 200),
+        errorCode: isTimeout ? 'PUSH_NETWORK_TIMEOUT' : 'PUSH_NETWORK_ERROR',
+        errorMessage: rawMsg.slice(0, 200),
       };
     }
   },

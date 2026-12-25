@@ -5587,4 +5587,1626 @@ export async function runViyaanMasterUpgradeTests(assert: AssertFn) {
       'Bug A4: Failed individual publish reverts status to DRAFT with zero orphan deliveries/notifications, and idempotent retry succeeds cleanly'
     );
   }
+
+  // =========================================================================
+  // TEST GROUP 62: End-to-End Customer Web Push Reliability, Sound/Options,
+  // Retry/Expiry, Emoji Payload Safety, SW Navigation & Phase C Diagnostics
+  // =========================================================================
+  console.log('\n--- TEST GROUP 62: Customer Web Push Pipeline, SW Handling & Phase C Diagnostics ---');
+  {
+    const {
+      buildSafeWebPushPayloadJson,
+      decryptWebPushPayloadAes128Gcm,
+      generateVapidKeyPair,
+      MAX_WEB_PUSH_ENCRYPTED_BYTES,
+      webPushService,
+    } = await import('../server/services/communications/webPushService.ts');
+    const { universalCommEngine } = await import('../server/services/communications/universalCommEngine.ts');
+    const { notificationIntelligenceService } = await import('../server/services/notifications/notificationIntelligenceService.ts');
+    const { DurableCommunicationWorker } = await import('../server/workers/commWorker.ts');
+    const {
+      deriveWebPushDiagnosticState,
+      ensureBrowserPushSubscription,
+    } = await import('../src/utils/webPushClient.ts');
+    const vm = await import('vm');
+
+    // 1. Emoji-safe payload truncation + numeric timestamp + requireInteraction + RFC 8291 round-trip <= 4096 bytes
+    const emojiTitle = '🏡🎉 '.repeat(60) + 'Plot Allotment Confirmed ✅';
+    const emojiBody = 'Hi Aarav 👋 Your villa handover appointment is confirmed for tomorrow 10:30 AM 🗓️✨';
+    const safeEmojiJson = buildSafeWebPushPayloadJson({
+      title: emojiTitle,
+      body: emojiBody,
+      url: '/r/tok_emoji_123#bookings',
+      tag: 'ntf:booking-123',
+      icon: '/uploads/private-logo.png',
+      category: 'BOOKING_CONFIRMED',
+      requireInteraction: true,
+      timestamp: 1766670000000,
+    });
+    const parsedEmoji = JSON.parse(safeEmojiJson);
+    // Verify zero lone UTF-16 surrogates (corrupted emojis) in title or body
+    const hasLoneSurrogate = (s: string) => /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/.test(s);
+    assert(
+      !hasLoneSurrogate(parsedEmoji.title) &&
+        !hasLoneSurrogate(parsedEmoji.body) &&
+        parsedEmoji.body.includes('👋') &&
+        parsedEmoji.body.includes('🗓️') &&
+        parsedEmoji.timestamp === 1766670000000 &&
+        parsedEmoji.requireInteraction === true &&
+        parsedEmoji.tag === 'ntf:booking-123' &&
+        parsedEmoji.icon === '/viyaan-ai-logo.png' &&
+        parsedEmoji.badge === '/push-badge.png' &&
+        Buffer.byteLength(safeEmojiJson, 'utf8') <= 3600,
+      'WebPush 62.1: Payload builder preserves emojis without corrupting UTF-16 surrogates, enforces safe icons/badge, sets timestamp/tag/requireInteraction, and stays within byte limits'
+    );
+
+    // 2. Client subscription creation & stale VAPID replacement
+    const vapidPairA = generateVapidKeyPair();
+    const vapidPairB = generateVapidKeyPair();
+    let oldUnsubscribed = false;
+    const mockOldSub = {
+      endpoint: 'https://fcm.googleapis.com/fcm/send/old-stale-endpoint',
+      options: { applicationServerKey: Buffer.from(vapidPairA.publicKeyBase64Url, 'base64url') },
+      toJSON: () => ({
+        endpoint: 'https://fcm.googleapis.com/fcm/send/old-stale-endpoint',
+        keys: { p256dh: 'B' + 'A'.repeat(86), auth: 'A'.repeat(22) },
+      }),
+      unsubscribe: async () => {
+        oldUnsubscribed = true;
+        return true;
+      },
+    };
+    const mockNewSub = {
+      endpoint: 'https://wns2-pn1p.notify.windows.com/w/?token=edge-new-endpoint',
+      options: { applicationServerKey: Buffer.from(vapidPairB.publicKeyBase64Url, 'base64url') },
+      toJSON: () => ({
+        endpoint: 'https://wns2-pn1p.notify.windows.com/w/?token=edge-new-endpoint',
+        keys: { p256dh: 'B' + 'C'.repeat(86), auth: 'D'.repeat(22) },
+      }),
+    };
+    const ensured = await ensureBrowserPushSubscription(vapidPairB.publicKeyBase64Url, {
+      isSupported: () => true,
+      requestPermission: async () => 'granted',
+      getRegistration: async () => ({
+        pushManager: {
+          getSubscription: async () => mockOldSub,
+          subscribe: async () => mockNewSub,
+        },
+      }),
+      detectLabel: () => 'Edge on Windows',
+      getUserAgent: () => 'Mozilla/5.0 Edg/131.0',
+    });
+    assert(
+      oldUnsubscribed &&
+        ensured.replacedStaleSubscription &&
+        ensured.endpoint === mockNewSub.endpoint &&
+        ensured.previousEndpoint === mockOldSub.endpoint,
+      'WebPush 62.2: ensureBrowserPushSubscription detects VAPID mismatch, unsubscribes stale endpoint, and creates fresh Edge/Chrome subscription'
+    );
+
+    // 3. Multi-device outbox delivery (Android Chrome + Windows Edge), worker retry on 503, acceptance on 201,
+    //    expired 410 cleanup, tenant isolation, and secret-free Phase C diagnostics
+    const wpOrgA = crypto.randomUUID();
+    const wpOrgB = crypto.randomUUID();
+    const wpCustA = `cust_wp62_a_${crypto.randomUUID().slice(0, 8)}`;
+    const wpCustA2 = `cust_wp62_a2_${crypto.randomUUID().slice(0, 8)}`;
+    const wpCustB = `cust_wp62_b_${crypto.randomUUID().slice(0, 8)}`;
+    const wpNow = new Date().toISOString();
+
+    db.prepare(`INSERT INTO saas_organizations (id, slug, display_name, status, created_at, updated_at) VALUES (?, ?, 'WP Org A', 'ACTIVE', ?, ?)`).run(wpOrgA, `wp62-a-${wpOrgA.slice(0, 6)}`, wpNow, wpNow);
+    db.prepare(`INSERT INTO saas_organizations (id, slug, display_name, status, created_at, updated_at) VALUES (?, ?, 'WP Org B', 'ACTIVE', ?, ?)`).run(wpOrgB, `wp62-b-${wpOrgB.slice(0, 6)}`, wpNow, wpNow);
+    db.prepare(`INSERT INTO customers (id, organization_id, customer_name, city, customer_status, created_at, updated_at) VALUES (?, ?, 'Priya Android+Edge', 'Chennai', 'ACTIVE', ?, ?)`).run(wpCustA, wpOrgA, wpNow, wpNow);
+    db.prepare(`INSERT INTO customers (id, organization_id, customer_name, city, customer_status, created_at, updated_at) VALUES (?, ?, 'Rohan SameOrg', 'Chennai', 'ACTIVE', ?, ?)`).run(wpCustA2, wpOrgA, wpNow, wpNow);
+    db.prepare(`INSERT INTO customers (id, organization_id, customer_name, city, customer_status, created_at, updated_at) VALUES (?, ?, 'Vikram OrgB', 'Mumbai', 'ACTIVE', ?, ?)`).run(wpCustB, wpOrgB, wpNow, wpNow);
+
+    const wpCtxA: TenantContext = makeCtx(wpOrgA, userA1);
+    const wpCtxB: TenantContext = makeCtx(wpOrgB, userB1);
+
+    const ecdhAndroid = crypto.createECDH('prime256v1');
+    ecdhAndroid.generateKeys();
+    const p256Android = ecdhAndroid.getPublicKey().toString('base64url');
+    const authAndroid = crypto.randomBytes(16).toString('base64url');
+    const epAndroid = `https://fcm.googleapis.com/fcm/send/android-chrome-${crypto.randomUUID().slice(0, 8)}`;
+
+    const ecdhEdge = crypto.createECDH('prime256v1');
+    ecdhEdge.generateKeys();
+    const p256Edge = ecdhEdge.getPublicKey().toString('base64url');
+    const authEdge = crypto.randomBytes(16).toString('base64url');
+    const epEdge = `https://wns2-pn1p.notify.windows.com/w/?token=edge-win-${crypto.randomUUID().slice(0, 8)}`;
+
+    await universalCommEngine.upsertNotificationPreferences(wpCtxA, wpCustA, {
+      webPushEnabled: true,
+      optedOutAll: false,
+      maxMessagesPerDay: 5,
+    });
+    await webPushService.registerSubscription(wpCtxA, {
+      customerId: wpCustA,
+      endpoint: epAndroid,
+      p256dh: p256Android,
+      authSecret: authAndroid,
+      deviceLabel: 'Chrome on Android',
+    });
+    await webPushService.registerSubscription(wpCtxA, {
+      customerId: wpCustA,
+      endpoint: epEdge,
+      p256dh: p256Edge,
+      authSecret: authEdge,
+      deviceLabel: 'Edge on Windows',
+    });
+
+    // Cross-customer hijack attempt on same endpoint must fail with 409
+    let hijackStatus = 0;
+    try {
+      await webPushService.registerSubscription(wpCtxA, {
+        customerId: wpCustA2,
+        endpoint: epAndroid,
+        p256dh: p256Android,
+        authSecret: authAndroid,
+      });
+    } catch (err: any) {
+      hijackStatus = Number(err?.statusCode || 0);
+    }
+
+    // Send 6 direct notifications to 2-device customer (12 outbox rows!) -> MUST NOT silently suppress at 5/day marketing cap!
+    let allQueuedCount = 0;
+    let lastNotifOutboxId = '';
+    for (let i = 1; i <= 6; i++) {
+      const emitted = await notificationIntelligenceService.emitNotification(wpCtxA, {
+        audienceType: 'CUSTOMER',
+        customerId: wpCustA,
+        eventType: 'BOOKING_UPDATE',
+        title: `🎉 Update #${i} for Priya`,
+        body: `Your plot #${i} update is ready 🏡`,
+        deepLink: `/r/tok_priya_62#updates`,
+        dedupeKey: `wp62-multi-${i}`,
+      });
+      if (emitted.webPushQueued) allQueuedCount++;
+      if (emitted.notification.outboxMessageId) lastNotifOutboxId = emitted.notification.outboxMessageId;
+    }
+
+    const pendingOutboxRows = db
+      .prepare(`SELECT * FROM comm_outbox_messages WHERE organization_id = ? AND customer_id = ? AND channel = 'WEB_PUSH' AND status = 'PENDING'`)
+      .all(wpOrgA, wpCustA) as any[];
+    const diagPending = await webPushService.getCustomerPushDiagnostics(wpCtxA, wpCustA);
+    const diagOrgBIsolated = await webPushService.getCustomerPushDiagnostics(wpCtxB, wpCustA);
+    const diagSerialized = JSON.stringify(diagPending);
+
+    assert(
+      hijackStatus === 409 &&
+        allQueuedCount === 6 &&
+        pendingOutboxRows.length === 12 &&
+        diagPending.deliveryStatus === 'DELIVERY_PENDING' &&
+        diagPending.deliveryCounts.pending >= 12 &&
+        diagPending.activeDeviceCount === 2 &&
+        diagPending.displayVerifiedByOs === false &&
+        diagOrgBIsolated.activeDeviceCount === 0 &&
+        diagOrgBIsolated.deliveryStatus === 'NONE' &&
+        !diagSerialized.includes(epAndroid) &&
+        !diagSerialized.includes(epEdge) &&
+        !diagSerialized.includes(p256Android) &&
+        !diagSerialized.includes(authAndroid),
+      'WebPush 62.3: Multi-device customer notifications bypass 5/day marketing cap (12/12 queued), block 409 hijack, isolate tenants, and expose secret-free DELIVERY_PENDING diagnostics'
+    );
+
+    // 4. Worker dispatch: 503 transient retry -> 201 accepted (decrypted & verified!) + 410 Gone expired cleanup
+    const prevPub = process.env.VAPID_PUBLIC_KEY;
+    const prevPriv = process.env.VAPID_PRIVATE_KEY_PEM;
+    const prevSub = process.env.VAPID_SUBJECT;
+    process.env.VAPID_PUBLIC_KEY = vapidPairA.publicKeyBase64Url;
+    process.env.VAPID_PRIVATE_KEY_PEM = vapidPairA.privateKeyPem;
+    process.env.VAPID_SUBJECT = 'mailto:alerts@viyaan.ai';
+
+    try {
+      const wpWorker = new DurableCommunicationWorker({ workerId: 'wp62-worker', batchSize: 2, concurrency: 2 });
+      // Pick one Android message and one Edge message to test real encrypted dispatch
+      const androidRow = pendingOutboxRows.find(r => r.recipient_address === epAndroid)!;
+      const edgeRow = pendingOutboxRows.find(r => r.recipient_address === epEdge)!;
+      const toOutboxRecord = (r: any) => ({
+        id: String(r.id),
+        organizationId: String(r.organization_id),
+        customerId: String(r.customer_id),
+        channel: 'WEB_PUSH' as const,
+        providerName: 'web_push_vapid',
+        messageCategory: 'NOTIFICATION' as const,
+        recipientAddress: String(r.recipient_address),
+        templateId: null,
+        subject: String(r.subject),
+        bodyText: String(r.body_text),
+        payload: JSON.parse(String(r.payload_json || '{}')),
+        idempotencyKey: String(r.idempotency_key),
+        status: 'PROCESSING' as const,
+        attemptCount: Number(r.attempt_count || 0),
+        maxAttempts: Number(r.max_attempts || 5),
+        nextRetryAt: null,
+        leaseOwner: wpWorker.workerId,
+        leaseExpiresAt: null,
+        providerMessageId: null,
+        errorClass: null,
+        errorCode: null,
+        errorMessage: null,
+        deadLetteredAt: null,
+        sentAt: null,
+        deliveredAt: null,
+        createdBy: 'system',
+        createdAt: String(r.created_at),
+        updatedAt: String(r.updated_at),
+      });
+
+      // 4a. Transient HTTP 503 on Android FCM -> RETRY_WAIT (subscription stays ACTIVE!)
+      const retryRes = await universalCommEngine.dispatchClaimedMessage(toOutboxRecord(androidRow), {
+        fetchImpl: (async () =>
+          new Response('Service Unavailable', { status: 503 })) as any,
+      });
+      const activeAfter503 = await webPushService.listActiveSubscriptions(wpCtxA, wpCustA);
+
+      // 4b. Retry succeeds with HTTP 201 -> decrypt RFC 8291 ciphertext & verify VAPID + headers + emoji payload!
+      let capturedHeaders: Record<string, string> = {};
+      let decryptedPayload: any = null;
+      let encryptedLen = 0;
+      const okRes = await universalCommEngine.dispatchClaimedMessage(
+        { ...toOutboxRecord(androidRow), attemptCount: 1 },
+        {
+          fetchImpl: (async (_url: any, init: any) => {
+            capturedHeaders = init?.headers || {};
+            const bodyBuf = Buffer.from(init.body);
+            encryptedLen = bodyBuf.length;
+            const plain = decryptWebPushPayloadAes128Gcm({
+              encryptedBody: bodyBuf,
+              uaPrivateKeyEcdh: ecdhAndroid,
+              authSecretBase64Url: authAndroid,
+            });
+            decryptedPayload = JSON.parse(plain.toString('utf8'));
+            return new Response('', {
+              status: 201,
+              headers: { location: 'https://fcm.googleapis.com/fcm/send/msg-accepted-62' },
+            });
+          }) as any,
+        }
+      );
+
+      // 4c. HTTP 410 Gone on Edge WNS -> marks Edge subscription INVALID and dead-letters without retrying!
+      const expiredRes = await universalCommEngine.dispatchClaimedMessage(toOutboxRecord(edgeRow), {
+        fetchImpl: (async () => new Response('Subscription expired', { status: 410 })) as any,
+      });
+      const activeAfter410 = await webPushService.listActiveSubscriptions(wpCtxA, wpCustA);
+      // Mark all remaining pending test rows SENT so latest diagnostics reflect accepted/failed cleanly
+      db.prepare(`UPDATE comm_outbox_messages SET status = 'SENT', sent_at = ? WHERE organization_id = ? AND customer_id = ? AND status = 'PENDING'`)
+        .run(wpNow, wpOrgA, wpCustA);
+      const diagAfter410 = await webPushService.getCustomerPushDiagnostics(wpCtxA, wpCustA);
+
+      assert(
+        retryRes.finalStatus === 'RETRY_WAIT' &&
+          activeAfter503.length === 2 &&
+          okRes.finalStatus === 'SENT' &&
+          capturedHeaders['Content-Encoding'] === 'aes128gcm' &&
+          capturedHeaders['Urgency'] === 'high' &&
+          capturedHeaders['TTL'] === '86400' &&
+          String(capturedHeaders['Authorization'] || '').startsWith('vapid t=') &&
+          encryptedLen > 0 &&
+          encryptedLen <= MAX_WEB_PUSH_ENCRYPTED_BYTES &&
+          decryptedPayload?.title?.includes('🎉') &&
+          decryptedPayload?.body?.includes('🏡') &&
+          typeof decryptedPayload?.timestamp === 'number' &&
+          decryptedPayload?.requireInteraction === true &&
+          String(decryptedPayload?.tag || '').startsWith('ntf:') &&
+          expiredRes.finalStatus === 'FAILED' &&
+          activeAfter410.length === 1 &&
+          activeAfter410[0].endpoint === epAndroid &&
+          diagAfter410.invalidDeviceCount === 1 &&
+          diagAfter410.displayVerifiedByOs === false,
+        'WebPush 62.4: Worker handles 503 retry, RFC 8291 encrypted 201 acceptance with VAPID/Urgency/TTL/emoji/timestamp/tag, and 410 expired subscription cleanup'
+      );
+    } finally {
+      if (prevPub === undefined) delete process.env.VAPID_PUBLIC_KEY;
+      else process.env.VAPID_PUBLIC_KEY = prevPub;
+      if (prevPriv === undefined) delete process.env.VAPID_PRIVATE_KEY_PEM;
+      else process.env.VAPID_PRIVATE_KEY_PEM = prevPriv;
+      if (prevSub === undefined) delete process.env.VAPID_SUBJECT;
+      else process.env.VAPID_SUBJECT = prevSub;
+    }
+
+    // 5. Service Worker (public/sw.js) full verification: silent:false + vibrate + timestamp + tag/renotify +
+    //    closed-tab openWindow + exact-path tab focus + navigate() failure fallback + external URL block + newSubscription rotation
+    {
+      const swSource = fs.readFileSync(path.resolve(process.cwd(), 'public/sw.js'), 'utf8');
+      const listeners: Record<string, (ev: any) => void> = {};
+      const shownCalls: Array<{ title: string; options: any }> = [];
+      const openedUrls: string[] = [];
+      const focusedClients: string[] = [];
+      const postedMessages: Array<{ target: string; msg: any }> = [];
+      let currentClients: any[] = [];
+
+      const swContext: any = {
+        URL,
+        Promise,
+        fetch: async () => ({ ok: true, status: 202 }),
+        self: {
+          location: { origin: 'https://viyaan-ai.vercel.app' },
+          addEventListener: (name: string, fn: (ev: any) => void) => {
+            listeners[name] = fn;
+          },
+          skipWaiting: () => {},
+          clients: {
+            claim: async () => {},
+            matchAll: async () => currentClients,
+            openWindow: async (url: string) => {
+              openedUrls.push(url);
+            },
+          },
+          registration: {
+            showNotification: async (title: string, options: any) => {
+              shownCalls.push({ title, options });
+            },
+            pushManager: {
+              subscribe: async () => {
+                throw new Error('Should not re-subscribe when event.newSubscription is provided');
+              },
+            },
+          },
+        },
+      };
+      vm.runInNewContext(swSource, swContext);
+
+      // 5a. Push event with tag, emoji, timestamp, requireInteraction -> silent: false, vibrate, renotify: true
+      let waitP: Promise<any> = Promise.resolve();
+      listeners['push']({
+        data: {
+          json: () => ({
+            title: '🏡 Site Visit Reminder',
+            body: 'Your visit is at 10:30 AM 🎉',
+            url: '/r/cust_tok_62#bookings',
+            tag: 'ntf:visit-62',
+            timestamp: 1766671234000,
+            requireInteraction: true,
+          }),
+        },
+        waitUntil: (p: Promise<any>) => { waitP = p; },
+      });
+      await waitP;
+      const opt1 = shownCalls[0]?.options;
+
+      // 5b. Click with CLOSED tabs -> calls openWindow with exact Relationship Space URL
+      currentClients = [];
+      listeners['notificationclick']({
+        notification: { close: () => {}, data: { url: '/r/cust_tok_62#bookings' } },
+        waitUntil: (p: Promise<any>) => { waitP = p; },
+      });
+      await waitP;
+
+      // 5c. Click with multiple open tabs -> prefers exact-path customer tab over landing '/' tab & posts VIYAAN_NOTIFICATION_CLICKED
+      currentClients = [
+        {
+          url: 'https://viyaan-ai.vercel.app/',
+          focus: async () => { focusedClients.push('landing'); },
+          navigate: async () => undefined,
+          postMessage: (msg: any) => { postedMessages.push({ target: 'landing', msg }); },
+        },
+        {
+          url: 'https://viyaan-ai.vercel.app/r/cust_tok_62',
+          focus: async () => { focusedClients.push('space'); },
+          navigate: async () => { throw new Error('Tab frozen/discarded'); },
+          postMessage: (msg: any) => { postedMessages.push({ target: 'space', msg }); },
+        },
+      ];
+      listeners['notificationclick']({
+        notification: { close: () => {}, data: { url: '/r/cust_tok_62#bookings' } },
+        waitUntil: (p: Promise<any>) => { waitP = p; },
+      });
+      await waitP;
+
+      // 5d. Click with malicious external URL -> restricted to self.location.origin + '/'
+      currentClients = [];
+      listeners['notificationclick']({
+        notification: { close: () => {}, data: { url: 'https://evil.attacker.example/steal' } },
+        waitUntil: (p: Promise<any>) => { waitP = p; },
+      });
+      await waitP;
+
+      // 5e. pushsubscriptionchange with event.newSubscription -> forwards without calling pushManager.subscribe
+      const rotMsgs: any[] = [];
+      currentClients = [{ postMessage: (m: any) => rotMsgs.push(m) }];
+      listeners['pushsubscriptionchange']({
+        newSubscription: {
+          endpoint: 'https://fcm.googleapis.com/fcm/send/rotated-new-62',
+          toJSON: () => ({
+            endpoint: 'https://fcm.googleapis.com/fcm/send/rotated-new-62',
+            keys: { p256dh: 'p256_rot', auth: 'auth_rot' },
+          }),
+        },
+        waitUntil: (p: Promise<any>) => { waitP = p; },
+      });
+      await waitP;
+
+      assert(
+        opt1?.silent === false &&
+          Array.isArray(opt1?.vibrate) &&
+          opt1.vibrate.length === 3 &&
+          opt1.timestamp === 1766671234000 &&
+          opt1.tag === 'ntf:visit-62' &&
+          opt1.renotify === true &&
+          opt1.requireInteraction === true &&
+          openedUrls[0] === 'https://viyaan-ai.vercel.app/r/cust_tok_62#bookings' &&
+          postedMessages.some(m => m.target === 'space' && m.msg?.type === 'VIYAAN_NOTIFICATION_CLICKED') &&
+          openedUrls[1] === 'https://viyaan-ai.vercel.app/r/cust_tok_62#bookings' &&
+          openedUrls[2] === 'https://viyaan-ai.vercel.app/' &&
+          rotMsgs[0]?.subscription?.endpoint === 'https://fcm.googleapis.com/fcm/send/rotated-new-62',
+        'WebPush 62.5: sw.js sets silent:false/vibrate/timestamp/tag/renotify/requireInteraction, opens closed tabs, falls back when navigate() fails, blocks external redirect, and handles event.newSubscription'
+      );
+    }
+
+    // 6. Phase C Diagnostics State Machine: verifies all 8 required states + multi-device fix + truthful DELIVERY_ACCEPTED copy
+    const stPermReq = deriveWebPushDiagnosticState({
+      browserSupported: true, permission: 'default', serviceWorkerActive: false,
+      thisDeviceSubscribed: false, webPushEnabled: true, optedOutAll: false, syncFailed: false, vapidReady: true,
+    });
+    const stPermDenied = deriveWebPushDiagnosticState({
+      browserSupported: true, permission: 'denied', serviceWorkerActive: true,
+      thisDeviceSubscribed: false, webPushEnabled: false, optedOutAll: false, syncFailed: false, vapidReady: true,
+    });
+    const stSwReadySubReq = deriveWebPushDiagnosticState({
+      browserSupported: true, permission: 'granted', serviceWorkerActive: true,
+      thisDeviceSubscribed: false, webPushEnabled: true, optedOutAll: false, syncFailed: false, vapidReady: true,
+      serverDiagnostics: {
+        vapidConfigured: true, vapidReady: true, vapidDiagnostic: null,
+        activeDeviceCount: 1, invalidDeviceCount: 0, optedOutDeviceCount: 0, lastSubscriptionError: null,
+        deliveryStatus: 'DELIVERY_PENDING', deliveryCounts: { pending: 1, accepted: 0, failed: 0 },
+        displayVerifiedByOs: false, lastAttemptAt: null, lastAcceptedAt: null, lastDeliveryErrorCode: null, lastDeliveryError: null,
+        telemetry: { swReceivedCount: 0, displayRequestSucceededCount: 0, clickedCount: 0 },
+      },
+    });
+    const stActiveAccepted = deriveWebPushDiagnosticState({
+      browserSupported: true, permission: 'granted', serviceWorkerActive: true,
+      thisDeviceSubscribed: true, webPushEnabled: true, optedOutAll: false, syncFailed: false, vapidReady: true,
+      serverDiagnostics: {
+        vapidConfigured: true, vapidReady: true, vapidDiagnostic: null,
+        activeDeviceCount: 1, invalidDeviceCount: 0, optedOutDeviceCount: 0, lastSubscriptionError: null,
+        deliveryStatus: 'DELIVERY_ACCEPTED', deliveryCounts: { pending: 0, accepted: 2, failed: 0 },
+        displayVerifiedByOs: false, lastAttemptAt: wpNow, lastAcceptedAt: wpNow, lastDeliveryErrorCode: null, lastDeliveryError: null,
+        telemetry: { swReceivedCount: 0, displayRequestSucceededCount: 0, clickedCount: 0 },
+      },
+    });
+    const stFailed = deriveWebPushDiagnosticState({
+      browserSupported: true, permission: 'granted', serviceWorkerActive: true,
+      thisDeviceSubscribed: true, webPushEnabled: true, optedOutAll: false, syncFailed: false, vapidReady: true,
+      serverDiagnostics: {
+        vapidConfigured: true, vapidReady: true, vapidDiagnostic: null,
+        activeDeviceCount: 0, invalidDeviceCount: 1, optedOutDeviceCount: 0, lastSubscriptionError: 'HTTP 410',
+        deliveryStatus: 'DELIVERY_FAILED', deliveryCounts: { pending: 0, accepted: 0, failed: 1 },
+        displayVerifiedByOs: false, lastAttemptAt: wpNow, lastAcceptedAt: null, lastDeliveryErrorCode: 'PUSH_HTTP_410', lastDeliveryError: 'Web Push endpoint returned HTTP 410.',
+        telemetry: { swReceivedCount: 0, displayRequestSucceededCount: 0, clickedCount: 0 },
+      },
+    });
+    assert(
+      stPermReq.setupStatus === 'PERMISSION_REQUIRED' &&
+        stPermReq.canEnableOnThisDevice === true &&
+        stPermDenied.setupStatus === 'PERMISSION_DENIED' &&
+        stPermDenied.canEnableOnThisDevice === false &&
+        stSwReadySubReq.setupStatus === 'SUBSCRIPTION_REQUIRED' &&
+        stSwReadySubReq.serviceWorkerStatus === 'SERVICE_WORKER_READY' &&
+        stSwReadySubReq.deliveryStatus === 'DELIVERY_PENDING' &&
+        stSwReadySubReq.canEnableOnThisDevice === true &&
+        stActiveAccepted.setupStatus === 'SUBSCRIPTION_ACTIVE' &&
+        stActiveAccepted.deliveryStatus === 'DELIVERY_ACCEPTED' &&
+        Boolean(stActiveAccepted.deliveryNote && stActiveAccepted.deliveryNote.toLowerCase().includes('not proof')) &&
+        stFailed.deliveryStatus === 'DELIVERY_FAILED' &&
+        Boolean(stFailed.errorMessage && stFailed.errorMessage.includes('410')),
+      'WebPush 62.6: Phase C diagnostics emit all 8 required states, allow enabling on unsubscribed 2nd device, and never report DELIVERY_ACCEPTED as OS display proof'
+    );
+  }
+
+  // =========================================================================
+  // TEST GROUP 63: Stage 2 — Smart Notification Permission Experience
+  // =========================================================================
+  console.log('\n--- TEST GROUP 63: Stage 2 Smart Notification Permission Experience ---');
+  {
+    const {
+      deriveWebPushDiagnosticState,
+      ensureBrowserPushSubscription,
+      getBrowserPermissionRecoveryInstructions,
+      isPushInviteDismissedForSession,
+      reconcileBrowserPushSubscription,
+      resolveSmartNotificationPromptView,
+      setPushInviteDismissedForSession,
+      SMART_PUSH_INVITE_DESCRIPTION,
+      SMART_PUSH_INVITE_TITLE,
+    } = await import('../src/utils/webPushClient.ts');
+    const { generateVapidKeyPair, webPushService } = await import('../server/services/communications/webPushService.ts');
+    const { universalCommEngine } = await import('../server/services/communications/universalCommEngine.ts');
+
+    const makeMemoryStorage = () => {
+      const map = new Map<string, string>();
+      return {
+        getItem: (k: string) => (map.has(k) ? map.get(k)! : null),
+        setItem: (k: string, v: string) => { map.set(k, v); },
+        removeItem: (k: string) => { map.delete(k); },
+      };
+    };
+
+    const androidChromeUa =
+      'Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36';
+    const windowsChromeUa =
+      'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
+    const windowsEdgeUa =
+      'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36 Edg/131.0.0.0';
+
+    // 1. Permission default -> compact invitation with exact required copy & buttons
+    const diagDefault = deriveWebPushDiagnosticState({
+      browserSupported: true,
+      permission: 'default',
+      serviceWorkerActive: false,
+      thisDeviceSubscribed: false,
+      webPushEnabled: false,
+      optedOutAll: false,
+      syncFailed: false,
+      vapidReady: true,
+    });
+    const viewDefault = resolveSmartNotificationPromptView({
+      diagnostics: diagDefault,
+      browserSupported: true,
+      permission: 'default',
+      vapidReady: true,
+      requiresHomeScreenInstall: false,
+      dismissedForSession: false,
+      thisDeviceSubscribed: false,
+      activeDeviceCount: 0,
+      userAgent: androidChromeUa,
+    });
+    assert(
+      viewDefault.mode === 'INVITATION' &&
+        viewDefault.title === 'Never miss an important update 🔔' &&
+        viewDefault.title === SMART_PUSH_INVITE_TITLE &&
+        viewDefault.description === 'Receive important updates about appointments, bookings, offers and messages directly on your device.' &&
+        viewDefault.description === SMART_PUSH_INVITE_DESCRIPTION &&
+        viewDefault.showEnableButton === true &&
+        viewDefault.showMaybeLaterButton === true &&
+        viewDefault.multiDeviceHint === null &&
+        diagDefault.setupStatus === 'PERMISSION_REQUIRED',
+      'Stage 2.1: Permission default shows compact invitation with exact title, description, Enable Notifications, and Maybe Later'
+    );
+
+    // 2. Permission granted (not yet subscribed on this browser) -> INVITATION + SUBSCRIPTION_REQUIRED + SERVICE_WORKER_READY
+    const diagGrantedUnsub = deriveWebPushDiagnosticState({
+      browserSupported: true,
+      permission: 'granted',
+      serviceWorkerActive: true,
+      thisDeviceSubscribed: false,
+      webPushEnabled: true,
+      optedOutAll: false,
+      syncFailed: false,
+      vapidReady: true,
+    });
+    const viewGrantedUnsub = resolveSmartNotificationPromptView({
+      diagnostics: diagGrantedUnsub,
+      browserSupported: true,
+      permission: 'granted',
+      vapidReady: true,
+      requiresHomeScreenInstall: false,
+      dismissedForSession: false,
+      thisDeviceSubscribed: false,
+      activeDeviceCount: 0,
+      userAgent: windowsChromeUa,
+    });
+    assert(
+      diagGrantedUnsub.setupStatus === 'SUBSCRIPTION_REQUIRED' &&
+        diagGrantedUnsub.serviceWorkerStatus === 'SERVICE_WORKER_READY' &&
+        viewGrantedUnsub.mode === 'INVITATION' &&
+        viewGrantedUnsub.showEnableButton === true,
+      'Stage 2.2: Granted permission without local subscription stays in INVITATION with SUBSCRIPTION_REQUIRED and SERVICE_WORKER_READY'
+    );
+
+    // 3. Permission denied -> DENIED_RECOVERY with tailored Android Chrome, Windows Chrome & Edge steps, never shows Enable button
+    const diagDenied = deriveWebPushDiagnosticState({
+      browserSupported: true,
+      permission: 'denied',
+      serviceWorkerActive: true,
+      thisDeviceSubscribed: false,
+      webPushEnabled: false,
+      optedOutAll: false,
+      syncFailed: false,
+      vapidReady: true,
+    });
+    const viewDeniedAndroid = resolveSmartNotificationPromptView({
+      diagnostics: diagDenied,
+      browserSupported: true,
+      permission: 'denied',
+      vapidReady: true,
+      requiresHomeScreenInstall: false,
+      dismissedForSession: false,
+      thisDeviceSubscribed: false,
+      activeDeviceCount: 0,
+      userAgent: androidChromeUa,
+    });
+    const recWinChrome = getBrowserPermissionRecoveryInstructions(windowsChromeUa);
+    const recWinEdge = getBrowserPermissionRecoveryInstructions(windowsEdgeUa);
+    assert(
+      diagDenied.setupStatus === 'PERMISSION_DENIED' &&
+        viewDeniedAndroid.mode === 'DENIED_RECOVERY' &&
+        viewDeniedAndroid.showEnableButton === false &&
+        viewDeniedAndroid.canEnableInSettings === false &&
+        viewDeniedAndroid.recovery?.browserName === 'Android Chrome' &&
+        viewDeniedAndroid.recovery.steps.length >= 3 &&
+        recWinChrome.browserName === 'Chrome' &&
+        recWinEdge.browserName === 'Microsoft Edge',
+      'Stage 2.3: Denied permission renders browser-specific recovery instructions for Android Chrome, Windows Chrome, and Edge without re-prompting'
+    );
+
+    // 4. Current browser already subscribed -> subtle ACTIVE_SUBTLE, hides invitation completely
+    const diagSubscribed = deriveWebPushDiagnosticState({
+      browserSupported: true,
+      permission: 'granted',
+      serviceWorkerActive: true,
+      thisDeviceSubscribed: true,
+      webPushEnabled: true,
+      optedOutAll: false,
+      syncFailed: false,
+      vapidReady: true,
+    });
+    const viewSubscribed = resolveSmartNotificationPromptView({
+      diagnostics: diagSubscribed,
+      browserSupported: true,
+      permission: 'granted',
+      vapidReady: true,
+      requiresHomeScreenInstall: false,
+      dismissedForSession: false,
+      thisDeviceSubscribed: true,
+      activeDeviceCount: 1,
+      userAgent: windowsEdgeUa,
+    });
+    assert(
+      viewSubscribed.mode === 'ACTIVE_SUBTLE' &&
+        viewSubscribed.title === 'Notifications Active' &&
+        viewSubscribed.showEnableButton === false &&
+        viewSubscribed.showMaybeLaterButton === false,
+      'Stage 2.4: Subscribed browser suppresses invitation and renders subtle Notifications Active status'
+    );
+
+    // 5. Another device (Windows) subscribed (`activeDeviceCount === 2`), but THIS Android Chrome browser is NOT subscribed
+    const viewSecondDevice = resolveSmartNotificationPromptView({
+      diagnostics: diagDefault,
+      browserSupported: true,
+      permission: 'default',
+      vapidReady: true,
+      requiresHomeScreenInstall: false,
+      dismissedForSession: false,
+      thisDeviceSubscribed: false,
+      activeDeviceCount: 2,
+      userAgent: androidChromeUa,
+    });
+    assert(
+      viewSecondDevice.mode === 'INVITATION' &&
+        viewSecondDevice.showEnableButton === true &&
+        Boolean(viewSecondDevice.multiDeviceHint && viewSecondDevice.multiDeviceHint.includes('2 other devices')),
+      'Stage 2.5: Server activeDeviceCount > 0 on Windows never makes unsubscribed Android browser appear active'
+    );
+
+    // 6. "Maybe Later" dismissal -> hides invitation for current session, keeps Settings enablement, isolates across customer tokens
+    const sessStore = makeMemoryStorage();
+    const custAToken = 'tok_customer_alpha_stage2_1111';
+    const custBToken = 'tok_customer_beta_stage2_2222';
+    setPushInviteDismissedForSession(custAToken, true, sessStore);
+    const dismissedA = isPushInviteDismissedForSession(custAToken, sessStore);
+    const dismissedB = isPushInviteDismissedForSession(custBToken, sessStore);
+    const viewDismissedA = resolveSmartNotificationPromptView({
+      diagnostics: diagDefault,
+      browserSupported: true,
+      permission: 'default',
+      vapidReady: true,
+      requiresHomeScreenInstall: false,
+      dismissedForSession: dismissedA,
+      thisDeviceSubscribed: false,
+      activeDeviceCount: 0,
+      userAgent: windowsChromeUa,
+    });
+    const viewNotDismissedB = resolveSmartNotificationPromptView({
+      diagnostics: diagDefault,
+      browserSupported: true,
+      permission: 'default',
+      vapidReady: true,
+      requiresHomeScreenInstall: false,
+      dismissedForSession: dismissedB,
+      thisDeviceSubscribed: false,
+      activeDeviceCount: 0,
+      userAgent: windowsChromeUa,
+    });
+    assert(
+      dismissedA === true &&
+        dismissedB === false &&
+        viewDismissedA.mode === 'HIDDEN_DISMISSED' &&
+        viewDismissedA.canEnableInSettings === true &&
+        viewNotDismissedB.mode === 'INVITATION',
+      'Stage 2.6: Maybe Later dismisses invitation for current session, allows re-enabling in Settings, and stays isolated per customer token'
+    );
+
+    // 7 & 8. Subscription synchronization, failure + retry recovery, zero duplicates, multi-device independence, & customer isolation
+    const s2OrgA = crypto.randomUUID();
+    const s2OrgB = crypto.randomUUID();
+    const s2CustA = `cust_s2_a_${crypto.randomUUID().slice(0, 8)}`;
+    const s2CustB = `cust_s2_b_${crypto.randomUUID().slice(0, 8)}`;
+    const s2Now = new Date().toISOString();
+    db.prepare(`INSERT INTO saas_organizations (id, slug, display_name, status, created_at, updated_at) VALUES (?, ?, 'Stage2 Org A', 'ACTIVE', ?, ?)`).run(s2OrgA, `s2a-${s2OrgA.slice(0, 6)}`, s2Now, s2Now);
+    db.prepare(`INSERT INTO saas_organizations (id, slug, display_name, status, created_at, updated_at) VALUES (?, ?, 'Stage2 Org B', 'ACTIVE', ?, ?)`).run(s2OrgB, `s2b-${s2OrgB.slice(0, 6)}`, s2Now, s2Now);
+    db.prepare(`INSERT INTO customers (id, organization_id, customer_name, city, customer_status, created_at, updated_at) VALUES (?, ?, 'Meera MultiDevice', 'Chennai', 'ACTIVE', ?, ?)`).run(s2CustA, s2OrgA, s2Now, s2Now);
+    db.prepare(`INSERT INTO customers (id, organization_id, customer_name, city, customer_status, created_at, updated_at) VALUES (?, ?, 'Arjun Isolated', 'Bengaluru', 'ACTIVE', ?, ?)`).run(s2CustB, s2OrgB, s2Now, s2Now);
+
+    const s2CtxA: TenantContext = makeCtx(s2OrgA, userA1);
+    const s2CtxB: TenantContext = makeCtx(s2OrgB, userB1);
+    const s2Vapid = generateVapidKeyPair();
+    const s2KeyBytes = Buffer.from(s2Vapid.publicKeyBase64Url, 'base64url');
+
+    const makeMockBrowserSub = (endpoint: string) => ({
+      endpoint,
+      options: { applicationServerKey: s2KeyBytes },
+      toJSON: () => ({
+        endpoint,
+        keys: { p256dh: 'B' + crypto.randomBytes(64).toString('base64url').slice(0, 86), auth: crypto.randomBytes(16).toString('base64url') },
+      }),
+    });
+
+    const androidSub = makeMockBrowserSub(`https://fcm.googleapis.com/fcm/send/s2-android-${crypto.randomUUID().slice(0, 8)}`);
+    const winChromeSub = makeMockBrowserSub(`https://fcm.googleapis.com/fcm/send/s2-winchrome-${crypto.randomUUID().slice(0, 8)}`);
+    const winEdgeSub = makeMockBrowserSub(`https://wns2-pn1p.notify.windows.com/w/?token=s2-edge-${crypto.randomUUID().slice(0, 8)}`);
+
+    // 7a. Transient backend persistence failure -> throws cleanly, leaves sync retryable, zero saved row
+    let firstPersistFailed = false;
+    try {
+      await reconcileBrowserPushSubscription({
+        vapidPublicKey: s2Vapid.publicKeyBase64Url,
+        permission: 'granted',
+        getExistingSubscription: async () => androidSub,
+        persistSubscription: async () => {
+          throw new Error('Transient 503 network error');
+        },
+      });
+    } catch {
+      firstPersistFailed = true;
+    }
+    const afterFailSubs = await webPushService.listActiveSubscriptions(s2CtxA, s2CustA);
+
+    // 7b. Retry succeeds cleanly + repeated reconcile in same session does NOT duplicate
+    let persistCalls = 0;
+    const retrySync = await reconcileBrowserPushSubscription({
+      vapidPublicKey: s2Vapid.publicKeyBase64Url,
+      permission: 'granted',
+      sessionSyncedEndpoint: null,
+      getExistingSubscription: async () => androidSub,
+      persistSubscription: async payload => {
+        persistCalls++;
+        await webPushService.registerSubscription(s2CtxA, { customerId: s2CustA, ...payload });
+        await universalCommEngine.upsertNotificationPreferences(s2CtxA, s2CustA, { webPushEnabled: true, optedOutAll: false });
+      },
+      detectLabel: () => 'Chrome on Android',
+    });
+    const dedupedSync = await reconcileBrowserPushSubscription({
+      vapidPublicKey: s2Vapid.publicKeyBase64Url,
+      permission: 'granted',
+      sessionSyncedEndpoint: retrySync.endpoint,
+      getExistingSubscription: async () => androidSub,
+      persistSubscription: async () => {
+        persistCalls++;
+      },
+    });
+
+    // 8. Register Windows Chrome + Microsoft Edge independently for same customer (3 devices total);
+    //    unsubscribe Windows Chrome -> Android Chrome & Edge remain ACTIVE!
+    const winChromeEnsured = await ensureBrowserPushSubscription(s2Vapid.publicKeyBase64Url, {
+      isSupported: () => true,
+      requestPermission: async () => 'granted',
+      getRegistration: async () => ({
+        pushManager: { getSubscription: async () => null, subscribe: async () => winChromeSub },
+      }),
+      detectLabel: () => 'Chrome on Windows',
+    });
+    const winEdgeEnsured = await ensureBrowserPushSubscription(s2Vapid.publicKeyBase64Url, {
+      isSupported: () => true,
+      requestPermission: async () => 'granted',
+      getRegistration: async () => ({
+        pushManager: { getSubscription: async () => null, subscribe: async () => winEdgeSub },
+      }),
+      detectLabel: () => 'Edge on Windows',
+    });
+    await webPushService.registerSubscription(s2CtxA, {
+      customerId: s2CustA,
+      endpoint: winChromeEnsured.endpoint,
+      p256dh: winChromeEnsured.p256dh,
+      authSecret: winChromeEnsured.authSecret,
+      deviceLabel: winChromeEnsured.deviceLabel,
+    });
+    await webPushService.registerSubscription(s2CtxA, {
+      customerId: s2CustA,
+      endpoint: winEdgeEnsured.endpoint,
+      p256dh: winEdgeEnsured.p256dh,
+      authSecret: winEdgeEnsured.authSecret,
+      deviceLabel: winEdgeEnsured.deviceLabel,
+    });
+    const allThreeDevices = await webPushService.listActiveSubscriptions(s2CtxA, s2CustA);
+
+    // Disable only Windows Chrome -> Android Chrome and Windows Edge must stay active!
+    await webPushService.unsubscribe(s2CtxA, { customerId: s2CustA, endpoint: winChromeEnsured.endpoint });
+    const remainingTwoDevices = await webPushService.listActiveSubscriptions(s2CtxA, s2CustA);
+
+    // 9. Customer & tenant isolation: Org B sees 0 of Org A's subscriptions/diagnostics
+    const orgBSubsForCustA = await webPushService.listActiveSubscriptions(s2CtxB, s2CustA);
+    const orgBDiagForCustA = await webPushService.getCustomerPushDiagnostics(s2CtxB, s2CustA);
+
+    assert(
+      firstPersistFailed &&
+        afterFailSubs.length === 0 &&
+        retrySync.action === 'SYNCED_EXISTING' &&
+        dedupedSync.action === 'ALREADY_SYNCED' &&
+        persistCalls === 1 &&
+        allThreeDevices.length === 3 &&
+        remainingTwoDevices.length === 2 &&
+        remainingTwoDevices.some(d => d.endpoint === androidSub.endpoint) &&
+        remainingTwoDevices.some(d => d.endpoint === winEdgeEnsured.endpoint) &&
+        orgBSubsForCustA.length === 0 &&
+        orgBDiagForCustA.activeDeviceCount === 0,
+      'Stage 2.7: Subscription sync handles failure/retry without duplicates, tracks Android/Windows Chrome/Edge independently, and enforces strict customer & tenant isolation'
+    );
+  }
+
+  // =========================================================================
+  // TEST GROUP 64: Stage 3 — Intelligent Notification Delivery
+  //   (Multi-Device Isolation, Retry-After / Backoff / Timeout / 401-403,
+  //    Concurrent Workers & Lease Recovery, Consent-Gated Idempotent Fallback,
+  //    Lifecycle Observability & Strict Multi-Tenant Security)
+  // =========================================================================
+  console.log('\n--- TEST GROUP 64: Stage 3 Intelligent Notification Delivery ---');
+  {
+    const {
+      aggregateCustomerDeliveryStatus,
+      generateVapidKeyPair,
+      issuePushTelemetryToken,
+      parseRetryAfterSeconds,
+      webPushService,
+    } = await import('../server/services/communications/webPushService.ts');
+    const {
+      computeRetryDelayMs,
+      universalCommEngine,
+    } = await import('../server/services/communications/universalCommEngine.ts');
+    const { businessUpdateService } = await import('../server/services/connect/businessUpdateService.ts');
+    const { notificationIntelligenceService } = await import('../server/services/notifications/notificationIntelligenceService.ts');
+    const { DurableCommunicationWorker } = await import('../server/workers/commWorker.ts');
+
+    // A. Pure Retry-After & Customer Aggregation Semantics
+    const futureDateHdr = new Date(Date.now() + 90_000).toUTCString();
+    const parsedDelta = parseRetryAfterSeconds('45');
+    const parsedHttpDate = parseRetryAfterSeconds(futureDateHdr);
+    const parsedClampedMax = parseRetryAfterSeconds('999999');
+    const delayWithRetryAfter = computeRetryDelayMs(1, 30);
+    const aggPartial = aggregateCustomerDeliveryStatus({ accepted: 1, pending: 0, failed: 1 });
+    const aggPending = aggregateCustomerDeliveryStatus({ accepted: 0, pending: 1, failed: 1 });
+    const aggFailed = aggregateCustomerDeliveryStatus({ accepted: 0, pending: 0, failed: 2 });
+    assert(
+      parsedDelta === 45 &&
+        parsedHttpDate !== null &&
+        parsedHttpDate >= 85 &&
+        parsedHttpDate <= 95 &&
+        parsedClampedMax === 3600 &&
+        delayWithRetryAfter >= 30_000 &&
+        delayWithRetryAfter <= 31_000 &&
+        aggPartial.deliveryStatus === 'DELIVERY_ACCEPTED' &&
+        aggPartial.partialFailure === true &&
+        aggPending.deliveryStatus === 'DELIVERY_PENDING' &&
+        aggPending.partialFailure === false &&
+        aggFailed.deliveryStatus === 'DELIVERY_FAILED',
+      'Stage 3.1: Retry-After parser handles delta-seconds/HTTP-date/clamping, retry delay honors Retry-After, and multi-device aggregation distinguishes partial failure'
+    );
+
+    // Set up isolated multi-tenant Stage 3 fixtures
+    const s3OrgA = crypto.randomUUID();
+    const s3OrgB = crypto.randomUUID();
+    const s3CustMulti = `cust_s3_multi_${crypto.randomUUID().slice(0, 8)}`;
+    const s3CustFallback = `cust_s3_fb_${crypto.randomUUID().slice(0, 8)}`;
+    const s3CustNoConsent = `cust_s3_nocons_${crypto.randomUUID().slice(0, 8)}`;
+    const s3Now = new Date().toISOString();
+
+    db.prepare(`INSERT INTO saas_organizations (id, slug, display_name, status, created_at, updated_at) VALUES (?, ?, 'Stage3 Org A', 'ACTIVE', ?, ?)`).run(s3OrgA, `s3a-${s3OrgA.slice(0, 6)}`, s3Now, s3Now);
+    db.prepare(`INSERT INTO saas_organizations (id, slug, display_name, status, created_at, updated_at) VALUES (?, ?, 'Stage3 Org B', 'ACTIVE', ?, ?)`).run(s3OrgB, `s3b-${s3OrgB.slice(0, 6)}`, s3Now, s3Now);
+    for (const [cid, name] of [
+      [s3CustMulti, 'Kavya DualDevice'],
+      [s3CustFallback, 'Siddharth Fallback'],
+      [s3CustNoConsent, 'Neha NoConsent'],
+    ]) {
+      db.prepare(`INSERT INTO customers (id, organization_id, customer_name, city, customer_status, created_at, updated_at) VALUES (?, ?, ?, 'Chennai', 'ACTIVE', ?, ?)`).run(cid, s3OrgA, name, s3Now, s3Now);
+    }
+
+    const s3CtxA: TenantContext = makeCtx(s3OrgA, userA1);
+    const s3CtxB: TenantContext = makeCtx(s3OrgB, userB1);
+    const s3Vapid = generateVapidKeyPair();
+
+    const makeDeviceKeys = (epPrefix: string) => {
+      const ecdh = crypto.createECDH('prime256v1');
+      ecdh.generateKeys();
+      return {
+        ecdh,
+        p256dh: ecdh.getPublicKey().toString('base64url'),
+        authSecret: crypto.randomBytes(16).toString('base64url'),
+        endpoint: `${epPrefix}-${crypto.randomUUID().slice(0, 8)}`,
+      };
+    };
+
+    const devAndroid = makeDeviceKeys('https://fcm.googleapis.com/fcm/send/s3-android');
+    const devEdge = makeDeviceKeys('https://wns2-pn1p.notify.windows.com/w/?token=s3-edge');
+
+    await universalCommEngine.upsertNotificationPreferences(s3CtxA, s3CustMulti, {
+      webPushEnabled: true,
+      emailEnabled: true,
+      optedOutAll: false,
+    });
+    const subAndroid = await webPushService.registerSubscription(s3CtxA, {
+      customerId: s3CustMulti,
+      endpoint: devAndroid.endpoint,
+      p256dh: devAndroid.p256dh,
+      authSecret: devAndroid.authSecret,
+      deviceLabel: 'Chrome on Android',
+    });
+    const subEdge = await webPushService.registerSubscription(s3CtxA, {
+      customerId: s3CustMulti,
+      endpoint: devEdge.endpoint,
+      p256dh: devEdge.p256dh,
+      authSecret: devEdge.authSecret,
+      deviceLabel: 'Edge on Windows',
+    });
+
+    // B. Publishing: Legitimate repeated individual updates for same customer & category create distinct notifications & independent device outbox rows
+    const upd1 = await businessUpdateService.createUpdate(s3CtxA, {
+      title: '🏡 Booking Update #1 🎉',
+      message: 'Plot 21 token receipt generated.',
+      category: 'BOOKING_UPDATE',
+      audienceRule: 'INDIVIDUAL',
+      targetCustomerId: s3CustMulti,
+      channels: ['PERSONAL_SPACE', 'WEB_PUSH'],
+    });
+    const pub1 = await businessUpdateService.enqueueAsyncPublish(s3CtxA, upd1.id);
+
+    const upd2 = await businessUpdateService.createUpdate(s3CtxA, {
+      title: '🏡 Booking Update #2 ✅',
+      message: 'Plot 21 registration slot confirmed.',
+      category: 'BOOKING_UPDATE',
+      audienceRule: 'INDIVIDUAL',
+      targetCustomerId: s3CustMulti,
+      channels: ['PERSONAL_SPACE', 'WEB_PUSH'],
+    });
+    const pub2 = await businessUpdateService.enqueueAsyncPublish(s3CtxA, upd2.id);
+
+    const pub2OutboxRows = db
+      .prepare(`SELECT * FROM comm_outbox_messages WHERE organization_id = ? AND customer_id = ? AND payload_json LIKE ?`)
+      .all(s3OrgA, s3CustMulti, `%"notificationId":"${pub2.notificationId}"%`) as any[];
+
+    assert(
+      pub1.accepted &&
+        pub2.accepted &&
+        pub1.notificationId !== pub2.notificationId &&
+        pub1.webPushQueued === 2 &&
+        pub2.webPushQueued === 2 &&
+        pub2OutboxRows.length === 2,
+      'Stage 3.2: Legitimate repeated individual updates create distinct notifications and independent per-device outbox jobs (2 devices = 2 jobs per update)'
+    );
+
+    // C. Multi-device isolation + Partial failure (Android 201 succeeds, Edge 410 expires) +
+    //    Lifecycle telemetry + No unnecessary fallback + Tenant-isolated secret-free diagnostics
+    const prevPub3 = process.env.VAPID_PUBLIC_KEY;
+    const prevPriv3 = process.env.VAPID_PRIVATE_KEY_PEM;
+    const prevSub3 = process.env.VAPID_SUBJECT;
+    process.env.VAPID_PUBLIC_KEY = s3Vapid.publicKeyBase64Url;
+    process.env.VAPID_PRIVATE_KEY_PEM = s3Vapid.privateKeyPem;
+    process.env.VAPID_SUBJECT = 'mailto:alerts@viyaan.ai';
+
+    const rowToRecord = (r: any) => ({
+      id: String(r.id),
+      organizationId: String(r.organization_id),
+      customerId: r.customer_id ? String(r.customer_id) : null,
+      channel: r.channel as any,
+      providerName: String(r.provider_name),
+      messageCategory: r.message_category as any,
+      recipientAddress: String(r.recipient_address),
+      templateId: r.template_id ?? null,
+      subject: r.subject ?? null,
+      bodyText: String(r.body_text),
+      payload: JSON.parse(String(r.payload_json || '{}')),
+      idempotencyKey: String(r.idempotency_key),
+      status: 'PROCESSING' as const,
+      attemptCount: Number(r.attempt_count || 0),
+      maxAttempts: Number(r.max_attempts || 5),
+      nextRetryAt: r.next_retry_at ?? null,
+      leaseOwner: 's3-worker',
+      leaseExpiresAt: null,
+      providerMessageId: null,
+      errorClass: null,
+      errorCode: null,
+      errorMessage: null,
+      deadLetteredAt: null,
+      sentAt: null,
+      deliveredAt: null,
+      createdBy: 'system',
+      createdAt: String(r.created_at),
+      updatedAt: String(r.updated_at),
+    });
+
+    try {
+      // Configure enabled Email provider + explicit consent for s3CustMulti so we PROVE fallback does NOT trigger when Android succeeds!
+      db.prepare(
+        `INSERT INTO comm_provider_configs (
+           id, organization_id, channel_type, provider_name, display_label, is_enabled,
+           sender_identifier, sender_verified, endpoint_url, encrypted_secret, secret_key_id,
+           secret_masked_hint, metadata_json, updated_at, created_at
+         ) VALUES (?, ?, 'EMAIL_SMTP', 'mock_email', 'Stage3 Email', 1, 'alerts@viyaan.ai', 1, NULL, NULL, NULL, '****', '{}', ?, ?)`
+      ).run(`cfg_s3_email_${crypto.randomUUID().slice(0, 6)}`, s3OrgA, s3Now, s3Now);
+      db.prepare(
+        `INSERT INTO customer_contacts (id, organization_id, customer_id, contact_type, raw_value, normalized_value, is_primary, created_at)
+         VALUES (?, ?, ?, 'EMAIL', 'kavya@example.com', 'kavya@example.com', 1, ?)`
+      ).run(`ct_s3_m_${crypto.randomUUID().slice(0, 6)}`, s3OrgA, s3CustMulti, s3Now);
+      db.prepare(
+        `INSERT INTO customer_comm_consents (id, organization_id, customer_id, channel_type, consent_status, created_at, updated_at)
+         VALUES (?, ?, ?, 'EMAIL', 'OPTED_IN', ?, ?)`
+      ).run(`cs_s3_m_${crypto.randomUUID().slice(0, 6)}`, s3OrgA, s3CustMulti, s3Now, s3Now);
+
+      const androidMsg2 = pub2OutboxRows.find(r => r.recipient_address === devAndroid.endpoint)!;
+      const edgeMsg2 = pub2OutboxRows.find(r => r.recipient_address === devEdge.endpoint)!;
+
+      // Dispatch Android -> 201 Accepted; Dispatch Edge -> 410 Gone (expired)
+      const androidRes = await universalCommEngine.dispatchClaimedMessage(rowToRecord(androidMsg2), {
+        fetchImpl: (async () => new Response('', { status: 201, headers: { location: 'https://fcm.googleapis.com/fcm/send/s3-ok' } })) as any,
+      });
+      const edgeRes = await universalCommEngine.dispatchClaimedMessage(rowToRecord(edgeMsg2), {
+        fetchImpl: (async () => new Response('Gone', { status: 410 })) as any,
+      });
+
+      // Record SW browser receipt + click + markRead -> verify full 7-stage lifecycle!
+      const receiptTok = issuePushTelemetryToken({ organizationId: s3OrgA, messageId: androidMsg2.id });
+      await webPushService.recordClientPushTelemetry({ receiptToken: receiptTok, event: 'SERVICE_WORKER_RECEIVED' });
+      await webPushService.recordClientPushTelemetry({ receiptToken: receiptTok, event: 'NOTIFICATION_DISPLAY_REQUEST_SUCCEEDED' });
+      await webPushService.recordClientPushTelemetry({ receiptToken: receiptTok, event: 'NOTIFICATION_CLICKED' });
+      await notificationIntelligenceService.markRead(s3OrgA, 'CUSTOMER', pub2.notificationId!, { customerId: s3CustMulti });
+
+      const custDiag = await webPushService.getCustomerPushDiagnostics(s3CtxA, s3CustMulti);
+      const notifDiag = await webPushService.getNotificationDeliveryDiagnostics(s3CtxA, pub2.notificationId!);
+      const diagJson = JSON.stringify({ custDiag, notifDiag });
+
+      // Cross-tenant diagnostics must be blocked (404 for notification, empty for customer)
+      let orgBNotifDiagStatus = 0;
+      try {
+        await webPushService.getNotificationDeliveryDiagnostics(s3CtxB, pub2.notificationId!);
+      } catch (err: any) {
+        orgBNotifDiagStatus = Number(err?.statusCode || 0);
+      }
+      const orgBCustDiag = await webPushService.getCustomerPushDiagnostics(s3CtxB, s3CustMulti);
+
+      const androidDevDiag = notifDiag.devices.find(d => d.subscriptionId === subAndroid.id);
+      const edgeDevDiag = notifDiag.devices.find(d => d.subscriptionId === subEdge.id);
+
+      assert(
+        androidRes.finalStatus === 'SENT' &&
+          edgeRes.finalStatus === 'FAILED' &&
+          custDiag.deliveryStatus === 'DELIVERY_ACCEPTED' &&
+          custDiag.partialFailure === true &&
+          custDiag.totalEligibleDevices === 1 &&
+          custDiag.expiredSubscriptions === 1 &&
+          custDiag.failedDevices === 1 &&
+          custDiag.fallbackAttempts.total === 0 &&
+          notifDiag.aggregatedStatus === 'DELIVERY_ACCEPTED' &&
+          notifDiag.partialFailure === true &&
+          notifDiag.fallbacks.length === 0 &&
+          androidDevDiag?.deliveryStatus === 'DELIVERY_ACCEPTED' &&
+          androidDevDiag?.swReceived === true &&
+          androidDevDiag?.clicked === true &&
+          edgeDevDiag?.deliveryStatus === 'DELIVERY_FAILED' &&
+          edgeDevDiag?.subscriptionStatus === 'INVALID' &&
+          notifDiag.lifecycle.notificationCreated === true &&
+          notifDiag.lifecycle.outboxQueued === true &&
+          notifDiag.lifecycle.deliveryAttempted === true &&
+          notifDiag.lifecycle.pushProviderAccepted === true &&
+          notifDiag.lifecycle.browserReceiptConfirmed === true &&
+          notifDiag.lifecycle.notificationClicked === true &&
+          notifDiag.lifecycle.notificationRead === true &&
+          notifDiag.lifecycle.displayVerifiedByOs === false &&
+          orgBNotifDiagStatus === 404 &&
+          orgBCustDiag.activeDeviceCount === 0 &&
+          !diagJson.includes(devAndroid.endpoint) &&
+          !diagJson.includes(devEdge.endpoint) &&
+          !diagJson.includes(devAndroid.p256dh) &&
+          !diagJson.includes(devAndroid.authSecret) &&
+          !diagJson.includes(s3Vapid.privateKeyPem),
+        'Stage 3.3: Partial multi-device failure preserves Android success, cleans up expired Edge sub, skips unnecessary fallback, tracks all 7 lifecycle stages, and blocks secret/cross-tenant leaks'
+      );
+
+      // D. Reliability: HTTP 429 Retry-After, Network Timeout, HTTP 401 non-retryable, Concurrent Workers & Expired Lease Recovery
+      const devRel = makeDeviceKeys('https://fcm.googleapis.com/fcm/send/s3-rel');
+      await universalCommEngine.upsertNotificationPreferences(s3CtxA, s3CustNoConsent, {
+        webPushEnabled: true,
+        emailEnabled: true,
+        optedOutAll: false,
+      });
+      await webPushService.registerSubscription(s3CtxA, {
+        customerId: s3CustNoConsent,
+        endpoint: devRel.endpoint,
+        p256dh: devRel.p256dh,
+        authSecret: devRel.authSecret,
+        deviceLabel: 'Chrome on Windows',
+      });
+      // Give s3CustNoConsent an email contact, but NO consent -> proves no-consent blocks fallback even on terminal failure!
+      db.prepare(
+        `INSERT INTO customer_contacts (id, organization_id, customer_id, contact_type, raw_value, normalized_value, is_primary, created_at)
+         VALUES (?, ?, ?, 'EMAIL', 'neha@example.com', 'neha@example.com', 1, ?)`
+      ).run(`ct_s3_nc_${crypto.randomUUID().slice(0, 6)}`, s3OrgA, s3CustNoConsent, s3Now);
+
+      const relNotif = await notificationIntelligenceService.emitNotification(s3CtxA, {
+        audienceType: 'CUSTOMER',
+        customerId: s3CustNoConsent,
+        eventType: 'PROJECT_UPDATE',
+        title: 'Reliability Test',
+        body: 'Testing 429 Retry-After, timeout, and 401 handling.',
+        dedupeKey: `s3-rel-1-${crypto.randomUUID().slice(0, 6)}`,
+      });
+      const relOutboxRow = db.prepare(`SELECT * FROM comm_outbox_messages WHERE id = ?`).get(relNotif.notification.outboxMessageId) as any;
+
+      // 1) HTTP 429 with Retry-After: 40 -> RETRY_WAIT with next_retry_at ~40s ahead, NO fallback while retrying!
+      const before429Ms = Date.now();
+      const res429 = await universalCommEngine.dispatchClaimedMessage(rowToRecord(relOutboxRow), {
+        fetchImpl: (async () => new Response('Too Many Requests', { status: 429, headers: { 'Retry-After': '40' } })) as any,
+      });
+      const rowAfter429 = db.prepare(`SELECT status, next_retry_at, error_code FROM comm_outbox_messages WHERE id = ?`).get(relOutboxRow.id) as any;
+      const retryDeltaMs = rowAfter429?.next_retry_at ? Date.parse(rowAfter429.next_retry_at) - before429Ms : 0;
+
+      // 2) Network Timeout (AbortError) -> RETRY_WAIT with errorCode PUSH_NETWORK_TIMEOUT
+      const resTimeout = await universalCommEngine.dispatchClaimedMessage(
+        { ...rowToRecord(relOutboxRow), attemptCount: 1 },
+        {
+          fetchImpl: (async () => {
+            const err: any = new Error('The operation was aborted due to timeout');
+            err.name = 'TimeoutError';
+            throw err;
+          }) as any,
+        }
+      );
+      const rowAfterTimeout = db.prepare(`SELECT status, error_code FROM comm_outbox_messages WHERE id = ?`).get(relOutboxRow.id) as any;
+
+      // 3) HTTP 401 Unauthorized -> NON_RETRYABLE FAILED immediately (no infinite retries), records sanitized last_error, NO fallback because customer lacks email consent!
+      const res401 = await universalCommEngine.dispatchClaimedMessage(
+        { ...rowToRecord(relOutboxRow), attemptCount: 2 },
+        {
+          fetchImpl: (async () => new Response('VAPID auth failed', { status: 401 })) as any,
+        }
+      );
+      const noConsentDiag = await webPushService.getCustomerPushDiagnostics(s3CtxA, s3CustNoConsent);
+
+      assert(
+        res429.finalStatus === 'RETRY_WAIT' &&
+          rowAfter429.error_code === 'PUSH_HTTP_429' &&
+          retryDeltaMs >= 38_000 &&
+          retryDeltaMs <= 46_000 &&
+          resTimeout.finalStatus === 'RETRY_WAIT' &&
+          rowAfterTimeout.error_code === 'PUSH_NETWORK_TIMEOUT' &&
+          res401.finalStatus === 'FAILED' &&
+          noConsentDiag.terminalFailures >= 1 &&
+          noConsentDiag.fallbackAttempts.total === 0 &&
+          Boolean(noConsentDiag.lastSubscriptionError && noConsentDiag.lastSubscriptionError.includes('401')),
+        'Stage 3.4: HTTP 429 honors Retry-After, TimeoutError retries as PUSH_NETWORK_TIMEOUT, HTTP 401 fails non-retryably with sanitized diagnostics, and missing consent blocks fallback'
+      );
+
+      // E. Worker Restart, Abandoned Lease Recovery & Concurrent Worker Claim Protection
+      const leaseNotif = await notificationIntelligenceService.emitNotification(s3CtxA, {
+        audienceType: 'CUSTOMER',
+        customerId: s3CustMulti,
+        eventType: 'ANNOUNCEMENT',
+        title: 'Lease Recovery Test',
+        body: 'Survives crashed worker restart without loss or duplicate claiming.',
+        dedupeKey: `s3-lease-${crypto.randomUUID().slice(0, 6)}`,
+      });
+      const leaseMsgId = leaseNotif.notification.outboxMessageId!;
+      // Simulate Worker 1 crashing mid-job with an expired lease in the past
+      const pastLease = new Date(Date.now() - 120_000).toISOString();
+      db.prepare(
+        `UPDATE comm_outbox_messages SET status = 'PROCESSING', lease_owner = 'crashed-worker-1', lease_expires_at = ? WHERE id = ?`
+      ).run(pastLease, leaseMsgId);
+
+      // Worker 2 boots after restart -> recovers abandoned job -> concurrent Workers 2 & 3 attempt to claim simultaneously
+      const worker2 = new DurableCommunicationWorker({ workerId: 's3-worker-2', batchSize: 10 });
+      const worker3 = new DurableCommunicationWorker({ workerId: 's3-worker-3', batchSize: 10 });
+      const recoveredCount = await worker2.recoverExpiredLeases();
+      const [batchW2, batchW3] = await Promise.all([worker2.claimNextBatch(10), worker3.claimNextBatch(10)]);
+      const w2Ids = new Set(batchW2.map(m => m.id));
+      const w3Ids = new Set(batchW3.map(m => m.id));
+      const overlapCount = Array.from(w2Ids).filter(id => w3Ids.has(id)).length;
+      const recoveredClaimed = w2Ids.has(leaseMsgId) || w3Ids.has(leaseMsgId);
+
+      assert(
+        recoveredCount >= 1 && recoveredClaimed && overlapCount === 0,
+        'Stage 3.5: Restarted worker recovers expired abandoned PROCESSING lease and concurrent workers never claim the same outbox message'
+      );
+
+      // F. Smart Fallback: All push devices terminally fail -> eligible consented configured EMAIL fallback enqueued ONCE (idempotent!)
+      const devFb1 = makeDeviceKeys('https://fcm.googleapis.com/fcm/send/s3-fb1');
+      const devFb2 = makeDeviceKeys('https://wns2-pn1p.notify.windows.com/w/?token=s3-fb2');
+      await universalCommEngine.upsertNotificationPreferences(s3CtxA, s3CustFallback, {
+        webPushEnabled: true,
+        emailEnabled: true,
+        whatsappEnabled: true,
+        optedOutAll: false,
+      });
+      await webPushService.registerSubscription(s3CtxA, {
+        customerId: s3CustFallback,
+        endpoint: devFb1.endpoint,
+        p256dh: devFb1.p256dh,
+        authSecret: devFb1.authSecret,
+        deviceLabel: 'Chrome on Android',
+      });
+      await webPushService.registerSubscription(s3CtxA, {
+        customerId: s3CustFallback,
+        endpoint: devFb2.endpoint,
+        p256dh: devFb2.p256dh,
+        authSecret: devFb2.authSecret,
+        deviceLabel: 'Edge on Windows',
+      });
+      db.prepare(
+        `INSERT INTO customer_contacts (id, organization_id, customer_id, contact_type, raw_value, normalized_value, is_primary, created_at)
+         VALUES (?, ?, ?, 'EMAIL', 'siddharth@example.com', 'siddharth@example.com', 1, ?)`
+      ).run(`ct_s3_fb_${crypto.randomUUID().slice(0, 6)}`, s3OrgA, s3CustFallback, s3Now);
+      db.prepare(
+        `INSERT INTO customer_comm_consents (id, organization_id, customer_id, channel_type, consent_status, created_at, updated_at)
+         VALUES (?, ?, ?, 'EMAIL', 'OPTED_IN', ?, ?)`
+      ).run(`cs_s3_fb_${crypto.randomUUID().slice(0, 6)}`, s3OrgA, s3CustFallback, s3Now, s3Now);
+
+      const fbNotif = await notificationIntelligenceService.emitNotification(s3CtxA, {
+        audienceType: 'CUSTOMER',
+        customerId: s3CustFallback,
+        eventType: 'APPOINTMENT_REMINDER',
+        title: '🗓️ Appointment Reminder',
+        body: 'Your site visit starts in 1 hour.',
+        dedupeKey: `s3-fb-${crypto.randomUUID().slice(0, 6)}`,
+      });
+      const fbPushRows = db
+        .prepare(`SELECT * FROM comm_outbox_messages WHERE organization_id = ? AND customer_id = ? AND payload_json LIKE ?`)
+        .all(s3OrgA, s3CustFallback, `%"notificationId":"${fbNotif.notification.id}"%`) as any[];
+
+      // Device 1 fails 410 while Device 2 is STILL PENDING -> MUST NOT trigger fallback yet!
+      await universalCommEngine.dispatchClaimedMessage(rowToRecord(fbPushRows[0]), {
+        fetchImpl: (async () => new Response('Gone', { status: 410 })) as any,
+      });
+      const fbBeforeAllFailed = (
+        db.prepare(`SELECT COUNT(*) AS c FROM comm_outbox_messages WHERE organization_id = ? AND customer_id = ? AND channel = 'EMAIL' AND payload_json LIKE '%"isFallback":true%'`).get(s3OrgA, s3CustFallback) as any
+      ).c;
+
+      // Device 2 also fails 410 -> NOW ALL push devices failed terminally -> EMAIL fallback enqueued ONCE!
+      await universalCommEngine.dispatchClaimedMessage(rowToRecord(fbPushRows[1]), {
+        fetchImpl: (async () => new Response('Gone', { status: 410 })) as any,
+      });
+      // Re-invoking fallback evaluator (simulating retry/race) MUST deduplicate cleanly!
+      const dupFbEval = await universalCommEngine.evaluateAndEnqueueSmartFallback(rowToRecord(fbPushRows[1]));
+      const fbAfterAllFailed = db
+        .prepare(`SELECT id, channel, status, recipient_address FROM comm_outbox_messages WHERE organization_id = ? AND customer_id = ? AND channel = 'EMAIL' AND payload_json LIKE '%"isFallback":true%'`)
+        .all(s3OrgA, s3CustFallback) as any[];
+      const fbCustDiag = await webPushService.getCustomerPushDiagnostics(s3CtxA, s3CustFallback);
+      const fbNotifDiag = await webPushService.getNotificationDeliveryDiagnostics(s3CtxA, fbNotif.notification.id);
+
+      assert(
+        fbPushRows.length === 2 &&
+          Number(fbBeforeAllFailed) === 0 &&
+          fbAfterAllFailed.length === 1 &&
+          fbAfterAllFailed[0].recipient_address === 'siddharth@example.com' &&
+          fbAfterAllFailed[0].status === 'PENDING' &&
+          dupFbEval.deduplicated === true &&
+          fbCustDiag.deliveryStatus === 'DELIVERY_FAILED' &&
+          fbCustDiag.fallbackAttempts.total === 1 &&
+          fbNotifDiag.fallbacks.length === 1 &&
+          fbNotifDiag.fallbacks[0].channel === 'EMAIL',
+        'Stage 3.6: Smart fallback waits until ALL push devices terminally fail, queues consented configured EMAIL fallback exactly once (idempotent), and tracks it in diagnostics'
+      );
+    } finally {
+      if (prevPub3 === undefined) delete process.env.VAPID_PUBLIC_KEY;
+      else process.env.VAPID_PUBLIC_KEY = prevPub3;
+      if (prevPriv3 === undefined) delete process.env.VAPID_PRIVATE_KEY_PEM;
+      else process.env.VAPID_PRIVATE_KEY_PEM = prevPriv3;
+      if (prevSub3 === undefined) delete process.env.VAPID_SUBJECT;
+      else process.env.VAPID_SUBJECT = prevSub3;
+    }
+  }
+
+  // =========================================================================
+  // TEST GROUP 65: Stage 4 Final Production Readiness & Release Hardening
+  // =========================================================================
+  console.log('\n--- TEST GROUP 65: Stage 4 Final Production Readiness & Release Hardening ---');
+  {
+    const { publicRelationshipRouter } = await import('../server/routes/relationshipApi.ts');
+    const { publicRouter } = await import('../server/routes/publicApi.ts');
+    const { relationshipSpaceService } = await import('../server/services/relationship/relationshipSpaceService.ts');
+    const { businessUpdateService } = await import('../server/services/connect/businessUpdateService.ts');
+    const { universalCommEngine } = await import('../server/services/communications/universalCommEngine.ts');
+    const {
+      DurableCommunicationWorker,
+      registerInProcessCommWorker,
+      isInProcessCommWorkerRunning,
+    } = await import('../server/workers/commWorker.ts');
+    const { getSystemHealth } = await import('../server/services/healthService.ts');
+    const { validateEnvironment } = await import('../server/utils/envValidator.ts');
+    const { issuePushTelemetryToken } = await import('../server/services/communications/webPushService.ts');
+
+    const db = getDb();
+    const s4Org = crypto.randomUUID();
+    const s4Cust = `cust_s4_${crypto.randomUUID().slice(0, 8)}`;
+    const s4Now = new Date().toISOString();
+    const s4Ctx: TenantContext = {
+      organizationId: s4Org,
+      userId: crypto.randomUUID(),
+      membershipId: crypto.randomUUID(),
+      membershipVersion: 1,
+      requestId: `req_s4_${crypto.randomUUID().slice(0, 8)}`,
+      roleKeys: ['ORG_OWNER'],
+      permissions: ['org:read', 'projects:write', 'customers:write', 'campaigns:manage'] as any,
+      source: 'staff',
+    };
+
+    db.prepare(
+      `INSERT INTO saas_organizations (id, slug, display_name, status, created_at, updated_at)
+       VALUES (?, ?, 'Stage4 Release Org', 'ACTIVE', ?, ?)`
+    ).run(s4Org, `s4-${s4Org.slice(0, 8)}`, s4Now, s4Now);
+    db.prepare(
+      `INSERT INTO customers (id, organization_id, customer_name, city, customer_status, created_at, updated_at)
+       VALUES (?, ?, 'Arjun Menon', 'Chennai', 'ACTIVE', ?, ?)`
+    ).run(s4Cust, s4Org, s4Now, s4Now);
+
+    const makeDev = (ep: string) => {
+      const ecdh = crypto.createECDH('prime256v1');
+      ecdh.generateKeys();
+      return {
+        endpoint: ep,
+        p256dh: ecdh.getPublicKey().toString('base64url'),
+        authSecret: crypto.randomBytes(16).toString('base64url'),
+      };
+    };
+
+    // 65.1 (S4-1 Security): Customer push-subscribe HTTP response strips endpoint, p256dh, authSecret, organizationId + sets no-store
+    const issuedSpace = await relationshipSpaceService.issueShortShareLink(s4Ctx, { customerId: s4Cust, rotateIfExists: true });
+    const rawSpaceTok = issuedSpace.shortRelationshipPath.split('/').pop()!;
+    const subDev1 = makeDev('https://wns2-pn1p.notify.windows.com/w/?token=s4-edge-secret');
+
+    const testApp = express();
+    testApp.use(express.json());
+    testApp.use('/api/r', publicRelationshipRouter);
+    testApp.use('/api/public', publicRouter);
+    const srv = await new Promise<http.Server>(resolve => {
+      const s = testApp.listen(0, '127.0.0.1', () => resolve(s));
+    });
+    const addr = srv.address() as any;
+    const baseUrl = `http://127.0.0.1:${addr.port}`;
+
+    const prevPub4 = process.env.VAPID_PUBLIC_KEY;
+    const prevPriv4 = process.env.VAPID_PRIVATE_KEY_PEM;
+    const prevSub4 = process.env.VAPID_SUBJECT;
+    const prevEnableWorker4 = process.env.ENABLE_IN_PROCESS_COMM_WORKER;
+
+    try {
+      const subResp = await fetch(`${baseUrl}/api/r/${encodeURIComponent(rawSpaceTok)}/notifications/push-subscribe`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          endpoint: subDev1.endpoint,
+          p256dh: subDev1.p256dh,
+          authSecret: subDev1.authSecret,
+          deviceLabel: 'Edge on Windows',
+        }),
+      });
+      const subBodyText = await subResp.text();
+      const subJson = JSON.parse(subBodyText);
+      const cacheControl = subResp.headers.get('cache-control') || '';
+
+      assert(
+        subResp.status === 201 &&
+          subJson.success === true &&
+          Boolean(subJson.subscription?.id) &&
+          subJson.subscription?.deviceLabel === 'Edge on Windows' &&
+          subJson.subscription?.status === 'ACTIVE' &&
+          cacheControl.toLowerCase().includes('no-store') &&
+          !subBodyText.includes(subDev1.endpoint) &&
+          !subBodyText.includes(subDev1.p256dh) &&
+          !subBodyText.includes(subDev1.authSecret) &&
+          !subBodyText.includes(s4Org),
+        'Stage 4.1: Customer push-subscribe HTTP response sets Cache-Control: no-store and omits raw endpoint, p256dh, authSecret, and organizationId'
+      );
+
+      // 65.2 (S4-2 Multi-Device 3-Browser Delivery Integrity: Edge 410 FIRST, Windows Chrome 503->401, Android Chrome 201 SECOND)
+      const s4Vapid = generateVapidKeyPair();
+      process.env.VAPID_PUBLIC_KEY = s4Vapid.publicKeyBase64Url;
+      process.env.VAPID_PRIVATE_KEY_PEM = s4Vapid.privateKeyPem;
+      process.env.VAPID_SUBJECT = 'mailto:s4@viyaan.ai';
+
+      const subDev2 = makeDev('https://fcm.googleapis.com/fcm/send/s4-win-chrome');
+      const subDev3 = makeDev('https://fcm.googleapis.com/fcm/send/s4-android-chrome');
+      await webPushService.registerSubscription(s4Ctx, {
+        customerId: s4Cust,
+        endpoint: subDev2.endpoint,
+        p256dh: subDev2.p256dh,
+        authSecret: subDev2.authSecret,
+        deviceLabel: 'Chrome on Windows',
+      });
+      await webPushService.registerSubscription(s4Ctx, {
+        customerId: s4Cust,
+        endpoint: subDev3.endpoint,
+        p256dh: subDev3.p256dh,
+        authSecret: subDev3.authSecret,
+        deviceLabel: 'Chrome on Android',
+      });
+
+      const s4Upd = await businessUpdateService.createUpdate(s4Ctx, {
+        title: '🏗️ Handover Update',
+        message: 'Your inspection slot is confirmed for Friday.',
+        category: 'BOOKING_UPDATE',
+        audienceRule: 'INDIVIDUAL',
+        targetCustomerId: s4Cust,
+        channels: ['PERSONAL_SPACE', 'WEB_PUSH'],
+      });
+      const s4Pub = await businessUpdateService.enqueueAsyncPublish(s4Ctx, s4Upd.id);
+
+      const s4OutboxRows = db
+        .prepare(
+          `SELECT * FROM comm_outbox_messages WHERE organization_id = ? AND customer_id = ? AND channel = 'WEB_PUSH' AND payload_json LIKE ? ORDER BY created_at ASC`
+        )
+        .all(s4Org, s4Cust, `%"updateId":"${s4Upd.id}"%`) as any[];
+      const delRow0 = db
+        .prepare(`SELECT outbox_message_id, delivery_status FROM business_update_deliveries WHERE organization_id = ? AND update_id = ? AND customer_id = ? AND channel = 'WEB_PUSH'`)
+        .get(s4Org, s4Upd.id, s4Cust) as any;
+
+      const toRec = (r: any) => ({
+        id: String(r.id),
+        organizationId: String(r.organization_id),
+        customerId: String(r.customer_id),
+        channel: 'WEB_PUSH' as const,
+        providerName: String(r.provider_name),
+        messageCategory: r.message_category as any,
+        recipientAddress: String(r.recipient_address),
+        templateId: null,
+        subject: r.subject ?? null,
+        bodyText: String(r.body_text),
+        payload: JSON.parse(String(r.payload_json || '{}')),
+        idempotencyKey: String(r.idempotency_key),
+        status: 'PROCESSING' as const,
+        attemptCount: Number(r.attempt_count || 0),
+        maxAttempts: Number(r.max_attempts || 5),
+        nextRetryAt: null,
+        leaseOwner: 's4-worker',
+        leaseExpiresAt: null,
+        providerMessageId: null,
+        errorClass: null,
+        errorCode: null,
+        errorMessage: null,
+        deadLetteredAt: null,
+        sentAt: null,
+        deliveredAt: null,
+        createdBy: 'system',
+        createdAt: String(r.created_at),
+        updatedAt: String(r.updated_at),
+      });
+
+      // Dispatch the FIRST-linked device with 410 Gone FIRST while other 2 devices remain PENDING!
+      const primaryLinkedRow = s4OutboxRows.find(r => r.id === delRow0.outbox_message_id) || s4OutboxRows[0];
+      const otherRows = s4OutboxRows.filter(r => r.id !== primaryLinkedRow.id);
+      await universalCommEngine.dispatchClaimedMessage(toRec(primaryLinkedRow), {
+        fetchImpl: (async () => new Response('Gone', { status: 410 })) as any,
+      });
+      const delAfterFirst410 = db
+        .prepare(`SELECT delivery_status, error_message FROM business_update_deliveries WHERE organization_id = ? AND update_id = ? AND customer_id = ? AND channel = 'WEB_PUSH'`)
+        .get(s4Org, s4Upd.id, s4Cust) as any;
+
+      // Dispatch Device 2 with 503 Retry-After -> still QUEUED
+      await universalCommEngine.dispatchClaimedMessage(toRec(otherRows[0]), {
+        fetchImpl: (async () => new Response('Unavailable', { status: 503, headers: { 'Retry-After': '15' } })) as any,
+      });
+      const delAfterSecond503 = db
+        .prepare(`SELECT delivery_status FROM business_update_deliveries WHERE organization_id = ? AND update_id = ? AND customer_id = ? AND channel = 'WEB_PUSH'`)
+        .get(s4Org, s4Upd.id, s4Cust) as any;
+
+      // Dispatch Device 3 (NOT referenced by outbox_message_id!) with 201 Accepted -> MUST promote delivery_status to ACCEPTED_BY_PUSH_SERVICE!
+      await universalCommEngine.dispatchClaimedMessage(toRec(otherRows[1]), {
+        fetchImpl: (async () => new Response('', { status: 201, headers: { location: 'https://fcm.googleapis.com/fcm/send/s4-ok3' } })) as any,
+      });
+      const delAfterThird201 = db
+        .prepare(`SELECT delivery_status, error_message FROM business_update_deliveries WHERE organization_id = ? AND update_id = ? AND customer_id = ? AND channel = 'WEB_PUSH'`)
+        .get(s4Org, s4Upd.id, s4Cust) as any;
+
+      // Dispatch Device 2 terminal 401 failure -> MUST NOT overwrite ACCEPTED_BY_PUSH_SERVICE!
+      await universalCommEngine.dispatchClaimedMessage({ ...toRec(otherRows[0]), attemptCount: 1 }, {
+        fetchImpl: (async () => new Response('Unauthorized', { status: 401 })) as any,
+      });
+      const delAfterSecond401 = db
+        .prepare(`SELECT delivery_status, error_message FROM business_update_deliveries WHERE organization_id = ? AND update_id = ? AND customer_id = ? AND channel = 'WEB_PUSH'`)
+        .get(s4Org, s4Upd.id, s4Cust) as any;
+
+      const s4NotifDiag = await webPushService.getNotificationDeliveryDiagnostics(s4Ctx, s4Pub.notificationId!);
+
+      assert(
+        s4Pub.webPushQueued === 3 &&
+          s4OutboxRows.length === 3 &&
+          delAfterFirst410.delivery_status === 'QUEUED' &&
+          delAfterSecond503.delivery_status === 'QUEUED' &&
+          delAfterThird201.delivery_status === 'ACCEPTED_BY_PUSH_SERVICE' &&
+          delAfterThird201.error_message === null &&
+          delAfterSecond401.delivery_status === 'ACCEPTED_BY_PUSH_SERVICE' &&
+          s4NotifDiag.aggregatedStatus === 'DELIVERY_ACCEPTED' &&
+          s4NotifDiag.partialFailure === true &&
+          s4NotifDiag.devices.length === 3,
+        'Stage 4.2: 3-browser delivery prevents premature EXPIRED/FAILED on 1st device failure, promotes update delivery on 3rd device 201 acceptance, and never regresses on later device failures'
+      );
+
+      // 65.3 (S4-3 Observability): Runtime worker status & VAPID startup audit accuracy
+      delete process.env.ENABLE_IN_PROCESS_COMM_WORKER;
+      const w4 = new DurableCommunicationWorker({ workerId: `s4-w-${crypto.randomUUID().slice(0, 6)}`, pollIntervalMs: 60_000 });
+      registerInProcessCommWorker(w4);
+      w4.start();
+      const runningWhileStarted = isInProcessCommWorkerRunning();
+      const healthWhileStarted = await getSystemHealth();
+      await w4.stopGracefully(2000);
+      registerInProcessCommWorker(null);
+      const runningAfterStop = isInProcessCommWorkerRunning();
+
+      const envValidWithVapid = validateEnvironment();
+      delete process.env.VAPID_PUBLIC_KEY;
+      delete process.env.VAPID_PRIVATE_KEY_PEM;
+      const envWithoutVapid = validateEnvironment();
+
+      assert(
+        runningWhileStarted === true &&
+          healthWhileStarted.communications.executionWorkerMode === 'in_process_durable' &&
+          runningAfterStop === false &&
+          envValidWithVapid.configuredItems.vapidConfigured === true &&
+          envValidWithVapid.configuredItems.vapidProductionReady === true &&
+          envWithoutVapid.configuredItems.vapidConfigured === false &&
+          envWithoutVapid.configuredItems.vapidProductionReady === false,
+        'Stage 4.3: Health service detects running in-process worker even when ENABLE_IN_PROCESS_COMM_WORKER is unset, and startup validator reports VAPID readiness accurately'
+      );
+
+      // 65.4 (S4-4 Public Telemetry Hardening): Rejects malformed token (400), tampered signature (401), invalid event (400), and deduplicates valid HMAC replays (202 -> 200)
+      const validReceipt = issuePushTelemetryToken({ organizationId: s4Org, messageId: otherRows[1].id });
+      const [validPayloadPart, validSigPart] = validReceipt.split('.');
+      const tamperedSig = `${validPayloadPart}.${validSigPart.slice(0, -4)}AAAA`;
+
+      const malformedTokResp = await fetch(`${baseUrl}/api/public/push-telemetry`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ receiptToken: 'invalid.token.value.00000000000000000000', event: 'SERVICE_WORKER_RECEIVED' }),
+      });
+      const badSigResp = await fetch(`${baseUrl}/api/public/push-telemetry`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ receiptToken: tamperedSig, event: 'SERVICE_WORKER_RECEIVED' }),
+      });
+      const badEvResp = await fetch(`${baseUrl}/api/public/push-telemetry`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ receiptToken: validReceipt, event: 'BOGUS_EVENT' }),
+      });
+      const ok1Resp = await fetch(`${baseUrl}/api/public/push-telemetry`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ receiptToken: validReceipt, event: 'SERVICE_WORKER_RECEIVED' }),
+      });
+      const ok1Json = await ok1Resp.json();
+      const ok2Resp = await fetch(`${baseUrl}/api/public/push-telemetry`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ receiptToken: validReceipt, event: 'SERVICE_WORKER_RECEIVED' }),
+      });
+      const ok2Json = await ok2Resp.json();
+
+      assert(
+        malformedTokResp.status === 400 &&
+          badSigResp.status === 401 &&
+          badEvResp.status === 400 &&
+          ok1Resp.status === 202 &&
+          ok1Json.deduplicated === false &&
+          ok2Resp.status === 200 &&
+          ok2Json.deduplicated === true,
+        'Stage 4.4: Public push-telemetry endpoint rejects malformed tokens (400) & tampered HMAC signatures (401), validates schema (400), and deduplicates replays (202 -> 200)'
+      );
+    } finally {
+      await new Promise<void>(resolve => srv.close(() => resolve()));
+      if (prevPub4 === undefined) delete process.env.VAPID_PUBLIC_KEY;
+      else process.env.VAPID_PUBLIC_KEY = prevPub4;
+      if (prevPriv4 === undefined) delete process.env.VAPID_PRIVATE_KEY_PEM;
+      else process.env.VAPID_PRIVATE_KEY_PEM = prevPriv4;
+      if (prevSub4 === undefined) delete process.env.VAPID_SUBJECT;
+      else process.env.VAPID_SUBJECT = prevSub4;
+      if (prevEnableWorker4 === undefined) delete process.env.ENABLE_IN_PROCESS_COMM_WORKER;
+      else process.env.ENABLE_IN_PROCESS_COMM_WORKER = prevEnableWorker4;
+    }
+  }
 }

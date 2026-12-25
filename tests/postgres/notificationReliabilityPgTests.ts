@@ -73,6 +73,7 @@ export interface NotificationPgValidationEvidence {
   individualUpdateIdempotentRows: number;
   individualUpdateCrossTenantBlocked: boolean;
   individualUpdateFailureRollbackVerified: boolean;
+  pgPushDiagnosticsVerified: boolean;
 }
 
 export async function runNotificationReliabilityPgTests(): Promise<NotificationPgValidationEvidence> {
@@ -684,6 +685,38 @@ export async function runNotificationReliabilityPgTests(): Promise<NotificationP
     `PG16 Bug A: Failed publish rollback + retry check failed (status=${afterPgPubFail.status}, del=${afterPgPubFail.deliveries}, notif=${afterPgPubFail.notifications})`
   );
 
+  // Verify Phase C + Stage 3 secret-free customer & per-notification push diagnostics & FORCE RLS tenant isolation on real PostgreSQL 16
+  const pgPushDiagA = await webPushService.getCustomerPushDiagnostics(ctxA, custA);
+  const pgPushDiagB = await webPushService.getCustomerPushDiagnostics(ctxB, custA);
+  const pgNotifDiagA = await webPushService.getNotificationDeliveryDiagnostics(ctxA, winners[0].notification.id);
+  let pgNotifDiagBBlocked = false;
+  try {
+    await webPushService.getNotificationDeliveryDiagnostics(ctxB, winners[0].notification.id);
+  } catch (err: any) {
+    pgNotifDiagBBlocked = err?.statusCode === 404;
+  }
+  const pgPushDiagJson = JSON.stringify({ pgPushDiagA, pgNotifDiagA });
+  const pgPushDiagnosticsVerified =
+    pgPushDiagA.activeDeviceCount === 1 &&
+    pgPushDiagA.totalEligibleDevices === 1 &&
+    pgPushDiagA.devices.length === 1 &&
+    pgPushDiagA.deliveryStatus === 'DELIVERY_PENDING' &&
+    pgPushDiagA.deliveryCounts.pending >= 1 &&
+    pgPushDiagA.displayVerifiedByOs === false &&
+    pgNotifDiagA.lifecycle.notificationCreated === true &&
+    pgNotifDiagA.lifecycle.outboxQueued === true &&
+    pgNotifDiagA.lifecycle.displayVerifiedByOs === false &&
+    pgPushDiagB.activeDeviceCount === 0 &&
+    pgPushDiagB.deliveryStatus === 'NONE' &&
+    pgNotifDiagBBlocked &&
+    !pgPushDiagJson.includes(pushEndpoint) &&
+    !pgPushDiagJson.includes(clientP256dh) &&
+    !pgPushDiagJson.includes(clientAuthSecret);
+  assert(
+    pgPushDiagnosticsVerified,
+    `PG16 Phase C Diagnostics check failed: A=${JSON.stringify(pgPushDiagA)}, B=${JSON.stringify(pgPushDiagB)}`
+  );
+
   // Clean up test organizations (delete child audit/activity/relationship/update rows first; keep DB alive)
   await adminPool.query(`DELETE FROM business_update_deliveries WHERE organization_id IN ($1::uuid, $2::uuid)`, [orgA, orgB]);
   await adminPool.query(`DELETE FROM business_updates WHERE organization_id IN ($1::uuid, $2::uuid)`, [orgA, orgB]);
@@ -720,5 +753,6 @@ export async function runNotificationReliabilityPgTests(): Promise<NotificationP
     individualUpdateIdempotentRows: pgUpdateCounts.updates,
     individualUpdateCrossTenantBlocked,
     individualUpdateFailureRollbackVerified,
+    pgPushDiagnosticsVerified,
   };
 }

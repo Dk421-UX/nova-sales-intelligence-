@@ -84,6 +84,43 @@ notificationRouter.get('/unread-count', authenticateToken, withSaasTenant('org:r
   }
 });
 
+// Stage 3 Phase 5 — Tenant-scoped, secret-free customer & per-notification push delivery diagnostics
+notificationRouter.get(
+  '/customers/:customerId/diagnostics',
+  authenticateToken,
+  withSaasTenant('org:read'),
+  async (req: AuthRequest, res: Response) => {
+    try {
+      const diagnostics = await webPushService.getCustomerPushDiagnostics(
+        req.tenantContext!,
+        String(req.params.customerId || '').trim()
+      );
+      res.setHeader('Cache-Control', 'no-store');
+      res.json({ success: true, diagnostics });
+    } catch (err) {
+      handleNotifError(res, err, 'Failed to load customer notification delivery diagnostics.');
+    }
+  }
+);
+
+notificationRouter.get(
+  '/:id/diagnostics',
+  authenticateToken,
+  withSaasTenant('org:read'),
+  async (req: AuthRequest, res: Response) => {
+    try {
+      const diagnostics = await webPushService.getNotificationDeliveryDiagnostics(
+        req.tenantContext!,
+        String(req.params.id || '').trim()
+      );
+      res.setHeader('Cache-Control', 'no-store');
+      res.json({ success: true, diagnostics });
+    } catch (err) {
+      handleNotifError(res, err, 'Failed to load notification delivery diagnostics.');
+    }
+  }
+);
+
 notificationRouter.get('/push/status', authenticateToken, withSaasTenant('org:read'), async (req: AuthRequest, res: Response) => {
   try {
     const ctx = req.tenantContext!;

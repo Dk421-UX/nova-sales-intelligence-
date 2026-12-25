@@ -3398,6 +3398,8 @@ export const api = {
       preferences: any;
       activeDeviceCount: number;
       vapidPublicKey: string;
+      vapidReady?: boolean;
+      pushDiagnostics?: any;
     }>(
       `/r/${encodeURIComponent(token)}/notifications${qs ? `?${qs}` : ''}`,
       {},

@@ -43,6 +43,23 @@ function sendPushTelemetry(receiptToken, eventName) {
   }
 }
 
+function sanitizeSameOriginNavigationUrl(rawInput) {
+  const fallback = self.location.origin + '/';
+  const rawTarget = typeof rawInput === 'string' ? rawInput.trim() : '';
+  if (!rawTarget || rawTarget.startsWith('//') || /^(javascript|data|vbscript):/i.test(rawTarget)) {
+    return fallback;
+  }
+  try {
+    const parsed = new URL(rawTarget, self.location.origin);
+    if (parsed.origin !== self.location.origin) {
+      return fallback;
+    }
+    return parsed.href;
+  } catch {
+    return fallback;
+  }
+}
+
 self.addEventListener('install', () => {
   self.skipWaiting();
 });
@@ -61,11 +78,19 @@ self.addEventListener('push', event => {
     tag: undefined,
     category: 'systemAlert',
     playSound: false,
+    requireInteraction: false,
+    timestamp: Date.now(),
     telemetryToken: undefined,
   };
   try {
     if (event.data) {
       const parsed = event.data.json();
+      const parsedTs =
+        typeof parsed.timestamp === 'number' && Number.isFinite(parsed.timestamp)
+          ? parsed.timestamp
+          : typeof parsed.sentAt === 'string' && !Number.isNaN(Date.parse(parsed.sentAt))
+            ? Date.parse(parsed.sentAt)
+            : Date.now();
       data = {
         title: typeof parsed.title === 'string' && parsed.title.trim() ? parsed.title.trim() : data.title,
         body: typeof parsed.body === 'string' && parsed.body.trim() ? parsed.body.trim() : data.body,
@@ -75,6 +100,8 @@ self.addEventListener('push', event => {
         tag: typeof parsed.tag === 'string' && parsed.tag.trim() ? parsed.tag.trim() : undefined,
         category: typeof parsed.category === 'string' ? parsed.category : 'systemAlert',
         playSound: Boolean(parsed.playSound),
+        requireInteraction: Boolean(parsed.requireInteraction),
+        timestamp: parsedTs,
         telemetryToken:
           typeof parsed.telemetryToken === 'string' && parsed.telemetryToken.trim()
             ? parsed.telemetryToken.trim()
@@ -98,13 +125,18 @@ self.addEventListener('push', event => {
     notificationData.telemetryToken = data.telemetryToken;
   }
 
+  // Explicitly set silent: false so Chrome/Edge/Android use the browser/OS default
+  // notification sound wherever permitted by device & OS settings (never silently suppressed).
   const options = {
     body: data.body,
     icon: data.icon,
     badge: data.badge,
+    timestamp: data.timestamp,
     data: notificationData,
     renotify: Boolean(data.tag),
+    requireInteraction: Boolean(data.requireInteraction),
     silent: false,
+    vibrate: [200, 100, 200],
   };
   if (data.tag) {
     options.tag = data.tag;
@@ -116,6 +148,8 @@ self.addEventListener('push', event => {
       .catch(() =>
         self.registration.showNotification(data.title, {
           body: data.body,
+          timestamp: data.timestamp,
+          silent: false,
           data: notificationData,
         })
       )
@@ -138,6 +172,7 @@ self.addEventListener('push', event => {
                 tag: data.tag,
                 category: data.category,
                 playSound: data.playSound,
+                timestamp: data.timestamp,
               },
             });
           } catch {}
@@ -159,24 +194,49 @@ self.addEventListener('notificationclick', event => {
   const notifData = (event.notification && event.notification.data) || {};
   const rawTarget = notifData.url || '/';
   const telemetryToken = typeof notifData.telemetryToken === 'string' ? notifData.telemetryToken : undefined;
-  let resolvedUrl = self.location.origin + '/';
+  const resolvedUrl = sanitizeSameOriginNavigationUrl(rawTarget);
+  let targetPathname = '/';
   try {
-    resolvedUrl = new URL(rawTarget, self.location.origin).href;
+    targetPathname = new URL(resolvedUrl).pathname;
   } catch {}
 
   const navigateOrOpen = () =>
     self.clients.matchAll({ type: 'window', includeUncontrolled: true }).then(clientList => {
+      let exactPathClient = null;
+      let sameOriginClient = null;
       for (const client of clientList) {
         try {
-          const clientOrigin = new URL(client.url).origin;
-          if (clientOrigin === self.location.origin && 'focus' in client) {
-            if (client.url !== resolvedUrl && 'navigate' in client) {
-              return client.navigate(resolvedUrl).then(() => client.focus());
-            }
-            return client.focus();
+          const parsedClient = new URL(client.url);
+          if (parsedClient.origin !== self.location.origin) continue;
+          if (!sameOriginClient && 'focus' in client) {
+            sameOriginClient = client;
+          }
+          if (parsedClient.pathname === targetPathname && 'focus' in client) {
+            exactPathClient = client;
+            break;
           }
         } catch {}
       }
+
+      const chosen = exactPathClient || sameOriginClient;
+      if (chosen) {
+        try {
+          chosen.postMessage({
+            type: 'VIYAAN_NOTIFICATION_CLICKED',
+            url: resolvedUrl,
+            deepLink: rawTarget,
+          });
+        } catch {}
+        if (chosen.url !== resolvedUrl && 'navigate' in chosen) {
+          return Promise.resolve(chosen.navigate(resolvedUrl))
+            .then(navigated => (navigated && 'focus' in navigated ? navigated.focus() : chosen.focus()))
+            .catch(() => (self.clients.openWindow ? self.clients.openWindow(resolvedUrl) : undefined));
+        }
+        return Promise.resolve(chosen.focus()).catch(() =>
+          self.clients.openWindow ? self.clients.openWindow(resolvedUrl) : undefined
+        );
+      }
+
       if (self.clients.openWindow) {
         return self.clients.openWindow(resolvedUrl);
       }
@@ -195,22 +255,25 @@ self.addEventListener('pushsubscriptionchange', event => {
   event.waitUntil(
     (async () => {
       try {
-        const appServerKey = event.oldSubscription?.options?.applicationServerKey || null;
-        let serializedSub = null;
-        if (appServerKey) {
-          const newSub = await self.registration.pushManager.subscribe({
-            userVisibleOnly: true,
-            applicationServerKey: appServerKey,
-          });
-          if (newSub) {
-            const json = newSub.toJSON();
-            serializedSub = {
-              endpoint: json.endpoint || newSub.endpoint,
-              keys: json.keys || {},
-              p256dh: (json.keys && json.keys.p256dh) || '',
-              authSecret: (json.keys && json.keys.auth) || '',
-            };
+        let activeSub = event.newSubscription || null;
+        if (!activeSub) {
+          const appServerKey = event.oldSubscription?.options?.applicationServerKey || null;
+          if (appServerKey) {
+            activeSub = await self.registration.pushManager.subscribe({
+              userVisibleOnly: true,
+              applicationServerKey: appServerKey,
+            });
           }
+        }
+        let serializedSub = null;
+        if (activeSub) {
+          const json = typeof activeSub.toJSON === 'function' ? activeSub.toJSON() : activeSub;
+          serializedSub = {
+            endpoint: json.endpoint || activeSub.endpoint,
+            keys: json.keys || {},
+            p256dh: (json.keys && json.keys.p256dh) || '',
+            authSecret: (json.keys && json.keys.auth) || '',
+          };
         }
         const clients = await self.clients.matchAll({ type: 'window', includeUncontrolled: true });
         for (const client of clients) {

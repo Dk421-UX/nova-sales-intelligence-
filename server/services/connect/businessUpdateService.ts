@@ -2183,7 +2183,7 @@ export const businessUpdateService = {
         retryable: false,
         totalRecipients: 1,
         personalSpaceDelivered: 1,
-        webPushQueued: emitted.webPushQueued ? 1 : 0,
+        webPushQueued: emitted.queuedDeviceCount ?? (emitted.webPushQueued ? 1 : 0),
         fallbackReason: emitted.fallbackReason || null,
         materializationStatus: 'COMPLETED',
         materializationCursor: 1,

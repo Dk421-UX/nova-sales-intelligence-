@@ -197,13 +197,472 @@ export function detectIosPushGuidanceState(env?: {
   };
 }
 
+export type WebPushSetupStatus =
+  | 'PERMISSION_REQUIRED'
+  | 'PERMISSION_DENIED'
+  | 'SERVICE_WORKER_READY'
+  | 'SUBSCRIPTION_REQUIRED'
+  | 'SUBSCRIPTION_ACTIVE';
+
+export type WebPushDeliveryStatus =
+  | 'DELIVERY_PENDING'
+  | 'DELIVERY_ACCEPTED'
+  | 'DELIVERY_FAILED'
+  | 'NONE';
+
+export interface CustomerPushServerDiagnostics {
+  vapidConfigured: boolean;
+  vapidReady: boolean;
+  vapidDiagnostic: string | null;
+  activeDeviceCount: number;
+  invalidDeviceCount: number;
+  optedOutDeviceCount: number;
+  totalEligibleDevices?: number;
+  successfulProviderAcceptances?: number;
+  failedDevices?: number;
+  pendingRetries?: number;
+  expiredSubscriptions?: number;
+  fallbackAttempts?: { total: number; pending: number; accepted: number; failed: number };
+  terminalFailures?: number;
+  partialFailure?: boolean;
+  lastSubscriptionError: string | null;
+  deliveryStatus: WebPushDeliveryStatus;
+  deliveryCounts: { pending: number; accepted: number; failed: number };
+  displayVerifiedByOs: false;
+  lastAttemptAt: string | null;
+  lastAcceptedAt: string | null;
+  lastDeliveryErrorCode: string | null;
+  lastDeliveryError: string | null;
+  devices?: Array<{
+    subscriptionId: string | null;
+    deviceLabel: string;
+    subscriptionStatus: 'ACTIVE' | 'INVALID' | 'OPTED_OUT' | 'UNKNOWN';
+    deliveryStatus: WebPushDeliveryStatus;
+    attemptCount: number;
+    lastAttemptAt: string | null;
+    lastAcceptedAt: string | null;
+    lastErrorCode: string | null;
+    lastError: string | null;
+    swReceived: boolean;
+    displayRequested: boolean;
+    clicked: boolean;
+  }>;
+  latestNotificationLifecycle?: {
+    notificationId: string;
+    notificationCreated: boolean;
+    outboxQueued: boolean;
+    deliveryAttempted: boolean;
+    pushProviderAccepted: boolean;
+    browserReceiptConfirmed: boolean;
+    notificationClicked: boolean;
+    notificationRead: boolean;
+    displayVerifiedByOs: false;
+  } | null;
+  telemetry: {
+    swReceivedCount: number;
+    displayRequestSucceededCount: number;
+    clickedCount: number;
+  };
+}
+
+export interface DerivedWebPushDiagnostics {
+  setupStatus: WebPushSetupStatus;
+  serviceWorkerStatus: 'SERVICE_WORKER_READY' | 'SERVICE_WORKER_NOT_READY';
+  deliveryStatus: WebPushDeliveryStatus;
+  activeCodes: string[];
+  summary: string;
+  deliveryNote: string | null;
+  errorMessage: string | null;
+  canEnableOnThisDevice: boolean;
+}
+
+/**
+ * Pure, deterministic Phase C diagnostic status resolver.
+ * Explicitly surfaces:
+ *   PERMISSION_REQUIRED | PERMISSION_DENIED | SERVICE_WORKER_READY |
+ *   SUBSCRIPTION_REQUIRED | SUBSCRIPTION_ACTIVE |
+ *   DELIVERY_PENDING | DELIVERY_ACCEPTED | DELIVERY_FAILED
+ * Never treats DELIVERY_ACCEPTED as proof that an OS banner or sound appeared on the device.
+ */
+export function deriveWebPushDiagnosticState(input: {
+  browserSupported: boolean;
+  permission: NotificationPermission | 'unsupported';
+  serviceWorkerActive: boolean;
+  thisDeviceSubscribed: boolean;
+  webPushEnabled: boolean;
+  optedOutAll: boolean;
+  syncFailed: boolean;
+  vapidReady: boolean;
+  serverDiagnostics?: CustomerPushServerDiagnostics | null;
+}): DerivedWebPushDiagnostics {
+  const swStatus: 'SERVICE_WORKER_READY' | 'SERVICE_WORKER_NOT_READY' = input.serviceWorkerActive
+    ? 'SERVICE_WORKER_READY'
+    : 'SERVICE_WORKER_NOT_READY';
+  const srv = input.serverDiagnostics || null;
+  const deliveryStatus: WebPushDeliveryStatus = srv?.deliveryStatus || 'NONE';
+
+  let setupStatus: WebPushSetupStatus;
+  let summary: string;
+
+  if (!input.browserSupported || input.permission === 'unsupported') {
+    setupStatus = 'PERMISSION_REQUIRED';
+    summary = 'Browser notifications are not supported in this browser.';
+  } else if (input.permission === 'denied') {
+    setupStatus = 'PERMISSION_DENIED';
+    summary = 'Notifications are blocked in your browser settings. Allow notifications for this site to receive alerts.';
+  } else if (input.permission !== 'granted') {
+    setupStatus = 'PERMISSION_REQUIRED';
+    summary = 'Grant browser notification permission to receive alerts on this device even when the tab is closed.';
+  } else if (input.thisDeviceSubscribed && input.webPushEnabled && !input.optedOutAll && !input.syncFailed) {
+    setupStatus = 'SUBSCRIPTION_ACTIVE';
+    summary = 'This device has an active push subscription using your browser/OS default notification sound.';
+  } else if (input.serviceWorkerActive && !input.thisDeviceSubscribed) {
+    setupStatus = 'SUBSCRIPTION_REQUIRED';
+    summary =
+      srv && srv.invalidDeviceCount > 0 && srv.activeDeviceCount === 0
+        ? 'Your previous push registration expired. Click Enable Notifications to renew this device.'
+        : 'Permission is granted and the service worker is ready, but this device still needs an active push subscription.';
+  } else if (input.serviceWorkerActive) {
+    setupStatus = 'SERVICE_WORKER_READY';
+    summary = 'Service worker is active; synchronizing your push subscription with the server.';
+  } else {
+    setupStatus = 'SUBSCRIPTION_REQUIRED';
+    summary = 'Click Enable Notifications to register the service worker and subscribe this device.';
+  }
+
+  let deliveryNote: string | null = null;
+  if (deliveryStatus === 'DELIVERY_PENDING') {
+    deliveryNote = 'Latest push alert is queued and awaiting background worker dispatch.';
+  } else if (deliveryStatus === 'DELIVERY_ACCEPTED') {
+    const swShown = srv?.telemetry?.displayRequestSucceededCount || 0;
+    deliveryNote =
+      swShown > 0
+        ? `Accepted by browser push service (service worker requested display ${swShown} time(s); OS banner & sound still depend on device notification and Do Not Disturb settings).`
+        : 'Accepted by browser push service (not proof of OS banner display — visibility and sound depend on device settings and Do Not Disturb).';
+  } else if (deliveryStatus === 'DELIVERY_FAILED') {
+    deliveryNote = srv?.lastDeliveryError
+      ? `Last push delivery failed: ${srv.lastDeliveryError}`
+      : 'Last push delivery failed. Re-enabling notifications on this device may resolve expired registrations.';
+  }
+
+  let errorMessage: string | null = null;
+  if (!input.vapidReady && srv?.vapidDiagnostic) {
+    errorMessage = srv.vapidDiagnostic;
+  } else if (deliveryStatus === 'DELIVERY_FAILED' && srv?.lastDeliveryError) {
+    errorMessage = srv.lastDeliveryError;
+  } else if (srv?.invalidDeviceCount && srv.invalidDeviceCount > 0 && !input.thisDeviceSubscribed) {
+    errorMessage = 'A previous browser push subscription expired (HTTP 404/410) and was cleaned up. Click Enable Notifications to re-register.';
+  }
+
+  const activeCodes: string[] = [setupStatus];
+  if (swStatus === 'SERVICE_WORKER_READY' && setupStatus !== 'SERVICE_WORKER_READY') {
+    activeCodes.push('SERVICE_WORKER_READY');
+  }
+  if (deliveryStatus !== 'NONE') {
+    activeCodes.push(deliveryStatus);
+  }
+
+  return {
+    setupStatus,
+    serviceWorkerStatus: swStatus,
+    deliveryStatus,
+    activeCodes,
+    summary,
+    deliveryNote,
+    errorMessage,
+    canEnableOnThisDevice:
+      input.browserSupported &&
+      input.permission !== 'denied' &&
+      input.permission !== 'unsupported' &&
+      input.vapidReady &&
+      setupStatus !== 'SUBSCRIPTION_ACTIVE',
+  };
+}
+
+export const SMART_PUSH_INVITE_TITLE = 'Never miss an important update 🔔';
+export const SMART_PUSH_INVITE_DESCRIPTION =
+  'Receive important updates about appointments, bookings, offers and messages directly on your device.';
+
+export type SmartNotificationPromptMode =
+  | 'INVITATION'
+  | 'ACTIVE_SUBTLE'
+  | 'DENIED_RECOVERY'
+  | 'IOS_INSTALL_GUIDE'
+  | 'HIDDEN_DISMISSED';
+
+export interface BrowserPermissionRecoveryInfo {
+  browserName: string;
+  headline: string;
+  steps: string[];
+}
+
+/**
+ * Returns browser-specific, non-intrusive recovery instructions when Notification.permission === 'denied'.
+ * Tailored for Android Chrome, Windows Chrome, and Microsoft Edge without ever re-prompting native permission.
+ */
+export function getBrowserPermissionRecoveryInstructions(userAgent?: string): BrowserPermissionRecoveryInfo {
+  const ua =
+    userAgent !== undefined
+      ? userAgent
+      : typeof navigator !== 'undefined'
+        ? navigator.userAgent || ''
+        : '';
+  const isAndroid = /Android/i.test(ua);
+  const isEdge = /Edg\//i.test(ua);
+  const isChrome = /Chrome\//i.test(ua) && !isEdge;
+
+  if (isAndroid && isChrome) {
+    return {
+      browserName: 'Android Chrome',
+      headline: 'Notifications are blocked in Android Chrome',
+      steps: [
+        'Tap the site settings (tune/lock) icon next to the website address bar.',
+        'Tap Permissions → Notifications and switch to Allow.',
+        'Return to this page and tap Check Permission (or reload) to activate alerts.',
+      ],
+    };
+  }
+  if (isEdge) {
+    return {
+      browserName: 'Microsoft Edge',
+      headline: 'Notifications are blocked in Microsoft Edge',
+      steps: [
+        'Click the lock icon on the left side of the address bar.',
+        'Open Permissions for this site → Notifications and select Allow.',
+        'Return here and click Check Permission (or reload) to complete setup.',
+      ],
+    };
+  }
+  if (isChrome) {
+    return {
+      browserName: 'Chrome',
+      headline: 'Notifications are blocked in Chrome',
+      steps: [
+        'Click the tune / site settings icon to the left of the address bar.',
+        'Find Notifications and toggle it to Allow (or click Site settings → Notifications → Allow).',
+        'Return here and click Check Permission (or reload) to complete setup.',
+      ],
+    };
+  }
+  return {
+    browserName: 'your browser',
+    headline: 'Notifications are blocked in your browser settings',
+    steps: [
+      'Open site permissions for this website from your browser address bar or settings.',
+      'Change Notifications from Block to Allow.',
+      'Return here and click Check Permission (or reload) to turn notifications on.',
+    ],
+  };
+}
+
+export interface SessionStorageLike {
+  getItem(key: string): string | null;
+  setItem(key: string, value: string): void;
+  removeItem(key: string): void;
+}
+
+/**
+ * Token-scoped sessionStorage key so "Maybe Later" dismissal never bleeds across
+ * different customers' Relationship Spaces and never nags repeatedly within one session.
+ */
+export function getPushInviteDismissalKey(token: string): string {
+  const suffix = String(token || '').trim().slice(-16) || 'default';
+  return `viyaan_push_invite_dismissed_${suffix}`;
+}
+
+export function isPushInviteDismissedForSession(
+  token: string,
+  storage?: SessionStorageLike | null
+): boolean {
+  const store =
+    storage !== undefined
+      ? storage
+      : typeof sessionStorage !== 'undefined'
+        ? sessionStorage
+        : null;
+  if (!store) return false;
+  try {
+    return store.getItem(getPushInviteDismissalKey(token)) === '1';
+  } catch {
+    return false;
+  }
+}
+
+export function setPushInviteDismissedForSession(
+  token: string,
+  dismissed: boolean,
+  storage?: SessionStorageLike | null
+): void {
+  const store =
+    storage !== undefined
+      ? storage
+      : typeof sessionStorage !== 'undefined'
+        ? sessionStorage
+        : null;
+  if (!store) return;
+  try {
+    const key = getPushInviteDismissalKey(token);
+    if (dismissed) store.setItem(key, '1');
+    else store.removeItem(key);
+  } catch {}
+}
+
+export interface SmartNotificationPromptView {
+  mode: SmartNotificationPromptMode;
+  title: string;
+  description: string;
+  multiDeviceHint: string | null;
+  showEnableButton: boolean;
+  showMaybeLaterButton: boolean;
+  canEnableInSettings: boolean;
+  recovery: BrowserPermissionRecoveryInfo | null;
+}
+
+/**
+ * Pure Stage 2 UX presentation resolver built directly on top of Stage 1 diagnostics.
+ * Guarantees:
+ * - Server-side `activeDeviceCount > 0` NEVER makes an unsubscribed browser appear active.
+ * - "Maybe Later" suppresses the top invitation for the session while keeping Settings enablement available.
+ * - Denied permission shows browser-specific recovery instructions and never re-triggers native permission prompts.
+ */
+export function resolveSmartNotificationPromptView(input: {
+  diagnostics: DerivedWebPushDiagnostics;
+  browserSupported: boolean;
+  permission: NotificationPermission | 'unsupported';
+  vapidReady: boolean;
+  requiresHomeScreenInstall: boolean;
+  dismissedForSession: boolean;
+  thisDeviceSubscribed: boolean;
+  activeDeviceCount: number;
+  userAgent?: string;
+}): SmartNotificationPromptView {
+  const canEnableInSettings =
+    input.browserSupported &&
+    input.vapidReady &&
+    !input.requiresHomeScreenInstall &&
+    input.permission !== 'denied' &&
+    input.permission !== 'unsupported' &&
+    input.diagnostics.setupStatus !== 'SUBSCRIPTION_ACTIVE';
+
+  if (input.diagnostics.setupStatus === 'SUBSCRIPTION_ACTIVE' && input.thisDeviceSubscribed) {
+    return {
+      mode: 'ACTIVE_SUBTLE',
+      title: 'Notifications Active',
+      description: 'Important updates will reach this device using your default notification sound.',
+      multiDeviceHint: null,
+      showEnableButton: false,
+      showMaybeLaterButton: false,
+      canEnableInSettings: false,
+      recovery: null,
+    };
+  }
+
+  if (input.permission === 'denied') {
+    const recovery = getBrowserPermissionRecoveryInstructions(input.userAgent);
+    return {
+      mode: input.dismissedForSession ? 'HIDDEN_DISMISSED' : 'DENIED_RECOVERY',
+      title: recovery.headline,
+      description: 'We will not prompt you again automatically. Follow the steps below to allow notifications whenever you are ready.',
+      multiDeviceHint: null,
+      showEnableButton: false,
+      showMaybeLaterButton: !input.dismissedForSession,
+      canEnableInSettings: false,
+      recovery,
+    };
+  }
+
+  if (input.requiresHomeScreenInstall) {
+    return {
+      mode: input.dismissedForSession ? 'HIDDEN_DISMISSED' : 'IOS_INSTALL_GUIDE',
+      title: SMART_PUSH_INVITE_TITLE,
+      description: 'Add your personal space to your iPhone/iPad Home Screen to enable device notifications.',
+      multiDeviceHint: null,
+      showEnableButton: false,
+      showMaybeLaterButton: !input.dismissedForSession,
+      canEnableInSettings: false,
+      recovery: null,
+    };
+  }
+
+  if (!input.browserSupported || !input.vapidReady) {
+    return {
+      mode: 'HIDDEN_DISMISSED',
+      title: SMART_PUSH_INVITE_TITLE,
+      description: SMART_PUSH_INVITE_DESCRIPTION,
+      multiDeviceHint: null,
+      showEnableButton: false,
+      showMaybeLaterButton: false,
+      canEnableInSettings: false,
+      recovery: null,
+    };
+  }
+
+  if (input.dismissedForSession) {
+    return {
+      mode: 'HIDDEN_DISMISSED',
+      title: SMART_PUSH_INVITE_TITLE,
+      description: SMART_PUSH_INVITE_DESCRIPTION,
+      multiDeviceHint: null,
+      showEnableButton: false,
+      showMaybeLaterButton: false,
+      canEnableInSettings,
+      recovery: null,
+    };
+  }
+
+  const multiDeviceHint =
+    input.activeDeviceCount > 0 && !input.thisDeviceSubscribed
+      ? `Active on ${input.activeDeviceCount} other device${input.activeDeviceCount === 1 ? '' : 's'} — enable here to receive notifications on this browser too.`
+      : null;
+
+  return {
+    mode: 'INVITATION',
+    title: SMART_PUSH_INVITE_TITLE,
+    description: SMART_PUSH_INVITE_DESCRIPTION,
+    multiDeviceHint,
+    showEnableButton: true,
+    showMaybeLaterButton: true,
+    canEnableInSettings,
+    recovery: null,
+  };
+}
+
+export async function getServiceWorkerReadyStatus(): Promise<{
+  registered: boolean;
+  active: boolean;
+  scope: string | null;
+}> {
+  if (!isWebPushSupported()) {
+    return { registered: false, active: false, scope: null };
+  }
+  try {
+    const reg =
+      (await navigator.serviceWorker.getRegistration('/')) ||
+      (await navigator.serviceWorker.getRegistration('/sw.js'));
+    if (!reg) {
+      return { registered: false, active: false, scope: null };
+    }
+    return {
+      registered: true,
+      active: Boolean(reg.active && reg.active.state === 'activated'),
+      scope: reg.scope || null,
+    };
+  } catch {
+    return { registered: false, active: false, scope: null };
+  }
+}
+
 export async function registerNotificationServiceWorker(): Promise<ServiceWorkerRegistration> {
   if (!isWebPushSupported()) {
     throw new Error('This browser does not support Web Push Notifications (Service Worker + PushManager required).');
   }
   const reg = await navigator.serviceWorker.register('/sw.js', { scope: '/' });
-  await navigator.serviceWorker.ready;
-  return reg;
+  // Trigger a non-blocking update check so improved sw.js versions activate promptly
+  try {
+    void reg.update().catch(() => {});
+  } catch {}
+  const readyReg = await navigator.serviceWorker.ready;
+  return readyReg || reg;
 }
 
 export async function getCurrentBrowserPushSubscription(): Promise<PushSubscription | null> {

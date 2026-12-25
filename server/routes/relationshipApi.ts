@@ -428,7 +428,7 @@ publicRelationshipRouter.get(
       const limit = Number.isFinite(rawLimit) && rawLimit > 0 ? Math.min(100, Math.floor(rawLimit)) : 25;
       const offset = Number.isFinite(rawOffset) && rawOffset >= 0 ? Math.min(10_000, Math.floor(rawOffset)) : 0;
       const unreadOnly = String(req.query.unreadOnly || '').toLowerCase() === 'true';
-      const [notifData, prefs, devices] = await Promise.all([
+      const [notifData, prefs, devices, pushDiagnostics] = await Promise.all([
         notificationIntelligenceService.listCustomerNotifications(ident.organizationId, ident.customerId, {
           limit,
           offset,
@@ -436,6 +436,7 @@ publicRelationshipRouter.get(
         }),
         universalCommEngine.getNotificationPreferences(ident.systemCtx, ident.customerId),
         webPushService.listActiveSubscriptions(ident.systemCtx, ident.customerId),
+        webPushService.getCustomerPushDiagnostics(ident.systemCtx, ident.customerId),
       ]);
       const vapid = getRuntimeVapidKeys();
       res.setHeader('Cache-Control', 'no-store');
@@ -445,6 +446,8 @@ publicRelationshipRouter.get(
         preferences: prefs,
         activeDeviceCount: devices.length,
         vapidPublicKey: vapid.publicKey,
+        vapidReady: pushDiagnostics.vapidReady,
+        pushDiagnostics,
       });
     } catch (err) {
       handleRelationshipError(res, err, 'Unable to load customer notifications.');
@@ -514,7 +517,10 @@ publicRelationshipRouter.post(
         ...req.body,
         userAgent: req.headers['user-agent'] || null,
       });
-      await universalCommEngine.upsertNotificationPreferences(ident.systemCtx, ident.customerId, { webPushEnabled: true });
+      await universalCommEngine.upsertNotificationPreferences(ident.systemCtx, ident.customerId, {
+        webPushEnabled: true,
+        optedOutAll: false,
+      });
       const now = new Date().toISOString();
       await recordCustomerActivity({
         organizationId: ident.organizationId,
@@ -527,7 +533,16 @@ publicRelationshipRouter.post(
         performedBy: 'customer',
         occurredAt: now,
       });
-      res.status(201).json({ success: true, subscription });
+      res.setHeader('Cache-Control', 'no-store');
+      res.status(201).json({
+        success: true,
+        subscription: {
+          id: subscription.id,
+          deviceLabel: subscription.deviceLabel,
+          status: subscription.status,
+          updatedAt: subscription.updatedAt,
+        },
+      });
     } catch (err) {
       handleRelationshipError(res, err, 'Unable to enable browser notifications.');
     }

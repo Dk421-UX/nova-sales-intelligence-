@@ -122,6 +122,7 @@ const pushTelemetrySchema = z
 
 publicRouter.post(
   '/push-telemetry',
+  rateLimit('public_push_telemetry', 120, 60_000),
   validateBody(pushTelemetrySchema),
   async (req: PublicRequest, res: Response) => {
     try {

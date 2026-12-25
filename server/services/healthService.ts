@@ -3,7 +3,7 @@ import { getPostgresHealth, isPostgresEnabled } from '../db/postgres/index.ts';
 import { getSupabase, getSupabaseAdmin, isSupabaseConfigured } from '../db/supabaseClient.ts';
 import { checkStorageHealth } from './storageService.ts';
 import { isMasterEncryptionKeyConfigured } from './communications/providers/credentialVault.ts';
-import { getWorkerHealthMetricsAsync } from '../workers/commWorker.ts';
+import { getWorkerHealthMetricsAsync, isInProcessCommWorkerRunning } from '../workers/commWorker.ts';
 import { config } from '../config.ts';
 
 export interface HealthReport {
@@ -59,7 +59,7 @@ export async function getSystemHealth(): Promise<HealthReport> {
     const workerMetrics = pgHealth.healthy ? await getWorkerHealthMetricsAsync().catch(() => null) : null;
     const activeWorkers = (workerMetrics?.workers || []).filter(w => w.status === 'RUNNING').length;
     const aiConfigured = Boolean(config.aiApiKey);
-    const inProcessWorker = process.env.ENABLE_IN_PROCESS_COMM_WORKER === 'true';
+    const inProcessWorker = isInProcessCommWorkerRunning() || process.env.ENABLE_IN_PROCESS_COMM_WORKER === 'true';
     return {
       // PostgreSQL is mandatory for the service; storage is an optional
       // readiness dependency but is required for uploads/reports. Keep the
@@ -160,7 +160,7 @@ export async function getSystemHealth(): Promise<HealthReport> {
 
   const workerMetrics = await getWorkerHealthMetricsAsync().catch(() => null);
   const activeWorkers = (workerMetrics?.workers || []).filter(w => w.status === 'RUNNING').length;
-  const inProcessWorker = process.env.ENABLE_IN_PROCESS_COMM_WORKER === 'true';
+  const inProcessWorker = isInProcessCommWorkerRunning() || process.env.ENABLE_IN_PROCESS_COMM_WORKER === 'true';
 
   return {
     status: isHealthy ? (publishedPropertyCount > 0 ? 'healthy' : 'degraded') : 'error',

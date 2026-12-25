@@ -338,9 +338,13 @@ export class DurableCommunicationWorker {
             failed++;
             this.failedCount++;
           }
-        } catch {
+        } catch (err: any) {
           failed++;
           this.failedCount++;
+          console.error(
+            `[CommWorker ${this.workerId}] Unexpected dispatch error for messageId=${msg.id} (channel=${msg.channel}):`,
+            err instanceof Error ? err.message.slice(0, 180) : 'Unknown error'
+          );
         } finally {
           this.activeJobs--;
         }
@@ -368,6 +372,10 @@ export class DurableCommunicationWorker {
         console.error(`[CommWorker ${this.workerId}] Immediate drain error:`, err?.message || err);
       }
     });
+  }
+
+  isRunning(): boolean {
+    return this.running;
   }
 
   start() {
@@ -406,6 +414,10 @@ let activeInProcessWorker: DurableCommunicationWorker | null = null;
 
 export function registerInProcessCommWorker(worker: DurableCommunicationWorker | null): void {
   activeInProcessWorker = worker;
+}
+
+export function isInProcessCommWorkerRunning(): boolean {
+  return Boolean(activeInProcessWorker?.isRunning());
 }
 
 export function triggerInProcessCommWorkerDrain(): void {

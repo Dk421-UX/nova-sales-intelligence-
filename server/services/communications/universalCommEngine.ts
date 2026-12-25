@@ -219,6 +219,34 @@ export function computeExponentialBackoffMs(attemptCount: number, baseMs = 5000,
   return Math.min(maxMs, exp + jitter);
 }
 
+/**
+ * Computes the next retry delay in milliseconds, honoring an upstream HTTP `Retry-After`
+ * header (delta-seconds or HTTP-date parsed by the provider) when present and bounded to `[1s, 1h]`,
+ * with bounded exponential backoff + jitter otherwise.
+ */
+export function computeRetryDelayMs(
+  attemptCount: number,
+  retryAfterSeconds?: number | null,
+  baseMs = 5000,
+  maxMs = 3600_000
+): number {
+  if (typeof retryAfterSeconds === 'number' && Number.isFinite(retryAfterSeconds) && retryAfterSeconds > 0) {
+    const baseDelayMs = Math.min(maxMs, Math.max(1000, Math.round(retryAfterSeconds * 1000)));
+    const smallJitter = Math.floor(Math.random() * Math.min(1000, baseDelayMs * 0.1));
+    return Math.min(maxMs, baseDelayMs + smallJitter);
+  }
+  return computeExponentialBackoffMs(attemptCount, baseMs, maxMs);
+}
+
+function mapNotificationCategoryToPrefKey(categoryRaw?: unknown): keyof NotificationCategoryPreferences {
+  const c = String(categoryRaw || '').toUpperCase();
+  if (c.includes('PROJECT')) return 'projectUpdates';
+  if (c.includes('BOOKING') || c.includes('DOCUMENT') || c.includes('PURCHASE')) return 'bookingUpdates';
+  if (c.includes('APPOINTMENT') || c.includes('REMINDER') || c.includes('VISIT')) return 'appointmentReminders';
+  if (c.includes('ANNOUNCEMENT') || c.includes('PROMOTIONAL') || c.includes('OFFER')) return 'announcements';
+  return 'companyUpdates';
+}
+
 function channelToExecutionChannel(ch: UniversalCommChannel): ExecutionChannelType | null {
   switch (ch) {
     case 'WHATSAPP': return 'WHATSAPP_OFFICIAL';
@@ -345,23 +373,46 @@ export async function evaluateDeterministicSendPolicy(
         if (isWithinQuietHours(pref.quiet_hours_start, pref.quiet_hours_end, input.nowDate || new Date())) {
           return { allowed: false, reasonCode: 'QUIET_HOURS_ACTIVE', reason: `Blocked by customer quiet hours (${pref.quiet_hours_start}–${pref.quiet_hours_end}).` };
         }
-        const maxPerDay = Math.max(1, Number(pref.max_messages_per_day || 5));
+        // Direct browser push alerts (NOTIFICATION / TRANSACTIONAL / RELATIONSHIP_UPDATE) can fan out
+        // to multiple subscribed devices (e.g. Android Chrome + Windows Edge); do not silently drop them
+        // under the strict 5/day cross-channel marketing cap. Keep strict maxPerDay on campaigns & paid channels.
+        const isDirectWebPush =
+          input.channel === 'WEB_PUSH' && input.messageCategory !== 'CAMPAIGN';
+        const maxPerDay = isDirectWebPush
+          ? Math.max(Number(pref.max_messages_per_day || 5) * 10, 50)
+          : Math.max(1, Number(pref.max_messages_per_day || 5));
         const sinceIso = new Date((input.nowDate || new Date()).getTime() - 86_400_000).toISOString();
-        const sentTodayRes = input.excludeMessageId
-          ? await db.query<{ c: string }>(
-              `SELECT COUNT(*)::text AS c FROM comm_outbox_messages
-               WHERE organization_id = $1::uuid AND customer_id = $2
-                 AND status IN ('PENDING','PROCESSING','SENT','DELIVERED')
-                 AND created_at >= $3::timestamptz AND id != $4`,
-              [input.organizationId, input.customerId, sinceIso, input.excludeMessageId]
-            )
-          : await db.query<{ c: string }>(
-              `SELECT COUNT(*)::text AS c FROM comm_outbox_messages
-               WHERE organization_id = $1::uuid AND customer_id = $2
-                 AND status IN ('PENDING','PROCESSING','SENT','DELIVERED')
-                 AND created_at >= $3::timestamptz`,
-              [input.organizationId, input.customerId, sinceIso]
-            );
+        const sentTodayRes = isDirectWebPush
+          ? input.excludeMessageId
+            ? await db.query<{ c: string }>(
+                `SELECT COUNT(*)::text AS c FROM comm_outbox_messages
+                 WHERE organization_id = $1::uuid AND customer_id = $2 AND channel = 'WEB_PUSH'
+                   AND status IN ('PENDING','PROCESSING','SENT','DELIVERED')
+                   AND created_at >= $3::timestamptz AND id != $4`,
+                [input.organizationId, input.customerId, sinceIso, input.excludeMessageId]
+              )
+            : await db.query<{ c: string }>(
+                `SELECT COUNT(*)::text AS c FROM comm_outbox_messages
+                 WHERE organization_id = $1::uuid AND customer_id = $2 AND channel = 'WEB_PUSH'
+                   AND status IN ('PENDING','PROCESSING','SENT','DELIVERED')
+                   AND created_at >= $3::timestamptz`,
+                [input.organizationId, input.customerId, sinceIso]
+              )
+          : input.excludeMessageId
+            ? await db.query<{ c: string }>(
+                `SELECT COUNT(*)::text AS c FROM comm_outbox_messages
+                 WHERE organization_id = $1::uuid AND customer_id = $2
+                   AND status IN ('PENDING','PROCESSING','SENT','DELIVERED')
+                   AND created_at >= $3::timestamptz AND id != $4`,
+                [input.organizationId, input.customerId, sinceIso, input.excludeMessageId]
+              )
+            : await db.query<{ c: string }>(
+                `SELECT COUNT(*)::text AS c FROM comm_outbox_messages
+                 WHERE organization_id = $1::uuid AND customer_id = $2
+                   AND status IN ('PENDING','PROCESSING','SENT','DELIVERED')
+                   AND created_at >= $3::timestamptz`,
+                [input.organizationId, input.customerId, sinceIso]
+              );
         if (Number(sentTodayRes.rows[0]?.c || 0) >= maxPerDay) {
           return { allowed: false, reasonCode: 'FREQUENCY_LIMIT_EXCEEDED', reason: `Daily frequency limit (${maxPerDay}/day) reached for customer.` };
         }
@@ -465,22 +516,40 @@ export async function evaluateDeterministicSendPolicy(
       if (isWithinQuietHours(pref.quiet_hours_start, pref.quiet_hours_end, input.nowDate || new Date())) {
         return { allowed: false, reasonCode: 'QUIET_HOURS_ACTIVE', reason: `Blocked by customer quiet hours (${pref.quiet_hours_start}–${pref.quiet_hours_end}).` };
       }
-      const maxPerDay = Math.max(1, Number(pref.max_messages_per_day || 5));
+      const isDirectWebPush =
+        input.channel === 'WEB_PUSH' && input.messageCategory !== 'CAMPAIGN';
+      const maxPerDay = isDirectWebPush
+        ? Math.max(Number(pref.max_messages_per_day || 5) * 10, 50)
+        : Math.max(1, Number(pref.max_messages_per_day || 5));
       const sinceIso = new Date((input.nowDate || new Date()).getTime() - 86_400_000).toISOString();
       const sentToday = (
-        input.excludeMessageId
-          ? db
-              .prepare(
-                `SELECT COUNT(*) AS c FROM comm_outbox_messages
-                 WHERE organization_id = ? AND customer_id = ? AND status IN ('PENDING','PROCESSING','SENT','DELIVERED') AND created_at >= ? AND id != ?`
-              )
-              .get(input.organizationId, input.customerId, sinceIso, input.excludeMessageId)
-          : db
-              .prepare(
-                `SELECT COUNT(*) AS c FROM comm_outbox_messages
-                 WHERE organization_id = ? AND customer_id = ? AND status IN ('PENDING','PROCESSING','SENT','DELIVERED') AND created_at >= ?`
-              )
-              .get(input.organizationId, input.customerId, sinceIso)
+        isDirectWebPush
+          ? input.excludeMessageId
+            ? db
+                .prepare(
+                  `SELECT COUNT(*) AS c FROM comm_outbox_messages
+                   WHERE organization_id = ? AND customer_id = ? AND channel = 'WEB_PUSH' AND status IN ('PENDING','PROCESSING','SENT','DELIVERED') AND created_at >= ? AND id != ?`
+                )
+                .get(input.organizationId, input.customerId, sinceIso, input.excludeMessageId)
+            : db
+                .prepare(
+                  `SELECT COUNT(*) AS c FROM comm_outbox_messages
+                   WHERE organization_id = ? AND customer_id = ? AND channel = 'WEB_PUSH' AND status IN ('PENDING','PROCESSING','SENT','DELIVERED') AND created_at >= ?`
+                )
+                .get(input.organizationId, input.customerId, sinceIso)
+          : input.excludeMessageId
+            ? db
+                .prepare(
+                  `SELECT COUNT(*) AS c FROM comm_outbox_messages
+                   WHERE organization_id = ? AND customer_id = ? AND status IN ('PENDING','PROCESSING','SENT','DELIVERED') AND created_at >= ? AND id != ?`
+                )
+                .get(input.organizationId, input.customerId, sinceIso, input.excludeMessageId)
+            : db
+                .prepare(
+                  `SELECT COUNT(*) AS c FROM comm_outbox_messages
+                   WHERE organization_id = ? AND customer_id = ? AND status IN ('PENDING','PROCESSING','SENT','DELIVERED') AND created_at >= ?`
+                )
+                .get(input.organizationId, input.customerId, sinceIso)
       ) as { c: number };
       if (Number(sentToday?.c || 0) >= maxPerDay) {
         return { allowed: false, reasonCode: 'FREQUENCY_LIMIT_EXCEEDED', reason: `Daily frequency limit (${maxPerDay}/day) reached for customer.` };
@@ -1407,6 +1476,7 @@ export const universalCommEngine = {
     let accepted = false;
     let providerMessageId: string | null = null;
     let failureClass: 'RETRYABLE' | 'NON_RETRYABLE' | 'UNCERTAIN' = 'NON_RETRYABLE';
+    let retryAfterSeconds: number | null = null;
     let errorCode: string | null = null;
     let errorMessage: string | null = null;
 
@@ -1449,10 +1519,27 @@ export const universalCommEngine = {
         title: msg.subject || 'Notification',
         body: msg.bodyText,
         url: typeof msg.payload?.deepLink === 'string' ? msg.payload.deepLink : null,
-        tag: typeof msg.payload?.updateId === 'string' ? `upd:${msg.payload.updateId}` : `notif:${msg.id}`,
+        tag:
+          typeof msg.payload?.tag === 'string' && msg.payload.tag.trim()
+            ? msg.payload.tag.trim()
+            : typeof msg.payload?.updateId === 'string'
+              ? `upd:${msg.payload.updateId}`
+              : typeof msg.payload?.notificationId === 'string'
+                ? `notif:${msg.payload.notificationId}`
+                : `msg:${msg.id}`,
         icon: typeof msg.payload?.icon === 'string' ? msg.payload.icon : null,
+        badge: typeof msg.payload?.badge === 'string' ? msg.payload.badge : null,
         category: typeof msg.payload?.category === 'string' ? msg.payload.category : null,
         playSound: Boolean(msg.payload?.playSound),
+        requireInteraction: Boolean(
+          msg.payload?.requireInteraction ||
+            msg.payload?.priority === 'CRITICAL' ||
+            msg.payload?.priority === 'URGENT'
+        ),
+        timestamp:
+          typeof msg.payload?.timestamp === 'number' && Number.isFinite(msg.payload.timestamp)
+            ? msg.payload.timestamp
+            : Date.parse(msg.createdAt) || Date.now(),
         urgency: 'high',
         telemetryToken,
         isMock: (process.env.NODE_ENV === 'test' && !opts?.fetchImpl) || msg.providerName.includes('mock'),
@@ -1462,6 +1549,7 @@ export const universalCommEngine = {
       pushExpired = Boolean(res.invalidSubscription || res.pushDeliveryStatus === 'EXPIRED');
       providerMessageId = res.providerMessageId;
       failureClass = res.failureClass || 'NON_RETRYABLE';
+      retryAfterSeconds = res.retryAfterSeconds ?? null;
       errorCode = res.errorCode || null;
       errorMessage = res.errorMessage || null;
     } else if (msg.channel === 'EMAIL') {
@@ -1650,12 +1738,29 @@ export const universalCommEngine = {
             );
 
             const delStatus = msg.channel === 'WEB_PUSH' ? 'ACCEPTED_BY_PUSH_SERVICE' : 'SENT';
-            await db.query(
-              `UPDATE business_update_deliveries
-               SET delivery_status = $1, provider_message_id = COALESCE($2, provider_message_id), error_message = NULL, updated_at = $3::timestamptz
-               WHERE organization_id = $4::uuid AND outbox_message_id = $5`,
-              [delStatus, providerMessageId, now, msg.organizationId, msg.id]
-            );
+            const linkedUpdateId =
+              typeof msg.payload?.updateId === 'string' && msg.payload.updateId.trim()
+                ? msg.payload.updateId.trim()
+                : null;
+            if (linkedUpdateId && msg.customerId) {
+              await db.query(
+                `UPDATE business_update_deliveries
+                 SET delivery_status = $1, provider_message_id = COALESCE($2, provider_message_id), error_message = NULL, updated_at = $3::timestamptz
+                 WHERE organization_id = $4::uuid
+                   AND (
+                     outbox_message_id = $5
+                     OR (update_id = $6 AND customer_id = $7 AND channel = $8)
+                   )`,
+                [delStatus, providerMessageId, now, msg.organizationId, msg.id, linkedUpdateId, msg.customerId, msg.channel]
+              );
+            } else {
+              await db.query(
+                `UPDATE business_update_deliveries
+                 SET delivery_status = $1, provider_message_id = COALESCE($2, provider_message_id), error_message = NULL, updated_at = $3::timestamptz
+                 WHERE organization_id = $4::uuid AND outbox_message_id = $5`,
+                [delStatus, providerMessageId, now, msg.organizationId, msg.id]
+              );
+            }
             await db.query(
               `UPDATE comm_distribution_items
                SET status = 'PROVIDER_ACCEPTED', provider_message_id = COALESCE($1, provider_message_id), error_message = NULL, updated_at = $2::timestamptz
@@ -1698,7 +1803,8 @@ export const universalCommEngine = {
 
       const canRetry = failureClass === 'RETRYABLE' && nextAttempt < msg.maxAttempts;
       const finalStatus: OutboxMessageStatus = canRetry ? 'RETRY_WAIT' : 'FAILED';
-      const nextRetryAt = canRetry ? new Date(Date.now() + computeExponentialBackoffMs(nextAttempt)).toISOString() : null;
+      const retryDelayMs = canRetry ? computeRetryDelayMs(nextAttempt, retryAfterSeconds) : 0;
+      const nextRetryAt = canRetry ? new Date(Date.now() + retryDelayMs).toISOString() : null;
       const deadLetteredAt = !canRetry ? now : null;
 
       await withPostgresTransaction(
@@ -1724,7 +1830,12 @@ export const universalCommEngine = {
           );
           const rejectedMeta =
             msg.channel === 'WEB_PUSH'
-              ? JSON.stringify({ telemetryEvent: 'PUSH_PROVIDER_REJECTED', errorCode, expired: pushExpired })
+              ? JSON.stringify({
+                  telemetryEvent: 'PUSH_PROVIDER_REJECTED',
+                  errorCode,
+                  expired: pushExpired,
+                  ...(retryAfterSeconds ? { retryAfterSeconds } : {}),
+                })
               : '{}';
           await db.query(
             `INSERT INTO comm_outbox_events (id, organization_id, message_id, previous_status, new_status, event_source, detail, metadata_json, created_at)
@@ -1735,19 +1846,68 @@ export const universalCommEngine = {
               msg.id,
               finalStatus,
               canRetry
-                ? `Retryable failure (${errorCode}); scheduled retry #${nextAttempt} at ${nextRetryAt}`
+                ? `Retryable failure (${errorCode}${retryAfterSeconds ? `, Retry-After=${retryAfterSeconds}s` : ''}); scheduled retry #${nextAttempt} at ${nextRetryAt}`
                 : `Dead-lettered after ${nextAttempt} attempt(s): ${errorMessage}`,
               rejectedMeta,
               now,
             ]
           );
-          const delStatus = pushExpired ? 'EXPIRED' : finalStatus === 'RETRY_WAIT' ? 'QUEUED' : 'FAILED';
-          await db.query(
-            `UPDATE business_update_deliveries
-             SET delivery_status = $1, error_message = $2, updated_at = $3::timestamptz
-             WHERE organization_id = $4::uuid AND outbox_message_id = $5`,
-            [delStatus, errorMessage || errorCode || 'Delivery failed', now, msg.organizationId, msg.id]
-          );
+          let delStatus = pushExpired ? 'EXPIRED' : finalStatus === 'RETRY_WAIT' ? 'QUEUED' : 'FAILED';
+          const linkedUpdateIdFail =
+            typeof msg.payload?.updateId === 'string' && msg.payload.updateId.trim()
+              ? msg.payload.updateId.trim()
+              : null;
+          let siblingSucceededOrPending = { succeeded: 0, pending: 0 };
+          if (msg.channel === 'WEB_PUSH' && linkedUpdateIdFail && msg.customerId) {
+            const sibRes = await db.query<{ succeeded: string; pending: string }>(
+              `SELECT
+                 COALESCE(SUM(CASE WHEN status IN ('SENT', 'DELIVERED') THEN 1 ELSE 0 END), 0)::text AS succeeded,
+                 COALESCE(SUM(CASE WHEN status IN ('PENDING', 'PROCESSING', 'RETRY_WAIT') THEN 1 ELSE 0 END), 0)::text AS pending
+               FROM comm_outbox_messages
+               WHERE organization_id = $1::uuid AND customer_id = $2 AND channel = 'WEB_PUSH'
+                 AND id <> $3 AND payload_json->>'updateId' = $4`,
+              [msg.organizationId, msg.customerId, msg.id, linkedUpdateIdFail]
+            );
+            siblingSucceededOrPending = {
+              succeeded: Number(sibRes.rows[0]?.succeeded || 0),
+              pending: Number(sibRes.rows[0]?.pending || 0),
+            };
+          }
+          if (siblingSucceededOrPending.succeeded === 0) {
+            if (siblingSucceededOrPending.pending > 0) {
+              delStatus = 'QUEUED';
+            }
+            if (linkedUpdateIdFail && msg.customerId) {
+              await db.query(
+                `UPDATE business_update_deliveries
+                 SET delivery_status = $1, error_message = $2, updated_at = $3::timestamptz
+                 WHERE organization_id = $4::uuid
+                   AND (
+                     outbox_message_id = $5
+                     OR (update_id = $6 AND customer_id = $7 AND channel = $8)
+                   )
+                   AND delivery_status NOT IN ('ACCEPTED_BY_PUSH_SERVICE', 'SENT', 'DELIVERED')`,
+                [
+                  delStatus,
+                  siblingSucceededOrPending.pending > 0 ? null : (errorMessage || errorCode || 'Delivery failed'),
+                  now,
+                  msg.organizationId,
+                  msg.id,
+                  linkedUpdateIdFail,
+                  msg.customerId,
+                  msg.channel,
+                ]
+              );
+            } else {
+              await db.query(
+                `UPDATE business_update_deliveries
+                 SET delivery_status = $1, error_message = $2, updated_at = $3::timestamptz
+                 WHERE organization_id = $4::uuid AND outbox_message_id = $5
+                   AND delivery_status NOT IN ('ACCEPTED_BY_PUSH_SERVICE', 'SENT', 'DELIVERED')`,
+                [delStatus, errorMessage || errorCode || 'Delivery failed', now, msg.organizationId, msg.id]
+              );
+            }
+          }
           await db.query(
             `UPDATE comm_distribution_items
              SET status = $1, error_message = $2, updated_at = $3::timestamptz
@@ -1773,6 +1933,11 @@ export const universalCommEngine = {
           }
         }
       );
+      if (finalStatus === 'FAILED' && msg.channel === 'WEB_PUSH' && msg.customerId) {
+        try {
+          await this.evaluateAndEnqueueSmartFallback(msg);
+        } catch {}
+      }
       return { finalStatus, providerMessageId: null };
     }
 
@@ -1803,11 +1968,27 @@ export const universalCommEngine = {
         // Synchronize linked business_update_deliveries & Customer 360 timeline without duplicating events
         try {
           const delStatus = msg.channel === 'WEB_PUSH' ? 'ACCEPTED_BY_PUSH_SERVICE' : 'SENT';
-          db.prepare(
-            `UPDATE business_update_deliveries
-             SET delivery_status = ?, provider_message_id = COALESCE(?, provider_message_id), error_message = NULL, updated_at = ?
-             WHERE organization_id = ? AND outbox_message_id = ?`
-          ).run(delStatus, providerMessageId, now, msg.organizationId, msg.id);
+          const linkedUpdateId =
+            typeof msg.payload?.updateId === 'string' && msg.payload.updateId.trim()
+              ? msg.payload.updateId.trim()
+              : null;
+          if (linkedUpdateId && msg.customerId) {
+            db.prepare(
+              `UPDATE business_update_deliveries
+               SET delivery_status = ?, provider_message_id = COALESCE(?, provider_message_id), error_message = NULL, updated_at = ?
+               WHERE organization_id = ?
+                 AND (
+                   outbox_message_id = ?
+                   OR (update_id = ? AND customer_id = ? AND channel = ?)
+                 )`
+            ).run(delStatus, providerMessageId, now, msg.organizationId, msg.id, linkedUpdateId, msg.customerId, msg.channel);
+          } else {
+            db.prepare(
+              `UPDATE business_update_deliveries
+               SET delivery_status = ?, provider_message_id = COALESCE(?, provider_message_id), error_message = NULL, updated_at = ?
+               WHERE organization_id = ? AND outbox_message_id = ?`
+            ).run(delStatus, providerMessageId, now, msg.organizationId, msg.id);
+          }
 
           db.prepare(
             `UPDATE comm_distribution_items
@@ -1854,7 +2035,8 @@ export const universalCommEngine = {
 
     const canRetry = failureClass === 'RETRYABLE' && nextAttempt < msg.maxAttempts;
     const finalStatus: OutboxMessageStatus = canRetry ? 'RETRY_WAIT' : 'FAILED';
-    const nextRetryAt = canRetry ? new Date(Date.now() + computeExponentialBackoffMs(nextAttempt)).toISOString() : null;
+    const retryDelayMs = canRetry ? computeRetryDelayMs(nextAttempt, retryAfterSeconds) : 0;
+    const nextRetryAt = canRetry ? new Date(Date.now() + retryDelayMs).toISOString() : null;
     const deadLetteredAt = !canRetry ? now : null;
 
     db.transaction(() => {
@@ -1882,21 +2064,74 @@ export const universalCommEngine = {
         newStatus: finalStatus,
         eventSource: 'WORKER_DISPATCH',
         detail: canRetry
-          ? `Retryable failure (${errorCode}); scheduled retry #${nextAttempt} at ${nextRetryAt}`
+          ? `Retryable failure (${errorCode}${retryAfterSeconds ? `, Retry-After=${retryAfterSeconds}s` : ''}); scheduled retry #${nextAttempt} at ${nextRetryAt}`
           : `Dead-lettered after ${nextAttempt} attempt(s): ${errorMessage}`,
         metadata:
           msg.channel === 'WEB_PUSH'
-            ? { telemetryEvent: 'PUSH_PROVIDER_REJECTED', errorCode, expired: pushExpired }
+            ? {
+                telemetryEvent: 'PUSH_PROVIDER_REJECTED',
+                errorCode,
+                expired: pushExpired,
+                ...(retryAfterSeconds ? { retryAfterSeconds } : {}),
+              }
             : undefined,
       });
 
       try {
-        const delStatus = pushExpired ? 'EXPIRED' : finalStatus === 'RETRY_WAIT' ? 'QUEUED' : 'FAILED';
-        db.prepare(
-          `UPDATE business_update_deliveries
-           SET delivery_status = ?, error_message = ?, updated_at = ?
-           WHERE organization_id = ? AND outbox_message_id = ?`
-        ).run(delStatus, errorMessage || errorCode || 'Delivery failed', now, msg.organizationId, msg.id);
+        let delStatus = pushExpired ? 'EXPIRED' : finalStatus === 'RETRY_WAIT' ? 'QUEUED' : 'FAILED';
+        const linkedUpdateIdFail =
+          typeof msg.payload?.updateId === 'string' && msg.payload.updateId.trim()
+            ? msg.payload.updateId.trim()
+            : null;
+        let siblingSucceeded = 0;
+        let siblingPending = 0;
+        if (msg.channel === 'WEB_PUSH' && linkedUpdateIdFail && msg.customerId) {
+          const sibRow = db
+            .prepare(
+              `SELECT
+                 COALESCE(SUM(CASE WHEN status IN ('SENT', 'DELIVERED') THEN 1 ELSE 0 END), 0) AS succeeded,
+                 COALESCE(SUM(CASE WHEN status IN ('PENDING', 'PROCESSING', 'RETRY_WAIT') THEN 1 ELSE 0 END), 0) AS pending
+               FROM comm_outbox_messages
+               WHERE organization_id = ? AND customer_id = ? AND channel = 'WEB_PUSH'
+                 AND id != ? AND payload_json LIKE ?`
+            )
+            .get(msg.organizationId, msg.customerId, msg.id, `%"updateId":"${linkedUpdateIdFail}"%`) as any;
+          siblingSucceeded = Number(sibRow?.succeeded || 0);
+          siblingPending = Number(sibRow?.pending || 0);
+        }
+        if (siblingSucceeded === 0) {
+          if (siblingPending > 0) {
+            delStatus = 'QUEUED';
+          }
+          if (linkedUpdateIdFail && msg.customerId) {
+            db.prepare(
+              `UPDATE business_update_deliveries
+               SET delivery_status = ?, error_message = ?, updated_at = ?
+               WHERE organization_id = ?
+                 AND (
+                   outbox_message_id = ?
+                   OR (update_id = ? AND customer_id = ? AND channel = ?)
+                 )
+                 AND delivery_status NOT IN ('ACCEPTED_BY_PUSH_SERVICE', 'SENT', 'DELIVERED')`
+            ).run(
+              delStatus,
+              siblingPending > 0 ? null : (errorMessage || errorCode || 'Delivery failed'),
+              now,
+              msg.organizationId,
+              msg.id,
+              linkedUpdateIdFail,
+              msg.customerId,
+              msg.channel
+            );
+          } else {
+            db.prepare(
+              `UPDATE business_update_deliveries
+               SET delivery_status = ?, error_message = ?, updated_at = ?
+               WHERE organization_id = ? AND outbox_message_id = ?
+                 AND delivery_status NOT IN ('ACCEPTED_BY_PUSH_SERVICE', 'SENT', 'DELIVERED')`
+            ).run(delStatus, errorMessage || errorCode || 'Delivery failed', now, msg.organizationId, msg.id);
+          }
+        }
 
         db.prepare(
           `UPDATE comm_distribution_items
@@ -1923,7 +2158,294 @@ export const universalCommEngine = {
       } catch {}
     })();
 
+    if (finalStatus === 'FAILED' && msg.channel === 'WEB_PUSH' && msg.customerId) {
+      try {
+        await this.evaluateAndEnqueueSmartFallback(msg);
+      } catch {}
+    }
+
     return { finalStatus, providerMessageId: null };
+  },
+
+  /**
+   * Stage 3 Phase 4 — Strictly consent-gated, idempotent Smart Fallback (EMAIL -> WHATSAPP).
+   * Fires ONLY when a customer WEB_PUSH notification reaches terminal FAILED state AND:
+   * 1. Zero sibling WEB_PUSH devices for the same logical notification succeeded or remain PENDING/PROCESSING/RETRY_WAIT.
+   * 2. Customer is active, not opted_out_all, and allows the notification category.
+   * 3. Candidate channel (EMAIL or WHATSAPP) is configured and enabled in tenant `comm_provider_configs`
+   *    (and non-mock in non-test environments).
+   * 4. Customer has explicit OPTED_IN consent in `customer_comm_consents` and no OPTED_OUT/SUPPRESSED status.
+   * 5. Deterministic idempotency key `fallback:<logicalEventKey>` prevents duplicate fallback across retries/devices.
+   * Never claims fallback delivery succeeded before actual provider dispatch & acceptance.
+   */
+  async evaluateAndEnqueueSmartFallback(
+    failedPushMsg: OutboxMessageRecord,
+    opts?: { allowMockProviderInTest?: boolean }
+  ): Promise<{
+    triggered: boolean;
+    channel: 'EMAIL' | 'WHATSAPP' | null;
+    fallbackOutboxMessageId: string | null;
+    deduplicated: boolean;
+    reason: string;
+  }> {
+    if (
+      failedPushMsg.channel !== 'WEB_PUSH' ||
+      !failedPushMsg.customerId ||
+      failedPushMsg.payload?.isFallback === true ||
+      failedPushMsg.payload?.isTestCampaign === true ||
+      failedPushMsg.messageCategory === 'STAFF_NOTIFICATION'
+    ) {
+      return { triggered: false, channel: null, fallbackOutboxMessageId: null, deduplicated: false, reason: 'NOT_ELIGIBLE_MESSAGE_TYPE' };
+    }
+
+    const orgId = failedPushMsg.organizationId;
+    const customerId = failedPushMsg.customerId;
+    const notifId =
+      typeof failedPushMsg.payload?.notificationId === 'string' && failedPushMsg.payload.notificationId.trim()
+        ? failedPushMsg.payload.notificationId.trim()
+        : null;
+    const updateId =
+      typeof failedPushMsg.payload?.updateId === 'string' && failedPushMsg.payload.updateId.trim()
+        ? failedPushMsg.payload.updateId.trim()
+        : null;
+    const logicalKey = notifId ? `notif:${notifId}` : updateId ? `upd:${updateId}:${customerId}` : `msg:${failedPushMsg.id}`;
+    const fallbackIdemKey = `fallback:${logicalKey}`;
+
+    const sysCtx: ScopeContext = {
+      organizationId: orgId,
+      userId: 'system_fallback',
+      membershipId: 'system_fallback',
+      membershipVersion: 1,
+      requestId: `fb_${failedPushMsg.id}`,
+      roleKeys: ['SYSTEM'],
+      permissions: ['org:read', 'projects:write'],
+      source: 'system',
+    };
+
+    // Gate 1: Verify NO sibling WEB_PUSH device succeeded or is still pending/retrying for the same logical event
+    let siblingActiveOrSucceeded = 0;
+    let existingFallbackRow: { id: string; channel: string } | null = null;
+    if (isPostgresEnabled()) {
+      await withPostgresTransaction({ readOnly: true, tenantContext: { source: 'system', organizationId: orgId } }, async db => {
+        const fbRes = await db.query<{ id: string; channel: string }>(
+          `SELECT id, channel FROM comm_outbox_messages WHERE organization_id = $1::uuid AND idempotency_key = $2 LIMIT 1`,
+          [orgId, fallbackIdemKey]
+        );
+        existingFallbackRow = fbRes.rows[0] || null;
+        if (notifId || updateId) {
+          const sibRes = await db.query<{ c: string }>(
+            `SELECT COUNT(*)::text AS c FROM comm_outbox_messages
+             WHERE organization_id = $1::uuid AND customer_id = $2 AND channel = 'WEB_PUSH'
+               AND status IN ('SENT', 'DELIVERED', 'PENDING', 'PROCESSING', 'RETRY_WAIT')
+               AND (
+                 ($3::text IS NOT NULL AND payload_json->>'notificationId' = $3)
+                 OR ($4::text IS NOT NULL AND payload_json->>'updateId' = $4)
+               )`,
+            [orgId, customerId, notifId, updateId]
+          );
+          siblingActiveOrSucceeded = Number(sibRes.rows[0]?.c || 0);
+        }
+      });
+    } else {
+      const db = getDb();
+      existingFallbackRow =
+        (db
+          .prepare(`SELECT id, channel FROM comm_outbox_messages WHERE organization_id = ? AND idempotency_key = ? LIMIT 1`)
+          .get(orgId, fallbackIdemKey) as { id: string; channel: string } | undefined) || null;
+      if (notifId || updateId) {
+        const patterns: string[] = [];
+        const params: unknown[] = [orgId, customerId];
+        if (notifId) {
+          patterns.push(`payload_json LIKE ?`);
+          params.push(`%"notificationId":"${notifId}"%`);
+        }
+        if (updateId) {
+          patterns.push(`payload_json LIKE ?`);
+          params.push(`%"updateId":"${updateId}"%`);
+        }
+        const sib = db
+          .prepare(
+            `SELECT COUNT(*) AS c FROM comm_outbox_messages
+             WHERE organization_id = ? AND customer_id = ? AND channel = 'WEB_PUSH'
+               AND status IN ('SENT', 'DELIVERED', 'PENDING', 'PROCESSING', 'RETRY_WAIT')
+               AND (${patterns.join(' OR ')})`
+          )
+          .get(...params) as { c: number };
+        siblingActiveOrSucceeded = Number(sib?.c || 0);
+      }
+    }
+
+    if (existingFallbackRow) {
+      return {
+        triggered: false,
+        channel: (existingFallbackRow.channel === 'EMAIL' || existingFallbackRow.channel === 'WHATSAPP'
+          ? existingFallbackRow.channel
+          : null),
+        fallbackOutboxMessageId: existingFallbackRow.id,
+        deduplicated: true,
+        reason: 'FALLBACK_ALREADY_QUEUED',
+      };
+    }
+
+    if (siblingActiveOrSucceeded > 0) {
+      return {
+        triggered: false,
+        channel: null,
+        fallbackOutboxMessageId: null,
+        deduplicated: false,
+        reason: 'OTHER_PUSH_DEVICE_SUCCEEDED_OR_PENDING',
+      };
+    }
+
+    // Gate 2: Check customer notification preferences & category eligibility
+    const prefs = await this.getNotificationPreferences(sysCtx, customerId);
+    if (prefs.optedOutAll) {
+      return { triggered: false, channel: null, fallbackOutboxMessageId: null, deduplicated: false, reason: 'CUSTOMER_OPTED_OUT_ALL' };
+    }
+    const catKey = mapNotificationCategoryToPrefKey(failedPushMsg.payload?.category);
+    if (prefs.categoryPreferences && prefs.categoryPreferences[catKey] === false) {
+      return { triggered: false, channel: null, fallbackOutboxMessageId: null, deduplicated: false, reason: 'CATEGORY_DISABLED_BY_CUSTOMER' };
+    }
+
+    // Gate 3 & 4: Evaluate candidate channels (EMAIL first, then WHATSAPP) requiring:
+    //   - enabled customer preference
+    //   - enabled tenant provider config (non-mock in production)
+    //   - explicit OPTED_IN consent in customer_comm_consents (no OPTED_OUT/SUPPRESSED)
+    //   - valid customer contact address
+    const candidates: Array<'EMAIL' | 'WHATSAPP'> = ['EMAIL', 'WHATSAPP'];
+    for (const ch of candidates) {
+      if (ch === 'EMAIL' && !prefs.emailEnabled) continue;
+      if (ch === 'WHATSAPP' && !prefs.whatsappEnabled) continue;
+
+      const cfg = await loadTenantProviderConfig(orgId, ch);
+      const allowMock = process.env.NODE_ENV === 'test' && opts?.allowMockProviderInTest !== false;
+      if (!cfg || !cfg.isEnabled || (cfg.isMock && !allowMock)) {
+        continue;
+      }
+
+      const aliases = ch === 'EMAIL' ? ['EMAIL', 'EMAIL_SMTP'] : ['WHATSAPP', 'WHATSAPP_OFFICIAL'];
+      let hasExplicitConsent = false;
+      let contactAddress: string | null = null;
+
+      if (isPostgresEnabled()) {
+        await withPostgresTransaction({ readOnly: true, tenantContext: { source: 'system', organizationId: orgId } }, async db => {
+          const consRes = await db.query<{ consent_status: string }>(
+            `SELECT consent_status FROM customer_comm_consents
+             WHERE organization_id = $1::uuid AND customer_id = $2 AND UPPER(channel_type) = ANY($3::text[])`,
+            [orgId, customerId, aliases]
+          );
+          const statuses = consRes.rows.map(r => String(r.consent_status || '').toUpperCase());
+          hasExplicitConsent =
+            statuses.includes('OPTED_IN') && !statuses.includes('OPTED_OUT') && !statuses.includes('SUPPRESSED');
+          if (!hasExplicitConsent) return;
+          const contactTypes = ch === 'EMAIL' ? ['EMAIL', 'ALTERNATE_EMAIL'] : ['PHONE', 'ALTERNATE_PHONE'];
+          const ctRes = await db.query<{ v?: string }>(
+            `SELECT COALESCE(normalized_value, raw_value) AS v FROM customer_contacts
+             WHERE organization_id = $1::uuid AND customer_id = $2 AND contact_type = ANY($3::text[])
+             ORDER BY is_primary DESC, created_at ASC LIMIT 1`,
+            [orgId, customerId, contactTypes]
+          );
+          contactAddress = ctRes.rows[0]?.v ? String(ctRes.rows[0].v).trim() : null;
+        });
+      } else {
+        const db = getDb();
+        const ph = aliases.map(() => '?').join(',');
+        const consRows = db
+          .prepare(
+            `SELECT consent_status FROM customer_comm_consents
+             WHERE organization_id = ? AND customer_id = ? AND UPPER(channel_type) IN (${ph})`
+          )
+          .all(orgId, customerId, ...aliases) as Array<{ consent_status: string }>;
+        const statuses = consRows.map(r => String(r.consent_status || '').toUpperCase());
+        hasExplicitConsent =
+          statuses.includes('OPTED_IN') && !statuses.includes('OPTED_OUT') && !statuses.includes('SUPPRESSED');
+        if (hasExplicitConsent) {
+          const contactTypes = ch === 'EMAIL' ? ['EMAIL', 'ALTERNATE_EMAIL'] : ['PHONE', 'ALTERNATE_PHONE'];
+          const ctRow = db
+            .prepare(
+              `SELECT COALESCE(normalized_value, raw_value) AS v FROM customer_contacts
+               WHERE organization_id = ? AND customer_id = ? AND contact_type IN (?, ?)
+               ORDER BY is_primary DESC, created_at ASC LIMIT 1`
+            )
+            .get(orgId, customerId, contactTypes[0], contactTypes[1]) as { v?: string } | undefined;
+          contactAddress = ctRow?.v ? String(ctRow.v).trim() : null;
+        }
+      }
+
+      if (!hasExplicitConsent || !contactAddress) continue;
+
+      const enq = await this.enqueueMessage(sysCtx, {
+        customerId,
+        channel: ch,
+        providerName: cfg.providerName,
+        messageCategory: 'NOTIFICATION',
+        recipientAddress: contactAddress,
+        subject: failedPushMsg.subject || 'Important Update',
+        bodyText: failedPushMsg.bodyText,
+        payload: {
+          isFallback: true,
+          fallbackForNotificationId: notifId,
+          fallbackForOutboxMessageId: failedPushMsg.id,
+          fallbackReason: 'ALL_PUSH_DEVICES_TERMINALLY_FAILED',
+          deepLink: typeof failedPushMsg.payload?.deepLink === 'string' ? failedPushMsg.payload.deepLink : null,
+          category: typeof failedPushMsg.payload?.category === 'string' ? failedPushMsg.payload.category : null,
+        },
+        idempotencyKey: fallbackIdemKey,
+      });
+
+      if (enq.suppressed) {
+        continue;
+      }
+
+      const evNow = new Date().toISOString();
+      try {
+        if (isPostgresEnabled()) {
+          await withPostgresTransaction({ tenantContext: { source: 'system', organizationId: orgId } }, async db => {
+            await db.query(
+              `INSERT INTO comm_outbox_events (id, organization_id, message_id, previous_status, new_status, event_source, provider_event_id, detail, metadata_json, created_at)
+               VALUES ($1, $2::uuid, $3, 'FAILED', 'FALLBACK_QUEUED', 'FALLBACK_ENGINE', $4, $5, $6::jsonb, $7::timestamptz)
+               ON CONFLICT (organization_id, provider_event_id) WHERE provider_event_id IS NOT NULL DO NOTHING`,
+              [
+                `coev_${crypto.randomUUID().slice(0, 12)}`,
+                orgId,
+                failedPushMsg.id,
+                `fbq:${fallbackIdemKey}`,
+                `Queued ${ch} fallback message (${enq.message.id}) after terminal push failure; delivery awaits provider acceptance.`,
+                JSON.stringify({ fallbackChannel: ch, fallbackOutboxMessageId: enq.message.id }),
+                evNow,
+              ]
+            );
+          });
+        } else {
+          recordEventSqlite(getDb(), {
+            organizationId: orgId,
+            messageId: failedPushMsg.id,
+            previousStatus: 'FAILED',
+            newStatus: 'FALLBACK_QUEUED',
+            eventSource: 'FALLBACK_ENGINE',
+            providerEventId: `fbq:${fallbackIdemKey}`,
+            detail: `Queued ${ch} fallback message (${enq.message.id}) after terminal push failure; delivery awaits provider acceptance.`,
+            metadata: { fallbackChannel: ch, fallbackOutboxMessageId: enq.message.id },
+          });
+        }
+      } catch {}
+
+      return {
+        triggered: !enq.deduplicated,
+        channel: ch,
+        fallbackOutboxMessageId: enq.message.id,
+        deduplicated: enq.deduplicated,
+        reason: enq.deduplicated ? 'FALLBACK_ALREADY_QUEUED' : `FALLBACK_QUEUED_${ch}`,
+      };
+    }
+
+    return {
+      triggered: false,
+      channel: null,
+      fallbackOutboxMessageId: null,
+      deduplicated: false,
+      reason: 'NO_ELIGIBLE_CONFIGURED_CONSENTED_FALLBACK_CHANNEL',
+    };
   },
 
   /**
