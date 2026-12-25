@@ -31,7 +31,7 @@ export interface WsTicketRecord {
 }
 
 export interface ConnectRealtimeEvent {
-  type: 'message.created' | 'conversation.updated' | 'presence.viewing' | 'notification.created';
+  type: 'message.created' | 'conversation.updated' | 'presence.viewing' | 'notification.created' | 'notification.updated';
   organizationId: string;
   audience: 'STAFF_ONLY' | 'STAFF_AND_CUSTOMER';
   customerId?: string | null;
@@ -53,18 +53,324 @@ interface AuthenticatedSocket {
 }
 
 const PG_NOTIFY_CHANNEL = 'viyaan_connect_events';
+const PG_RECONNECT_INITIAL_DELAY_MS = 1_000;
+const PG_RECONNECT_MAX_DELAY_MS = 30_000;
 const TICKET_TTL_MS = 30_000;
 const MAX_CONNECTIONS_PER_SUBJECT = 5;
 const MAX_PAYLOAD_BYTES = 16 * 1024;
 const SOCKET_RATE_MAX = 20;
 const SOCKET_RATE_WINDOW_MS = 10_000;
 
+export type PgListenBridgeState =
+  | 'DISABLED'
+  | 'CONNECTING'
+  | 'CONNECTED'
+  | 'RECONNECTING'
+  | 'DISCONNECTED'
+  | 'STOPPED';
+
+export interface PgListenClientLike {
+  on(event: string, listener: (...args: any[]) => void): any;
+  off?(event: string, listener: (...args: any[]) => void): any;
+  removeListener?(event: string, listener: (...args: any[]) => void): any;
+  query(sql: string, values?: unknown[]): Promise<any>;
+  release?(err?: Error | boolean): void;
+  end?(): Promise<void> | void;
+}
+
+export interface PostgresListenBridgeOptions {
+  channel?: string;
+  connectClient: () => Promise<PgListenClientLike>;
+  onEvent: (event: ConnectRealtimeEvent) => void;
+  initialDelayMs?: number;
+  maxDelayMs?: number;
+  jitterFn?: () => number;
+  setTimer?: (fn: () => void, ms: number) => ReturnType<typeof setTimeout>;
+  clearTimer?: (timer: ReturnType<typeof setTimeout>) => void;
+  logger?: { log: (...args: any[]) => void; warn: (...args: any[]) => void };
+}
+
+export interface PostgresListenBridgeController {
+  start(): Promise<void>;
+  stop(): Promise<void>;
+  isConnected(): boolean;
+  getStatus(): {
+    state: PgListenBridgeState;
+    connected: boolean;
+    reconnectAttempt: number;
+    lastDelayMs: number | null;
+    lastConnectedAt: string | null;
+    lastError: string | null;
+    hasPendingReconnect: boolean;
+  };
+}
+
+/**
+ * Fault-tolerant PostgreSQL LISTEN/NOTIFY lifecycle controller.
+ * Handles initial failure, LISTEN failure, runtime error/end disconnects,
+ * bounded exponential backoff with jitter, stale-client generation fencing,
+ * broken-client destruction (never returning broken clients to a healthy pool),
+ * and clean shutdown without leaking timers or connections.
+ */
+export function createPostgresListenBridge(
+  opts: PostgresListenBridgeOptions
+): PostgresListenBridgeController {
+  const channel = opts.channel || PG_NOTIFY_CHANNEL;
+  const initialDelayMs = Math.max(10, opts.initialDelayMs ?? PG_RECONNECT_INITIAL_DELAY_MS);
+  const maxDelayMs = Math.max(initialDelayMs, opts.maxDelayMs ?? PG_RECONNECT_MAX_DELAY_MS);
+  const jitterFn = opts.jitterFn || Math.random;
+  const setTimer = opts.setTimer || ((fn, ms) => setTimeout(fn, ms));
+  const clearTimer = opts.clearTimer || (t => clearTimeout(t));
+  const logger = opts.logger || console;
+
+  let state: PgListenBridgeState = 'DISCONNECTED';
+  let activeClient: PgListenClientLike | null = null;
+  let activeCleanup: ((destroyBroken: boolean) => void) | null = null;
+  let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+  let connecting = false;
+  let stopped = false;
+  let generation = 0;
+  let reconnectAttempt = 0;
+  let lastDelayMs: number | null = null;
+  let lastConnectedAt: string | null = null;
+  let lastError: string | null = null;
+
+  const clearPendingTimer = () => {
+    if (reconnectTimer !== null) {
+      clearTimer(reconnectTimer);
+      reconnectTimer = null;
+    }
+  };
+
+  const detachAndRelease = (
+    client: PgListenClientLike,
+    handlers: {
+      onNotification: (...args: any[]) => void;
+      onError: (...args: any[]) => void;
+      onEnd: (...args: any[]) => void;
+    },
+    destroyBroken: boolean,
+    releasedFlag: { done: boolean }
+  ) => {
+    if (releasedFlag.done) return;
+    releasedFlag.done = true;
+
+    const remove = (ev: string, fn: (...args: any[]) => void) => {
+      try {
+        if (typeof client.removeListener === 'function') client.removeListener(ev, fn);
+        else if (typeof client.off === 'function') client.off(ev, fn);
+      } catch {}
+    };
+    remove('notification', handlers.onNotification);
+    remove('error', handlers.onError);
+    remove('end', handlers.onEnd);
+
+    // On a broken client being destroyed, keep a single no-op error absorber so late TCP teardown
+    // 'error' events from pg.Client cannot crash the Node.js process as unhandled EventEmitter errors.
+    if (destroyBroken) {
+      try {
+        client.on('error', () => {});
+      } catch {}
+    }
+
+    try {
+      if (typeof client.release === 'function') {
+        // Passing `true` tells pg.Pool to destroy the broken client instead of returning it to the pool.
+        client.release(destroyBroken ? true : undefined);
+      } else if (typeof client.end === 'function') {
+        Promise.resolve(client.end()).catch(() => {});
+      }
+    } catch {}
+  };
+
+  const computeBackoffDelayMs = (attempt: number): number => {
+    const exp = Math.min(maxDelayMs, initialDelayMs * Math.pow(2, attempt));
+    const rawRand = Number(jitterFn());
+    const clampedRand = Number.isFinite(rawRand) ? Math.max(0, Math.min(0.999999, rawRand)) : 0.5;
+    // Equal jitter in [exp/2, exp], capped strictly at maxDelayMs
+    return Math.min(maxDelayMs, Math.max(1, Math.round(exp * (0.5 + 0.5 * clampedRand))));
+  };
+
+  const scheduleReconnect = () => {
+    if (stopped) return;
+    if (reconnectTimer !== null || connecting) return;
+    const delayMs = computeBackoffDelayMs(reconnectAttempt);
+    reconnectAttempt += 1;
+    lastDelayMs = delayMs;
+    state = 'RECONNECTING';
+    const timer = setTimer(() => {
+      reconnectTimer = null;
+      if (!stopped) {
+        void attemptConnect();
+      }
+    }, delayMs);
+    if (timer && typeof (timer as any).unref === 'function') {
+      (timer as any).unref();
+    }
+    reconnectTimer = timer;
+  };
+
+  const attemptConnect = async (): Promise<void> => {
+    if (stopped || connecting || state === 'CONNECTED') return;
+    clearPendingTimer();
+    connecting = true;
+    state = 'CONNECTING';
+    const myGen = ++generation;
+
+    let client: PgListenClientLike | null = null;
+    const releasedFlag = { done: false };
+    let handlers: {
+      onNotification: (...args: any[]) => void;
+      onError: (...args: any[]) => void;
+      onEnd: (...args: any[]) => void;
+    } | null = null;
+
+    try {
+      client = await opts.connectClient();
+
+      // If shutdown or a newer attempt superseded us while awaiting connect(), destroy safely and exit.
+      if (stopped || myGen !== generation) {
+        try {
+          if (typeof client.release === 'function') client.release();
+          else if (typeof client.end === 'function') Promise.resolve(client.end()).catch(() => {});
+        } catch {}
+        connecting = false;
+        return;
+      }
+
+      const handleDisconnect = (reason: string, destroyBroken: boolean) => {
+        if (myGen !== generation) return;
+        const currentCleanup = activeCleanup;
+        activeClient = null;
+        activeCleanup = null;
+        lastError = reason;
+        if (currentCleanup) {
+          currentCleanup(destroyBroken);
+        } else if (client && handlers) {
+          detachAndRelease(client, handlers, destroyBroken, releasedFlag);
+        }
+        if (stopped) {
+          state = 'STOPPED';
+          return;
+        }
+        state = 'DISCONNECTED';
+        logger.warn(`[Connect Realtime] PostgreSQL LISTEN bridge disconnected (${reason}); scheduling reconnect.`);
+        scheduleReconnect();
+      };
+
+      handlers = {
+        onNotification: (msg: { channel?: string; payload?: string }) => {
+          if (stopped || myGen !== generation) return;
+          if (msg?.channel !== channel || !msg?.payload) return;
+          try {
+            const parsed = JSON.parse(msg.payload) as ConnectRealtimeEvent;
+            if (parsed && parsed.organizationId && parsed.type) {
+              opts.onEvent(parsed);
+            }
+          } catch {}
+        },
+        onError: (err: any) => {
+          const msg = err instanceof Error ? err.message : String(err || 'PostgreSQL listener error');
+          handleDisconnect(msg, true);
+        },
+        onEnd: () => {
+          handleDisconnect('PostgreSQL listener connection ended', true);
+        },
+      };
+
+      client.on('notification', handlers.onNotification);
+      client.on('error', handlers.onError);
+      client.on('end', handlers.onEnd);
+
+      await client.query(`LISTEN ${channel}`);
+
+      if (stopped || myGen !== generation || releasedFlag.done) {
+        detachAndRelease(client, handlers, true, releasedFlag);
+        connecting = false;
+        return;
+      }
+
+      const boundClient = client;
+      const boundHandlers = handlers;
+      activeClient = boundClient;
+      activeCleanup = (destroyBroken: boolean) => {
+        detachAndRelease(boundClient, boundHandlers, destroyBroken, releasedFlag);
+      };
+      connecting = false;
+      state = 'CONNECTED';
+      reconnectAttempt = 0;
+      lastDelayMs = null;
+      lastError = null;
+      lastConnectedAt = new Date().toISOString();
+      logger.log(`[Connect Realtime] PostgreSQL LISTEN/NOTIFY active on channel '${channel}'.`);
+    } catch (err: any) {
+      connecting = false;
+      const reason = err instanceof Error ? err.message : String(err || 'PostgreSQL LISTEN connection failed');
+      lastError = reason;
+      if (client) {
+        if (handlers) {
+          detachAndRelease(client, handlers, true, releasedFlag);
+        } else if (!releasedFlag.done) {
+          releasedFlag.done = true;
+          try {
+            if (typeof client.release === 'function') client.release(true);
+            else if (typeof client.end === 'function') Promise.resolve(client.end()).catch(() => {});
+          } catch {}
+        }
+      }
+      if (stopped || myGen !== generation) {
+        if (stopped) state = 'STOPPED';
+        return;
+      }
+      state = 'DISCONNECTED';
+      logger.warn(`[Connect Realtime] PG LISTEN/NOTIFY unavailable (${reason}); using local in-process event bus and retrying.`);
+      scheduleReconnect();
+    }
+  };
+
+  return {
+    async start() {
+      if (stopped) return;
+      await attemptConnect();
+    },
+    async stop() {
+      stopped = true;
+      generation += 1;
+      clearPendingTimer();
+      connecting = false;
+      const cleanup = activeCleanup;
+      activeClient = null;
+      activeCleanup = null;
+      state = 'STOPPED';
+      if (cleanup) {
+        // Always destroy a LISTEN-bound PoolClient on shutdown rather than returning a
+        // session with an active LISTEN registration back to the shared query pool.
+        cleanup(true);
+      }
+    },
+    isConnected() {
+      return !stopped && state === 'CONNECTED' && activeClient !== null;
+    },
+    getStatus() {
+      return {
+        state,
+        connected: !stopped && state === 'CONNECTED' && activeClient !== null,
+        reconnectAttempt,
+        lastDelayMs,
+        lastConnectedAt,
+        lastError,
+        hasPendingReconnect: reconnectTimer !== null,
+      };
+    },
+  };
+}
+
 const ticketStore = new Map<string, WsTicketRecord>();
 const activeSockets = new Set<AuthenticatedSocket>();
 
 let wss: WebSocketServer | null = null;
 let heartbeatTimer: ReturnType<typeof setInterval> | null = null;
-let pgListenerClient: any = null;
+let pgListenBridge: PostgresListenBridgeController | null = null;
 
 function hashTicket(raw: string): string {
   return crypto.createHash('sha256').update(raw, 'utf8').digest('hex');
@@ -147,7 +453,7 @@ export function publishConnectEvent(
     emittedAt: new Date().toISOString(),
   };
 
-  if (isPostgresEnabled() && pgListenerClient) {
+  if (isPostgresEnabled() && pgListenBridge?.isConnected()) {
     const serialized = JSON.stringify(fullEvent);
     if (Buffer.byteLength(serialized, 'utf8') < 7500) {
       getPostgresPool()
@@ -160,28 +466,13 @@ export function publishConnectEvent(
 }
 
 async function startPostgresListenBridge(): Promise<void> {
-  if (!isPostgresEnabled() || pgListenerClient) return;
-  try {
-    const client = await getPostgresPool().connect();
-    pgListenerClient = client;
-    client.on('notification', (msg: { channel?: string; payload?: string }) => {
-      if (msg.channel !== PG_NOTIFY_CHANNEL || !msg.payload) return;
-      try {
-        const parsed = JSON.parse(msg.payload) as ConnectRealtimeEvent;
-        if (parsed && parsed.organizationId && parsed.type) {
-          fanOutToLocalSockets(parsed);
-        }
-      } catch {}
-    });
-    client.on('error', () => {
-      pgListenerClient = null;
-    });
-    await client.query(`LISTEN ${PG_NOTIFY_CHANNEL}`);
-    console.log(`[Connect Realtime] PostgreSQL LISTEN/NOTIFY active on channel '${PG_NOTIFY_CHANNEL}'.`);
-  } catch (err: any) {
-    pgListenerClient = null;
-    console.warn('[Connect Realtime] PG LISTEN/NOTIFY unavailable; using local in-process event bus:', err?.message);
-  }
+  if (!isPostgresEnabled() || pgListenBridge) return;
+  pgListenBridge = createPostgresListenBridge({
+    channel: PG_NOTIFY_CHANNEL,
+    connectClient: () => getPostgresPool().connect(),
+    onEvent: event => fanOutToLocalSockets(event),
+  });
+  await pgListenBridge.start();
 }
 
 function broadcastPresence(organizationId: string, conversationId: string): void {
@@ -390,17 +681,37 @@ export async function closeConnectWebSocketServer(): Promise<void> {
     wss = null;
     await new Promise<void>(resolve => current.close(() => resolve()));
   }
-  if (pgListenerClient) {
-    try {
-      pgListenerClient.release();
-    } catch {}
-    pgListenerClient = null;
+  if (pgListenBridge) {
+    const currentBridge = pgListenBridge;
+    pgListenBridge = null;
+    await currentBridge.stop();
   }
 }
 
 export function getConnectRealtimeStats() {
+  const pgEnabled = isPostgresEnabled();
+  const bridgeStatus = pgListenBridge?.getStatus() || null;
+  const pgListenActive = Boolean(pgEnabled && bridgeStatus?.connected);
+  const pgBridgeState: PgListenBridgeState = !pgEnabled
+    ? 'DISABLED'
+    : bridgeStatus?.state || 'DISCONNECTED';
+  const localFanOutAvailable = Boolean(wss);
+  const crossInstanceDeliveryHealthy = pgEnabled && pgListenActive;
+  const overallHealth = !pgEnabled
+    ? 'LOCAL_ONLY'
+    : crossInstanceDeliveryHealthy
+      ? 'HEALTHY'
+      : 'DEGRADED_LOCAL_ONLY';
+
   return {
     activeConnections: activeSockets.size,
-    pgListenActive: Boolean(pgListenerClient),
+    pgListenActive,
+    localFanOutAvailable,
+    pgEnabled,
+    pgBridgeState,
+    crossInstanceDeliveryHealthy,
+    reconnectAttempt: bridgeStatus?.reconnectAttempt ?? 0,
+    lastError: bridgeStatus?.lastError ?? null,
+    overallHealth,
   };
 }

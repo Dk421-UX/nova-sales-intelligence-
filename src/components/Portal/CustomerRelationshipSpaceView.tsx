@@ -1,9 +1,11 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useReducer, useRef, useState } from 'react';
 import {
+  AlertCircle,
   Bell,
   BellOff,
   Building2,
   Calendar,
+  CheckCheck,
   CheckCircle2,
   Download,
   FileText,
@@ -12,12 +14,18 @@ import {
   Mail,
   MessageSquare,
   Phone,
+  RefreshCw,
   Send,
   Settings,
   ShieldCheck,
   Sparkles,
 } from 'lucide-react';
 import { api } from '../../services/api.ts';
+import {
+  customerNotificationReducer,
+  INITIAL_CUSTOMER_NOTIFICATION_STATE,
+} from '../../utils/notificationState.ts';
+import { resolveWebSocketUrl } from '../../utils/runtimeUrls.ts';
 import {
   createPushOperationCoordinator,
   detectDeviceLabel,
@@ -50,6 +58,47 @@ function formatCategoryLabel(cat: string): string {
     PROMOTIONAL_APPROVED: 'Special Offer',
   };
   return map[String(cat || '').toUpperCase()] || 'Update';
+}
+
+function resolveSafeSpaceNavigation(deepLink: string | null | undefined, eventType?: string): {
+  section?: SpaceSection;
+  sameOriginHref?: string;
+} {
+  const raw = String(deepLink || '').trim();
+  const evt = String(eventType || '').toUpperCase();
+  if (raw) {
+    // Reject dangerous schemes and protocol-relative redirects
+    if (/^(javascript|data|vbscript):/i.test(raw) || raw.startsWith('//')) {
+      return {};
+    }
+    try {
+      const origin = typeof window !== 'undefined' ? window.location.origin : 'https://localhost';
+      const parsed = new URL(raw, origin);
+      if (parsed.origin !== origin) {
+        return {};
+      }
+      const combined = `${parsed.pathname}${parsed.search}${parsed.hash}`.toLowerCase();
+      if (combined.includes('booking') || combined.includes('purchase')) return { section: 'bookings' };
+      if (combined.includes('document')) return { section: 'documents' };
+      if (combined.includes('project') || combined.includes('property') || combined.includes('plot')) return { section: 'projects' };
+      if (combined.includes('contact') || combined.includes('request')) return { section: 'contact' };
+      if (combined.includes('setting')) return { section: 'settings' };
+      if (combined.includes('update') || combined.includes('campaign')) return { section: 'updates' };
+      if (
+        typeof window !== 'undefined' &&
+        (parsed.pathname.startsWith('/r/') || parsed.pathname.startsWith('/portal/')) &&
+        parsed.pathname !== window.location.pathname
+      ) {
+        return { sameOriginHref: `${parsed.pathname}${parsed.search}${parsed.hash}` };
+      }
+    } catch {
+      return {};
+    }
+  }
+  if (evt.includes('BOOKING') || evt.includes('PURCHASE')) return { section: 'bookings' };
+  if (evt.includes('DOCUMENT')) return { section: 'documents' };
+  if (evt.includes('PROJECT')) return { section: 'projects' };
+  return { section: 'updates' };
 }
 
 export const CustomerRelationshipSpaceView: React.FC<CustomerRelationshipSpaceViewProps> = ({
@@ -90,6 +139,25 @@ export const CustomerRelationshipSpaceView: React.FC<CustomerRelationshipSpaceVi
   const [pushSyncFailed, setPushSyncFailed] = useState(false);
   const [notificationsLoaded, setNotificationsLoaded] = useState(false);
   const [savingPrefs, setSavingPrefs] = useState(false);
+
+  // Persistent Notification Center state (pure reducer — StrictMode & cross-tab safe)
+  const [notifState, dispatchNotif] = useReducer(
+    customerNotificationReducer,
+    INITIAL_CUSTOMER_NOTIFICATION_STATE
+  );
+  const {
+    items: notifications,
+    unreadCount,
+    total: notifTotal,
+    hasMore: notifHasMore,
+    error: notifError,
+    isRefreshing: notifLoading,
+    loadingMore: notifLoadingMore,
+  } = notifState;
+  const notifRefreshInFlightRef = useRef<Promise<void> | null>(null);
+  const [markingNotifId, setMarkingNotifId] = useState<string | null>(null);
+  const [markingAllRead, setMarkingAllRead] = useState<boolean>(false);
+  const [wsConnected, setWsConnected] = useState<boolean>(false);
   // localStorage remembers only the previous endpoint for best-effort cleanup after closed-tab rotation;
   // it NEVER suppresses authoritative once-per-page-load backend synchronization.
   const storageMarkerKey = `viyaan_push_ep_${token.slice(-12)}`;
@@ -118,22 +186,223 @@ export const CustomerRelationshipSpaceView: React.FC<CustomerRelationshipSpaceVi
   const [reqSubmitting, setReqSubmitting] = useState(false);
   const [reqFeedback, setReqFeedback] = useState<string | null>(null);
 
-  const refreshNotificationState = async () => {
+  const NOTIF_PAGE_SIZE = 20;
+
+  const refreshNotificationState = useCallback(async () => {
+    if (notifRefreshInFlightRef.current) {
+      return notifRefreshInFlightRef.current;
+    }
+    dispatchNotif({ type: 'FETCH_START' });
+    const run = (async () => {
+      try {
+        const res = await api.getPublicSpaceNotifications(token, { limit: NOTIF_PAGE_SIZE, offset: 0 });
+        if (res.vapidPublicKey) setVapidPublicKey(res.vapidPublicKey);
+        setActiveDeviceCount(Number(res.activeDeviceCount || 0));
+        if (res.preferences) setPrefs(res.preferences);
+        const list = Array.isArray(res.notifications) ? res.notifications : [];
+        dispatchNotif({
+          type: 'FETCH_SUCCESS',
+          items: list,
+          unreadCount: Number(res.unreadCount || 0),
+          total: Number(res.total ?? list.length),
+          hasMore: Boolean(res.hasMore),
+        });
+        setNotificationsLoaded(true);
+      } catch (err: any) {
+        dispatchNotif({
+          type: 'FETCH_ERROR',
+          message: err?.message || 'Unable to load your notifications right now. Please try again.',
+        });
+      } finally {
+        notifRefreshInFlightRef.current = null;
+      }
+    })();
+    notifRefreshInFlightRef.current = run;
+    return run;
+  }, [token]);
+
+  const handleLoadMoreNotifications = async () => {
+    if (notifLoadingMore || !notifHasMore) return;
+    dispatchNotif({ type: 'LOAD_MORE_START' });
     try {
-      const res = await api.getPublicSpaceNotifications(token);
-      if (res.vapidPublicKey) setVapidPublicKey(res.vapidPublicKey);
-      setActiveDeviceCount(Number(res.activeDeviceCount || 0));
-      if (res.preferences) setPrefs(res.preferences);
-      setNotificationsLoaded(true);
-    } catch {
-      // Non-blocking fallback
+      const res = await api.getPublicSpaceNotifications(token, {
+        limit: NOTIF_PAGE_SIZE,
+        offset: notifications.length,
+      });
+      const nextItems = Array.isArray(res.notifications) ? res.notifications : [];
+      dispatchNotif({
+        type: 'LOAD_MORE_SUCCESS',
+        items: nextItems,
+        unreadCount: Number(res.unreadCount || 0),
+        total: Number(res.total ?? notifications.length + nextItems.length),
+        hasMore: Boolean(res.hasMore),
+      });
+    } catch (err: any) {
+      dispatchNotif({
+        type: 'LOAD_MORE_ERROR',
+        message: err?.message || 'Unable to load older notifications.',
+      });
     }
   };
+
+  const handleMarkNotificationRead = async (notifId: string) => {
+    setMarkingNotifId(notifId);
+    try {
+      const res = await api.markPublicSpaceNotificationRead(token, notifId);
+      dispatchNotif({
+        type: 'MARK_READ_APPLIED',
+        notificationId: notifId,
+        readAt: res?.notification?.readAt || new Date().toISOString(),
+      });
+    } catch (err: any) {
+      dispatchNotif({
+        type: 'ACTION_ERROR',
+        message: err?.message || 'Could not mark notification as read.',
+      });
+    } finally {
+      setMarkingNotifId(null);
+    }
+  };
+
+  const handleMarkAllNotificationsRead = async () => {
+    if (markingAllRead || unreadCount === 0) return;
+    setMarkingAllRead(true);
+    try {
+      await api.markAllPublicSpaceNotificationsRead(token);
+      dispatchNotif({ type: 'MARK_ALL_READ_APPLIED', readAt: new Date().toISOString() });
+    } catch (err: any) {
+      dispatchNotif({
+        type: 'ACTION_ERROR',
+        message: err?.message || 'Could not mark all notifications as read.',
+      });
+    } finally {
+      setMarkingAllRead(false);
+    }
+  };
+
+  const handleNotificationClick = (notif: any) => {
+    if (!notif.isRead) {
+      void handleMarkNotificationRead(notif.id);
+    }
+    const nav = resolveSafeSpaceNavigation(notif.deepLink, notif.eventType);
+    if (nav.sameOriginHref && typeof window !== 'undefined') {
+      window.location.assign(nav.sameOriginHref);
+      return;
+    }
+    if (nav.section) {
+      setActiveSection(nav.section);
+    }
+  };
+
+  // Realtime WebSocket subscription via existing /ws/connect gateway + single-use ticket.
+  // Synchronizes notification.created & notification.updated across open tabs and recovers on reconnect/visibility.
+  const spaceReady = Boolean(overview);
+  useEffect(() => {
+    if (!token || !spaceReady) return;
+    let active = true;
+    let ws: WebSocket | null = null;
+    let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+    let backoffMs = 2000;
+    let hasConnectedOnce = false;
+
+    const scheduleReconnect = () => {
+      if (!active) return;
+      if (reconnectTimer) clearTimeout(reconnectTimer);
+      const delay = backoffMs;
+      backoffMs = Math.min(30_000, backoffMs * 2);
+      reconnectTimer = setTimeout(() => {
+        if (active) void connect();
+      }, delay);
+    };
+
+    const connect = async () => {
+      if (!active) return;
+      try {
+        const ticketRes = await api.getPublicSpaceWsTicket(token);
+        if (!active || !ticketRes?.ticket) return;
+        const wsUrl = resolveWebSocketUrl('/ws/connect', ticketRes.ticket);
+        const socket = new WebSocket(wsUrl);
+        ws = socket;
+
+        socket.onopen = () => {
+          if (!active) {
+            socket.close();
+            return;
+          }
+          setWsConnected(true);
+          backoffMs = 2000;
+          if (hasConnectedOnce) {
+            // Reconnected after a drop — pull any notifications missed while disconnected.
+            void refreshNotificationState();
+          }
+          hasConnectedOnce = true;
+        };
+
+        socket.onmessage = event => {
+          try {
+            const msg = JSON.parse(event.data);
+            if (msg.type === 'notification.created' && msg.payload?.notification) {
+              dispatchNotif({ type: 'WS_NOTIFICATION_CREATED', notification: msg.payload.notification });
+            } else if (msg.type === 'notification.updated' && msg.payload) {
+              const { action, notificationId, readAt } = msg.payload;
+              const eventReadAt = readAt || msg.emittedAt || null;
+              if (action === 'READ' && notificationId) {
+                dispatchNotif({ type: 'MARK_READ_APPLIED', notificationId, readAt: eventReadAt });
+              } else if (action === 'READ_ALL') {
+                dispatchNotif({ type: 'MARK_ALL_READ_APPLIED', readAt: eventReadAt });
+              }
+            }
+          } catch {}
+        };
+
+        socket.onclose = () => {
+          if (!active) return;
+          setWsConnected(false);
+          scheduleReconnect();
+        };
+
+        socket.onerror = () => {
+          try {
+            socket.close();
+          } catch {}
+        };
+      } catch {
+        setWsConnected(false);
+        scheduleReconnect();
+      }
+    };
+
+    void connect();
+
+    const onVisibilityChange = () => {
+      if (typeof document !== 'undefined' && document.visibilityState === 'visible') {
+        void refreshNotificationState();
+      }
+    };
+    if (typeof document !== 'undefined') {
+      document.addEventListener('visibilitychange', onVisibilityChange);
+    }
+
+    return () => {
+      active = false;
+      setWsConnected(false);
+      if (reconnectTimer) clearTimeout(reconnectTimer);
+      if (ws) {
+        try {
+          ws.close();
+        } catch {}
+      }
+      if (typeof document !== 'undefined') {
+        document.removeEventListener('visibilitychange', onVisibilityChange);
+      }
+    };
+  }, [token, spaceReady, refreshNotificationState]);
 
   useEffect(() => {
     let active = true;
     setLoading(true);
     setError(null);
+    dispatchNotif({ type: 'RESET' });
     api
       .getPublicRelationshipSpace(token)
       .then(res => {
@@ -164,6 +433,10 @@ export const CustomerRelationshipSpaceView: React.FC<CustomerRelationshipSpaceVi
     const onSwMessage = (event: MessageEvent) => {
       const msg = event.data;
       if (!msg || typeof msg !== 'object') return;
+      if (msg.type === 'VIYAAN_PUSH_RECEIVED') {
+        void refreshNotificationState();
+        return;
+      }
       if (msg.type === 'VIYAAN_PUSH_SUBSCRIPTION_CHANGED') {
         setPushWorking(true);
         void pushCoordinatorRef.current
@@ -535,7 +808,75 @@ export const CustomerRelationshipSpaceView: React.FC<CustomerRelationshipSpaceVi
               </div>
             </div>
 
-            <div style={{ display: 'flex', gap: '0.5rem', flexWrap: 'wrap' }}>
+            <div style={{ display: 'flex', gap: '0.5rem', flexWrap: 'wrap', alignItems: 'center' }}>
+              <button
+                type="button"
+                className={activeSection === 'notifications' ? 'btn btn-primary btn-sm' : 'btn btn-secondary btn-sm'}
+                onClick={() => setActiveSection('notifications')}
+                aria-label={`Notifications${unreadCount > 0 ? `, ${unreadCount} unread` : ''}${notifError ? ', failed to load' : ''}`}
+                style={{ position: 'relative' }}
+              >
+                <Bell size={13} />
+                <span>Notifications</span>
+                {unreadCount > 0 && (
+                  <span
+                    style={{
+                      marginLeft: 4,
+                      minWidth: 18,
+                      height: 18,
+                      padding: '0 5px',
+                      borderRadius: 999,
+                      background: '#ef4444',
+                      color: '#fff',
+                      fontSize: '0.7rem',
+                      fontWeight: 700,
+                      display: 'inline-flex',
+                      alignItems: 'center',
+                      justifyContent: 'center',
+                    }}
+                  >
+                    {unreadCount > 99 ? '99+' : unreadCount}
+                  </span>
+                )}
+                {notifError && (
+                  <AlertCircle
+                    size={13}
+                    color="#fca5a5"
+                    aria-hidden="true"
+                    style={{ marginLeft: 4 }}
+                  />
+                )}
+              </button>
+              {notifError && activeSection !== 'notifications' && (
+                <div
+                  role="status"
+                  aria-live="polite"
+                  style={{
+                    display: 'inline-flex',
+                    alignItems: 'center',
+                    gap: '0.4rem',
+                    padding: '0.24rem 0.55rem',
+                    borderRadius: 999,
+                    background: 'rgba(239,68,68,0.14)',
+                    border: '1px solid rgba(248,113,113,0.38)',
+                    color: '#fecaca',
+                    fontSize: '0.74rem',
+                  }}
+                >
+                  <AlertCircle size={12} aria-hidden="true" />
+                  <span>Notifications unavailable</span>
+                  <button
+                    type="button"
+                    className="btn btn-secondary btn-sm"
+                    disabled={notifLoading}
+                    onClick={() => void refreshNotificationState()}
+                    aria-label="Retry loading notifications"
+                    style={{ padding: '0.1rem 0.45rem', fontSize: '0.72rem', minHeight: 'auto' }}
+                  >
+                    {notifLoading ? 'Retrying…' : 'Retry'}
+                  </button>
+                </div>
+              )}
               {org.supportPhone && (
                 <a href={`tel:${org.supportPhone}`} className="btn btn-secondary btn-sm" style={{ textDecoration: 'none' }}>
                   <Phone size={13} /> {org.supportPhone}
@@ -713,7 +1054,7 @@ export const CustomerRelationshipSpaceView: React.FC<CustomerRelationshipSpaceVi
             { id: 'bookings', label: `My Bookings & Purchases (${bookings.length})`, icon: Calendar },
             { id: 'documents', label: `My Documents (${documents.length})`, icon: FileText },
             { id: 'contact', label: 'Contact the Company', icon: MessageSquare },
-            { id: 'notifications', label: 'Notification Preferences', icon: Bell },
+            { id: 'notifications', label: unreadCount > 0 ? `Notifications (${unreadCount})` : 'Notifications', icon: Bell },
             { id: 'settings', label: 'Personal Space Settings', icon: Settings },
           ].map(item => {
             const Icon = item.icon;
@@ -987,48 +1328,218 @@ export const CustomerRelationshipSpaceView: React.FC<CustomerRelationshipSpaceVi
           </section>
         )}
 
-        {/* SECTION: Notification Preferences */}
+        {/* SECTION: Notifications Center + Preferences */}
         {activeSection === 'notifications' && (
-          <section className="card" style={{ padding: '1.35rem', borderRadius: 14, display: 'flex', flexDirection: 'column', gap: '0.9rem' }}>
-            <h2 style={{ margin: 0, fontSize: '1.08rem', color: '#fff' }}>Notification Preferences</h2>
-            <p style={{ margin: 0, fontSize: '0.85rem', color: '#94a3b8' }}>
-              Choose which updates you would like to receive from {org.displayName}. Browser notifications are managed separately from WhatsApp or SMS preferences.
-            </p>
-            <div style={{ display: 'flex', flexDirection: 'column', gap: '0.55rem' }}>
-              {[
-                { key: 'companyUpdates', label: 'Important company updates' },
-                { key: 'projectUpdates', label: 'Project updates' },
-                { key: 'bookingUpdates', label: 'Booking & purchase updates' },
-                { key: 'appointmentReminders', label: 'Appointment reminders' },
-                { key: 'announcements', label: 'Relevant announcements' },
-              ].map(cat => {
-                const checked = Boolean(prefs?.categoryPreferences?.[cat.key] ?? true);
-                return (
-                  <label
-                    key={cat.key}
+          <div style={{ display: 'flex', flexDirection: 'column', gap: '1rem' }}>
+            <section className="card" style={{ padding: '1.35rem', borderRadius: 14, display: 'flex', flexDirection: 'column', gap: '0.9rem' }}>
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '0.6rem' }}>
+                <div style={{ display: 'flex', alignItems: 'center', gap: '0.55rem' }}>
+                  <h2 style={{ margin: 0, fontSize: '1.08rem', color: '#fff' }}>Notifications</h2>
+                  {unreadCount > 0 && (
+                    <span
+                      style={{
+                        padding: '0.12rem 0.55rem',
+                        borderRadius: 999,
+                        background: 'rgba(239,68,68,0.18)',
+                        color: '#fca5a5',
+                        fontSize: '0.74rem',
+                        fontWeight: 700,
+                      }}
+                    >
+                      {unreadCount} unread
+                    </span>
+                  )}
+                  <span
                     style={{
-                      display: 'flex',
-                      justifyContent: 'space-between',
-                      alignItems: 'center',
-                      padding: '0.75rem 0.9rem',
-                      borderRadius: 10,
-                      background: 'rgba(15,23,42,0.85)',
-                      border: '1px solid rgba(148,163,184,0.16)',
-                      cursor: 'pointer',
+                      fontSize: '0.72rem',
+                      color: wsConnected ? '#34d399' : '#94a3b8',
                     }}
+                    title={wsConnected ? 'Live updates connected' : 'Syncing automatically'}
                   >
-                    <span style={{ color: '#e2e8f0', fontSize: '0.88rem' }}>{cat.label}</span>
-                    <input
-                      type="checkbox"
-                      checked={checked}
-                      disabled={savingPrefs}
-                      onChange={e => void handleToggleCategory(cat.key, e.target.checked)}
-                    />
-                  </label>
-                );
-              })}
-            </div>
-          </section>
+                    ● {wsConnected ? 'Live' : 'Syncing'}
+                  </span>
+                </div>
+                <div style={{ display: 'flex', gap: '0.45rem', flexWrap: 'wrap' }}>
+                  <button
+                    type="button"
+                    className="btn btn-secondary btn-sm"
+                    disabled={notifLoading}
+                    onClick={() => void refreshNotificationState()}
+                  >
+                    <RefreshCw size={13} /> {notifLoading ? 'Refreshing…' : 'Refresh'}
+                  </button>
+                  {unreadCount > 0 && (
+                    <button
+                      type="button"
+                      className="btn btn-primary btn-sm"
+                      disabled={markingAllRead}
+                      onClick={() => void handleMarkAllNotificationsRead()}
+                    >
+                      <CheckCheck size={13} /> {markingAllRead ? 'Marking…' : 'Mark all as read'}
+                    </button>
+                  )}
+                </div>
+              </div>
+
+              {notifError && (
+                <div
+                  role="alert"
+                  style={{
+                    display: 'flex',
+                    justifyContent: 'space-between',
+                    alignItems: 'center',
+                    gap: '0.75rem',
+                    flexWrap: 'wrap',
+                    padding: '0.75rem 0.9rem',
+                    borderRadius: 10,
+                    background: 'rgba(239,68,68,0.12)',
+                    border: '1px solid rgba(248,113,113,0.35)',
+                    color: '#fecaca',
+                    fontSize: '0.84rem',
+                  }}
+                >
+                  <span style={{ display: 'flex', alignItems: 'center', gap: '0.45rem' }}>
+                    <AlertCircle size={15} /> {notifError}
+                  </span>
+                  <button
+                    type="button"
+                    className="btn btn-secondary btn-sm"
+                    onClick={() => void refreshNotificationState()}
+                  >
+                    Retry
+                  </button>
+                </div>
+              )}
+
+              {notifications.length === 0 && !notifLoading && !notifError ? (
+                <p style={{ margin: 0, fontSize: '0.86rem', color: '#94a3b8' }}>
+                  You are all caught up. Important updates, booking changes, and messages from {org.displayName} will appear here.
+                </p>
+              ) : (
+                <div style={{ display: 'flex', flexDirection: 'column', gap: '0.55rem' }}>
+                  {notifications.map(notif => (
+                    <article
+                      key={notif.id}
+                      style={{
+                        padding: '0.85rem 0.95rem',
+                        borderRadius: 10,
+                        background: notif.isRead ? 'rgba(15,23,42,0.55)' : 'rgba(56,189,248,0.09)',
+                        border: notif.isRead
+                          ? '1px solid rgba(148,163,184,0.14)'
+                          : `1px solid ${brandColor}55`,
+                        display: 'flex',
+                        justifyContent: 'space-between',
+                        alignItems: 'flex-start',
+                        gap: '0.75rem',
+                      }}
+                    >
+                      <button
+                        type="button"
+                        onClick={() => handleNotificationClick(notif)}
+                        style={{
+                          flex: 1,
+                          textAlign: 'left',
+                          background: 'transparent',
+                          border: 'none',
+                          padding: 0,
+                          cursor: 'pointer',
+                          color: 'inherit',
+                        }}
+                      >
+                        <div style={{ display: 'flex', alignItems: 'center', gap: '0.45rem', flexWrap: 'wrap', marginBottom: 4 }}>
+                          {!notif.isRead && (
+                            <span
+                              style={{
+                                width: 8,
+                                height: 8,
+                                borderRadius: 999,
+                                background: brandColor,
+                                display: 'inline-block',
+                              }}
+                              aria-label="Unread"
+                            />
+                          )}
+                          <strong style={{ color: '#fff', fontSize: '0.9rem' }}>{notif.title}</strong>
+                          <span style={{ fontSize: '0.72rem', color: '#94a3b8' }}>
+                            {notif.createdAt ? new Date(notif.createdAt).toLocaleString() : ''}
+                          </span>
+                        </div>
+                        <p style={{ margin: 0, fontSize: '0.84rem', color: '#cbd5e1', lineHeight: 1.5 }}>{notif.body}</p>
+                      </button>
+                      {!notif.isRead && (
+                        <button
+                          type="button"
+                          className="btn btn-secondary btn-sm"
+                          disabled={markingNotifId === notif.id}
+                          onClick={() => void handleMarkNotificationRead(notif.id)}
+                          style={{ flexShrink: 0 }}
+                        >
+                          <CheckCircle2 size={13} /> {markingNotifId === notif.id ? '…' : 'Mark read'}
+                        </button>
+                      )}
+                    </article>
+                  ))}
+                </div>
+              )}
+
+              {notifHasMore && (
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', paddingTop: '0.25rem' }}>
+                  <span style={{ fontSize: '0.76rem', color: '#94a3b8' }}>
+                    Showing {notifications.length} of {notifTotal}
+                  </span>
+                  <button
+                    type="button"
+                    className="btn btn-secondary btn-sm"
+                    disabled={notifLoadingMore}
+                    onClick={() => void handleLoadMoreNotifications()}
+                  >
+                    {notifLoadingMore ? 'Loading…' : 'Load older notifications'}
+                  </button>
+                </div>
+              )}
+            </section>
+
+            <section className="card" style={{ padding: '1.35rem', borderRadius: 14, display: 'flex', flexDirection: 'column', gap: '0.9rem' }}>
+              <h2 style={{ margin: 0, fontSize: '1.08rem', color: '#fff' }}>Notification Preferences</h2>
+              <p style={{ margin: 0, fontSize: '0.85rem', color: '#94a3b8' }}>
+                Choose which updates you would like to receive from {org.displayName}. Browser notifications are managed separately from WhatsApp or SMS preferences.
+              </p>
+              <div style={{ display: 'flex', flexDirection: 'column', gap: '0.55rem' }}>
+                {[
+                  { key: 'companyUpdates', label: 'Important company updates' },
+                  { key: 'projectUpdates', label: 'Project updates' },
+                  { key: 'bookingUpdates', label: 'Booking & purchase updates' },
+                  { key: 'appointmentReminders', label: 'Appointment reminders' },
+                  { key: 'announcements', label: 'Relevant announcements' },
+                ].map(cat => {
+                  const checked = Boolean(prefs?.categoryPreferences?.[cat.key] ?? true);
+                  return (
+                    <label
+                      key={cat.key}
+                      style={{
+                        display: 'flex',
+                        justifyContent: 'space-between',
+                        alignItems: 'center',
+                        padding: '0.75rem 0.9rem',
+                        borderRadius: 10,
+                        background: 'rgba(15,23,42,0.85)',
+                        border: '1px solid rgba(148,163,184,0.16)',
+                        cursor: 'pointer',
+                      }}
+                    >
+                      <span style={{ color: '#e2e8f0', fontSize: '0.88rem' }}>{cat.label}</span>
+                      <input
+                        type="checkbox"
+                        checked={checked}
+                        disabled={savingPrefs}
+                        onChange={e => void handleToggleCategory(cat.key, e.target.checked)}
+                      />
+                    </label>
+                  );
+                })}
+              </div>
+            </section>
+          </div>
         )}
 
         {/* SECTION: Personal Space Settings */}

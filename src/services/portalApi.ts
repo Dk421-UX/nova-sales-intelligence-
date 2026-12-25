@@ -128,6 +128,36 @@ export const portalApi = {
   getWsTicket(orgSlug: string) {
     return portalFetch<{ success: boolean; ticket: string; expiresInSeconds: number; wsPath: string }>(orgSlug, '/ws-ticket', { method: 'POST' });
   },
+  listNotifications(orgSlug: string, opts?: { limit?: number; offset?: number; unreadOnly?: boolean }) {
+    const q = new URLSearchParams();
+    if (opts?.limit) q.set('limit', String(opts.limit));
+    if (opts?.offset) q.set('offset', String(opts.offset));
+    if (opts?.unreadOnly) q.set('unreadOnly', 'true');
+    const qs = q.toString();
+    return portalFetch<{
+      success: boolean;
+      notifications: any[];
+      unreadCount: number;
+      total: number;
+      limit: number;
+      offset: number;
+      hasMore: boolean;
+    }>(orgSlug, `/notifications${qs ? `?${qs}` : ''}`);
+  },
+  markNotificationRead(orgSlug: string, notificationId: string) {
+    return portalFetch<{ success: boolean; notification: any }>(
+      orgSlug,
+      `/notifications/${encodeURIComponent(notificationId)}/read`,
+      { method: 'POST', body: '{}' }
+    );
+  },
+  markAllNotificationsRead(orgSlug: string) {
+    return portalFetch<{ success: boolean; updatedCount: number }>(
+      orgSlug,
+      '/notifications/read-all',
+      { method: 'POST', body: '{}' }
+    );
+  },
   listConversations(orgSlug: string) {
     return portalFetch(orgSlug, '/conversations');
   },

@@ -1,9 +1,13 @@
 // VIYAAN CONNECT Phase 3 — Responsive Browser-Based Customer Portal (/portal/:orgSlug)
 // Zero mobile app required. Isolated customer auth, real-time WebSocket chat, private attachments, & preferences.
 
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useReducer, useRef, useState } from 'react';
 import {
+  AlertCircle,
+  Bell,
+  CheckCheck,
   MessageSquare,
+  RefreshCw,
   Send,
   Paperclip,
   Download,
@@ -17,6 +21,10 @@ import {
   X,
 } from 'lucide-react';
 import { portalApi } from '../../services/portalApi.ts';
+import {
+  customerNotificationReducer,
+  INITIAL_CUSTOMER_NOTIFICATION_STATE,
+} from '../../utils/notificationState.ts';
 import { resolveWebSocketUrl } from '../../utils/runtimeUrls.ts';
 
 interface CustomerPortalViewProps {
@@ -46,7 +54,7 @@ export const CustomerPortalView: React.FC<CustomerPortalViewProps> = ({ orgSlug 
   const [uploading, setUploading] = useState(false);
   const [wsConnected, setWsConnected] = useState(false);
 
-  // New conversation modal & preferences drawer
+  // New conversation modal, notification center drawer & preferences drawer
   const [newOpen, setNewOpen] = useState(false);
   const [newSubject, setNewSubject] = useState('');
   const [newInitialMsg, setNewInitialMsg] = useState('');
@@ -56,11 +64,31 @@ export const CustomerPortalView: React.FC<CustomerPortalViewProps> = ({ orgSlug 
   const [prefPortalAlerts, setPrefPortalAlerts] = useState(true);
   const [prefCampaigns, setPrefCampaigns] = useState(false);
 
+  // Persistent Customer Notifications state (pure reducer — StrictMode & cross-tab safe)
+  const [notifOpen, setNotifOpen] = useState(false);
+  const [notifState, dispatchNotif] = useReducer(
+    customerNotificationReducer,
+    INITIAL_CUSTOMER_NOTIFICATION_STATE
+  );
+  const {
+    items: notifications,
+    unreadCount,
+    total: notifTotal,
+    hasMore: notifHasMore,
+    isRefreshing: notifLoading,
+    loadingMore: notifLoadingMore,
+    error: notifError,
+  } = notifState;
+  const notifRefreshInFlightRef = useRef<Promise<void> | null>(null);
+  const [markingNotifId, setMarkingNotifId] = useState<string | null>(null);
+  const [markingAllRead, setMarkingAllRead] = useState(false);
+
   const wsRef = useRef<WebSocket | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
   useEffect(() => {
     let cancelled = false;
+    dispatchNotif({ type: 'RESET' });
     portalApi
       .getBranding(orgSlug)
       .then(res => {
@@ -89,7 +117,123 @@ export const CustomerPortalView: React.FC<CustomerPortalViewProps> = ({ orgSlug 
     };
   }, [orgSlug]);
 
-  const loadConversations = async () => {
+  const NOTIF_PAGE_SIZE = 20;
+
+  const loadNotifications = useCallback(async () => {
+    if (notifRefreshInFlightRef.current) {
+      return notifRefreshInFlightRef.current;
+    }
+    dispatchNotif({ type: 'FETCH_START' });
+    const run = (async () => {
+      try {
+        const res = await portalApi.listNotifications(orgSlug, { limit: NOTIF_PAGE_SIZE, offset: 0 });
+        const list = Array.isArray(res.notifications) ? res.notifications : [];
+        dispatchNotif({
+          type: 'FETCH_SUCCESS',
+          items: list,
+          unreadCount: Number(res.unreadCount || 0),
+          total: Number(res.total ?? list.length),
+          hasMore: Boolean(res.hasMore),
+        });
+      } catch (err: any) {
+        dispatchNotif({
+          type: 'FETCH_ERROR',
+          message: err?.message || 'Unable to load notifications right now.',
+        });
+      } finally {
+        notifRefreshInFlightRef.current = null;
+      }
+    })();
+    notifRefreshInFlightRef.current = run;
+    return run;
+  }, [orgSlug]);
+
+  const handleLoadMoreNotifications = async () => {
+    if (notifLoadingMore || !notifHasMore) return;
+    dispatchNotif({ type: 'LOAD_MORE_START' });
+    try {
+      const res = await portalApi.listNotifications(orgSlug, {
+        limit: NOTIF_PAGE_SIZE,
+        offset: notifications.length,
+      });
+      const nextItems = Array.isArray(res.notifications) ? res.notifications : [];
+      dispatchNotif({
+        type: 'LOAD_MORE_SUCCESS',
+        items: nextItems,
+        unreadCount: Number(res.unreadCount || 0),
+        total: Number(res.total ?? notifications.length + nextItems.length),
+        hasMore: Boolean(res.hasMore),
+      });
+    } catch (err: any) {
+      dispatchNotif({
+        type: 'LOAD_MORE_ERROR',
+        message: err?.message || 'Unable to load older notifications.',
+      });
+    }
+  };
+
+  const handleMarkNotificationRead = async (notifId: string) => {
+    setMarkingNotifId(notifId);
+    try {
+      const res = await portalApi.markNotificationRead(orgSlug, notifId);
+      dispatchNotif({
+        type: 'MARK_READ_APPLIED',
+        notificationId: notifId,
+        readAt: res?.notification?.readAt || new Date().toISOString(),
+      });
+    } catch (err: any) {
+      dispatchNotif({
+        type: 'ACTION_ERROR',
+        message: err?.message || 'Failed to mark notification as read.',
+      });
+    } finally {
+      setMarkingNotifId(null);
+    }
+  };
+
+  const handleMarkAllNotificationsRead = async () => {
+    if (markingAllRead || unreadCount === 0) return;
+    setMarkingAllRead(true);
+    try {
+      await portalApi.markAllNotificationsRead(orgSlug);
+      dispatchNotif({ type: 'MARK_ALL_READ_APPLIED', readAt: new Date().toISOString() });
+    } catch (err: any) {
+      dispatchNotif({
+        type: 'ACTION_ERROR',
+        message: err?.message || 'Failed to mark all notifications as read.',
+      });
+    } finally {
+      setMarkingAllRead(false);
+    }
+  };
+
+  const handleNotificationClick = (notif: any) => {
+    if (!notif.isRead) {
+      void handleMarkNotificationRead(notif.id);
+    }
+    const convId = notif?.metadata?.conversationId;
+    if (typeof convId === 'string' && convId) {
+      setSelectedId(convId);
+      setNotifOpen(false);
+      return;
+    }
+    const rawLink = String(notif.deepLink || '').trim();
+    if (rawLink && !/^(javascript|data|vbscript):/i.test(rawLink) && !rawLink.startsWith('//')) {
+      try {
+        const origin = window.location.origin;
+        const parsed = new URL(rawLink, origin);
+        if (parsed.origin === origin && (parsed.pathname.startsWith('/portal/') || parsed.pathname.startsWith('/r/'))) {
+          if (parsed.pathname !== window.location.pathname || parsed.search !== window.location.search) {
+            window.location.assign(`${parsed.pathname}${parsed.search}${parsed.hash}`);
+            return;
+          }
+        }
+      } catch {}
+    }
+    setNotifOpen(false);
+  };
+
+  const loadConversations = useCallback(async () => {
     try {
       const res = await portalApi.listConversations(orgSlug);
       const list = res.conversations || [];
@@ -98,7 +242,7 @@ export const CustomerPortalView: React.FC<CustomerPortalViewProps> = ({ orgSlug 
     } catch (err: any) {
       setErrorMsg(err?.message || 'Failed to load conversations.');
     }
-  };
+  }, [orgSlug]);
 
   const loadThread = async (convId: string) => {
     try {
@@ -116,24 +260,53 @@ export const CustomerPortalView: React.FC<CustomerPortalViewProps> = ({ orgSlug 
   useEffect(() => {
     if (!account) return;
     void loadConversations();
+    void loadNotifications();
 
     let cancelled = false;
     let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+    let backoffMs = 2000;
+    let hasConnectedOnce = false;
+
+    const scheduleReconnect = () => {
+      if (cancelled) return;
+      if (reconnectTimer) clearTimeout(reconnectTimer);
+      const delay = backoffMs;
+      backoffMs = Math.min(30_000, backoffMs * 2);
+      reconnectTimer = setTimeout(() => {
+        if (!cancelled) void openWs();
+      }, delay);
+    };
 
     const openWs = async () => {
+      if (cancelled) return;
       try {
         const ticketRes = await portalApi.getWsTicket(orgSlug);
         if (cancelled) return;
         const ws = new WebSocket(resolveWebSocketUrl(ticketRes.wsPath, ticketRes.ticket));
         wsRef.current = ws;
-        ws.onopen = () => { if (!cancelled) setWsConnected(true); };
+        ws.onopen = () => {
+          if (cancelled) {
+            ws.close();
+            return;
+          }
+          setWsConnected(true);
+          backoffMs = 2000;
+          if (hasConnectedOnce) {
+            void loadConversations();
+            void loadNotifications();
+          }
+          hasConnectedOnce = true;
+        };
         ws.onclose = () => {
           if (!cancelled) {
             setWsConnected(false);
-            reconnectTimer = setTimeout(() => { if (!cancelled) void openWs(); }, 5000);
+            scheduleReconnect();
           }
         };
-        ws.onerror = () => { if (!cancelled) setWsConnected(false); };
+        ws.onerror = () => {
+          if (!cancelled) setWsConnected(false);
+          try { ws.close(); } catch {}
+        };
         ws.onmessage = ev => {
           try {
             const msg = JSON.parse(ev.data);
@@ -145,14 +318,37 @@ export const CustomerPortalView: React.FC<CustomerPortalViewProps> = ({ orgSlug 
                   return cur;
                 });
               }
+            } else if (msg?.type === 'notification.created' && msg.payload?.notification) {
+              dispatchNotif({ type: 'WS_NOTIFICATION_CREATED', notification: msg.payload.notification });
+            } else if (msg?.type === 'notification.updated' && msg.payload) {
+              const { action, notificationId, readAt } = msg.payload;
+              const eventReadAt = readAt || msg.emittedAt || null;
+              if (action === 'READ' && notificationId) {
+                dispatchNotif({ type: 'MARK_READ_APPLIED', notificationId, readAt: eventReadAt });
+              } else if (action === 'READ_ALL') {
+                dispatchNotif({ type: 'MARK_ALL_READ_APPLIED', readAt: eventReadAt });
+              }
             }
           } catch {}
         };
       } catch {
-        if (!cancelled) setWsConnected(false);
+        if (!cancelled) {
+          setWsConnected(false);
+          scheduleReconnect();
+        }
       }
     };
     void openWs();
+
+    const onVisibilityChange = () => {
+      if (typeof document !== 'undefined' && document.visibilityState === 'visible') {
+        void loadNotifications();
+        void loadConversations();
+      }
+    };
+    if (typeof document !== 'undefined') {
+      document.addEventListener('visibilitychange', onVisibilityChange);
+    }
 
     return () => {
       cancelled = true;
@@ -161,9 +357,12 @@ export const CustomerPortalView: React.FC<CustomerPortalViewProps> = ({ orgSlug 
         try { wsRef.current.close(); } catch {}
         wsRef.current = null;
       }
+      if (typeof document !== 'undefined') {
+        document.removeEventListener('visibilitychange', onVisibilityChange);
+      }
       setWsConnected(false);
     };
-  }, [account?.id, orgSlug]);
+  }, [account?.id, orgSlug, loadConversations, loadNotifications]);
 
   useEffect(() => {
     if (account && selectedId) void loadThread(selectedId);
@@ -287,6 +486,7 @@ export const CustomerPortalView: React.FC<CustomerPortalViewProps> = ({ orgSlug 
     setConversations([]);
     setSelectedId(null);
     setThread(null);
+    dispatchNotif({ type: 'RESET' });
   };
 
   const accent = branding?.branding?.primaryColor || '#d4af37';
@@ -360,6 +560,66 @@ export const CustomerPortalView: React.FC<CustomerPortalViewProps> = ({ orgSlug 
               {wsConnected ? <Wifi size={12} /> : <WifiOff size={12} />}
               {wsConnected ? 'Live Portal' : 'Connecting...'}
             </span>
+            <button
+              type="button"
+              className="btn btn-secondary btn-sm"
+              onClick={() => { setNotifOpen(true); void loadNotifications(); }}
+              aria-label={`Notifications${unreadCount > 0 ? `, ${unreadCount} unread` : ''}${notifError ? ', failed to load' : ''}`}
+              style={{ display: 'inline-flex', alignItems: 'center', gap: '0.35rem', position: 'relative' }}
+            >
+              <Bell size={13} />
+              <span>Notifications</span>
+              {unreadCount > 0 && (
+                <span
+                  style={{
+                    minWidth: 18,
+                    height: 18,
+                    padding: '0 5px',
+                    borderRadius: 999,
+                    background: '#ef4444',
+                    color: '#fff',
+                    fontSize: '0.7rem',
+                    fontWeight: 700,
+                    display: 'inline-flex',
+                    alignItems: 'center',
+                    justifyContent: 'center',
+                  }}
+                >
+                  {unreadCount > 99 ? '99+' : unreadCount}
+                </span>
+              )}
+              {notifError && <AlertCircle size={13} color="#fca5a5" aria-hidden="true" />}
+            </button>
+            {notifError && !notifOpen && (
+              <div
+                role="status"
+                aria-live="polite"
+                style={{
+                  display: 'inline-flex',
+                  alignItems: 'center',
+                  gap: '0.4rem',
+                  padding: '0.22rem 0.55rem',
+                  borderRadius: 999,
+                  background: 'rgba(239,68,68,0.14)',
+                  border: '1px solid rgba(248,113,113,0.38)',
+                  color: '#fecaca',
+                  fontSize: '0.74rem',
+                }}
+              >
+                <AlertCircle size={12} aria-hidden="true" />
+                <span>Notifications unavailable</span>
+                <button
+                  type="button"
+                  className="btn btn-secondary btn-sm"
+                  disabled={notifLoading}
+                  onClick={() => void loadNotifications()}
+                  aria-label="Retry loading notifications"
+                  style={{ padding: '0.1rem 0.45rem', fontSize: '0.72rem', minHeight: 'auto' }}
+                >
+                  {notifLoading ? 'Retrying…' : 'Retry'}
+                </button>
+              </div>
+            )}
             <button className="btn btn-secondary btn-sm" onClick={() => setPrefsOpen(true)} style={{ display: 'inline-flex', alignItems: 'center', gap: '0.3rem' }}>
               <Settings size={13} /> Preferences
             </button>
@@ -606,6 +866,110 @@ export const CustomerPortalView: React.FC<CustomerPortalViewProps> = ({ orgSlug 
                 <button type="submit" className="btn btn-primary btn-sm" disabled={sending}>{sending ? 'Sending...' : 'Start Conversation'}</button>
               </div>
             </form>
+          </div>
+        </div>
+      )}
+
+      {/* Customer Notifications Modal / History */}
+      {notifOpen && (
+        <div role="dialog" aria-modal="true" aria-label="Notifications" style={{ position: 'fixed', inset: 0, background: 'rgba(0,0,0,0.68)', display: 'flex', alignItems: 'center', justifyContent: 'center', padding: '1rem', zIndex: 1000 }}>
+          <div style={{ background: 'var(--bg-surface)', border: '1px solid var(--border-medium)', borderRadius: 'var(--radius-md)', maxWidth: 560, width: '100%', maxHeight: '82vh', display: 'flex', flexDirection: 'column', padding: '1.25rem', gap: '0.85rem' }}>
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '0.5rem', flexWrap: 'wrap' }}>
+              <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem' }}>
+                <Bell size={16} style={{ color: accent }} />
+                <h3 style={{ margin: 0, fontSize: '1.05rem' }}>Notifications</h3>
+                {unreadCount > 0 && (
+                  <span style={{ padding: '0.1rem 0.5rem', borderRadius: 999, background: 'rgba(239,68,68,0.18)', color: '#fca5a5', fontSize: '0.74rem', fontWeight: 700 }}>
+                    {unreadCount} unread
+                  </span>
+                )}
+              </div>
+              <div style={{ display: 'flex', alignItems: 'center', gap: '0.4rem' }}>
+                <button type="button" className="btn btn-secondary btn-sm" disabled={notifLoading} onClick={() => void loadNotifications()}>
+                  <RefreshCw size={12} /> {notifLoading ? '…' : 'Refresh'}
+                </button>
+                {unreadCount > 0 && (
+                  <button type="button" className="btn btn-primary btn-sm" disabled={markingAllRead} onClick={() => void handleMarkAllNotificationsRead()}>
+                    <CheckCheck size={12} /> {markingAllRead ? 'Marking…' : 'Mark all read'}
+                  </button>
+                )}
+                <button type="button" className="btn btn-secondary btn-sm" onClick={() => setNotifOpen(false)} aria-label="Close">
+                  <X size={14} />
+                </button>
+              </div>
+            </div>
+
+            {notifError && (
+              <div role="alert" style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '0.6rem', padding: '0.65rem 0.8rem', borderRadius: 'var(--radius-sm)', background: 'rgba(239,68,68,0.14)', border: '1px solid rgba(239,68,68,0.35)', color: '#fca5a5', fontSize: '0.82rem' }}>
+                <span style={{ display: 'flex', alignItems: 'center', gap: '0.4rem' }}>
+                  <AlertCircle size={14} /> {notifError}
+                </span>
+                <button type="button" className="btn btn-secondary btn-sm" onClick={() => void loadNotifications()}>
+                  Retry
+                </button>
+              </div>
+            )}
+
+            <div style={{ overflowY: 'auto', display: 'flex', flexDirection: 'column', gap: '0.5rem', flex: 1 }}>
+              {notifications.length === 0 && !notifLoading && !notifError ? (
+                <p style={{ margin: '1rem 0', textAlign: 'center', fontSize: '0.85rem', color: 'var(--text-muted)' }}>
+                  You have no notifications yet.
+                </p>
+              ) : (
+                notifications.map(notif => (
+                  <div
+                    key={notif.id}
+                    style={{
+                      padding: '0.75rem 0.85rem',
+                      borderRadius: 'var(--radius-sm)',
+                      background: notif.isRead ? 'rgba(255,255,255,0.02)' : 'rgba(56,189,248,0.08)',
+                      border: notif.isRead ? '1px solid var(--border-subtle)' : `1px solid ${accent}66`,
+                      display: 'flex',
+                      justifyContent: 'space-between',
+                      alignItems: 'flex-start',
+                      gap: '0.65rem',
+                    }}
+                  >
+                    <button
+                      type="button"
+                      onClick={() => handleNotificationClick(notif)}
+                      style={{ flex: 1, textAlign: 'left', background: 'transparent', border: 'none', padding: 0, cursor: 'pointer', color: 'inherit' }}
+                    >
+                      <div style={{ display: 'flex', alignItems: 'center', gap: '0.4rem', flexWrap: 'wrap', marginBottom: 3 }}>
+                        {!notif.isRead && <span style={{ width: 7, height: 7, borderRadius: 999, background: accent, display: 'inline-block' }} />}
+                        <strong style={{ fontSize: '0.88rem' }}>{notif.title}</strong>
+                        <span style={{ fontSize: '0.72rem', color: 'var(--text-muted)' }}>
+                          {notif.createdAt ? new Date(notif.createdAt).toLocaleString() : ''}
+                        </span>
+                      </div>
+                      <p style={{ margin: 0, fontSize: '0.82rem', color: 'var(--text-secondary)', lineHeight: 1.45 }}>{notif.body}</p>
+                    </button>
+                    {!notif.isRead && (
+                      <button
+                        type="button"
+                        className="btn btn-secondary btn-sm"
+                        disabled={markingNotifId === notif.id}
+                        onClick={() => void handleMarkNotificationRead(notif.id)}
+                        style={{ flexShrink: 0 }}
+                      >
+                        <CheckCircle2 size={12} /> {markingNotifId === notif.id ? '…' : 'Read'}
+                      </button>
+                    )}
+                  </div>
+                ))
+              )}
+            </div>
+
+            {notifHasMore && (
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', borderTop: '1px solid var(--border-subtle)', paddingTop: '0.6rem' }}>
+                <span style={{ fontSize: '0.75rem', color: 'var(--text-muted)' }}>
+                  Showing {notifications.length} of {notifTotal}
+                </span>
+                <button type="button" className="btn btn-secondary btn-sm" disabled={notifLoadingMore} onClick={() => void handleLoadMoreNotifications()}>
+                  {notifLoadingMore ? 'Loading…' : 'Load older notifications'}
+                </button>
+              </div>
+            )}
           </div>
         </div>
       )}
