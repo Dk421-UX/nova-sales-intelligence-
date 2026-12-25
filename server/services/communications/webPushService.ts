@@ -882,36 +882,96 @@ export const webPushService = {
 
   async findActiveSubscriptionByEndpoint(
     organizationId: string,
-    endpoint: string
+    endpoint: string,
+    scope: {
+      subscriptionId?: string | null;
+      customerId?: string | null;
+      userId?: string | null;
+      audienceType?: 'CUSTOMER' | 'STAFF' | null;
+    } = {}
   ): Promise<{ p256dh: string; authSecret: string; audience: 'CUSTOMER' | 'STAFF' } | null> {
+    const checkCustomer = !scope.audienceType || scope.audienceType === 'CUSTOMER';
+    const checkStaff = !scope.audienceType || scope.audienceType === 'STAFF';
     if (isPostgresEnabled()) {
       return withPostgresTransaction({ tenantContext: { organizationId, source: 'system' }, readOnly: true }, async db => {
-        const c = await db.query<{ p256dh: string; auth_secret: string }>(
-          `SELECT p256dh, auth_secret FROM customer_web_push_subscriptions WHERE organization_id = $1::uuid AND endpoint = $2 AND status = 'ACTIVE' LIMIT 1`,
-          [organizationId, endpoint]
-        );
-        if (c.rows[0]) return { p256dh: c.rows[0].p256dh, authSecret: c.rows[0].auth_secret, audience: 'CUSTOMER' };
-        try {
-          const s = await db.query<{ p256dh: string; auth_secret: string }>(
-            `SELECT p256dh, auth_secret FROM staff_web_push_subscriptions WHERE organization_id = $1::uuid AND endpoint = $2 AND status = 'ACTIVE' LIMIT 1`,
-            [organizationId, endpoint]
+        if (checkCustomer) {
+          const clauses = ['organization_id = $1::uuid', 'endpoint = $2', `status = 'ACTIVE'`];
+          const params: unknown[] = [organizationId, endpoint];
+          if (scope.subscriptionId) {
+            params.push(scope.subscriptionId);
+            clauses.push(`id = $${params.length}`);
+          }
+          if (scope.customerId) {
+            params.push(scope.customerId);
+            clauses.push(`customer_id = $${params.length}`);
+          }
+          const c = await db.query<{ p256dh: string; auth_secret: string }>(
+            `SELECT p256dh, auth_secret FROM customer_web_push_subscriptions WHERE ${clauses.join(' AND ')} LIMIT 1`,
+            params
           );
-          if (s.rows[0]) return { p256dh: s.rows[0].p256dh, authSecret: s.rows[0].auth_secret, audience: 'STAFF' };
-        } catch {}
+          if (c.rows[0]) return { p256dh: c.rows[0].p256dh, authSecret: c.rows[0].auth_secret, audience: 'CUSTOMER' };
+        }
+        if (checkStaff) {
+          try {
+            await db.query(`SAVEPOINT sp_staff_push_lookup`);
+            const clauses = ['organization_id = $1::uuid', 'endpoint = $2', `status = 'ACTIVE'`];
+            const params: unknown[] = [organizationId, endpoint];
+            if (scope.subscriptionId) {
+              params.push(scope.subscriptionId);
+              clauses.push(`id = $${params.length}`);
+            }
+            if (scope.userId) {
+              params.push(scope.userId);
+              clauses.push(`user_id = $${params.length}::uuid`);
+            }
+            const s = await db.query<{ p256dh: string; auth_secret: string }>(
+              `SELECT p256dh, auth_secret FROM staff_web_push_subscriptions WHERE ${clauses.join(' AND ')} LIMIT 1`,
+              params
+            );
+            await db.query(`RELEASE SAVEPOINT sp_staff_push_lookup`);
+            if (s.rows[0]) return { p256dh: s.rows[0].p256dh, authSecret: s.rows[0].auth_secret, audience: 'STAFF' };
+          } catch {
+            try { await db.query(`ROLLBACK TO SAVEPOINT sp_staff_push_lookup`); } catch {}
+          }
+        }
         return null;
       });
     }
     const db = getDb();
-    const c = db
-      .prepare(`SELECT p256dh, auth_secret FROM customer_web_push_subscriptions WHERE organization_id = ? AND endpoint = ? AND status = 'ACTIVE' LIMIT 1`)
-      .get(organizationId, endpoint) as any;
-    if (c) return { p256dh: String(c.p256dh), authSecret: String(c.auth_secret), audience: 'CUSTOMER' };
-    try {
-      const s = db
-        .prepare(`SELECT p256dh, auth_secret FROM staff_web_push_subscriptions WHERE organization_id = ? AND endpoint = ? AND status = 'ACTIVE' LIMIT 1`)
-        .get(organizationId, endpoint) as any;
-      if (s) return { p256dh: String(s.p256dh), authSecret: String(s.auth_secret), audience: 'STAFF' };
-    } catch {}
+    if (checkCustomer) {
+      const clauses = ['organization_id = ?', 'endpoint = ?', `status = 'ACTIVE'`];
+      const params: unknown[] = [organizationId, endpoint];
+      if (scope.subscriptionId) {
+        clauses.push('id = ?');
+        params.push(scope.subscriptionId);
+      }
+      if (scope.customerId) {
+        clauses.push('customer_id = ?');
+        params.push(scope.customerId);
+      }
+      const c = db
+        .prepare(`SELECT p256dh, auth_secret FROM customer_web_push_subscriptions WHERE ${clauses.join(' AND ')} LIMIT 1`)
+        .get(...params) as any;
+      if (c) return { p256dh: String(c.p256dh), authSecret: String(c.auth_secret), audience: 'CUSTOMER' };
+    }
+    if (checkStaff) {
+      try {
+        const clauses = ['organization_id = ?', 'endpoint = ?', `status = 'ACTIVE'`];
+        const params: unknown[] = [organizationId, endpoint];
+        if (scope.subscriptionId) {
+          clauses.push('id = ?');
+          params.push(scope.subscriptionId);
+        }
+        if (scope.userId) {
+          clauses.push('user_id = ?');
+          params.push(scope.userId);
+        }
+        const s = db
+          .prepare(`SELECT p256dh, auth_secret FROM staff_web_push_subscriptions WHERE ${clauses.join(' AND ')} LIMIT 1`)
+          .get(...params) as any;
+        if (s) return { p256dh: String(s.p256dh), authSecret: String(s.auth_secret), audience: 'STAFF' };
+      } catch {}
+    }
     return null;
   },
 
@@ -1417,6 +1477,10 @@ export const webPushService = {
     endpoint: string;
     p256dh?: string | null;
     authSecret?: string | null;
+    subscriptionId?: string | null;
+    customerId?: string | null;
+    userId?: string | null;
+    audienceType?: 'CUSTOMER' | 'STAFF' | null;
     subject?: string;
     title: string;
     body: string;
@@ -1479,7 +1543,12 @@ export const webPushService = {
     let p256dh = input.p256dh || null;
     let authSecret = input.authSecret || null;
     if (!p256dh || !authSecret) {
-      const subKeys = await this.findActiveSubscriptionByEndpoint(input.organizationId, input.endpoint);
+      const subKeys = await this.findActiveSubscriptionByEndpoint(input.organizationId, input.endpoint, {
+        subscriptionId: input.subscriptionId ?? null,
+        customerId: input.customerId ?? null,
+        userId: input.userId ?? null,
+        audienceType: input.audienceType ?? null,
+      });
       if (subKeys) {
         p256dh = subKeys.p256dh;
         authSecret = subKeys.authSecret;

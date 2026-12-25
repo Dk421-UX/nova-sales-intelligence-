@@ -18,6 +18,7 @@ import {
   verifyPortalJwt,
 } from '../services/connect/portalAuthService.ts';
 import { issueWsTicket } from '../services/connect/realtimeGateway.ts';
+import { notificationIntelligenceService } from '../services/notifications/notificationIntelligenceService.ts';
 import { TenantDomainError } from '../services/tenant/types.ts';
 
 export const portalRouter = express.Router();
@@ -282,6 +283,71 @@ portalRouter.post(
       displayName: req.portalCustomer!.displayName,
     });
     res.json({ success: true, ...issued, wsPath: '/ws/connect' });
+  }
+);
+
+// 4b. Customer Persistent Notifications (Strictly scoped to req.portalOrg.id + req.portalCustomer.customerId)
+portalRouter.get(
+  '/:orgSlug/notifications',
+  rateLimit('portal-notifs', 60, 60_000),
+  resolveOrgMiddleware,
+  authenticatePortalCustomer,
+  async (req: PortalRequest, res: Response) => {
+    try {
+      const rawLimit = Number(req.query.limit);
+      const rawOffset = Number(req.query.offset);
+      const limit = Number.isFinite(rawLimit) && rawLimit > 0 ? Math.min(100, Math.floor(rawLimit)) : 25;
+      const offset = Number.isFinite(rawOffset) && rawOffset >= 0 ? Math.min(10_000, Math.floor(rawOffset)) : 0;
+      const unreadOnly = String(req.query.unreadOnly || '').toLowerCase() === 'true';
+      const data = await notificationIntelligenceService.listCustomerNotifications(
+        req.portalOrg!.id,
+        req.portalCustomer!.customerId,
+        { limit, offset, unreadOnly }
+      );
+      res.setHeader('Cache-Control', 'no-store');
+      res.json({ success: true, ...data });
+    } catch (err) {
+      handlePortalError(res, err, 'Failed to load notifications.');
+    }
+  }
+);
+
+portalRouter.post(
+  '/:orgSlug/notifications/:id/read',
+  rateLimit('portal-notifs-read', 60, 60_000),
+  resolveOrgMiddleware,
+  authenticatePortalCustomer,
+  async (req: PortalRequest, res: Response) => {
+    try {
+      const notification = await notificationIntelligenceService.markRead(
+        req.portalOrg!.id,
+        'CUSTOMER',
+        String(req.params.id),
+        { customerId: req.portalCustomer!.customerId }
+      );
+      res.json({ success: true, notification });
+    } catch (err) {
+      handlePortalError(res, err, 'Failed to mark notification as read.');
+    }
+  }
+);
+
+portalRouter.post(
+  '/:orgSlug/notifications/read-all',
+  rateLimit('portal-notifs-read', 30, 60_000),
+  resolveOrgMiddleware,
+  authenticatePortalCustomer,
+  async (req: PortalRequest, res: Response) => {
+    try {
+      const updatedCount = await notificationIntelligenceService.markAllRead(
+        req.portalOrg!.id,
+        'CUSTOMER',
+        { customerId: req.portalCustomer!.customerId }
+      );
+      res.json({ success: true, updatedCount });
+    } catch (err) {
+      handlePortalError(res, err, 'Failed to mark all notifications as read.');
+    }
   }
 );
 

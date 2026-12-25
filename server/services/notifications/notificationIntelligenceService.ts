@@ -14,8 +14,13 @@ import { getDb } from '../../db/database.ts';
 import { isPostgresEnabled } from '../../db/postgres/pool.ts';
 import { withPostgresTransaction } from '../../db/postgres/transaction.ts';
 import { assertStaffContext, runScopedRead, runScopedWrite, ScopeContext } from '../../repositories/types.ts';
-import { isWithinQuietHours, universalCommEngine } from '../communications/universalCommEngine.ts';
+import {
+  evaluateDeterministicSendPolicy,
+  isWithinQuietHours,
+  universalCommEngine,
+} from '../communications/universalCommEngine.ts';
 import { mapEventTypeToStaffCategory, webPushService } from '../communications/webPushService.ts';
+import { publishConnectEvent } from '../connect/realtimeGateway.ts';
 import { TenantDomainError } from '../tenant/types.ts';
 
 export type NotificationPriority = 'CRITICAL' | 'IMPORTANT' | 'RELEVANT' | 'INFORMATIONAL';
@@ -114,18 +119,22 @@ export const notificationIntelligenceService = {
   }> {
     assertStaffContext(ctx);
 
-    if (input.dedupeKey) {
+    const normalizedDedupeKey =
+      typeof input.dedupeKey === 'string' && input.dedupeKey.trim() ? input.dedupeKey.trim() : null;
+
+    // Fast-path read for already-committed duplicate events (avoids unnecessary preference/subscription lookups)
+    if (normalizedDedupeKey) {
       const existing = isPostgresEnabled()
         ? await runScopedRead(ctx, async db => {
             const r = await db.query<any>(
               `SELECT * FROM viyaan_notifications WHERE organization_id = $1::uuid AND dedupe_key = $2 LIMIT 1`,
-              [ctx.organizationId, input.dedupeKey]
+              [ctx.organizationId, normalizedDedupeKey]
             );
             return r.rows[0] || null;
           })
         : getDb()
             .prepare(`SELECT * FROM viyaan_notifications WHERE organization_id = ? AND dedupe_key = ?`)
-            .get(ctx.organizationId, input.dedupeKey);
+            .get(ctx.organizationId, normalizedDedupeKey);
       if (existing) {
         return {
           notification: mapNotifRow(existing),
@@ -139,13 +148,24 @@ export const notificationIntelligenceService = {
     const priority = input.priority || classifyNotificationPriority(input.eventType);
     const id = `vntf_${crypto.randomUUID().slice(0, 12)}`;
     const now = (input.nowDate || new Date()).toISOString();
+    const normalizedEventType = input.eventType.trim().toUpperCase();
+    const normalizedTitle = input.title.trim().slice(0, 180);
+    const normalizedBody = input.body.trim().slice(0, 1000);
+    const metadataStr = JSON.stringify(input.metadata || {});
 
-    let deliveryChannel: 'IN_APP' | 'WEB_PUSH' = 'IN_APP';
-    let outboxMessageId: string | null = null;
-    let webPushQueued = false;
+    // Read-only resolution of Web Push targets BEFORE entering the atomic write transaction.
+    // No writes happen here, so losing a concurrent dedupe race leaves ZERO orphan outbox jobs.
+    type PendingPushTarget = {
+      customerId: string | null;
+      messageCategory: 'NOTIFICATION' | 'STAFF_NOTIFICATION';
+      recipientAddress: string;
+      payload: Record<string, unknown>;
+      idempotencyKey: string;
+    };
+
+    const pushTargets: PendingPushTarget[] = [];
     let fallbackReason: string | null = null;
 
-    // Attempt Priority 1 native Web Push for CUSTOMER notifications when explicitly opted in + active device exists
     if (input.audienceType === 'CUSTOMER' && input.customerId) {
       const prefs = await universalCommEngine.getNotificationPreferences(ctx, input.customerId);
       if (prefs.optedOutAll) {
@@ -159,30 +179,29 @@ export const notificationIntelligenceService = {
         if (subs.length === 0) {
           fallbackReason = 'No active browser push devices registered; stored as in-app fallback.';
         } else {
-          // Enqueue push notification for each active subscribed device via Phase 5 durable outbox
+          // Never duplicate raw p256dh/authSecret into comm_outbox_messages.payload_json;
+          // live encryption keys are resolved from the subscription table at dispatch time.
           for (const sub of subs.slice(0, 5)) {
-            const enq = await universalCommEngine.enqueueMessage(ctx, {
+            pushTargets.push({
               customerId: input.customerId,
-              channel: 'WEB_PUSH',
               messageCategory: 'NOTIFICATION',
               recipientAddress: sub.endpoint,
-              subject: input.title,
-              bodyText: input.body,
-              payload: { deepLink: input.deepLink || null, notificationId: id, priority, p256dh: sub.p256dh, authSecret: sub.authSecret },
-              idempotencyKey: input.dedupeKey ? `push:${input.dedupeKey}:${sub.id}` : `push:${id}:${sub.id}`,
-              nowDate: input.nowDate,
+              payload: {
+                deepLink: input.deepLink || null,
+                notificationId: id,
+                priority,
+                subscriptionId: sub.id,
+                audienceType: 'CUSTOMER',
+              },
+              idempotencyKey: normalizedDedupeKey
+                ? `push:${normalizedDedupeKey}:${sub.id}`
+                : `push:${id}:${sub.id}`,
             });
-            if (!enq.suppressed) {
-              deliveryChannel = 'WEB_PUSH';
-              outboxMessageId = enq.message.id;
-              webPushQueued = true;
-            }
           }
         }
       }
     }
 
-    // Attempt Priority 1 native Web Push for STAFF notifications (respecting per-user preferences & categories)
     if (input.audienceType === 'STAFF') {
       const categoryKey = mapEventTypeToStaffCategory(input.eventType);
       const staffSubs = await webPushService.listActiveStaffSubscriptions(ctx, input.userId || null);
@@ -197,44 +216,48 @@ export const notificationIntelligenceService = {
             prefCache.set(sub.userId, prefs);
           }
           if (!prefs.pushEnabled || !prefs.categories[categoryKey]) continue;
-          const enq = await universalCommEngine.enqueueMessage(ctx, {
+          pushTargets.push({
             customerId: null,
-            channel: 'WEB_PUSH',
             messageCategory: 'STAFF_NOTIFICATION',
             recipientAddress: sub.endpoint,
-            subject: input.title,
-            bodyText: input.body,
             payload: {
               deepLink: input.deepLink || '/notifications',
               notificationId: id,
               priority,
               category: categoryKey,
               playSound: prefs.soundEnabled,
-              p256dh: sub.p256dh,
-              authSecret: sub.authSecret,
+              subscriptionId: sub.id,
+              audienceType: 'STAFF',
+              userId: sub.userId,
             },
-            idempotencyKey: input.dedupeKey ? `staffpush:${input.dedupeKey}:${sub.id}` : `staffpush:${id}:${sub.id}`,
-            nowDate: input.nowDate,
+            idempotencyKey: normalizedDedupeKey
+              ? `staffpush:${normalizedDedupeKey}:${sub.id}`
+              : `staffpush:${id}:${sub.id}`,
           });
-          if (!enq.suppressed) {
-            deliveryChannel = 'WEB_PUSH';
-            outboxMessageId = enq.message.id;
-            webPushQueued = true;
-          }
         }
-        if (!webPushQueued) {
+        if (pushTargets.length === 0) {
           fallbackReason = `Staff browser push skipped per user notification preferences (${categoryKey}); stored in-app.`;
         }
       }
     }
 
+    let notification: NotificationRecord;
+    let deduplicated = false;
+    let webPushQueued = false;
+
     if (isPostgresEnabled()) {
-      const inserted = await runScopedWrite(ctx, async db => {
-        const res = await db.query<any>(
+      // Single atomic PostgreSQL transaction:
+      // 1) Insert-first deduplication via ON CONFLICT (organization_id, dedupe_key) WHERE dedupe_key IS NOT NULL DO NOTHING
+      //    (PG serializes concurrent same-key writers at the unique index and lets all unrelated SQL errors propagate).
+      // 2) Only the winning writer inserts corresponding comm_outbox_messages inside the SAME transaction.
+      // 3) If outbox insertion fails, the entire transaction rolls back — zero orphan notification or outbox rows.
+      const txResult = await runScopedWrite(ctx, async db => {
+        const insRes = await db.query<any>(
           `INSERT INTO viyaan_notifications (
              id, organization_id, audience_type, customer_id, user_id, event_type, priority,
              title, body, deep_link, group_key, dedupe_key, is_read, delivery_channel, outbox_message_id, metadata_json, created_at
-           ) VALUES ($1, $2::uuid, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, FALSE, $13, $14, $15::jsonb, $16::timestamptz)
+           ) VALUES ($1, $2::uuid, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, FALSE, 'IN_APP', NULL, $13::jsonb, $14::timestamptz)
+           ON CONFLICT (organization_id, dedupe_key) WHERE dedupe_key IS NOT NULL DO NOTHING
            RETURNING *`,
           [
             id,
@@ -242,57 +265,217 @@ export const notificationIntelligenceService = {
             input.audienceType,
             input.customerId ?? null,
             input.userId ?? null,
-            input.eventType.trim().toUpperCase(),
+            normalizedEventType,
             priority,
-            input.title.trim().slice(0, 180),
-            input.body.trim().slice(0, 1000),
+            normalizedTitle,
+            normalizedBody,
             input.deepLink ?? null,
             input.groupKey ?? null,
-            input.dedupeKey ?? null,
-            deliveryChannel,
-            outboxMessageId,
-            JSON.stringify(input.metadata || {}),
+            normalizedDedupeKey,
+            metadataStr,
             now,
           ]
         );
-        return res.rows[0];
+
+        if (!insRes.rows[0]) {
+          // Concurrent duplicate lost the unique index race — fetch the committed owner row and skip outbox writes.
+          const existingRes = await db.query<any>(
+            `SELECT * FROM viyaan_notifications WHERE organization_id = $1::uuid AND dedupe_key = $2 LIMIT 1`,
+            [ctx.organizationId, normalizedDedupeKey]
+          );
+          if (!existingRes.rows[0]) {
+            throw new Error('Notification insert conflicted on dedupe_key but existing row could not be located.');
+          }
+          return {
+            notification: mapNotifRow(existingRes.rows[0]),
+            deduplicated: true,
+            webPushQueued: false,
+          };
+        }
+
+        let row = insRes.rows[0];
+        let deliveryChannel: 'IN_APP' | 'WEB_PUSH' = 'IN_APP';
+        let outboxMessageId: string | null = null;
+        let queued = false;
+
+        for (const target of pushTargets) {
+          const enq = await universalCommEngine.enqueueMessage(ctx, {
+            customerId: target.customerId,
+            channel: 'WEB_PUSH',
+            messageCategory: target.messageCategory,
+            recipientAddress: target.recipientAddress,
+            subject: input.title,
+            bodyText: input.body,
+            payload: target.payload,
+            idempotencyKey: target.idempotencyKey,
+            nowDate: input.nowDate,
+            tx: db,
+            deferWorkerDrain: true,
+          });
+          if (!enq.suppressed) {
+            deliveryChannel = 'WEB_PUSH';
+            outboxMessageId = enq.message.id;
+            queued = true;
+          }
+        }
+
+        if (queued && outboxMessageId) {
+          const updRes = await db.query<any>(
+            `UPDATE viyaan_notifications
+             SET delivery_channel = $1, outbox_message_id = $2
+             WHERE organization_id = $3::uuid AND id = $4
+             RETURNING *`,
+            [deliveryChannel, outboxMessageId, ctx.organizationId, id]
+          );
+          if (updRes.rows[0]) row = updRes.rows[0];
+        }
+
+        return {
+          notification: mapNotifRow(row),
+          deduplicated: false,
+          webPushQueued: queued,
+        };
       });
+
+      notification = txResult.notification;
+      deduplicated = txResult.deduplicated;
+      webPushQueued = txResult.webPushQueued;
+    } else {
+      // Pre-evaluate read-only send policies so SQLite write transaction remains 100% synchronous & atomic.
+      const sqliteTargetsWithPolicies: Array<{
+        target: PendingPushTarget;
+        policy: { allowed: boolean; reasonCode?: string; reason?: string };
+      }> = [];
+      for (const target of pushTargets) {
+        const policy = await evaluateDeterministicSendPolicy(ctx, {
+          organizationId: ctx.organizationId,
+          customerId: target.customerId,
+          channel: 'WEB_PUSH',
+          recipientAddress: target.recipientAddress,
+          messageCategory: target.messageCategory,
+          nowDate: input.nowDate,
+        });
+        sqliteTargetsWithPolicies.push({ target, policy });
+      }
+
+      const db = getDb();
+      const txResult = db.transaction(() => {
+        const insInfo = db
+          .prepare(
+            `INSERT INTO viyaan_notifications (
+               id, organization_id, audience_type, customer_id, user_id, event_type, priority,
+               title, body, deep_link, group_key, dedupe_key, is_read, delivery_channel, outbox_message_id, metadata_json, created_at
+             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 'IN_APP', NULL, ?, ?)
+             ON CONFLICT(organization_id, dedupe_key) WHERE dedupe_key IS NOT NULL DO NOTHING`
+          )
+          .run(
+            id,
+            ctx.organizationId,
+            input.audienceType,
+            input.customerId ?? null,
+            input.userId ?? null,
+            normalizedEventType,
+            priority,
+            normalizedTitle,
+            normalizedBody,
+            input.deepLink ?? null,
+            input.groupKey ?? null,
+            normalizedDedupeKey,
+            metadataStr,
+            now
+          );
+
+        if (insInfo.changes === 0) {
+          const existingRow = db
+            .prepare(`SELECT * FROM viyaan_notifications WHERE organization_id = ? AND dedupe_key = ?`)
+            .get(ctx.organizationId, normalizedDedupeKey);
+          if (!existingRow) {
+            throw new Error('SQLite notification insert conflicted on dedupe_key but existing row was not found.');
+          }
+          return {
+            notification: mapNotifRow(existingRow),
+            deduplicated: true,
+            webPushQueued: false,
+          };
+        }
+
+        let deliveryChannel: 'IN_APP' | 'WEB_PUSH' = 'IN_APP';
+        let outboxMessageId: string | null = null;
+        let queued = false;
+
+        for (const { target, policy } of sqliteTargetsWithPolicies) {
+          const enq = universalCommEngine.enqueueMessageInSqliteTx(
+            ctx,
+            {
+              customerId: target.customerId,
+              channel: 'WEB_PUSH',
+              messageCategory: target.messageCategory,
+              recipientAddress: target.recipientAddress,
+              subject: input.title,
+              bodyText: input.body,
+              payload: target.payload,
+              idempotencyKey: target.idempotencyKey,
+            },
+            policy
+          );
+          if (!enq.suppressed) {
+            deliveryChannel = 'WEB_PUSH';
+            outboxMessageId = enq.message.id;
+            queued = true;
+          }
+        }
+
+        if (queued && outboxMessageId) {
+          db.prepare(
+            `UPDATE viyaan_notifications
+             SET delivery_channel = ?, outbox_message_id = ?
+             WHERE organization_id = ? AND id = ?`
+          ).run(deliveryChannel, outboxMessageId, ctx.organizationId, id);
+        }
+
+        const row = db.prepare(`SELECT * FROM viyaan_notifications WHERE id = ?`).get(id);
+        return {
+          notification: mapNotifRow(row),
+          deduplicated: false,
+          webPushQueued: queued,
+        };
+      })();
+
+      notification = txResult.notification;
+      deduplicated = txResult.deduplicated;
+      webPushQueued = txResult.webPushQueued;
+    }
+
+    if (deduplicated) {
       return {
-        notification: mapNotifRow(inserted),
-        deduplicated: false,
-        webPushQueued,
-        fallbackReason,
+        notification,
+        deduplicated: true,
+        webPushQueued: false,
+        fallbackReason: 'Deduplicated identical notification event.',
       };
     }
 
-    const db = getDb();
-    db.prepare(
-      `INSERT INTO viyaan_notifications (
-         id, organization_id, audience_type, customer_id, user_id, event_type, priority,
-         title, body, deep_link, group_key, dedupe_key, is_read, delivery_channel, outbox_message_id, metadata_json, created_at
-       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?)`
-    ).run(
-      id,
-      ctx.organizationId,
-      input.audienceType,
-      input.customerId ?? null,
-      input.userId ?? null,
-      input.eventType.trim().toUpperCase(),
-      priority,
-      input.title.trim().slice(0, 180),
-      input.body.trim().slice(0, 1000),
-      input.deepLink ?? null,
-      input.groupKey ?? null,
-      input.dedupeKey ?? null,
-      deliveryChannel,
-      outboxMessageId,
-      JSON.stringify(input.metadata || {}),
-      now
-    );
+    if (webPushQueued) {
+      import('../../workers/commWorker.ts').then(m => m.triggerInProcessCommWorkerDrain()).catch(() => {});
+    }
 
-    const row = db.prepare(`SELECT * FROM viyaan_notifications WHERE id = ?`).get(id);
+    // Best-effort realtime broadcast after durable commit; failures never invalidate the committed notification.
+    try {
+      publishConnectEvent({
+        type: 'notification.created',
+        organizationId: notification.organizationId,
+        audience: notification.audienceType === 'CUSTOMER' && notification.customerId ? 'STAFF_AND_CUSTOMER' : 'STAFF_ONLY',
+        customerId: notification.audienceType === 'CUSTOMER' ? notification.customerId : null,
+        payload: {
+          notification,
+        },
+      });
+    } catch (rtErr: any) {
+      console.warn('[Notifications] Best-effort realtime publish (notification.created) failed:', rtErr?.message || rtErr);
+    }
+
     return {
-      notification: mapNotifRow(row),
+      notification,
       deduplicated: false,
       webPushQueued,
       fallbackReason,
@@ -371,9 +554,17 @@ export const notificationIntelligenceService = {
   async listCustomerNotifications(
     organizationId: string,
     customerId: string,
-    opts: { unreadOnly?: boolean; limit?: number } = {}
-  ): Promise<{ notifications: NotificationRecord[]; unreadCount: number }> {
-    const limit = Math.max(1, Math.min(100, opts.limit || 40));
+    opts: { unreadOnly?: boolean; limit?: number; offset?: number } = {}
+  ): Promise<{
+    notifications: NotificationRecord[];
+    unreadCount: number;
+    total: number;
+    limit: number;
+    offset: number;
+    hasMore: boolean;
+  }> {
+    const limit = Math.max(1, Math.min(100, Math.floor(opts.limit || 40)));
+    const offset = Math.max(0, Math.min(10_000, Math.floor(opts.offset || 0)));
     if (isPostgresEnabled()) {
       return withPostgresTransaction(
         { tenantContext: { organizationId, source: 'system' }, readOnly: true },
@@ -381,17 +572,27 @@ export const notificationIntelligenceService = {
           const clauses = ['organization_id = $1::uuid', `audience_type = 'CUSTOMER'`, 'customer_id = $2'];
           if (opts.unreadOnly) clauses.push('is_read = FALSE');
           const rowsRes = await db.query<any>(
-            `SELECT * FROM viyaan_notifications WHERE ${clauses.join(' AND ')} ORDER BY created_at DESC LIMIT $3`,
-            [organizationId, customerId, limit]
+            `SELECT * FROM viyaan_notifications WHERE ${clauses.join(' AND ')} ORDER BY created_at DESC, id DESC LIMIT $3 OFFSET $4`,
+            [organizationId, customerId, limit, offset]
+          );
+          const totalRes = await db.query<{ c: string }>(
+            `SELECT COUNT(*)::text AS c FROM viyaan_notifications WHERE ${clauses.join(' AND ')}`,
+            [organizationId, customerId]
           );
           const unreadRes = await db.query<{ c: string }>(
             `SELECT COUNT(*)::text AS c FROM viyaan_notifications
              WHERE organization_id = $1::uuid AND audience_type = 'CUSTOMER' AND customer_id = $2 AND is_read = FALSE`,
             [organizationId, customerId]
           );
+          const total = Number(totalRes.rows[0]?.c || 0);
+          const notifications = rowsRes.rows.map(mapNotifRow);
           return {
-            notifications: rowsRes.rows.map(mapNotifRow),
+            notifications,
             unreadCount: Number(unreadRes.rows[0]?.c || 0),
+            total,
+            limit,
+            offset,
+            hasMore: offset + notifications.length < total,
           };
         }
       );
@@ -402,17 +603,26 @@ export const notificationIntelligenceService = {
     const params: unknown[] = [organizationId, customerId];
     if (opts.unreadOnly) clauses.push('is_read = 0');
     const rows = db
-      .prepare(`SELECT * FROM viyaan_notifications WHERE ${clauses.join(' AND ')} ORDER BY created_at DESC LIMIT ?`)
-      .all(...params, limit) as any[];
+      .prepare(`SELECT * FROM viyaan_notifications WHERE ${clauses.join(' AND ')} ORDER BY created_at DESC, id DESC LIMIT ? OFFSET ?`)
+      .all(...params, limit, offset) as any[];
+    const totalRow = db
+      .prepare(`SELECT COUNT(*) AS c FROM viyaan_notifications WHERE ${clauses.join(' AND ')}`)
+      .get(...params) as { c: number };
     const unread = db
       .prepare(
         `SELECT COUNT(*) AS c FROM viyaan_notifications
          WHERE organization_id = ? AND audience_type = 'CUSTOMER' AND customer_id = ? AND is_read = 0`
       )
       .get(organizationId, customerId) as { c: number };
+    const total = Number(totalRow?.c || 0);
+    const notifications = rows.map(mapNotifRow);
     return {
-      notifications: rows.map(mapNotifRow),
+      notifications,
       unreadCount: Number(unread?.c || 0),
+      total,
+      limit,
+      offset,
+      hasMore: offset + notifications.length < total,
     };
   },
 
@@ -423,8 +633,9 @@ export const notificationIntelligenceService = {
     scope: { customerId?: string; userId?: string } = {}
   ): Promise<NotificationRecord> {
     const now = new Date().toISOString();
+    let updated: NotificationRecord;
     if (isPostgresEnabled()) {
-      return withPostgresTransaction({ tenantContext: { organizationId, source: 'system' } }, async db => {
+      updated = await withPostgresTransaction({ tenantContext: { organizationId, source: 'system' } }, async db => {
         const clauses = ['organization_id = $1::uuid', 'audience_type = $2', 'id = $3'];
         const params: unknown[] = [organizationId, audienceType, notificationId];
         if (audienceType === 'CUSTOMER' && scope.customerId) {
@@ -442,22 +653,44 @@ export const notificationIntelligenceService = {
         }
         return mapNotifRow(res.rows[0]);
       });
+    } else {
+      const db = getDb();
+      const clauses = ['organization_id = ?', 'audience_type = ?', 'id = ?'];
+      const params: unknown[] = [organizationId, audienceType, notificationId];
+      if (audienceType === 'CUSTOMER' && scope.customerId) {
+        clauses.push('customer_id = ?');
+        params.push(scope.customerId);
+      }
+      const info = db
+        .prepare(`UPDATE viyaan_notifications SET is_read = 1, read_at = ? WHERE ${clauses.join(' AND ')}`)
+        .run(now, ...params);
+      if (info.changes === 0) {
+        throw new TenantDomainError(404, 'NOTIFICATION_NOT_FOUND', 'Notification not found.');
+      }
+      updated = mapNotifRow(db.prepare(`SELECT * FROM viyaan_notifications WHERE id = ?`).get(notificationId));
     }
 
-    const db = getDb();
-    const clauses = ['organization_id = ?', 'audience_type = ?', 'id = ?'];
-    const params: unknown[] = [organizationId, audienceType, notificationId];
-    if (audienceType === 'CUSTOMER' && scope.customerId) {
-      clauses.push('customer_id = ?');
-      params.push(scope.customerId);
+    try {
+      publishConnectEvent({
+        type: 'notification.updated',
+        organizationId,
+        audience: audienceType === 'CUSTOMER' && (updated.customerId || scope.customerId) ? 'STAFF_AND_CUSTOMER' : 'STAFF_ONLY',
+        customerId: audienceType === 'CUSTOMER' ? (updated.customerId || scope.customerId || null) : null,
+        payload: {
+          action: 'READ',
+          notificationId: updated.id,
+          audienceType,
+          customerId: updated.customerId,
+          userId: updated.userId,
+          isRead: true,
+          readAt: updated.readAt || now,
+        },
+      });
+    } catch (rtErr: any) {
+      console.warn('[Notifications] Best-effort realtime publish (notification.updated:READ) failed:', rtErr?.message || rtErr);
     }
-    const info = db
-      .prepare(`UPDATE viyaan_notifications SET is_read = 1, read_at = ? WHERE ${clauses.join(' AND ')}`)
-      .run(now, ...params);
-    if (info.changes === 0) {
-      throw new TenantDomainError(404, 'NOTIFICATION_NOT_FOUND', 'Notification not found.');
-    }
-    return mapNotifRow(db.prepare(`SELECT * FROM viyaan_notifications WHERE id = ?`).get(notificationId));
+
+    return updated;
   },
 
   async markAllRead(
@@ -466,8 +699,9 @@ export const notificationIntelligenceService = {
     scope: { customerId?: string; userId?: string } = {}
   ): Promise<number> {
     const now = new Date().toISOString();
+    let updatedCount = 0;
     if (isPostgresEnabled()) {
-      return withPostgresTransaction({ tenantContext: { organizationId, source: 'system' } }, async db => {
+      updatedCount = await withPostgresTransaction({ tenantContext: { organizationId, source: 'system' } }, async db => {
         if (audienceType === 'CUSTOMER' && scope.customerId) {
           const r = await db.query(
             `UPDATE viyaan_notifications SET is_read = TRUE, read_at = $1::timestamptz
@@ -491,28 +725,51 @@ export const notificationIntelligenceService = {
         );
         return r.rowCount || 0;
       });
+    } else {
+      const db = getDb();
+      if (audienceType === 'CUSTOMER' && scope.customerId) {
+        updatedCount = db
+          .prepare(
+            `UPDATE viyaan_notifications SET is_read = 1, read_at = ?
+             WHERE organization_id = ? AND audience_type = 'CUSTOMER' AND customer_id = ? AND is_read = 0`
+          )
+          .run(now, organizationId, scope.customerId).changes;
+      } else if (scope.userId) {
+        updatedCount = db
+          .prepare(
+            `UPDATE viyaan_notifications SET is_read = 1, read_at = ?
+             WHERE organization_id = ? AND audience_type = 'STAFF' AND (user_id IS NULL OR user_id = ?) AND is_read = 0`
+          )
+          .run(now, organizationId, scope.userId).changes;
+      } else {
+        updatedCount = db
+          .prepare(`UPDATE viyaan_notifications SET is_read = 1, read_at = ? WHERE organization_id = ? AND audience_type = 'STAFF' AND is_read = 0`)
+          .run(now, organizationId).changes;
+      }
     }
 
-    const db = getDb();
-    if (audienceType === 'CUSTOMER' && scope.customerId) {
-      return db
-        .prepare(
-          `UPDATE viyaan_notifications SET is_read = 1, read_at = ?
-           WHERE organization_id = ? AND audience_type = 'CUSTOMER' AND customer_id = ? AND is_read = 0`
-        )
-        .run(now, organizationId, scope.customerId).changes;
+    if (updatedCount > 0) {
+      try {
+        publishConnectEvent({
+          type: 'notification.updated',
+          organizationId,
+          audience: audienceType === 'CUSTOMER' && scope.customerId ? 'STAFF_AND_CUSTOMER' : 'STAFF_ONLY',
+          customerId: audienceType === 'CUSTOMER' ? (scope.customerId || null) : null,
+          payload: {
+            action: 'READ_ALL',
+            audienceType,
+            customerId: scope.customerId || null,
+            userId: scope.userId || null,
+            updatedCount,
+            readAt: now,
+          },
+        });
+      } catch (rtErr: any) {
+        console.warn('[Notifications] Best-effort realtime publish (notification.updated:READ_ALL) failed:', rtErr?.message || rtErr);
+      }
     }
-    if (scope.userId) {
-      return db
-        .prepare(
-          `UPDATE viyaan_notifications SET is_read = 1, read_at = ?
-           WHERE organization_id = ? AND audience_type = 'STAFF' AND (user_id IS NULL OR user_id = ?) AND is_read = 0`
-        )
-        .run(now, organizationId, scope.userId).changes;
-    }
-    return db
-      .prepare(`UPDATE viyaan_notifications SET is_read = 1, read_at = ? WHERE organization_id = ? AND audience_type = 'STAFF' AND is_read = 0`)
-      .run(now, organizationId).changes;
+
+    return updatedCount;
   },
 
   async clearStaffNotifications(ctx: ScopeContext): Promise<number> {

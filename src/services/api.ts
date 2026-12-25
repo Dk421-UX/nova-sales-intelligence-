@@ -3369,11 +3369,51 @@ export const api = {
     );
   },
   // Passwordless Customer Personal Space Interactive APIs (/api/r/:token/*)
-  async getPublicSpaceNotifications(token: string) {
-    return request<{ success: boolean; notifications: any[]; unreadCount: number; preferences: any; activeDeviceCount: number; vapidPublicKey: string }>(
-      `/r/${encodeURIComponent(token)}/notifications`,
+  async getPublicSpaceNotifications(
+    token: string,
+    opts?: { limit?: number; offset?: number; unreadOnly?: boolean }
+  ) {
+    const q = new URLSearchParams();
+    if (opts?.limit) q.set('limit', String(opts.limit));
+    if (opts?.offset) q.set('offset', String(opts.offset));
+    if (opts?.unreadOnly) q.set('unreadOnly', 'true');
+    const qs = q.toString();
+    return request<{
+      success: boolean;
+      notifications: any[];
+      unreadCount: number;
+      total?: number;
+      limit?: number;
+      offset?: number;
+      hasMore?: boolean;
+      preferences: any;
+      activeDeviceCount: number;
+      vapidPublicKey: string;
+    }>(
+      `/r/${encodeURIComponent(token)}/notifications${qs ? `?${qs}` : ''}`,
       {},
       'Unable to load notifications.'
+    );
+  },
+  async markPublicSpaceNotificationRead(token: string, notificationId: string) {
+    return request<{ success: boolean; notification: any }>(
+      `/r/${encodeURIComponent(token)}/notifications/${encodeURIComponent(notificationId)}/read`,
+      { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' },
+      'Unable to mark notification as read.'
+    );
+  },
+  async markAllPublicSpaceNotificationsRead(token: string) {
+    return request<{ success: boolean; updatedCount: number }>(
+      `/r/${encodeURIComponent(token)}/notifications/read-all`,
+      { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' },
+      'Unable to mark all notifications as read.'
+    );
+  },
+  async getPublicSpaceWsTicket(token: string) {
+    return request<{ success: boolean; ticket: string; expiresInSeconds: number }>(
+      `/r/${encodeURIComponent(token)}/ws-ticket`,
+      { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' },
+      'Unable to establish live notification connection.'
     );
   },
   async subscribePublicSpacePush(token: string, payload: { endpoint: string; p256dh: string; authSecret: string; deviceLabel?: string | null }) {

@@ -10,6 +10,7 @@ import { rateLimit, validateBody } from '../middleware/security.ts';
 import { customerAiCompanionService } from '../services/ai/customerAiCompanionService.ts';
 import { universalCommEngine } from '../services/communications/universalCommEngine.ts';
 import { getRuntimeVapidKeys, webPushService } from '../services/communications/webPushService.ts';
+import { issueWsTicket } from '../services/connect/realtimeGateway.ts';
 import { notificationIntelligenceService } from '../services/notifications/notificationIntelligenceService.ts';
 import { buildRelationshipShareMetadata } from '../services/relationship/publicUrlPolicy.ts';
 import { hashRelationshipToken, relationshipSpaceService } from '../services/relationship/relationshipSpaceService.ts';
@@ -386,14 +387,43 @@ publicRelationshipRouter.post(
 );
 
 // Phase 6 + VIYAAN CONNECT: Passwordless Customer Relationship Space Notification Center, Push & Requests
+publicRelationshipRouter.post(
+  '/:token/ws-ticket',
+  rateLimit('relationship-ws-ticket', 30, 60_000),
+  async (req: Request, res: Response) => {
+    try {
+      const ident = await resolveBearerOrVerifiedCustomerIdentity(String(req.params.token || ''), String(req.headers.authorization || ''));
+      const ticketData = issueWsTicket({
+        organizationId: ident.organizationId,
+        subjectType: 'PORTAL_CUSTOMER',
+        subjectId: ident.customerId,
+        displayName: ident.customerName || 'Customer',
+      });
+      res.setHeader('Cache-Control', 'no-store');
+      res.json({ success: true, ...ticketData });
+    } catch (err) {
+      handleRelationshipError(res, err, 'Unable to issue realtime connection ticket.');
+    }
+  }
+);
+
 publicRelationshipRouter.get(
   '/:token/notifications',
   rateLimit('relationship-notifs', 60, 60_000),
   async (req: Request, res: Response) => {
     try {
       const ident = await resolveBearerOrVerifiedCustomerIdentity(String(req.params.token || ''), String(req.headers.authorization || ''));
+      const rawLimit = Number(req.query.limit);
+      const rawOffset = Number(req.query.offset);
+      const limit = Number.isFinite(rawLimit) && rawLimit > 0 ? Math.min(100, Math.floor(rawLimit)) : 25;
+      const offset = Number.isFinite(rawOffset) && rawOffset >= 0 ? Math.min(10_000, Math.floor(rawOffset)) : 0;
+      const unreadOnly = String(req.query.unreadOnly || '').toLowerCase() === 'true';
       const [notifData, prefs, devices] = await Promise.all([
-        notificationIntelligenceService.listCustomerNotifications(ident.organizationId, ident.customerId, { limit: 30 }),
+        notificationIntelligenceService.listCustomerNotifications(ident.organizationId, ident.customerId, {
+          limit,
+          offset,
+          unreadOnly,
+        }),
         universalCommEngine.getNotificationPreferences(ident.systemCtx, ident.customerId),
         webPushService.listActiveSubscriptions(ident.systemCtx, ident.customerId),
       ]);

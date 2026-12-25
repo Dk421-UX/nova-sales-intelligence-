@@ -7,6 +7,7 @@ import crypto from 'crypto';
 import { getDb } from '../../db/database.ts';
 import { isPostgresEnabled } from '../../db/postgres/pool.ts';
 import { withPostgresTransaction } from '../../db/postgres/transaction.ts';
+import type { DbExecutor } from '../../db/postgres/types.ts';
 import { assertStaffContext, runScopedRead, runScopedWrite, ScopeContext } from '../../repositories/types.ts';
 import { TenantDomainError } from '../tenant/types.ts';
 import { decryptProviderSecret } from './providers/credentialVault.ts';
@@ -247,7 +248,7 @@ function defaultProviderForChannel(ch: UniversalCommChannel, isTestEnv: boolean)
   }
 }
 
-async function evaluateDeterministicSendPolicy(
+export async function evaluateDeterministicSendPolicy(
   ctx: ScopeContext,
   input: {
     organizationId: string;
@@ -258,14 +259,17 @@ async function evaluateDeterministicSendPolicy(
     templateId?: string | null;
     nowDate?: Date;
     excludeMessageId?: string | null;
-  }
+  },
+  tx?: DbExecutor
 ): Promise<{ allowed: boolean; reasonCode?: string; reason?: string }> {
   if (!input.customerId) {
     return { allowed: true };
   }
 
   if (isPostgresEnabled()) {
-    return runScopedRead(ctx, async db => {
+    return runScopedRead(
+      ctx,
+      async db => {
       // 0. Block soft-deleted or merged customers from receiving any communication
       const custRes = await db.query<{ customer_status: string | null; deleted_at: string | null }>(
         `SELECT customer_status, deleted_at FROM customers WHERE organization_id = $1::uuid AND id = $2 LIMIT 1`,
@@ -380,7 +384,7 @@ async function evaluateDeterministicSendPolicy(
       }
 
       return { allowed: true };
-    });
+    }, tx);
   }
 
   const db = getDb();
@@ -858,6 +862,8 @@ export const universalCommEngine = {
       idempotencyKey?: string | null;
       maxAttempts?: number;
       nowDate?: Date;
+      tx?: DbExecutor;
+      deferWorkerDrain?: boolean;
     }
   ): Promise<{ message: OutboxMessageRecord; deduplicated: boolean; suppressed: boolean }> {
     assertStaffContext(ctx);
@@ -882,13 +888,17 @@ export const universalCommEngine = {
     const actor = 'userId' in ctx && ctx.userId ? ctx.userId : 'system';
 
     if (isPostgresEnabled()) {
-      const existingCheck = await runScopedRead(ctx, async db => {
-        const existing = await db.query<any>(
-          `SELECT * FROM comm_outbox_messages WHERE organization_id = $1::uuid AND idempotency_key = $2 LIMIT 1`,
-          [ctx.organizationId, idempotencyKey]
-        );
-        return existing.rows[0] || null;
-      });
+      const existingCheck = await runScopedRead(
+        ctx,
+        async db => {
+          const existing = await db.query<any>(
+            `SELECT * FROM comm_outbox_messages WHERE organization_id = $1::uuid AND idempotency_key = $2 LIMIT 1`,
+            [ctx.organizationId, idempotencyKey]
+          );
+          return existing.rows[0] || null;
+        },
+        input.tx
+      );
       if (existingCheck) {
         return {
           message: mapOutboxRow(existingCheck),
@@ -897,116 +907,144 @@ export const universalCommEngine = {
         };
       }
 
-      const policy = await evaluateDeterministicSendPolicy(ctx, {
-        organizationId: ctx.organizationId,
-        customerId: input.customerId,
-        channel: input.channel,
-        recipientAddress: input.recipientAddress,
-        messageCategory: category,
-        templateId: input.templateId,
-        nowDate: input.nowDate,
-      });
+      const policy = await evaluateDeterministicSendPolicy(
+        ctx,
+        {
+          organizationId: ctx.organizationId,
+          customerId: input.customerId,
+          channel: input.channel,
+          recipientAddress: input.recipientAddress,
+          messageCategory: category,
+          templateId: input.templateId,
+          nowDate: input.nowDate,
+        },
+        input.tx
+      );
 
       const initialStatus: OutboxMessageStatus = policy.allowed ? 'PENDING' : 'SUPPRESSED';
       const id = `cmsg_${crypto.randomUUID().slice(0, 12)}`;
-      const pgOut = await runScopedWrite(ctx, async db => {
-        let res: any;
-        try {
-          await db.query(`SAVEPOINT sp_enqueue_s3b`);
-          res = await db.query<any>(
-            `INSERT INTO comm_outbox_messages (
-               id, organization_id, customer_id, campaign_id, scheduled_for, priority,
-               channel, provider_name, message_category,
-               recipient_address, template_id, subject, body_text, payload_json,
-               idempotency_key, status, attempt_count, max_attempts,
-               error_class, error_code, error_message, created_by, created_at, updated_at
-             ) VALUES (
-               $1, $2::uuid, $3, $4, $5::timestamptz, $6,
-               $7, $8, $9,
-               $10, $11, $12, $13, $14::jsonb,
-               $15, $16, 0, $17,
-               $18, $19, $20, $21, $22::timestamptz, $22::timestamptz
-             ) RETURNING *`,
+      const pgOut = await runScopedWrite(
+        ctx,
+        async db => {
+          let res: any;
+          try {
+            await db.query(`SAVEPOINT sp_enqueue_s3b`);
+            res = await db.query<any>(
+              `INSERT INTO comm_outbox_messages (
+                 id, organization_id, customer_id, campaign_id, scheduled_for, priority,
+                 channel, provider_name, message_category,
+                 recipient_address, template_id, subject, body_text, payload_json,
+                 idempotency_key, status, attempt_count, max_attempts,
+                 error_class, error_code, error_message, created_by, created_at, updated_at
+               ) VALUES (
+                 $1, $2::uuid, $3, $4, $5::timestamptz, $6,
+                 $7, $8, $9,
+                 $10, $11, $12, $13, $14::jsonb,
+                 $15, $16, 0, $17,
+                 $18, $19, $20, $21, $22::timestamptz, $22::timestamptz
+               )
+               ON CONFLICT (organization_id, idempotency_key) DO NOTHING
+               RETURNING *`,
+              [
+                id,
+                ctx.organizationId,
+                input.customerId ?? null,
+                campaignId,
+                scheduledFor,
+                priority,
+                input.channel,
+                providerName,
+                category,
+                input.recipientAddress.trim(),
+                input.templateId ?? null,
+                input.subject ?? null,
+                input.bodyText,
+                JSON.stringify(input.payload || {}),
+                idempotencyKey,
+                initialStatus,
+                maxAttempts,
+                policy.allowed ? null : 'POLICY_BLOCKED',
+                policy.allowed ? null : policy.reasonCode || 'POLICY_SUPPRESSED',
+                policy.allowed ? null : policy.reason || 'Suppressed by communication policy',
+                actor,
+                now,
+              ]
+            );
+            await db.query(`RELEASE SAVEPOINT sp_enqueue_s3b`);
+          } catch (colErr: any) {
+            if (colErr?.code !== '42703') throw colErr;
+            await db.query(`ROLLBACK TO SAVEPOINT sp_enqueue_s3b`);
+            res = await db.query<any>(
+              `INSERT INTO comm_outbox_messages (
+                 id, organization_id, customer_id, channel, provider_name, message_category,
+                 recipient_address, template_id, subject, body_text, payload_json,
+                 idempotency_key, status, attempt_count, max_attempts,
+                 error_class, error_code, error_message, created_by, created_at, updated_at
+               ) VALUES (
+                 $1, $2::uuid, $3, $4, $5, $6,
+                 $7, $8, $9, $10, $11::jsonb,
+                 $12, $13, 0, $14,
+                 $15, $16, $17, $18, $19::timestamptz, $19::timestamptz
+               )
+               ON CONFLICT (organization_id, idempotency_key) DO NOTHING
+               RETURNING *`,
+              [
+                id,
+                ctx.organizationId,
+                input.customerId ?? null,
+                input.channel,
+                providerName,
+                category,
+                input.recipientAddress.trim(),
+                input.templateId ?? null,
+                input.subject ?? null,
+                input.bodyText,
+                JSON.stringify(input.payload || {}),
+                idempotencyKey,
+                initialStatus,
+                maxAttempts,
+                policy.allowed ? null : 'POLICY_BLOCKED',
+                policy.allowed ? null : policy.reasonCode || 'POLICY_SUPPRESSED',
+                policy.allowed ? null : policy.reason || 'Suppressed by communication policy',
+                actor,
+                now,
+              ]
+            );
+          }
+
+          if (!res.rows[0]) {
+            const existingRow = await db.query<any>(
+              `SELECT * FROM comm_outbox_messages WHERE organization_id = $1::uuid AND idempotency_key = $2 LIMIT 1`,
+              [ctx.organizationId, idempotencyKey]
+            );
+            if (!existingRow.rows[0]) {
+              throw new Error('Outbox insert conflicted on idempotency key but existing row could not be located.');
+            }
+            return {
+              message: mapOutboxRow(existingRow.rows[0]),
+              deduplicated: true,
+              suppressed: existingRow.rows[0].status === 'SUPPRESSED',
+            };
+          }
+
+          await db.query(
+            `INSERT INTO comm_outbox_events (id, organization_id, message_id, previous_status, new_status, event_source, detail, created_at)
+             VALUES ($1, $2::uuid, $3, NULL, $4, $5, $6, $7::timestamptz)`,
             [
-              id,
+              `cevt_${crypto.randomUUID().slice(0, 12)}`,
               ctx.organizationId,
-              input.customerId ?? null,
-              campaignId,
-              scheduledFor,
-              priority,
-              input.channel,
-              providerName,
-              category,
-              input.recipientAddress.trim(),
-              input.templateId ?? null,
-              input.subject ?? null,
-              input.bodyText,
-              JSON.stringify(input.payload || {}),
-              idempotencyKey,
+              id,
               initialStatus,
-              maxAttempts,
-              policy.allowed ? null : 'POLICY_BLOCKED',
-              policy.allowed ? null : policy.reasonCode || 'POLICY_SUPPRESSED',
-              policy.allowed ? null : policy.reason || 'Suppressed by communication policy',
-              actor,
+              policy.allowed ? 'API_ENQUEUE' : 'POLICY_GUARD',
+              policy.allowed ? 'Message persisted to durable outbox' : (policy.reason || 'Suppressed by communication policy'),
               now,
             ]
           );
-          await db.query(`RELEASE SAVEPOINT sp_enqueue_s3b`);
-        } catch (colErr: any) {
-          if (colErr?.code !== '42703') throw colErr;
-          await db.query(`ROLLBACK TO SAVEPOINT sp_enqueue_s3b`);
-          res = await db.query<any>(
-            `INSERT INTO comm_outbox_messages (
-               id, organization_id, customer_id, channel, provider_name, message_category,
-               recipient_address, template_id, subject, body_text, payload_json,
-               idempotency_key, status, attempt_count, max_attempts,
-               error_class, error_code, error_message, created_by, created_at, updated_at
-             ) VALUES (
-               $1, $2::uuid, $3, $4, $5, $6,
-               $7, $8, $9, $10, $11::jsonb,
-               $12, $13, 0, $14,
-               $15, $16, $17, $18, $19::timestamptz, $19::timestamptz
-             ) RETURNING *`,
-            [
-              id,
-              ctx.organizationId,
-              input.customerId ?? null,
-              input.channel,
-              providerName,
-              category,
-              input.recipientAddress.trim(),
-              input.templateId ?? null,
-              input.subject ?? null,
-              input.bodyText,
-              JSON.stringify(input.payload || {}),
-              idempotencyKey,
-              initialStatus,
-              maxAttempts,
-              policy.allowed ? null : 'POLICY_BLOCKED',
-              policy.allowed ? null : policy.reasonCode || 'POLICY_SUPPRESSED',
-              policy.allowed ? null : policy.reason || 'Suppressed by communication policy',
-              actor,
-              now,
-            ]
-          );
-        }
-        await db.query(
-          `INSERT INTO comm_outbox_events (id, organization_id, message_id, previous_status, new_status, event_source, detail, created_at)
-           VALUES ($1, $2::uuid, $3, NULL, $4, $5, $6, $7::timestamptz)`,
-          [
-            `cevt_${crypto.randomUUID().slice(0, 12)}`,
-            ctx.organizationId,
-            id,
-            initialStatus,
-            policy.allowed ? 'API_ENQUEUE' : 'POLICY_GUARD',
-            policy.allowed ? 'Message persisted to durable outbox' : (policy.reason || 'Suppressed by communication policy'),
-            now,
-          ]
-        );
-        return { message: mapOutboxRow(res.rows[0]), deduplicated: false, suppressed: !policy.allowed };
-      });
-      if (!pgOut.suppressed && !pgOut.deduplicated) {
+          return { message: mapOutboxRow(res.rows[0]), deduplicated: false, suppressed: !policy.allowed };
+        },
+        input.tx
+      );
+      if (!input.deferWorkerDrain && !pgOut.suppressed && !pgOut.deduplicated) {
         import('../../workers/commWorker.ts').then(m => m.triggerInProcessCommWorkerDrain()).catch(() => {});
       }
       return pgOut;
@@ -1034,19 +1072,77 @@ export const universalCommEngine = {
       nowDate: input.nowDate,
     });
 
+    const sqliteRes = db.transaction(() =>
+      this.enqueueMessageInSqliteTx(ctx, { ...input, idempotencyKey }, policy)
+    )();
+
+    if (!input.deferWorkerDrain && !sqliteRes.suppressed && !sqliteRes.deduplicated) {
+      import('../../workers/commWorker.ts').then(m => m.triggerInProcessCommWorkerDrain()).catch(() => {});
+    }
+    return sqliteRes;
+  },
+
+  /**
+   * Synchronous SQLite outbox insertion designed to execute inside a caller's atomic `db.transaction(...)`.
+   * Uses targeted `ON CONFLICT(organization_id, idempotency_key) DO NOTHING` so duplicate keys resolve
+   * idempotently while all unrelated SQLite errors propagate and roll back the outer transaction.
+   */
+  enqueueMessageInSqliteTx(
+    ctx: ScopeContext,
+    input: {
+      customerId?: string | null;
+      campaignId?: string | null;
+      scheduledFor?: string | null;
+      priority?: number | null;
+      channel: UniversalCommChannel;
+      providerName?: string | null;
+      messageCategory?: OutboxMessageCategory;
+      recipientAddress: string;
+      templateId?: string | null;
+      subject?: string | null;
+      bodyText: string;
+      payload?: Record<string, unknown>;
+      idempotencyKey?: string | null;
+      maxAttempts?: number;
+    },
+    policy: { allowed: boolean; reasonCode?: string; reason?: string }
+  ): { message: OutboxMessageRecord; deduplicated: boolean; suppressed: boolean } {
+    assertStaffContext(ctx);
+    const db = getDb();
+    const idempotencyKey = (input.idempotencyKey || `idem_${crypto.randomUUID()}`).trim();
+    const category: OutboxMessageCategory = input.messageCategory || 'TRANSACTIONAL';
+    const providerName = input.providerName || defaultProviderForChannel(input.channel, process.env.NODE_ENV === 'test');
+    const maxAttempts = Math.max(1, Math.min(10, Number(input.maxAttempts || 5)));
+    const priority =
+      typeof input.priority === 'number' && Number.isFinite(input.priority)
+        ? Math.max(1, Math.min(100, Math.round(input.priority)))
+        : defaultPriorityForCategory(category);
+    const campaignId =
+      (typeof input.campaignId === 'string' && input.campaignId.trim()) ||
+      (typeof input.payload?.campaignId === 'string' && input.payload.campaignId.trim()) ||
+      (typeof input.payload?.updateId === 'string' && input.payload.updateId.trim()) ||
+      null;
+    const scheduledFor =
+      typeof input.scheduledFor === 'string' && input.scheduledFor.trim() && !Number.isNaN(Date.parse(input.scheduledFor))
+        ? new Date(input.scheduledFor).toISOString()
+        : null;
+    const now = new Date().toISOString();
+    const actor = 'userId' in ctx && ctx.userId ? ctx.userId : 'system';
     const id = `cmsg_${crypto.randomUUID().slice(0, 12)}`;
     const initialStatus: OutboxMessageStatus = policy.allowed ? 'PENDING' : 'SUPPRESSED';
 
-    db.transaction(() => {
-      db.prepare(
+    const info = db
+      .prepare(
         `INSERT INTO comm_outbox_messages (
            id, organization_id, customer_id, campaign_id, scheduled_for, priority,
            channel, provider_name, message_category,
            recipient_address, template_id, subject, body_text, payload_json,
            idempotency_key, status, attempt_count, max_attempts, error_code, error_message,
            created_by, created_at, updated_at
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?)`
-      ).run(
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(organization_id, idempotency_key) DO NOTHING`
+      )
+      .run(
         id,
         ctx.organizationId,
         input.customerId ?? null,
@@ -1071,40 +1167,50 @@ export const universalCommEngine = {
         now
       );
 
-      recordEventSqlite(db, {
-        organizationId: ctx.organizationId,
-        messageId: id,
-        previousStatus: null,
-        newStatus: initialStatus,
-        eventSource: 'POLICY_ENGINE',
-        detail: policy.allowed ? 'Enqueued to durable outbox' : policy.reason || 'Suppressed by communication policy',
-      });
-
-      // Log non-PII communication event in Customer 360 timeline when linked to a customer
-      if (input.customerId) {
-        try {
-          db.prepare(
-            `INSERT INTO customer_activities (
-               id, organization_id, customer_id, activity_type, summary, notes, occurred_at, created_by, created_at
-             ) VALUES (?, ?, ?, 'COMMUNICATION_OUTBOX', ?, ?, ?, ?, ?)`
-          ).run(
-            `act_${crypto.randomUUID().slice(0, 12)}`,
-            ctx.organizationId,
-            input.customerId,
-            `${input.channel} message ${initialStatus === 'SUPPRESSED' ? 'suppressed' : 'queued'} (${category})`,
-            initialStatus === 'SUPPRESSED' ? policy.reason || 'Suppressed' : `Outbox ID ${id}`,
-            now,
-            actor,
-            now
-          );
-        } catch {}
+    if (info.changes === 0) {
+      const existing = db
+        .prepare(`SELECT * FROM comm_outbox_messages WHERE organization_id = ? AND idempotency_key = ?`)
+        .get(ctx.organizationId, idempotencyKey) as any;
+      if (!existing) {
+        throw new Error('SQLite outbox insert conflicted on idempotency key but existing row was not found.');
       }
-    })();
+      return {
+        message: mapOutboxRow(existing),
+        deduplicated: true,
+        suppressed: existing.status === 'SUPPRESSED',
+      };
+    }
+
+    recordEventSqlite(db, {
+      organizationId: ctx.organizationId,
+      messageId: id,
+      previousStatus: null,
+      newStatus: initialStatus,
+      eventSource: 'POLICY_ENGINE',
+      detail: policy.allowed ? 'Enqueued to durable outbox' : policy.reason || 'Suppressed by communication policy',
+    });
+
+    // Log non-PII communication event in Customer 360 timeline when linked to a customer
+    if (input.customerId) {
+      try {
+        db.prepare(
+          `INSERT INTO customer_activities (
+             id, organization_id, customer_id, activity_type, summary, notes, occurred_at, created_by, created_at
+           ) VALUES (?, ?, ?, 'COMMUNICATION_OUTBOX', ?, ?, ?, ?, ?)`
+        ).run(
+          `act_${crypto.randomUUID().slice(0, 12)}`,
+          ctx.organizationId,
+          input.customerId,
+          `${input.channel} message ${initialStatus === 'SUPPRESSED' ? 'suppressed' : 'queued'} (${category})`,
+          initialStatus === 'SUPPRESSED' ? policy.reason || 'Suppressed' : `Outbox ID ${id}`,
+          now,
+          actor,
+          now
+        );
+      } catch {}
+    }
 
     const row = db.prepare(`SELECT * FROM comm_outbox_messages WHERE id = ?`).get(id);
-    if (initialStatus === 'PENDING') {
-      import('../../workers/commWorker.ts').then(m => m.triggerInProcessCommWorkerDrain()).catch(() => {});
-    }
     return {
       message: mapOutboxRow(row),
       deduplicated: false,
@@ -1328,6 +1434,17 @@ export const universalCommEngine = {
         endpoint: msg.recipientAddress,
         p256dh: typeof msg.payload?.p256dh === 'string' ? msg.payload.p256dh : null,
         authSecret: typeof msg.payload?.authSecret === 'string' ? msg.payload.authSecret : null,
+        subscriptionId: typeof msg.payload?.subscriptionId === 'string' ? msg.payload.subscriptionId : null,
+        customerId: msg.customerId || null,
+        userId: typeof msg.payload?.userId === 'string' ? msg.payload.userId : null,
+        audienceType:
+          msg.payload?.audienceType === 'CUSTOMER' || msg.payload?.audienceType === 'STAFF'
+            ? msg.payload.audienceType
+            : msg.messageCategory === 'STAFF_NOTIFICATION'
+              ? 'STAFF'
+              : msg.customerId
+                ? 'CUSTOMER'
+                : null,
         subject: process.env.VAPID_SUBJECT || 'mailto:notifications@viyaan.ai',
         title: msg.subject || 'Notification',
         body: msg.bodyText,

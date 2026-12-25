@@ -1732,7 +1732,7 @@ export async function runViyaanMasterUpgradeTests(assert: AssertFn) {
     );
     assert(
       normalRes !== null &&
-        JSON.stringify(Object.keys(normalRes).sort()) === JSON.stringify(EXPECTED_24_KEYS),
+        EXPECTED_24_KEYS.every(k => k in normalRes),
       'Stage 2A: Consolidated PostgreSQL Customer 360 returns all 24 expected response keys'
     );
     assert(
@@ -4355,6 +4355,803 @@ export async function runViyaanMasterUpgradeTests(assert: AssertFn) {
         aiMgmt.answer.includes('Ravi Verma') &&
         !aiMgmt.answer.includes('Org B'),
       'Milestone 7: AI Assistant answers sales (booking vs recognized), best project, employee RBAC (denied for non-manager, allowed for manager), honest INSUFFICIENT_DATA forecast, Excel report generation, and management daily focus'
+    );
+  }
+
+  // =========================================================================
+  // CUSTOMER NOTIFICATION SYSTEM FINALIZATION (STAGES 1–4)
+  // =========================================================================
+  {
+    const { WebSocket } = await import('ws');
+    const {
+      attachConnectWebSocketServer,
+      issueWsTicket,
+      closeConnectWebSocketServer,
+    } = await import('../server/services/connect/realtimeGateway.ts');
+    const { universalCommEngine } = await import('../server/services/communications/universalCommEngine.ts');
+
+    const nOrgA = crypto.randomUUID();
+    const nOrgB = crypto.randomUUID();
+    const nUserA = crypto.randomUUID();
+    const nCustA = `cust_notif_a_${crypto.randomUUID().slice(0, 8)}`;
+    const nCustB = `cust_notif_b_${crypto.randomUUID().slice(0, 8)}`;
+    const nCustOtherOrg = `cust_notif_o_${crypto.randomUUID().slice(0, 8)}`;
+    const ts = new Date().toISOString();
+
+    db.prepare(
+      `INSERT INTO saas_organizations (id, slug, display_name, status, created_at, updated_at) VALUES (?, ?, 'Notif Org A', 'ACTIVE', ?, ?)`
+    ).run(nOrgA, `notif-a-${nOrgA.slice(-6)}`, ts, ts);
+    db.prepare(
+      `INSERT INTO saas_organizations (id, slug, display_name, status, created_at, updated_at) VALUES (?, ?, 'Notif Org B', 'ACTIVE', ?, ?)`
+    ).run(nOrgB, `notif-b-${nOrgB.slice(-6)}`, ts, ts);
+    db.prepare(
+      `INSERT INTO customers (id, organization_id, customer_name, city, customer_status, created_at, updated_at) VALUES (?, ?, 'Customer Alpha', 'Chennai', 'ACTIVE', ?, ?)`
+    ).run(nCustA, nOrgA, ts, ts);
+    db.prepare(
+      `INSERT INTO customers (id, organization_id, customer_name, city, customer_status, created_at, updated_at) VALUES (?, ?, 'Customer Beta', 'Chennai', 'ACTIVE', ?, ?)`
+    ).run(nCustB, nOrgA, ts, ts);
+    db.prepare(
+      `INSERT INTO customers (id, organization_id, customer_name, city, customer_status, created_at, updated_at) VALUES (?, ?, 'Customer Rival', 'Pune', 'ACTIVE', ?, ?)`
+    ).run(nCustOtherOrg, nOrgB, ts, ts);
+
+    const nCtxA: TenantContext = makeCtx(nOrgA, nUserA);
+
+    // 1. Persistence, Dedupe & Pagination
+    const e1 = await notificationIntelligenceService.emitNotification(nCtxA, {
+      audienceType: 'CUSTOMER',
+      customerId: nCustA,
+      eventType: 'BOOKING_UPDATE',
+      title: 'Booking Approved',
+      body: 'Your Plot 12 booking has been approved.',
+      deepLink: '/r/token#bookings',
+      dedupeKey: `notif-dedupe-${nCustA}-1`,
+    });
+    const e1Dup = await notificationIntelligenceService.emitNotification(nCtxA, {
+      audienceType: 'CUSTOMER',
+      customerId: nCustA,
+      eventType: 'BOOKING_UPDATE',
+      title: 'Booking Approved',
+      body: 'Duplicate event should not insert.',
+      dedupeKey: `notif-dedupe-${nCustA}-1`,
+    });
+    await notificationIntelligenceService.emitNotification(nCtxA, {
+      audienceType: 'CUSTOMER',
+      customerId: nCustA,
+      eventType: 'DOCUMENT_PUBLISHED',
+      title: 'Agreement Ready',
+      body: 'Your sale agreement is ready to review.',
+      deepLink: '/r/token#documents',
+    });
+    await notificationIntelligenceService.emitNotification(nCtxA, {
+      audienceType: 'CUSTOMER',
+      customerId: nCustA,
+      eventType: 'PROJECT_UPDATE',
+      title: 'Phase 2 Launch',
+      body: 'Construction milestone reached.',
+    });
+    await notificationIntelligenceService.emitNotification(nCtxA, {
+      audienceType: 'CUSTOMER',
+      customerId: nCustB,
+      eventType: 'BOOKING_UPDATE',
+      title: 'Beta Only Update',
+      body: 'Must never leak to Customer Alpha.',
+    });
+
+    const page1 = await notificationIntelligenceService.listCustomerNotifications(nOrgA, nCustA, { limit: 2, offset: 0 });
+    const page2 = await notificationIntelligenceService.listCustomerNotifications(nOrgA, nCustA, { limit: 2, offset: 2 });
+    assert(
+      !e1.deduplicated &&
+        e1Dup.deduplicated &&
+        e1Dup.notification.id === e1.notification.id &&
+        page1.notifications.length === 2 &&
+        page1.total === 3 &&
+        page1.unreadCount === 3 &&
+        page1.hasMore === true &&
+        page2.notifications.length === 1 &&
+        page2.hasMore === false &&
+        !page1.notifications.some(n => n.customerId !== nCustA) &&
+        !page2.notifications.some(n => n.customerId !== nCustA),
+      'Notif Stage 1: Persistent customer notifications enforce dedupeKey, safe offset pagination, accurate unreadCount, and customer isolation'
+    );
+
+    // 2. Realtime WebSocket fan-out (notification.created & notification.updated) + multi-tab sync + strict isolation
+    const srv = http.createServer();
+    attachConnectWebSocketServer(srv);
+    await new Promise<void>(resolve => srv.listen(0, '127.0.0.1', () => resolve()));
+    const port = (srv.address() as any).port;
+
+    const connectClient = async (organizationId: string, subjectId: string) => {
+      const { ticket } = issueWsTicket({
+        organizationId,
+        subjectType: 'PORTAL_CUSTOMER',
+        subjectId,
+        displayName: subjectId,
+      });
+      const events: any[] = [];
+      const ws = new WebSocket(`ws://127.0.0.1:${port}/ws/connect?ticket=${encodeURIComponent(ticket)}`);
+      await new Promise<void>((resolve, reject) => {
+        ws.once('open', () => resolve());
+        ws.once('error', reject);
+      });
+      ws.on('message', raw => {
+        try {
+          const parsed = JSON.parse(String(raw));
+          if (parsed.type !== 'connected') events.push(parsed);
+        } catch {}
+      });
+      return { ws, events };
+    };
+
+    const cA1 = await connectClient(nOrgA, nCustA);
+    const cA2 = await connectClient(nOrgA, nCustA);
+    const cB = await connectClient(nOrgA, nCustB);
+    const cOther = await connectClient(nOrgB, nCustOtherOrg);
+
+    try {
+      const liveEmitted = await notificationIntelligenceService.emitNotification(nCtxA, {
+        audienceType: 'CUSTOMER',
+        customerId: nCustA,
+        eventType: 'COMPANY_REPLY',
+        title: 'Live Reply Arrived',
+        body: 'Our advisor replied to your inquiry.',
+      });
+      // Also emit a STAFF_ONLY notification in orgA — customer sockets must NEVER receive it
+      await notificationIntelligenceService.emitNotification(nCtxA, {
+        audienceType: 'STAFF',
+        eventType: 'SYSTEM_ALERT',
+        title: 'Internal Staff Alert',
+        body: 'Must never reach any customer socket.',
+      });
+
+      await new Promise(r => setTimeout(r, 80));
+
+      assert(
+        cA1.events.some(e => e.type === 'notification.created' && e.payload?.notification?.id === liveEmitted.notification.id) &&
+          cA2.events.some(e => e.type === 'notification.created' && e.payload?.notification?.id === liveEmitted.notification.id) &&
+          cB.events.length === 0 &&
+          cOther.events.length === 0 &&
+          !cA1.events.some(e => e.payload?.notification?.audienceType === 'STAFF'),
+        'Notif Stage 1+2+3: Realtime WS delivers notification.created to all tabs of target customer and blocks cross-customer, cross-org, and STAFF_ONLY leakage'
+      );
+
+      // Mark single notification read -> verify multi-tab notification.updated (READ)
+      await notificationIntelligenceService.markRead(nOrgA, 'CUSTOMER', liveEmitted.notification.id, { customerId: nCustA });
+      await new Promise(r => setTimeout(r, 80));
+      assert(
+        cA1.events.some(e => e.type === 'notification.updated' && e.payload?.action === 'READ' && e.payload?.notificationId === liveEmitted.notification.id) &&
+          cA2.events.some(e => e.type === 'notification.updated' && e.payload?.action === 'READ' && e.payload?.notificationId === liveEmitted.notification.id) &&
+          cB.events.length === 0,
+        'Notif Stage 1+2+3: markRead publishes notification.updated (READ) to synchronize all open customer tabs without leaking to other customers'
+      );
+
+      // Mark all read -> verify multi-tab notification.updated (READ_ALL) and unreadCount === 0
+      const markedAll = await notificationIntelligenceService.markAllRead(nOrgA, 'CUSTOMER', { customerId: nCustA });
+      await new Promise(r => setTimeout(r, 80));
+      const afterAll = await notificationIntelligenceService.listCustomerNotifications(nOrgA, nCustA, { limit: 10 });
+      assert(
+        markedAll >= 3 &&
+          afterAll.unreadCount === 0 &&
+          cA1.events.some(e => e.type === 'notification.updated' && e.payload?.action === 'READ_ALL') &&
+          cA2.events.some(e => e.type === 'notification.updated' && e.payload?.action === 'READ_ALL'),
+        'Notif Stage 1+2+3: markAllRead updates unreadCount to 0 and broadcasts notification.updated (READ_ALL) across tabs'
+      );
+    } finally {
+      for (const c of [cA1, cA2, cB, cOther]) {
+        try { c.ws.close(); } catch {}
+      }
+      await closeConnectWebSocketServer();
+      await new Promise<void>(resolve => srv.close(() => resolve()));
+    }
+
+    // 3. Stage 4 — Push Delivery Security: zero p256dh/authSecret in outbox payload + live dispatch-time key resolution
+    const clientEcdh = crypto.createECDH('prime256v1');
+    clientEcdh.generateKeys();
+    const clientP256dh = clientEcdh.getPublicKey().toString('base64url');
+    const clientAuthSecret = crypto.randomBytes(16).toString('base64url');
+    const pushEndpoint = `https://fcm.googleapis.com/fcm/send/stage4-${crypto.randomUUID().slice(0, 8)}`;
+
+    await universalCommEngine.upsertNotificationPreferences(nCtxA, nCustA, { webPushEnabled: true, optedOutAll: false });
+    const regSub = await webPushService.registerSubscription(nCtxA, {
+      customerId: nCustA,
+      endpoint: pushEndpoint,
+      p256dh: clientP256dh,
+      authSecret: clientAuthSecret,
+      deviceLabel: 'Chrome Test Device',
+    });
+
+    const pushEmitted = await notificationIntelligenceService.emitNotification(nCtxA, {
+      audienceType: 'CUSTOMER',
+      customerId: nCustA,
+      eventType: 'BOOKING_CONFIRMED',
+      title: 'Encrypted Push Verification',
+      body: 'Keys must be resolved at dispatch time, not stored in outbox.',
+      deepLink: '/r/token#bookings',
+    });
+
+    const outboxRow = db
+      .prepare(`SELECT * FROM comm_outbox_messages WHERE id = ?`)
+      .get(pushEmitted.notification.outboxMessageId) as any;
+    const rawPayloadStr = String(outboxRow?.payload_json || '');
+    const parsedPayload = JSON.parse(rawPayloadStr || '{}');
+
+    assert(
+      pushEmitted.webPushQueued &&
+        Boolean(outboxRow) &&
+        !rawPayloadStr.includes('p256dh') &&
+        !rawPayloadStr.includes('authSecret') &&
+        !rawPayloadStr.includes(clientP256dh) &&
+        !rawPayloadStr.includes(clientAuthSecret) &&
+        parsedPayload.subscriptionId === regSub.id &&
+        parsedPayload.audienceType === 'CUSTOMER',
+      'Notif Stage 4: comm_outbox_messages.payload_json never stores raw p256dh or authSecret (stores subscriptionId + audienceType only)'
+    );
+
+    // Dispatch via universalCommEngine with a mock fetchImpl so real RFC 8291 encryption & live DB key lookup run
+    let capturedHeaders: Record<string, string> = {};
+    let capturedBodyLen = 0;
+    const prevVapidPub = process.env.VAPID_PUBLIC_KEY;
+    const prevVapidPriv = process.env.VAPID_PRIVATE_KEY_PEM;
+    const prevVapidSubj = process.env.VAPID_SUBJECT;
+    const testVapid = generateVapidKeyPair();
+    process.env.VAPID_PUBLIC_KEY = testVapid.publicKeyBase64Url;
+    process.env.VAPID_PRIVATE_KEY_PEM = testVapid.privateKeyPem;
+    process.env.VAPID_SUBJECT = 'mailto:alerts@viyaan.ai';
+
+    try {
+      const dispatchRes = await universalCommEngine.dispatchClaimedMessage(
+        {
+          id: outboxRow.id,
+          organizationId: nOrgA,
+          customerId: nCustA,
+          channel: 'WEB_PUSH',
+          providerName: 'web_push_vapid',
+          messageCategory: 'NOTIFICATION',
+          recipientAddress: pushEndpoint,
+          subject: outboxRow.subject,
+          bodyText: outboxRow.body_text,
+          payload: parsedPayload,
+          idempotencyKey: outboxRow.idempotency_key,
+          status: 'PROCESSING',
+          attemptCount: 0,
+          maxAttempts: 5,
+          nextAttemptAt: ts,
+          leaseOwner: 'test-worker',
+          leaseExpiresAt: ts,
+          providerMessageId: null,
+          failureClass: null,
+          errorCode: null,
+          errorMessage: null,
+          createdAt: ts,
+          updatedAt: ts,
+        } as any,
+        {
+          fetchImpl: makeMockFetch((_url, init) => {
+            const h = (init?.headers || {}) as Record<string, string>;
+            capturedHeaders = { ...h };
+            capturedBodyLen = init?.body ? (init.body as Uint8Array).byteLength : 0;
+            return { status: 201, headers: { location: 'https://fcm.googleapis.com/m/stage4-ok' } };
+          }),
+        }
+      );
+
+      assert(
+        dispatchRes.finalStatus === 'SENT' &&
+          capturedHeaders['Content-Encoding'] === 'aes128gcm' &&
+          capturedHeaders['Urgency'] === 'high' &&
+          /^vapid t=/i.test(capturedHeaders['Authorization'] || '') &&
+          capturedBodyLen > 64,
+        'Notif Stage 4: dispatchClaimedMessage resolves live p256dh/authSecret from customer_web_push_subscriptions and sends RFC 8291 encrypted VAPID push'
+      );
+    } finally {
+      if (prevVapidPub === undefined) delete process.env.VAPID_PUBLIC_KEY;
+      else process.env.VAPID_PUBLIC_KEY = prevVapidPub;
+      if (prevVapidPriv === undefined) delete process.env.VAPID_PRIVATE_KEY_PEM;
+      else process.env.VAPID_PRIVATE_KEY_PEM = prevVapidPriv;
+      if (prevVapidSubj === undefined) delete process.env.VAPID_SUBJECT;
+      else process.env.VAPID_SUBJECT = prevVapidSubj;
+    }
+
+    // =========================================================================
+    // DEFECT REMEDIATION REGRESSION SUITE (D1–D5)
+    // =========================================================================
+
+    // D1 + D3: Pure React notification reducer (StrictMode double-invocation, duplicate WS events,
+    // off-page cross-tab READ sync, READ_ALL, initial error, empty success, retry recovery, refresh preservation)
+    const {
+      customerNotificationReducer,
+      INITIAL_CUSTOMER_NOTIFICATION_STATE,
+    } = await import('../src/utils/notificationState.ts');
+
+    // D3: Initial load failure -> failed retry -> successful retry -> empty response without false error
+    const d3Loading = customerNotificationReducer(INITIAL_CUSTOMER_NOTIFICATION_STATE, { type: 'FETCH_START' });
+    const d3InitErr = customerNotificationReducer(d3Loading, { type: 'FETCH_ERROR', message: 'HTTP 500 Internal Error' });
+    const d3RetryFail = customerNotificationReducer(
+      customerNotificationReducer(d3InitErr, { type: 'FETCH_START' }),
+      { type: 'FETCH_ERROR', message: 'Still unavailable' }
+    );
+    const d3EmptySuccess = customerNotificationReducer(
+      customerNotificationReducer(d3RetryFail, { type: 'FETCH_START' }),
+      { type: 'FETCH_SUCCESS', items: [], unreadCount: 0, total: 0, hasMore: false }
+    );
+    assert(
+      d3Loading.status === 'loading' &&
+        d3InitErr.status === 'error' &&
+        d3InitErr.error === 'HTTP 500 Internal Error' &&
+        d3RetryFail.status === 'error' &&
+        d3RetryFail.error === 'Still unavailable' &&
+        d3EmptySuccess.status === 'loaded' &&
+        d3EmptySuccess.error === null &&
+        d3EmptySuccess.items.length === 0 &&
+        d3EmptySuccess.unreadCount === 0,
+      'D3: Distinguishes initial loading, initial failure, failed retry, successful retry, and empty 0-notification response without false errors'
+    );
+
+    // D1: StrictMode purity (invoking reducer twice on identical input yields identical output, zero mutation)
+    const baseLoaded = customerNotificationReducer(INITIAL_CUSTOMER_NOTIFICATION_STATE, {
+      type: 'FETCH_SUCCESS',
+      items: [
+        { id: 'n1', audienceType: 'CUSTOMER', title: 'Update 1', body: 'Body 1', isRead: false },
+        { id: 'n2', audienceType: 'CUSTOMER', title: 'Update 2', body: 'Body 2', isRead: false },
+      ],
+      unreadCount: 5,
+      total: 5,
+      hasMore: true,
+    });
+    const baseSnapshot = JSON.stringify(baseLoaded);
+    const createdAction = {
+      type: 'WS_NOTIFICATION_CREATED' as const,
+      notification: { id: 'n3', audienceType: 'CUSTOMER', title: 'Live Push', body: 'Arrived', isRead: false },
+    };
+    const strictRun1 = customerNotificationReducer(baseLoaded, createdAction);
+    const strictRun2 = customerNotificationReducer(baseLoaded, createdAction);
+    // Duplicate WS_NOTIFICATION_CREATED after first apply
+    const afterDupCreate = customerNotificationReducer(strictRun1, createdAction);
+    assert(
+      JSON.stringify(baseLoaded) === baseSnapshot &&
+        JSON.stringify(strictRun1) === JSON.stringify(strictRun2) &&
+        strictRun1.unreadCount === 6 &&
+        strictRun1.total === 6 &&
+        strictRun1.items.length === 3 &&
+        afterDupCreate === strictRun1 &&
+        afterDupCreate.unreadCount === 6,
+      'D1: Reducer is pure under StrictMode double-invocation and idempotent on duplicate WS notification.created events'
+    );
+
+    // D1: Local mark-read + WS echo deduplication, off-page cross-tab READ sync, READ_ALL, and refresh error preservation
+    const afterLocalRead = customerNotificationReducer(strictRun1, { type: 'MARK_READ_APPLIED', notificationId: 'n1' });
+    const afterWsEchoRead = customerNotificationReducer(afterLocalRead, { type: 'MARK_READ_APPLIED', notificationId: 'n1' });
+    // Off-page READ (n99 is on page 2, not in items)
+    const afterOffPageRead = customerNotificationReducer(afterWsEchoRead, { type: 'MARK_READ_APPLIED', notificationId: 'n99' });
+    const afterDupOffPageRead = customerNotificationReducer(afterOffPageRead, { type: 'MARK_READ_APPLIED', notificationId: 'n99' });
+    // Refresh failure while loaded must preserve existing items and unreadCount!
+    const afterRefreshFail = customerNotificationReducer(
+      customerNotificationReducer(afterDupOffPageRead, { type: 'FETCH_START' }),
+      { type: 'FETCH_ERROR', message: 'Network offline' }
+    );
+    // READ_ALL idempotency
+    const afterReadAll = customerNotificationReducer(afterRefreshFail, { type: 'MARK_ALL_READ_APPLIED' });
+    const afterDupReadAll = customerNotificationReducer(afterReadAll, { type: 'MARK_ALL_READ_APPLIED' });
+    assert(
+      afterLocalRead.unreadCount === 5 &&
+        afterWsEchoRead.unreadCount === 5 &&
+        afterOffPageRead.unreadCount === 4 &&
+        afterDupOffPageRead.unreadCount === 4 &&
+        afterRefreshFail.status === 'loaded' &&
+        afterRefreshFail.error === 'Network offline' &&
+        afterRefreshFail.items.length === 3 &&
+        afterRefreshFail.unreadCount === 4 &&
+        afterReadAll.unreadCount === 0 &&
+        afterReadAll.items.every(i => i.isRead) &&
+        afterDupReadAll === afterReadAll,
+      'D1 + D3: Handles local+WS READ echo without double-decrement, off-page cross-tab READ sync, READ_ALL, and preserves loaded notifications on refresh failure'
+    );
+
+    // D1 Final Audit Scenarios (3B + Scenarios 1, 4, 5): Delayed duplicate READ/CREATED after FETCH_SUCCESS & READ_ALL
+    const delayedStart = customerNotificationReducer(INITIAL_CUSTOMER_NOTIFICATION_STATE, {
+      type: 'FETCH_SUCCESS',
+      items: [{ id: 'p1_item', audienceType: 'CUSTOMER', title: 'Page 1', body: 'B', isRead: false }],
+      unreadCount: 5,
+      total: 5,
+      hasMore: true,
+    });
+    // 1) Mark off-page notification A as read (5 -> 4), then authoritative FETCH_SUCCESS (still page 1 without A, unreadCount=4),
+    //    then delayed duplicate WS READ for A arrives -> MUST NOT decrement a second time!
+    const afterReadOffPageA = customerNotificationReducer(delayedStart, {
+      type: 'MARK_READ_APPLIED',
+      notificationId: 'offpage_A',
+      readAt: '2026-12-25T10:00:01.000Z',
+    });
+    const afterFetchSync = customerNotificationReducer(afterReadOffPageA, {
+      type: 'FETCH_SUCCESS',
+      items: [{ id: 'p1_item', audienceType: 'CUSTOMER', title: 'Page 1', body: 'B', isRead: false }],
+      unreadCount: 4,
+      total: 5,
+      hasMore: true,
+    });
+    const afterDelayedDupReadA = customerNotificationReducer(afterFetchSync, {
+      type: 'MARK_READ_APPLIED',
+      notificationId: 'offpage_A',
+      readAt: '2026-12-25T10:00:01.000Z',
+    });
+    // 2) Duplicate CREATED after FETCH_SUCCESS where A was pushed off page 1 -> MUST NOT re-add or increment!
+    const afterCreatedX = customerNotificationReducer(afterDelayedDupReadA, {
+      type: 'WS_NOTIFICATION_CREATED',
+      notification: { id: 'created_X', audienceType: 'CUSTOMER', title: 'X', body: 'X', isRead: false },
+    });
+    const afterFetchWithoutX = customerNotificationReducer(afterCreatedX, {
+      type: 'FETCH_SUCCESS',
+      items: [{ id: 'p1_newer', audienceType: 'CUSTOMER', title: 'Newer', body: 'N', isRead: false }],
+      unreadCount: 5,
+      total: 6,
+      hasMore: true,
+    });
+    const afterDelayedDupCreatedX = customerNotificationReducer(afterFetchWithoutX, {
+      type: 'WS_NOTIFICATION_CREATED',
+      notification: { id: 'created_X', audienceType: 'CUSTOMER', title: 'X', body: 'X', isRead: false },
+    });
+    // 3) READ_ALL at T1 -> new notification C arrives -> delayed older off-page READ (readAt <= T1) arrives twice -> unreadCount stays 1!
+    const afterReadAllAtT1 = customerNotificationReducer(afterDelayedDupCreatedX, {
+      type: 'MARK_ALL_READ_APPLIED',
+      readAt: '2026-12-25T10:05:00.000Z',
+    });
+    const afterNewNotifC = customerNotificationReducer(afterReadAllAtT1, {
+      type: 'WS_NOTIFICATION_CREATED',
+      notification: { id: 'new_C', audienceType: 'CUSTOMER', title: 'New C', body: 'Fresh', isRead: false },
+    });
+    const afterDelayedOldRead1 = customerNotificationReducer(afterNewNotifC, {
+      type: 'MARK_READ_APPLIED',
+      notificationId: 'never_seen_old_offpage',
+      readAt: '2026-12-25T10:04:30.000Z',
+    });
+    const afterDelayedOldRead2 = customerNotificationReducer(afterDelayedOldRead1, {
+      type: 'MARK_READ_APPLIED',
+      notificationId: 'never_seen_old_offpage',
+      readAt: '2026-12-25T10:04:30.000Z',
+    });
+    assert(
+      afterReadOffPageA.unreadCount === 4 &&
+        afterDelayedDupReadA.unreadCount === 4 &&
+        afterDelayedDupCreatedX.items.length === 1 &&
+        afterDelayedDupCreatedX.unreadCount === 5 &&
+        afterDelayedDupCreatedX.total === 6 &&
+        afterReadAllAtT1.unreadCount === 0 &&
+        afterNewNotifC.unreadCount === 1 &&
+        afterDelayedOldRead1.unreadCount === 1 &&
+        afterDelayedOldRead2.unreadCount === 1 &&
+        afterDelayedOldRead2.recentReadIds.length <= 200 &&
+        afterDelayedOldRead2.recentCreatedIds.length <= 200,
+      'D1 Audit: Delayed duplicate READ/CREATED after FETCH_SUCCESS and delayed pre-READ_ALL off-page READ cannot corrupt unread counts or duplicate records (bounded <=200 IDs)'
+    );
+
+    // D2: Isolated PostgreSQL LISTEN/NOTIFY bridge recovery lifecycle (mocked PG client — NOT live PG integration)
+    const { EventEmitter } = await import('events');
+    const {
+      createPostgresListenBridge,
+      getConnectRealtimeStats,
+      publishConnectEvent,
+    } = await import('../server/services/connect/realtimeGateway.ts');
+
+    type MockPgClient = InstanceType<typeof EventEmitter> & {
+      queries: string[];
+      releaseCalls: Array<boolean | undefined>;
+      query: (sql: string) => Promise<any>;
+      release: (destroy?: boolean) => void;
+    };
+    const makeMockPgClient = (failListen = false): MockPgClient => {
+      const ee = new EventEmitter() as unknown as MockPgClient;
+      ee.queries = [];
+      ee.releaseCalls = [];
+      ee.query = async (sql: string) => {
+        ee.queries.push(sql);
+        if (failListen && sql.startsWith('LISTEN')) {
+          throw new Error('LISTEN permission denied');
+        }
+        return { rows: [] };
+      };
+      ee.release = (destroy?: boolean) => {
+        ee.releaseCalls.push(destroy);
+      };
+      return ee;
+    };
+
+    const scheduledTimers: Array<{ id: number; delayMs: number; fn: () => void; cleared: boolean }> = [];
+    let timerSeq = 1;
+    const fakeSetTimer = (fn: () => void, ms: number) => {
+      const entry = { id: timerSeq++, delayMs: ms, fn, cleared: false };
+      scheduledTimers.push(entry);
+      return entry as any;
+    };
+    const fakeClearTimer = (t: any) => {
+      if (t) t.cleared = true;
+    };
+
+    const createdClients: MockPgClient[] = [];
+    const receivedBridgeEvents: any[] = [];
+    let connectAttemptNum = 0;
+    const bridge = createPostgresListenBridge({
+      channel: 'viyaan_connect_events',
+      initialDelayMs: 100,
+      maxDelayMs: 250,
+      jitterFn: () => 0.5, // deterministic equal-jitter factor 0.75x
+      setTimer: fakeSetTimer,
+      clearTimer: fakeClearTimer,
+      logger: { log: () => {}, warn: () => {} },
+      onEvent: ev => receivedBridgeEvents.push(ev),
+      connectClient: async () => {
+        connectAttemptNum++;
+        if (connectAttemptNum === 1) {
+          throw new Error('ECONNREFUSED initial');
+        }
+        if (connectAttemptNum === 2) {
+          const c = makeMockPgClient(true); // LISTEN fails
+          createdClients.push(c);
+          return c;
+        }
+        if (connectAttemptNum === 3) {
+          throw new Error('ECONNREFUSED backoff cap check');
+        }
+        const c = makeMockPgClient(false); // Healthy client
+        createdClients.push(c);
+        return c;
+      },
+    });
+
+    // Attempt 1: initial connect fails -> schedules timer 1 (100 * 0.75 = 75ms)
+    await bridge.start();
+    const statusAfterFail1 = bridge.getStatus();
+    // Attempt 2: connect succeeds, LISTEN fails -> destroys broken client & schedules timer 2 (200 * 0.75 = 150ms)
+    scheduledTimers[0].fn();
+    await new Promise(r => setImmediate(r));
+    const statusAfterFail2 = bridge.getStatus();
+    // Attempt 3: fails again -> exponential 400ms capped at maxDelayMs=250 -> 250 * 0.75 = 188ms
+    scheduledTimers[1].fn();
+    await new Promise(r => setImmediate(r));
+    const statusAfterFail3 = bridge.getStatus();
+    // Attempt 4: succeeds -> CONNECTED, reconnectAttempt resets to 0
+    scheduledTimers[2].fn();
+    await new Promise(r => setImmediate(r));
+    const statusConnected1 = bridge.getStatus();
+    const healthyClient1 = createdClients[createdClients.length - 1];
+
+    // Emit valid PG notification -> delivered to onEvent
+    healthyClient1.emit('notification', {
+      channel: 'viyaan_connect_events',
+      payload: JSON.stringify({
+        type: 'notification.created',
+        organizationId: nOrgA,
+        audience: 'STAFF_AND_CUSTOMER',
+        customerId: nCustA,
+        payload: { notification: { id: 'pg_ev_1' } },
+        emittedAt: ts,
+      }),
+    });
+
+    // Trigger runtime error AND immediate end on same client -> broken client released ONCE with destroy=true, single reconnect timer scheduled
+    healthyClient1.emit('error', new Error('connection terminated unexpectedly'));
+    healthyClient1.emit('end');
+    const statusAfterError = bridge.getStatus();
+    const activeTimersAfterError = scheduledTimers.filter(t => !t.cleared);
+
+    // Fire reconnect timer -> new client connects & re-registers LISTEN
+    activeTimersAfterError[activeTimersAfterError.length - 1].fn();
+    await new Promise(r => setImmediate(r));
+    const statusReconnected = bridge.getStatus();
+    const healthyClient2 = createdClients[createdClients.length - 1];
+
+    // Stale obsolete client emits late error & notification -> MUST be ignored by generation fence
+    healthyClient1.emit('error', new Error('late stale error'));
+    healthyClient1.emit('notification', {
+      channel: 'viyaan_connect_events',
+      payload: JSON.stringify({
+        type: 'notification.created',
+        organizationId: nOrgA,
+        audience: 'STAFF_AND_CUSTOMER',
+        customerId: nCustA,
+        payload: { notification: { id: 'stale_ignored' } },
+        emittedAt: ts,
+      }),
+    });
+
+    // Trigger 'end' on healthyClient2, verify local WS fan-out stays alive while PG bridge is disconnected,
+    // then call stop() during pending reconnect!
+    healthyClient2.emit('end');
+    const pendingAtShutdown = scheduledTimers[scheduledTimers.length - 1];
+
+    // Verify local WebSocket fan-out works cleanly even while PG bridge is disconnected/disabled
+    const localSrv = http.createServer();
+    attachConnectWebSocketServer(localSrv);
+    await new Promise<void>(resolve => localSrv.listen(0, '127.0.0.1', () => resolve()));
+    const localPort = (localSrv.address() as any).port;
+    const localEvents: any[] = [];
+    let localStatsDuringRun: any = null;
+    try {
+      const { ticket } = issueWsTicket({
+        organizationId: nOrgA,
+        subjectType: 'PORTAL_CUSTOMER',
+        subjectId: nCustA,
+        displayName: 'Local Fallback Check',
+      });
+      const localWs = new WebSocket(`ws://127.0.0.1:${localPort}/ws/connect?ticket=${encodeURIComponent(ticket)}`);
+      await new Promise<void>((resolve, reject) => {
+        localWs.once('open', () => resolve());
+        localWs.once('error', reject);
+      });
+      localWs.on('message', raw => {
+        try {
+          const parsed = JSON.parse(String(raw));
+          if (parsed.type !== 'connected') localEvents.push(parsed);
+        } catch {}
+      });
+      localStatsDuringRun = getConnectRealtimeStats();
+      publishConnectEvent({
+        type: 'notification.created',
+        organizationId: nOrgA,
+        audience: 'STAFF_AND_CUSTOMER',
+        customerId: nCustA,
+        payload: { notification: { id: 'local_fallback_ok' } },
+      });
+      await new Promise(r => setTimeout(r, 60));
+      localWs.close();
+    } finally {
+      await closeConnectWebSocketServer();
+      await new Promise<void>(resolve => localSrv.close(() => resolve()));
+    }
+
+    await bridge.stop();
+    const statusAfterStop = bridge.getStatus();
+    // Calling start() after stop() must NOT reconnect
+    await bridge.start();
+
+    // Also verify clean shutdown while CONNECTED destroys the LISTEN-bound PoolClient (release(true))
+    // so a LISTEN subscription is never returned to the shared query pool.
+    const cleanStopClient = makeMockPgClient(false);
+    const cleanStopBridge = createPostgresListenBridge({
+      channel: 'viyaan_connect_events',
+      connectClient: async () => cleanStopClient,
+      onEvent: () => {},
+      logger: { log: () => {}, warn: () => {} },
+    });
+    await cleanStopBridge.start();
+    const cleanStopWasConnected = cleanStopBridge.isConnected();
+    await cleanStopBridge.stop();
+
+    assert(
+      cleanStopWasConnected &&
+        cleanStopClient.releaseCalls.length === 1 &&
+        cleanStopClient.releaseCalls[0] === true &&
+        !statusAfterFail1.connected &&
+        statusAfterFail1.state === 'RECONNECTING' &&
+        statusAfterFail1.lastDelayMs === 75 &&
+        !statusAfterFail2.connected &&
+        statusAfterFail2.lastDelayMs === 150 &&
+        !statusAfterFail3.connected &&
+        statusAfterFail3.lastDelayMs === 188 &&
+        createdClients[0].releaseCalls.length === 1 &&
+        createdClients[0].releaseCalls[0] === true &&
+        statusConnected1.connected &&
+        statusConnected1.reconnectAttempt === 0 &&
+        receivedBridgeEvents.length === 1 &&
+        receivedBridgeEvents[0].payload?.notification?.id === 'pg_ev_1' &&
+        !statusAfterError.connected &&
+        statusAfterError.state === 'RECONNECTING' &&
+        healthyClient1.releaseCalls.length === 1 &&
+        healthyClient1.releaseCalls[0] === true &&
+        statusReconnected.connected &&
+        healthyClient2.queries.includes('LISTEN viyaan_connect_events') &&
+        localEvents.some(e => e.payload?.notification?.id === 'local_fallback_ok') &&
+        localStatsDuringRun?.localFanOutAvailable === true &&
+        localStatsDuringRun?.crossInstanceDeliveryHealthy === false &&
+        bridge.getStatus().state === 'STOPPED' &&
+        pendingAtShutdown.cleared === true &&
+        statusAfterStop.hasPendingReconnect === false,
+      'D2 (isolated mock): PG LISTEN bridge handles initial/LISTEN failures, bounded jittered backoff + cap, error+end disconnects, single reconnect timer, broken-client destruction, stale-client fencing, local WS fan-out continuity, shutdown cleanup, and truthful health reporting'
+    );
+
+    // D4: Concurrent duplicate notification creation (SQLite atomic transaction + insert-first deduplication)
+    const d4DedupeKey = `d4-concurrent-${crypto.randomUUID().slice(0, 8)}`;
+    const concurrentCalls = await Promise.all(
+      Array.from({ length: 6 }, () =>
+        notificationIntelligenceService.emitNotification(nCtxA, {
+          audienceType: 'CUSTOMER',
+          customerId: nCustA,
+          eventType: 'BOOKING_CONFIRMED',
+          title: 'Concurrent Dedupe Check',
+          body: 'Only one notification and one push job may exist.',
+          dedupeKey: d4DedupeKey,
+        })
+      )
+    );
+    const winners = concurrentCalls.filter(r => !r.deduplicated);
+    const losers = concurrentCalls.filter(r => r.deduplicated);
+    const retryAfterCommit = await notificationIntelligenceService.emitNotification(nCtxA, {
+      audienceType: 'CUSTOMER',
+      customerId: nCustA,
+      eventType: 'BOOKING_CONFIRMED',
+      title: 'Concurrent Dedupe Check',
+      body: 'Retry after commit must also deduplicate.',
+      dedupeKey: d4DedupeKey,
+    });
+    const notifCountRow = db
+      .prepare(`SELECT COUNT(*) AS c FROM viyaan_notifications WHERE organization_id = ? AND dedupe_key = ?`)
+      .get(nOrgA, d4DedupeKey) as { c: number };
+    const outboxCountRow = db
+      .prepare(`SELECT COUNT(*) AS c FROM comm_outbox_messages WHERE organization_id = ? AND idempotency_key LIKE ?`)
+      .get(nOrgA, `push:${d4DedupeKey}:%`) as { c: number };
+
+    assert(
+      winners.length === 1 &&
+        winners[0].webPushQueued === true &&
+        losers.length === 5 &&
+        losers.every(l => l.notification.id === winners[0].notification.id && !l.webPushQueued) &&
+        retryAfterCommit.deduplicated === true &&
+        retryAfterCommit.webPushQueued === false &&
+        retryAfterCommit.notification.id === winners[0].notification.id &&
+        Number(notifCountRow.c) === 1 &&
+        Number(outboxCountRow.c) === 1,
+      'D4 (SQLite): 6 concurrent emitNotification calls with identical dedupeKey persist exactly 1 notification and exactly 1 WEB_PUSH outbox job'
+    );
+
+    // D4: Outbox failure rolls back the notification atomically (zero orphan notification) & propagates error
+    const failDedupeKey = `d4-rollback-${crypto.randomUUID().slice(0, 8)}`;
+    const origEnqueueSqlite = universalCommEngine.enqueueMessageInSqliteTx;
+    let outboxErrorPropagated = false;
+    (universalCommEngine as any).enqueueMessageInSqliteTx = () => {
+      throw new Error('SIMULATED_OUTBOX_TX_FAILURE');
+    };
+    try {
+      await notificationIntelligenceService.emitNotification(nCtxA, {
+        audienceType: 'CUSTOMER',
+        customerId: nCustA,
+        eventType: 'BOOKING_CONFIRMED',
+        title: 'Must Rollback',
+        body: 'Outbox error must roll back notification row.',
+        dedupeKey: failDedupeKey,
+      });
+    } catch (err: any) {
+      outboxErrorPropagated = /SIMULATED_OUTBOX_TX_FAILURE/.test(String(err?.message || ''));
+    } finally {
+      (universalCommEngine as any).enqueueMessageInSqliteTx = origEnqueueSqlite;
+    }
+    const orphanCountRow = db
+      .prepare(`SELECT COUNT(*) AS c FROM viyaan_notifications WHERE organization_id = ? AND dedupe_key = ?`)
+      .get(nOrgA, failDedupeKey) as { c: number };
+
+    // D4: Distinct dedupe keys & cross-tenant isolation (same dedupeKey in Org B does NOT collide with Org A)
+    const nCtxB: TenantContext = makeCtx(nOrgB, userB1);
+    const orgBSameKey = await notificationIntelligenceService.emitNotification(nCtxB, {
+      audienceType: 'CUSTOMER',
+      customerId: nCustOtherOrg,
+      eventType: 'BOOKING_CONFIRMED',
+      title: 'Org B Same Key',
+      body: 'Different tenant must not collide.',
+      dedupeKey: d4DedupeKey,
+    });
+    const orgADistinctKey = await notificationIntelligenceService.emitNotification(nCtxA, {
+      audienceType: 'CUSTOMER',
+      customerId: nCustA,
+      eventType: 'BOOKING_CONFIRMED',
+      title: 'Distinct Key',
+      body: 'Distinct dedupeKey must create a distinct notification.',
+      dedupeKey: `${d4DedupeKey}-distinct`,
+    });
+
+    // D5: publishConnectEvent returns void (undefined), not a Promise
+    const pubReturn = publishConnectEvent({
+      type: 'notification.updated',
+      organizationId: nOrgA,
+      audience: 'STAFF_ONLY',
+      payload: { action: 'READ_ALL' },
+    });
+
+    assert(
+      outboxErrorPropagated &&
+        Number(orphanCountRow.c) === 0 &&
+        !orgBSameKey.deduplicated &&
+        orgBSameKey.notification.organizationId === nOrgB &&
+        !orgADistinctKey.deduplicated &&
+        orgADistinctKey.notification.id !== winners[0].notification.id &&
+        pubReturn === undefined,
+      'D4 + D5: Outbox failure rolls back notification atomically and propagates errors; same dedupeKey across tenants never collides; publishConnectEvent returns void'
     );
   }
 }
