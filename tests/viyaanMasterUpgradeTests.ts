@@ -5154,4 +5154,437 @@ export async function runViyaanMasterUpgradeTests(assert: AssertFn) {
       'D4 + D5: Outbox failure rolls back notification atomically and propagates errors; same dedupeKey across tenants never collides; publishConnectEvent returns void'
     );
   }
+
+  // =========================================================================
+  // TEST GROUP 61: Production Communication, Campaign Publishing (Bug A) &
+  // Dynamic Customer Relationship Public URL Infrastructure (Bug B)
+  // =========================================================================
+  console.log('\n--- TEST GROUP 61: Bug A (Campaign & Individual Publish) & Bug B (Dynamic Public URL Policy) ---');
+  {
+    const {
+      buildCustomerPortalUrl,
+      buildCustomerRelationshipUrl,
+      buildRelationshipShareMetadata,
+      isBackendServiceOrigin,
+      resolvePublicAppUrl,
+      validatePublicOrigin,
+    } = await import('../server/services/relationship/publicUrlPolicy.ts');
+    const { businessUpdateService } = await import('../server/services/connect/businessUpdateService.ts');
+    const { notificationIntelligenceService } = await import('../server/services/notifications/notificationIntelligenceService.ts');
+    const { universalCommEngine } = await import('../server/services/communications/universalCommEngine.ts');
+    const { webPushService } = await import('../server/services/communications/webPushService.ts');
+    const {
+      attachConnectWebSocketServer,
+      closeConnectWebSocketServer,
+      issueWsTicket,
+    } = await import('../server/services/connect/realtimeGateway.ts');
+    const http = await import('http');
+    const { WebSocket } = await import('ws');
+
+    // ---------------------------------------------------------------------
+    // 8A. Dynamic Domain & Public URL Policy (Bug B)
+    // ---------------------------------------------------------------------
+    const savedEnv = {
+      PUBLIC_APP_URL: process.env.PUBLIC_APP_URL,
+      PUBLIC_BASE_URL: process.env.PUBLIC_BASE_URL,
+      VIYAAN_DOMAIN: process.env.VIYAAN_DOMAIN,
+      RENDER_EXTERNAL_URL: process.env.RENDER_EXTERNAL_URL,
+      API_BASE_URL: process.env.API_BASE_URL,
+      BACKEND_PUBLIC_URL: process.env.BACKEND_PUBLIC_URL,
+    };
+
+    try {
+      delete process.env.PUBLIC_BASE_URL;
+      delete process.env.VIYAAN_DOMAIN;
+      delete process.env.RENDER_EXTERNAL_URL;
+      delete process.env.API_BASE_URL;
+      delete process.env.BACKEND_PUBLIC_URL;
+
+      // 1) Production frontend domain + trailing slash normalization
+      process.env.PUBLIC_APP_URL = 'https://viyaan-ai.vercel.app///';
+      const prodRes = resolvePublicAppUrl({ nodeEnv: 'production' });
+      const prodRelUrl = buildCustomerRelationshipUrl('/r/tok_abc123', { nodeEnv: 'production' });
+      const prodPortalUrl = buildCustomerPortalUrl('tok_abc123', { nodeEnv: 'production' });
+      assert(
+        prodRes.status === 'VALID_HTTPS' &&
+          prodRes.origin === 'https://viyaan-ai.vercel.app' &&
+          prodRes.externalShareSafe === true &&
+          prodRelUrl.shareUrl === 'https://viyaan-ai.vercel.app/r/tok_abc123' &&
+          prodRelUrl.url === 'https://viyaan-ai.vercel.app/r/tok_abc123' &&
+          prodPortalUrl.shareUrl === 'https://viyaan-ai.vercel.app/portal/tok_abc123',
+        'Bug B1: Production frontend domain resolves cleanly, strips trailing slashes, and builds Relationship Space & Portal URLs'
+      );
+
+      // 2) Dynamic domain switch via PUBLIC_APP_URL without code changes (staging -> custom domain), preserving token
+      process.env.PUBLIC_APP_URL = 'https://staging.viyaan-ai.vercel.app';
+      const stagingUrl = buildCustomerRelationshipUrl('/r/tok_stable_99', { nodeEnv: 'production' });
+      process.env.PUBLIC_APP_URL = 'https://portal.acme-realty.in/';
+      const customDomainUrl = buildCustomerRelationshipUrl('/r/tok_stable_99', { nodeEnv: 'production' });
+      const customMeta = buildRelationshipShareMetadata('/r/tok_stable_99', { nodeEnv: 'production' });
+      assert(
+        stagingUrl.shareUrl === 'https://staging.viyaan-ai.vercel.app/r/tok_stable_99' &&
+          customDomainUrl.shareUrl === 'https://portal.acme-realty.in/r/tok_stable_99' &&
+          customMeta.shareUrl === 'https://portal.acme-realty.in/r/tok_stable_99' &&
+          customMeta.urlMode === 'PUBLIC_HTTPS' &&
+          customMeta.externalShareSafe === true,
+        'Bug B2: Changing PUBLIC_APP_URL dynamically switches generated links from staging to custom domain while preserving existing customer token'
+      );
+
+      // 3) Reject Render backend service domains (*.onrender.com) & explicit RENDER_EXTERNAL_URL
+      process.env.PUBLIC_APP_URL = 'https://nova-property-explorer.onrender.com';
+      const renderValidation = validatePublicOrigin();
+      const renderMeta = buildRelationshipShareMetadata('/r/tok_render_block', { nodeEnv: 'production' });
+      const renderBuiltUrl = buildCustomerRelationshipUrl('/r/tok_render_block', { nodeEnv: 'production' });
+      let renderAssertStatus = 0;
+      try {
+        resolvePublicAppUrl({ nodeEnv: 'production', requireValidInProduction: true });
+      } catch (err: any) {
+        renderAssertStatus = Number(err?.statusCode || 0);
+      }
+
+      process.env.RENDER_EXTERNAL_URL = 'https://api.custom-backend.example.com';
+      process.env.PUBLIC_APP_URL = 'https://api.custom-backend.example.com';
+      const explicitBackendMatch = validatePublicOrigin();
+      delete process.env.RENDER_EXTERNAL_URL;
+
+      assert(
+        isBackendServiceOrigin('https://nova-property-explorer.onrender.com') === true &&
+          renderValidation.status === 'INVALID_BACKEND_ORIGIN' &&
+          renderValidation.diagnosticCode === 'PUBLIC_DOMAIN_IS_BACKEND_ORIGIN' &&
+          renderValidation.origin === null &&
+          renderValidation.externalShareSafe === false &&
+          renderMeta.shareUrl === null &&
+          renderMeta.effectiveUrl === null &&
+          renderMeta.urlMode === 'UNCONFIGURED' &&
+          renderBuiltUrl.shareUrl === null &&
+          renderBuiltUrl.url === '/r/tok_render_block' &&
+          !String(renderBuiltUrl.url || '').includes('onrender.com') &&
+          renderAssertStatus === 503 &&
+          explicitBackendMatch.status === 'INVALID_BACKEND_ORIGIN' &&
+          explicitBackendMatch.diagnosticCode === 'PUBLIC_DOMAIN_IS_BACKEND_ORIGIN',
+        'Bug B3: Backend Render (*.onrender.com) and RENDER_EXTERNAL_URL origins are rejected cleanly with PUBLIC_DOMAIN_IS_BACKEND_ORIGIN and never emitted in customer links'
+      );
+
+      // 4) Production HTTP / localhost / missing origin rejection + untrusted Host/localOrigin rejection
+      process.env.PUBLIC_APP_URL = 'http://viyaan-ai.vercel.app';
+      const prodHttpInvalid = validatePublicOrigin();
+      process.env.PUBLIC_APP_URL = 'http://localhost:5173';
+      const prodLocalhostInvalid = validatePublicOrigin();
+      process.env.PUBLIC_APP_URL = '';
+      const prodMissing = buildRelationshipShareMetadata('/r/tok_untrusted', {
+        localOrigin: 'https://evil-host.attacker.example',
+        nodeEnv: 'production',
+      });
+      const devUntrustedHost = buildRelationshipShareMetadata('/r/tok_untrusted', {
+        localOrigin: 'https://evil-host.attacker.example',
+        nodeEnv: 'development',
+      });
+      const devRenderLocalOrigin = buildRelationshipShareMetadata('/r/tok_untrusted', {
+        localOrigin: 'https://nova-property-explorer.onrender.com',
+        nodeEnv: 'development',
+      });
+      const devLegitLocalhost = buildRelationshipShareMetadata('/r/tok_local', {
+        localOrigin: 'http://localhost:5173/',
+        nodeEnv: 'development',
+      });
+      assert(
+        prodHttpInvalid.status === 'INVALID_PROTOCOL' &&
+          !prodHttpInvalid.externalShareSafe &&
+          prodLocalhostInvalid.status === 'INVALID_LOCALHOST' &&
+          !prodLocalhostInvalid.externalShareSafe &&
+          prodMissing.effectiveUrl === null &&
+          devUntrustedHost.localPreviewUrl === null &&
+          devUntrustedHost.effectiveUrl === null &&
+          devRenderLocalOrigin.localPreviewUrl === null &&
+          devRenderLocalOrigin.effectiveUrl === null &&
+          devLegitLocalhost.localPreviewUrl === 'http://localhost:5173/r/tok_local' &&
+          devLegitLocalhost.urlMode === 'LOCAL_DEVELOPMENT',
+        'Bug B4: Production rejects HTTP/localhost/missing origins; untrusted Host and Render origins are rejected in localOrigin while localhost works in local development'
+      );
+    } finally {
+      for (const [k, v] of Object.entries(savedEnv)) {
+        if (v === undefined) delete process.env[k];
+        else process.env[k] = v;
+      }
+    }
+
+    // ---------------------------------------------------------------------
+    // 8B. Campaign & Individual Customer Update Publishing (Bug A)
+    // ---------------------------------------------------------------------
+    const pubOrgA = crypto.randomUUID();
+    const pubOrgB = crypto.randomUUID();
+    const pubCustPush = crypto.randomUUID();
+    const pubCustNoPush = crypto.randomUUID();
+    const pubCustOrgB = crypto.randomUUID();
+    const nowIso = new Date().toISOString();
+
+    db.prepare(`INSERT INTO saas_organizations (id, slug, display_name, status, created_at, updated_at) VALUES (?, ?, ?, 'ACTIVE', ?, ?)`).run(
+      pubOrgA,
+      `pub-a-${pubOrgA.slice(0, 6)}`,
+      'Publish Org A',
+      nowIso,
+      nowIso
+    );
+    db.prepare(`INSERT INTO saas_organizations (id, slug, display_name, status, created_at, updated_at) VALUES (?, ?, ?, 'ACTIVE', ?, ?)`).run(
+      pubOrgB,
+      `pub-b-${pubOrgB.slice(0, 6)}`,
+      'Publish Org B',
+      nowIso,
+      nowIso
+    );
+    db.prepare(
+      `INSERT INTO customers (id, organization_id, customer_name, city, customer_status, created_at, updated_at)
+       VALUES (?, ?, 'Aarav Push Buyer', 'Chennai', 'ACTIVE', ?, ?)`
+    ).run(pubCustPush, pubOrgA, nowIso, nowIso);
+    db.prepare(
+      `INSERT INTO customers (id, organization_id, customer_name, city, customer_status, created_at, updated_at)
+       VALUES (?, ?, 'Diya NoPush Buyer', 'Bengaluru', 'ACTIVE', ?, ?)`
+    ).run(pubCustNoPush, pubOrgA, nowIso, nowIso);
+    db.prepare(
+      `INSERT INTO customers (id, organization_id, customer_name, city, customer_status, created_at, updated_at)
+       VALUES (?, ?, 'Karan OrgB Buyer', 'Pune', 'ACTIVE', ?, ?)`
+    ).run(pubCustOrgB, pubOrgB, nowIso, nowIso);
+
+    const pubCtxA: TenantContext = makeCtx(pubOrgA, userA1);
+
+    // Register active Web Push subscription for pubCustPush only
+    const pubEcdh = crypto.createECDH('prime256v1');
+    pubEcdh.generateKeys();
+    const pubP256dh = pubEcdh.getPublicKey().toString('base64url');
+    const pubAuthSecret = crypto.randomBytes(16).toString('base64url');
+    await universalCommEngine.upsertNotificationPreferences(pubCtxA, pubCustPush, {
+      webPushEnabled: true,
+      optedOutAll: false,
+    });
+    const pubSub = await webPushService.registerSubscription(pubCtxA, {
+      customerId: pubCustPush,
+      endpoint: `https://fcm.googleapis.com/fcm/send/pub-${crypto.randomUUID().slice(0, 8)}`,
+      p256dh: pubP256dh,
+      authSecret: pubAuthSecret,
+      deviceLabel: 'BugA Verification Chrome',
+    });
+
+    // 1) Missing customer & cross-tenant customer must fail closed with 404
+    let missingCustStatus = 0;
+    try {
+      await businessUpdateService.createUpdate(pubCtxA, {
+        title: 'Missing Customer Test',
+        message: 'Must fail with 404',
+        audienceRule: 'INDIVIDUAL',
+        targetCustomerId: crypto.randomUUID(),
+        channels: ['PERSONAL_SPACE', 'WEB_PUSH'],
+      });
+    } catch (err: any) {
+      missingCustStatus = Number(err?.statusCode || 0);
+    }
+
+    let crossTenantCustStatus = 0;
+    try {
+      await businessUpdateService.createUpdate(pubCtxA, {
+        title: 'Cross Tenant Test',
+        message: 'Must fail with 404',
+        audienceRule: 'INDIVIDUAL',
+        targetCustomerId: pubCustOrgB,
+        channels: ['PERSONAL_SPACE', 'WEB_PUSH'],
+      });
+    } catch (err: any) {
+      crossTenantCustStatus = Number(err?.statusCode || 0);
+    }
+    assert(
+      missingCustStatus === 404 && crossTenantCustStatus === 404,
+      'Bug A1: Individual update creation rejects missing and cross-tenant target customers with HTTP 404'
+    );
+
+    // 2) Valid INDIVIDUAL publish with active push subscription + live WebSocket notification.created + idempotency
+    const wsSrv = http.createServer();
+    attachConnectWebSocketServer(wsSrv);
+    await new Promise<void>(resolve => wsSrv.listen(0, '127.0.0.1', () => resolve()));
+    const wsPort = (wsSrv.address() as any).port;
+
+    const connectCustomerWs = async (organizationId: string, customerId: string) => {
+      const { ticket } = issueWsTicket({
+        organizationId,
+        subjectType: 'PORTAL_CUSTOMER',
+        subjectId: customerId,
+        displayName: customerId,
+      });
+      const events: any[] = [];
+      const ws = new WebSocket(`ws://127.0.0.1:${wsPort}/ws/connect?ticket=${encodeURIComponent(ticket)}`);
+      await new Promise<void>((resolve, reject) => {
+        ws.once('open', () => resolve());
+        ws.once('error', reject);
+      });
+      ws.on('message', raw => {
+        try {
+          const parsed = JSON.parse(String(raw));
+          if (parsed.type !== 'connected') events.push(parsed);
+        } catch {}
+      });
+      return { ws, events };
+    };
+
+    const wsPushCust = await connectCustomerWs(pubOrgA, pubCustPush);
+    const wsNoPushCust = await connectCustomerWs(pubOrgA, pubCustNoPush);
+    const wsOrgBCust = await connectCustomerWs(pubOrgB, pubCustOrgB);
+
+    try {
+      const idemKey1 = `c360-idem-${crypto.randomUUID().slice(0, 8)}`;
+      const created1 = await businessUpdateService.createUpdate(pubCtxA, {
+        title: 'Site Visit Schedule Confirmed',
+        message: 'Your villa plot inspection is confirmed for tomorrow at 10:30 AM.',
+        category: 'APPOINTMENT_REMINDER',
+        audienceRule: 'INDIVIDUAL',
+        targetCustomerId: pubCustPush,
+        channels: ['PERSONAL_SPACE', 'WEB_PUSH'],
+        idempotencyKey: idemKey1,
+      });
+      // Duplicate createUpdate with identical idempotencyKey must return the exact same update
+      const created1Dup = await businessUpdateService.createUpdate(pubCtxA, {
+        title: 'Site Visit Schedule Confirmed',
+        message: 'Your villa plot inspection is confirmed for tomorrow at 10:30 AM.',
+        category: 'APPOINTMENT_REMINDER',
+        audienceRule: 'INDIVIDUAL',
+        targetCustomerId: pubCustPush,
+        channels: ['PERSONAL_SPACE', 'WEB_PUSH'],
+        idempotencyKey: idemKey1,
+      });
+      const pubRes1 = await businessUpdateService.enqueueAsyncPublish(pubCtxA, created1.id);
+      // Re-publishing the exact same update (retry/double-submit) must be idempotent
+      const pubRes1Dup = await businessUpdateService.enqueueAsyncPublish(pubCtxA, created1.id);
+
+      await new Promise(r => setTimeout(r, 80));
+
+      const updCount1 = (
+        db.prepare(`SELECT COUNT(*) AS c FROM business_updates WHERE organization_id = ? AND id = ?`).get(pubOrgA, created1.id) as any
+      ).c;
+      const delCount1 = (
+        db.prepare(`SELECT COUNT(*) AS c FROM business_update_deliveries WHERE organization_id = ? AND update_id = ? AND channel = 'PERSONAL_SPACE'`).get(pubOrgA, created1.id) as any
+      ).c;
+      const notifRows1 = db
+        .prepare(`SELECT id, title, delivery_channel, outbox_message_id FROM viyaan_notifications WHERE organization_id = ? AND customer_id = ? AND dedupe_key = ?`)
+        .all(pubOrgA, pubCustPush, `bupd_inapp:${created1.id}:${pubCustPush}`) as any[];
+      const outboxRows1 = db
+        .prepare(`SELECT id, channel, status, payload_json FROM comm_outbox_messages WHERE organization_id = ? AND customer_id = ? AND idempotency_key LIKE ?`)
+        .all(pubOrgA, pubCustPush, `push:bupd_inapp:${created1.id}:${pubCustPush}:%`) as any[];
+      const outboxPayload1 = outboxRows1[0] ? String(outboxRows1[0].payload_json || '') : '';
+
+      assert(
+        created1.id === created1Dup.id &&
+          pubRes1.accepted === true &&
+          Boolean(pubRes1.correlationId) &&
+          pubRes1.updateId === created1.id &&
+          pubRes1.deliveryState === 'QUEUED' &&
+          pubRes1.personalSpaceDelivered === 1 &&
+          pubRes1.webPushQueued === 1 &&
+          Boolean(pubRes1.notificationId) &&
+          Boolean(pubRes1.outboxMessageId) &&
+          pubRes1.materializationStatus === 'COMPLETED' &&
+          pubRes1Dup.accepted === true &&
+          pubRes1Dup.notificationId === pubRes1.notificationId &&
+          Number(updCount1) === 1 &&
+          Number(delCount1) === 1 &&
+          notifRows1.length === 1 &&
+          outboxRows1.length === 1 &&
+          outboxPayload1.includes(pubSub.id) &&
+          !outboxPayload1.includes(pubP256dh) &&
+          !outboxPayload1.includes(pubAuthSecret) &&
+          wsPushCust.events.some(e => e.type === 'notification.created' && e.payload?.notification?.id === pubRes1.notificationId) &&
+          wsNoPushCust.events.length === 0 &&
+          wsOrgBCust.events.length === 0,
+        'Bug A2: Individual update publishes end-to-end with idempotency, secret-free WEB_PUSH outbox, live isolated WS notification.created, and zero duplicate records on retry'
+      );
+
+      // 3) Individual update for customer WITHOUT push subscription succeeds cleanly with truthful fallbackReason
+      const createdNoPush = await businessUpdateService.createUpdate(pubCtxA, {
+        title: 'Registration Document Ready',
+        message: 'Your draft sale deed is available in your Relationship Space.',
+        category: 'BOOKING_UPDATE',
+        audienceRule: 'INDIVIDUAL',
+        targetCustomerId: pubCustNoPush,
+        channels: ['PERSONAL_SPACE', 'WEB_PUSH'],
+      });
+      const pubNoPush = await businessUpdateService.enqueueAsyncPublish(pubCtxA, createdNoPush.id);
+      await new Promise(r => setTimeout(r, 80));
+      assert(
+        pubNoPush.accepted === true &&
+          pubNoPush.deliveryState === 'DELIVERED' &&
+          Boolean(pubNoPush.fallbackReason) &&
+          pubNoPush.personalSpaceDelivered === 1 &&
+          pubNoPush.webPushQueued === 0 &&
+          Boolean(pubNoPush.notificationId) &&
+          wsNoPushCust.events.some(e => e.type === 'notification.created' && e.payload?.notification?.id === pubNoPush.notificationId) &&
+          wsOrgBCust.events.length === 0,
+        'Bug A3: Individual publish without active push subscription succeeds with Personal Space + live WS notification and truthful in-app fallbackReason'
+      );
+    } finally {
+      for (const s of [wsPushCust, wsNoPushCust, wsOrgBCust]) {
+        try { s.ws.close(); } catch {}
+      }
+      await closeConnectWebSocketServer();
+      await new Promise<void>(resolve => wsSrv.close(() => resolve()));
+    }
+
+    // 4) Atomicity & zero false success: notification failure reverts business_updates to DRAFT, then retry succeeds cleanly
+    const retryIdemKey = `c360-retry-${crypto.randomUUID().slice(0, 8)}`;
+    const draftForFailure = await businessUpdateService.createUpdate(pubCtxA, {
+      title: 'Transient Failure Recovery Update',
+      message: 'Must roll back to DRAFT on notification error and succeed on retry.',
+      category: 'CUSTOMER_UPDATE',
+      audienceRule: 'INDIVIDUAL',
+      targetCustomerId: pubCustPush,
+      channels: ['PERSONAL_SPACE', 'WEB_PUSH'],
+      idempotencyKey: retryIdemKey,
+    });
+
+    const origEmitNotif = notificationIntelligenceService.emitNotification;
+    let publishFailurePropagated = false;
+    (notificationIntelligenceService as any).emitNotification = async () => {
+      throw new Error('SIMULATED_NOTIFICATION_DISPATCH_FAILURE');
+    };
+    try {
+      await businessUpdateService.enqueueAsyncPublish(pubCtxA, draftForFailure.id);
+    } catch (err: any) {
+      publishFailurePropagated = /SIMULATED_NOTIFICATION_DISPATCH_FAILURE/.test(String(err?.message || ''));
+    } finally {
+      (notificationIntelligenceService as any).emitNotification = origEmitNotif;
+    }
+
+    const rowAfterFailure = db
+      .prepare(`SELECT status, published_at FROM business_updates WHERE id = ?`)
+      .get(draftForFailure.id) as any;
+    const delCountAfterFailure = (
+      db.prepare(`SELECT COUNT(*) AS c FROM business_update_deliveries WHERE update_id = ?`).get(draftForFailure.id) as any
+    ).c;
+    const notifCountAfterFailure = (
+      db.prepare(`SELECT COUNT(*) AS c FROM viyaan_notifications WHERE organization_id = ? AND dedupe_key = ?`).get(pubOrgA, `bupd_inapp:${draftForFailure.id}:${pubCustPush}`) as any
+    ).c;
+
+    // Now retry with the exact same idempotencyKey -> must reuse the same update ID and succeed!
+    const retriedCreate = await businessUpdateService.createUpdate(pubCtxA, {
+      title: 'Transient Failure Recovery Update',
+      message: 'Must roll back to DRAFT on notification error and succeed on retry.',
+      category: 'CUSTOMER_UPDATE',
+      audienceRule: 'INDIVIDUAL',
+      targetCustomerId: pubCustPush,
+      channels: ['PERSONAL_SPACE', 'WEB_PUSH'],
+      idempotencyKey: retryIdemKey,
+    });
+    const retriedPublish = await businessUpdateService.enqueueAsyncPublish(pubCtxA, retriedCreate.id);
+    const rowAfterRetry = db
+      .prepare(`SELECT status FROM business_updates WHERE id = ?`)
+      .get(draftForFailure.id) as any;
+
+    assert(
+      publishFailurePropagated &&
+        rowAfterFailure?.status === 'DRAFT' &&
+        rowAfterFailure?.published_at === null &&
+        Number(delCountAfterFailure) === 0 &&
+        Number(notifCountAfterFailure) === 0 &&
+        retriedCreate.id === draftForFailure.id &&
+        retriedPublish.accepted === true &&
+        retriedPublish.deliveryState === 'QUEUED' &&
+        rowAfterRetry?.status === 'PUBLISHED',
+      'Bug A4: Failed individual publish reverts status to DRAFT with zero orphan deliveries/notifications, and idempotent retry succeeds cleanly'
+    );
+  }
 }

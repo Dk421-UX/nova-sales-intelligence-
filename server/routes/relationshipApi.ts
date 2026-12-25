@@ -12,7 +12,11 @@ import { universalCommEngine } from '../services/communications/universalCommEng
 import { getRuntimeVapidKeys, webPushService } from '../services/communications/webPushService.ts';
 import { issueWsTicket } from '../services/connect/realtimeGateway.ts';
 import { notificationIntelligenceService } from '../services/notifications/notificationIntelligenceService.ts';
-import { buildRelationshipShareMetadata } from '../services/relationship/publicUrlPolicy.ts';
+import {
+  buildRelationshipShareMetadata,
+  isBackendServiceOrigin,
+  isLocalOrLanOrigin,
+} from '../services/relationship/publicUrlPolicy.ts';
 import { hashRelationshipToken, relationshipSpaceService } from '../services/relationship/relationshipSpaceService.ts';
 import { isValidUuid, TenantContext, TenantDomainError } from '../services/tenant/types.ts';
 import { withSaasTenant } from './saasApi.ts';
@@ -26,25 +30,31 @@ function handleRelationshipError(res: Response, err: unknown, fallback = 'Relati
 }
 
 function resolveRequestOrigin(req: Request): string | null {
-  // Prefer the browser's actual Origin/Referer (e.g. http://localhost:5173 in Vite dev proxy)
-  // over the backend proxy host (http://localhost:3001) so local SPA `/r/:token` links open directly.
+  // Never blindly trust arbitrary Host headers or emit backend service origins for customer links.
+  // Only accept local/LAN Origin or Referer headers in non-production development so Vite dev links work cleanly.
+  if (process.env.NODE_ENV === 'production' || config.nodeEnv === 'production') {
+    return null;
+  }
   const originHeader = req.get('origin');
   if (originHeader && /^https?:\/\//i.test(originHeader.trim())) {
-    return originHeader.trim().replace(/\/+$/, '');
+    const clean = originHeader.trim().replace(/\/+$/, '');
+    if (isLocalOrLanOrigin(clean) && !isBackendServiceOrigin(clean)) {
+      return clean;
+    }
   }
   const refererHeader = req.get('referer');
   if (refererHeader) {
     try {
       const refUrl = new URL(refererHeader);
       if (refUrl.protocol === 'http:' || refUrl.protocol === 'https:') {
-        return `${refUrl.protocol}//${refUrl.host}`;
+        const clean = `${refUrl.protocol}//${refUrl.host}`;
+        if (isLocalOrLanOrigin(clean) && !isBackendServiceOrigin(clean)) {
+          return clean;
+        }
       }
     } catch {}
   }
-  const host = req.get('host');
-  if (!host) return null;
-  const proto = req.protocol || 'http';
-  return `${proto}://${host}`;
+  return null;
 }
 
 function shareMetadata(path: string | null, req: Request) {

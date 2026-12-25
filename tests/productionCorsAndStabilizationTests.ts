@@ -5,6 +5,7 @@ import fs from 'fs';
 import path from 'path';
 import {
   createCorsMiddleware,
+  DEFAULT_CORS_ALLOWED_HEADERS,
   evaluateCorsOrigin,
   isSameOriginRequest,
   normalizeOrigin,
@@ -241,13 +242,21 @@ export async function runProductionCorsAndStabilizationTests(assert: AssertFn): 
       Host: 'nova-property-explorer.onrender.com',
       Origin: 'https://portal.novalifespace.in',
       'Access-Control-Request-Method': 'POST',
-      'Access-Control-Request-Headers': 'Authorization, Content-Type',
+      'Access-Control-Request-Headers': 'Authorization, Content-Type, X-Idempotency-Key',
     });
+    const allowedHeadersResp = String(multiAllowed.headers['access-control-allow-headers'] || '')
+      .split(',')
+      .map(h => h.trim().toLowerCase());
     assert(
       multiAllowed.status === 204 &&
         multiAllowed.headers['access-control-allow-origin'] === 'https://portal.novalifespace.in' &&
-        multiAllowed.headers['access-control-allow-credentials'] === 'true',
-      'Preflight OPTIONS from secondary configured origin returns 204 with exact ACAO and credentials enabled'
+        multiAllowed.headers['access-control-allow-credentials'] === 'true' &&
+        allowedHeadersResp.includes('x-idempotency-key') &&
+        !allowedHeadersResp.includes('*') &&
+        ['Content-Type', 'Authorization', 'X-API-Key', 'X-Organization-Id', 'X-Organization-Slug', 'X-Request-Id', 'X-Idempotency-Key'].every(
+          h => DEFAULT_CORS_ALLOWED_HEADERS.includes(h)
+        ),
+      'Preflight OPTIONS from secondary configured origin returns 204 with exact ACAO, credentials enabled, and X-Idempotency-Key allowed alongside all existing headers'
     );
 
     // 4d. Disallowed external origin is strictly rejected with 403 and NO wildcard ACAO

@@ -81,7 +81,10 @@ async function request<T = any>(
         return request<T>(endpoint, options, fallbackMessage, retryCount + 1, didRefreshAuth);
       }
       console.error(`[API Network Error] ${options.method || 'GET'} ${url}:`, netErr);
-      throw new Error('Unable to connect to the server. Please check your network connection.');
+      const networkError: any = new Error('Unable to connect to the server. Please check your network connection.');
+      networkError.code = 'NETWORK_ERROR';
+      networkError.retryable = true;
+      throw networkError;
     }
 
     const contentType = res.headers.get('content-type') || '';
@@ -116,6 +119,8 @@ async function request<T = any>(
         err.status = res.status;
         err.data = data;
         err.code = data?.code || data?.error?.code;
+        err.retryable = typeof data?.retryable === 'boolean' ? data.retryable : res.status >= 500 || res.status === 429;
+        err.correlationId = data?.correlationId || data?.error?.correlationId;
         err.requiresMapping = data?.requiresMapping;
         err.availableHeaders = data?.availableHeaders;
         err.identifierCandidates = data?.identifierCandidates;
@@ -137,7 +142,11 @@ async function request<T = any>(
         await new Promise(r => setTimeout(r, 1000));
         return request<T>(endpoint, options, fallbackMessage, retryCount + 1);
       }
-      throw new Error(`Server encountered an issue (HTTP ${res.status}). Please try again shortly.`);
+      const serverErr: any = new Error(`Server encountered an issue (HTTP ${res.status}). Please try again shortly.`);
+      serverErr.status = res.status;
+      serverErr.code = 'SERVER_ERROR';
+      serverErr.retryable = true;
+      throw serverErr;
     }
 
     throw new Error(`${fallbackMessage} (HTTP ${res.status}).`);
@@ -3468,16 +3477,31 @@ export const api = {
     );
   },
   async createBusinessUpdate(payload: any) {
-    return request<{ success: boolean; update: any }>(
+    const extraHeaders: Record<string, string> = { 'Content-Type': 'application/json' };
+    if (typeof payload?.idempotencyKey === 'string' && payload.idempotencyKey.trim()) {
+      extraHeaders['X-Idempotency-Key'] = payload.idempotencyKey.trim();
+    }
+    return request<{ success: boolean; update: any; correlationId?: string }>(
       '/crm/updates',
-      { method: 'POST', headers: getCrmHeaders({ 'Content-Type': 'application/json' }), body: JSON.stringify(payload) },
+      { method: 'POST', headers: getCrmHeaders(extraHeaders), body: JSON.stringify(payload) },
       'Unable to create business update.'
     );
   },
   async publishBusinessUpdate(updateId: string) {
     return request<{
       success: boolean;
+      accepted?: boolean;
+      correlationId?: string;
       update: any;
+      updateId?: string;
+      notificationId?: string | null;
+      outboxMessageId?: string | null;
+      deliveryState?: string;
+      retryable?: boolean;
+      fallbackReason?: string | null;
+      materializationStatus?: string;
+      materializationCursor?: number;
+      materializationTotal?: number;
       totalRecipients: number;
       personalSpaceDelivered: number;
       webPushQueued: number;

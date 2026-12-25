@@ -15,6 +15,7 @@ import {
   Copy,
   Edit3,
   ExternalLink,
+  Eye,
   FileText,
   Link2,
   Mail,
@@ -170,6 +171,20 @@ export interface Customer360PanelProps {
   updMessage: string;
   setUpdMessage: (v: string) => void;
   updSending: boolean;
+  updPublishFeedback?: {
+    customerId: string;
+    status: 'IDLE' | 'PUBLISHING' | 'PUBLISHED' | 'FAILED';
+    message: string | null;
+    code?: string | null;
+    correlationId?: string | null;
+    retryable?: boolean;
+    updateId?: string | null;
+    notificationId?: string | null;
+    deliveryState?: string | null;
+    webPushQueued?: number;
+    fallbackReason?: string | null;
+  } | null;
+  onResetIndividualUpdateFeedback?: () => void;
   showLogInteraction: boolean;
   setShowLogInteraction: React.Dispatch<React.SetStateAction<boolean>>;
   interactionType: string;
@@ -304,6 +319,8 @@ export const Customer360Panel = React.memo<Customer360PanelProps>(props => {
     updMessage,
     setUpdMessage,
     updSending,
+    updPublishFeedback,
+    onResetIndividualUpdateFeedback,
     showLogInteraction,
     setShowLogInteraction,
     interactionType,
@@ -414,6 +431,7 @@ export const Customer360Panel = React.memo<Customer360PanelProps>(props => {
 
   const [timelineFilter, setTimelineFilter] = useState<TimelineFilterKey>('ALL');
   const [timelineLimit, setTimelineLimit] = useState<number>(15);
+  const [updPreviewOpen, setUpdPreviewOpen] = useState<boolean>(false);
 
   // Portal-based collision-aware More Actions dropdown (prevents clipping on all viewports)
   const moreBtnRef = useRef<HTMLButtonElement | null>(null);
@@ -1034,27 +1052,211 @@ export const Customer360Panel = React.memo<Customer360PanelProps>(props => {
         )}
 
         {/* Contextual Action Drawers (appear cleanly at top when triggered) */}
-        {showSendUpdate && (
-          <form onSubmit={props.onSendIndividualUpdate} className="c360-section" style={{ borderColor: 'rgba(56,189,248,0.4)' }}>
-            <div className="c360-section-head">
-              <strong className="c360-section-title" style={{ color: '#7dd3fc' }}>
-                <Bell size={14} /> Publish Update to {customer.customer_name}&apos;s Personal Space
-              </strong>
-              <button type="button" className="btn btn-secondary btn-sm" onClick={() => setShowSendUpdate(false)}>Close</button>
-            </div>
-            <select value={updCategory} onChange={e => setUpdCategory(e.target.value as any)}>
-              <option value="CUSTOMER_UPDATE">Personal Update</option>
-              <option value="PROJECT_UPDATE">Project Update</option>
-              <option value="BOOKING_UPDATE">Booking Update</option>
-              <option value="APPOINTMENT_REMINDER">Appointment Reminder</option>
-            </select>
-            <input type="text" required value={updTitle} onChange={e => setUpdTitle(e.target.value)} placeholder="Update headline *" />
-            <textarea rows={3} required value={updMessage} onChange={e => setUpdMessage(e.target.value)} placeholder="Write the update message for this customer…" style={{ padding: '0.55rem', borderRadius: 6, background: '#070b14', color: '#fff', border: '1px solid var(--border-medium)' }} />
-            <button type="submit" className="btn btn-primary btn-sm" disabled={updSending}>
-              <Send size={13} /> {updSending ? 'Publishing…' : 'Publish Update & Queue Notification'}
-            </button>
-          </form>
-        )}
+        {showSendUpdate && (() => {
+          const publishStatus = updSending
+            ? 'PUBLISHING'
+            : updPublishFeedback?.status || 'IDLE';
+          const statusMeta =
+            publishStatus === 'PUBLISHING'
+              ? { label: 'Publishing…', bg: 'rgba(56,189,248,0.16)', color: '#7dd3fc', border: 'rgba(56,189,248,0.35)' }
+              : publishStatus === 'PUBLISHED'
+                ? { label: 'Published', bg: 'rgba(16,185,129,0.16)', color: '#6ee7b7', border: 'rgba(16,185,129,0.35)' }
+                : publishStatus === 'FAILED'
+                  ? { label: 'Failed', bg: 'rgba(239,68,68,0.16)', color: '#fca5a5', border: 'rgba(239,68,68,0.35)' }
+                  : { label: 'Draft', bg: 'rgba(148,163,184,0.14)', color: '#cbd5e1', border: 'rgba(148,163,184,0.3)' };
+          const categoryLabel =
+            updCategory === 'PROJECT_UPDATE'
+              ? 'Project Update'
+              : updCategory === 'BOOKING_UPDATE'
+                ? 'Booking Update'
+                : updCategory === 'APPOINTMENT_REMINDER'
+                  ? 'Appointment Reminder'
+                  : 'Personal Update';
+
+          return (
+            <form onSubmit={props.onSendIndividualUpdate} className="c360-section" style={{ borderColor: 'rgba(56,189,248,0.4)' }}>
+              <div className="c360-section-head">
+                <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem', flexWrap: 'wrap' }}>
+                  <strong className="c360-section-title" style={{ color: '#7dd3fc' }}>
+                    <Bell size={14} /> Publish Update to {customer.customer_name}&apos;s Personal Space
+                  </strong>
+                  <span
+                    style={{
+                      fontSize: '0.7rem',
+                      fontWeight: 600,
+                      padding: '0.14rem 0.48rem',
+                      borderRadius: 999,
+                      background: statusMeta.bg,
+                      color: statusMeta.color,
+                      border: `1px solid ${statusMeta.border}`,
+                    }}
+                  >
+                    {statusMeta.label}
+                  </span>
+                </div>
+                <div style={{ display: 'flex', gap: '0.4rem', alignItems: 'center' }}>
+                  <button
+                    type="button"
+                    className="btn btn-secondary btn-sm"
+                    onClick={() => setUpdPreviewOpen(prev => !prev)}
+                    disabled={updSending}
+                  >
+                    <Eye size={13} /> {updPreviewOpen ? 'Hide Preview' : 'Preview'}
+                  </button>
+                  <button
+                    type="button"
+                    className="btn btn-secondary btn-sm"
+                    onClick={() => {
+                      setShowSendUpdate(false);
+                      setUpdPreviewOpen(false);
+                      onResetIndividualUpdateFeedback?.();
+                    }}
+                  >
+                    Close
+                  </button>
+                </div>
+              </div>
+
+              {publishStatus === 'PUBLISHED' && updPublishFeedback && (
+                <div
+                  role="status"
+                  style={{
+                    padding: '0.6rem 0.75rem',
+                    borderRadius: 8,
+                    background: 'rgba(16,185,129,0.12)',
+                    border: '1px solid rgba(16,185,129,0.32)',
+                    color: '#a7f3d0',
+                    fontSize: '0.78rem',
+                    display: 'flex',
+                    flexDirection: 'column',
+                    gap: '0.35rem',
+                  }}
+                >
+                  <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '0.5rem', flexWrap: 'wrap' }}>
+                    <span style={{ display: 'inline-flex', alignItems: 'center', gap: '0.35rem', fontWeight: 600 }}>
+                      <CheckCircle2 size={14} /> {updPublishFeedback.message}
+                    </span>
+                    <button
+                      type="button"
+                      className="btn btn-secondary btn-sm"
+                      onClick={() => onResetIndividualUpdateFeedback?.()}
+                    >
+                      Write Another
+                    </button>
+                  </div>
+                  <div style={{ fontSize: '0.72rem', color: '#6ee7b7', display: 'flex', gap: '0.75rem', flexWrap: 'wrap' }}>
+                    <span>Delivery: {updPublishFeedback.deliveryState || 'PERSONAL_SPACE_DELIVERED'}</span>
+                    {updPublishFeedback.webPushQueued ? <span>Push Queued: {updPublishFeedback.webPushQueued}</span> : null}
+                    {updPublishFeedback.correlationId ? <span>Ref: {updPublishFeedback.correlationId}</span> : null}
+                  </div>
+                </div>
+              )}
+
+              {publishStatus === 'FAILED' && updPublishFeedback && (
+                <div
+                  role="alert"
+                  style={{
+                    padding: '0.6rem 0.75rem',
+                    borderRadius: 8,
+                    background: 'rgba(239,68,68,0.14)',
+                    border: '1px solid rgba(239,68,68,0.38)',
+                    color: '#fecaca',
+                    fontSize: '0.78rem',
+                    display: 'flex',
+                    flexDirection: 'column',
+                    gap: '0.4rem',
+                  }}
+                >
+                  <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '0.5rem', flexWrap: 'wrap' }}>
+                    <span style={{ display: 'inline-flex', alignItems: 'center', gap: '0.35rem', fontWeight: 600 }}>
+                      <AlertTriangle size={14} /> {updPublishFeedback.message}
+                    </span>
+                    {updPublishFeedback.retryable !== false && (
+                      <button
+                        type="submit"
+                        className="btn btn-primary btn-sm"
+                        disabled={updSending || !updTitle.trim() || !updMessage.trim()}
+                      >
+                        <RefreshCw size={12} /> {updSending ? 'Retrying…' : 'Retry Publish'}
+                      </button>
+                    )}
+                  </div>
+                  {(updPublishFeedback.code || updPublishFeedback.correlationId) && (
+                    <div style={{ fontSize: '0.71rem', color: '#fca5a5', display: 'flex', gap: '0.75rem', flexWrap: 'wrap' }}>
+                      {updPublishFeedback.code ? <span>Code: {updPublishFeedback.code}</span> : null}
+                      {updPublishFeedback.correlationId ? <span>Ref: {updPublishFeedback.correlationId}</span> : null}
+                    </div>
+                  )}
+                </div>
+              )}
+
+              <select value={updCategory} onChange={e => setUpdCategory(e.target.value as any)} disabled={updSending}>
+                <option value="CUSTOMER_UPDATE">Personal Update</option>
+                <option value="PROJECT_UPDATE">Project Update</option>
+                <option value="BOOKING_UPDATE">Booking Update</option>
+                <option value="APPOINTMENT_REMINDER">Appointment Reminder</option>
+              </select>
+              <input
+                type="text"
+                required
+                disabled={updSending}
+                value={updTitle}
+                onChange={e => setUpdTitle(e.target.value)}
+                placeholder="Update headline *"
+              />
+              <textarea
+                rows={3}
+                required
+                disabled={updSending}
+                value={updMessage}
+                onChange={e => setUpdMessage(e.target.value)}
+                placeholder="Write the update message for this customer…"
+                style={{ padding: '0.55rem', borderRadius: 6, background: '#070b14', color: '#fff', border: '1px solid var(--border-medium)' }}
+              />
+
+              {updPreviewOpen && (
+                <div
+                  style={{
+                    padding: '0.7rem 0.85rem',
+                    borderRadius: 8,
+                    background: 'rgba(15,23,42,0.85)',
+                    border: '1px solid rgba(56,189,248,0.28)',
+                    display: 'flex',
+                    flexDirection: 'column',
+                    gap: '0.35rem',
+                  }}
+                >
+                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', fontSize: '0.7rem', color: '#94a3b8' }}>
+                    <span>Customer Notification &amp; Personal Space Preview</span>
+                    <span style={{ color: '#38bdf8', fontWeight: 600 }}>{categoryLabel}</span>
+                  </div>
+                  <div style={{ fontSize: '0.86rem', fontWeight: 600, color: '#f8fafc' }}>
+                    {updTitle.trim() || '(Enter a headline to preview)'}
+                  </div>
+                  <div style={{ fontSize: '0.8rem', color: '#cbd5e1', whiteSpace: 'pre-wrap', lineHeight: 1.45 }}>
+                    {updMessage.trim() || '(Write the customer update message to preview)'}
+                  </div>
+                  <div style={{ fontSize: '0.71rem', color: '#94a3b8', marginTop: '0.15rem' }}>
+                    Destination: {personalSpace?.effectiveUrl || `${customer.customer_name}'s Personal Relationship Space`}
+                  </div>
+                </div>
+              )}
+
+              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '0.5rem', flexWrap: 'wrap' }}>
+                <span style={{ fontSize: '0.72rem', color: '#94a3b8' }}>
+                  Delivers immediately to Personal Space + live notification tray, and queues Web Push if subscribed.
+                </span>
+                <button
+                  type="submit"
+                  className="btn btn-primary btn-sm"
+                  disabled={updSending || !updTitle.trim() || !updMessage.trim()}
+                >
+                  <Send size={13} /> {updSending ? 'Publishing…' : 'Publish Update & Queue Notification'}
+                </button>
+              </div>
+            </form>
+          );
+        })()}
 
         {showLogInteraction && (
           <form onSubmit={props.onLogQuickInteraction} className="c360-section">

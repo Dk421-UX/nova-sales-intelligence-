@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   Archive,
   BarChart3,
@@ -89,6 +89,13 @@ export const BusinessUpdatesPublisherPanel: React.FC<BusinessUpdatesPublisherPan
   const [working, setWorking] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [publishErrorMeta, setPublishErrorMeta] = useState<{
+    code?: string | null;
+    correlationId?: string | null;
+    retryable?: boolean;
+  } | null>(null);
+  const draftAttemptRef = useRef<{ fingerprint: string; idempotencyKey: string } | null>(null);
+  const publishInFlightRef = useRef(false);
 
   const loadUpdates = async () => {
     setLoading(true);
@@ -207,22 +214,47 @@ export const BusinessUpdatesPublisherPanel: React.FC<BusinessUpdatesPublisherPan
     }
   };
 
+  const generateCampaignIdempotencyKey = () => {
+    try {
+      if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
+        return `camp:${crypto.randomUUID()}`;
+      }
+    } catch {
+      // Fallback below
+    }
+    return `camp:${Date.now().toString(36)}:${Math.random().toString(36).slice(2, 12)}`;
+  };
+
   const handlePublishNow = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!title.trim() || !message.trim()) return;
+    if (!title.trim() || !message.trim() || publishInFlightRef.current) return;
     if (!confirmSend) {
       setError('Please check the confirmation box before sending a real bulk campaign.');
+      setPublishErrorMeta(null);
       return;
     }
+    publishInFlightRef.current = true;
     setWorking(true);
     setError(null);
+    setPublishErrorMeta(null);
     setNotice(null);
     try {
-      const created = await api.createBusinessUpdate(buildPayload('DRAFT'));
+      const payload = buildPayload('DRAFT');
+      const fingerprint = JSON.stringify(payload);
+      let idempotencyKey: string;
+      if (draftAttemptRef.current && draftAttemptRef.current.fingerprint === fingerprint) {
+        idempotencyKey = draftAttemptRef.current.idempotencyKey;
+      } else {
+        idempotencyKey = generateCampaignIdempotencyKey();
+        draftAttemptRef.current = { fingerprint, idempotencyKey };
+      }
+
+      const created = await api.createBusinessUpdate({ ...payload, idempotencyKey });
       const pub: any = await api.publishBusinessUpdate(created.update.id);
+      draftAttemptRef.current = null;
       setNotice(
         pub.accepted
-          ? `Campaign accepted for background delivery (${pub.totalRecipients} recipient(s) queued; status: ${pub.materializationStatus}).`
+          ? `Campaign accepted for delivery (${pub.totalRecipients} recipient(s); status: ${pub.materializationStatus}${pub.correlationId ? `; ref: ${pub.correlationId}` : ''}).`
           : `Campaign queued: Personal Space=${pub.personalSpaceDelivered}, Push=${pub.webPushQueued}, Email=${pub.emailQueued || 0}, WhatsApp=${pub.whatsappQueued}, SMS=${pub.smsQueued || 0}, Telegram=${pub.telegramQueued || 0} (Suppressed=${pub.suppressedCount}).`
       );
       setTitle('');
@@ -231,7 +263,13 @@ export const BusinessUpdatesPublisherPanel: React.FC<BusinessUpdatesPublisherPan
       await loadUpdates();
     } catch (err: any) {
       setError(err?.message || 'Unable to publish campaign.');
+      setPublishErrorMeta({
+        code: err?.code || null,
+        correlationId: err?.correlationId || null,
+        retryable: err?.retryable !== false,
+      });
     } finally {
+      publishInFlightRef.current = false;
       setWorking(false);
     }
   };
@@ -266,7 +304,24 @@ export const BusinessUpdatesPublisherPanel: React.FC<BusinessUpdatesPublisherPan
           </button>
         </div>
 
-        {error && <div role="alert" style={{ padding: '0.6rem 0.8rem', borderRadius: 8, background: 'rgba(239,68,68,0.12)', color: '#fca5a5', fontSize: '0.82rem' }}>{error}</div>}
+        {error && (
+          <div role="alert" style={{ padding: '0.6rem 0.8rem', borderRadius: 8, background: 'rgba(239,68,68,0.12)', border: '1px solid rgba(239,68,68,0.32)', color: '#fca5a5', fontSize: '0.82rem', display: 'flex', flexDirection: 'column', gap: '0.35rem' }}>
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '0.5rem', flexWrap: 'wrap' }}>
+              <span>{error}</span>
+              {publishErrorMeta?.retryable && confirmSend && title.trim() && message.trim() && (
+                <button type="submit" className="btn btn-primary btn-sm" disabled={working}>
+                  <RefreshCw size={12} /> {working ? 'Retrying…' : 'Retry Publish'}
+                </button>
+              )}
+            </div>
+            {(publishErrorMeta?.code || publishErrorMeta?.correlationId) && (
+              <div style={{ fontSize: '0.72rem', color: '#fecaca', display: 'flex', gap: '0.75rem', flexWrap: 'wrap' }}>
+                {publishErrorMeta.code ? <span>Code: {publishErrorMeta.code}</span> : null}
+                {publishErrorMeta.correlationId ? <span>Ref: {publishErrorMeta.correlationId}</span> : null}
+              </div>
+            )}
+          </div>
+        )}
         {notice && <div style={{ padding: '0.6rem 0.8rem', borderRadius: 8, background: 'rgba(16,185,129,0.12)', color: '#6ee7b7', fontSize: '0.82rem' }}>{notice}</div>}
 
         {/* Audience & Metadata */}

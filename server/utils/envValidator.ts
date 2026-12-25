@@ -148,6 +148,11 @@ export function validateEnvironment(): EnvValidationResult {
   if (isProduction) {
     if (publicOriginCheck.status === 'INVALID_LOCALHOST' || publicOriginCheck.status === 'INVALID_PROTOCOL' || publicOriginCheck.status === 'INVALID_FORMAT') {
       errors.push(publicOriginCheck.warning || 'PUBLIC_APP_URL must be a valid HTTPS public domain in production.');
+    } else if (publicOriginCheck.status === 'INVALID_BACKEND_ORIGIN') {
+      warnings.push(
+        publicOriginCheck.warning ||
+          'PUBLIC_APP_URL points to a backend API origin. Customer-facing Relationship Space links will be blocked until PUBLIC_APP_URL is set to the deployed frontend HTTPS domain.'
+      );
     } else if (publicOriginCheck.status === 'MISSING') {
       warnings.push('PUBLIC_APP_URL is not configured in production. Customer-facing Relationship Space links will be blocked until an HTTPS domain is set.');
     }
@@ -155,7 +160,9 @@ export function validateEnvironment(): EnvValidationResult {
     warnings.push(
       publicOriginCheck.status === 'INVALID_LOCALHOST'
         ? 'PUBLIC_APP_URL points to localhost (local development testing mode). Configure an HTTPS domain for production.'
-        : 'PUBLIC_APP_URL is not set to an HTTPS public domain. Local development links will use the local frontend origin for testing.'
+        : publicOriginCheck.status === 'INVALID_BACKEND_ORIGIN'
+          ? (publicOriginCheck.warning || 'PUBLIC_APP_URL points to a backend API origin. Set it to your frontend origin.')
+          : 'PUBLIC_APP_URL is not set to an HTTPS public domain. Local development links will use the local frontend origin for testing.'
     );
   }
 

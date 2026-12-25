@@ -24,8 +24,10 @@ import {
 } from '../communications/universalCommEngine.ts';
 import { webPushService } from '../communications/webPushService.ts';
 import { notificationIntelligenceService } from '../notifications/notificationIntelligenceService.ts';
+import { buildCustomerRelationshipUrl, resolvePublicAppUrl } from '../relationship/publicUrlPolicy.ts';
 import { relationshipSpaceService } from '../relationship/relationshipSpaceService.ts';
 import { isValidUuid, TenantDomainError } from '../tenant/types.ts';
+import { publishConnectEvent } from './realtimeGateway.ts';
 import {
   CHANNEL_COST_GUIDANCE,
   ChannelRoutingMode,
@@ -648,10 +650,17 @@ export const businessUpdateService = {
       status?: 'DRAFT' | 'REVIEW' | 'SCHEDULED';
       scheduledAt?: string | null;
       expiresAt?: string | null;
+      idempotencyKey?: string | null;
     }
   ): Promise<BusinessUpdateRecord> {
     assertStaffContext(ctx);
-    const id = `bupd_${crypto.randomUUID().slice(0, 12)}`;
+    const cleanIdempotencyKey =
+      typeof input.idempotencyKey === 'string' && input.idempotencyKey.trim()
+        ? input.idempotencyKey.trim().slice(0, 160)
+        : null;
+    const id = cleanIdempotencyKey
+      ? `bupd_${crypto.createHash('sha256').update(`${ctx.organizationId}:${cleanIdempotencyKey}`).digest('hex').slice(0, 12)}`
+      : `bupd_${crypto.randomUUID().slice(0, 12)}`;
     const now = new Date().toISOString();
     const actor = 'userId' in ctx && ctx.userId ? ctx.userId : 'system';
     const channels: UpdateDeliveryChannel[] = Array.isArray(input.channels) && input.channels.length > 0
@@ -662,9 +671,49 @@ export const businessUpdateService = {
     const targetCustomerIds = Array.from(new Set((input.targetCustomerIds || []).map(x => String(x || '').trim()).filter(Boolean)));
     const routingMode: ChannelRoutingMode = input.routingMode === 'AUTO_LOWEST_COST' ? 'AUTO_LOWEST_COST' : 'EXPLICIT';
     const safeDestUrl = sanitizeCampaignDestinationUrl(input.destinationUrl);
+    const effectiveAudienceRule: BusinessUpdateAudienceRule =
+      input.audienceRule || (input.targetCustomerId ? 'INDIVIDUAL' : targetCustomerIds.length > 0 ? 'SELECTED_CUSTOMERS' : 'ALL_ELIGIBLE');
+
+    // Validate INDIVIDUAL target customer belongs to this organization before persisting
+    if (effectiveAudienceRule === 'INDIVIDUAL') {
+      const targetId = String(input.targetCustomerId || '').trim();
+      if (!targetId) {
+        throw new TenantDomainError(400, 'TARGET_CUSTOMER_REQUIRED', 'A target customer is required for an individual update.');
+      }
+      if (isPostgresEnabled()) {
+        const custExists = await withPostgresTransaction({ readOnly: true, tenantContext: ctx }, async pg => {
+          const r = await pg.query<{ id: string }>(
+            `SELECT id FROM customers WHERE organization_id = $1::uuid AND id = $2 AND COALESCE(UPPER(customer_status), 'ACTIVE') NOT IN ('DELETED', 'MERGED') LIMIT 1`,
+            [ctx.organizationId, targetId]
+          );
+          return Boolean(r.rows[0]);
+        });
+        if (!custExists) {
+          throw new TenantDomainError(404, 'CUSTOMER_NOT_FOUND', 'Selected customer was not found in this organization.');
+        }
+      } else {
+        const custRow = getDb()
+          .prepare(
+            `SELECT id FROM customers WHERE organization_id = ? AND id = ? AND deleted_at IS NULL AND COALESCE(UPPER(customer_status), 'ACTIVE') NOT IN ('DELETED', 'MERGED') LIMIT 1`
+          )
+          .get(ctx.organizationId, targetId);
+        if (!custRow) {
+          throw new TenantDomainError(404, 'CUSTOMER_NOT_FOUND', 'Selected customer was not found in this organization.');
+        }
+      }
+    }
 
     if (isPostgresEnabled()) {
       return withPostgresTransaction({ tenantContext: ctx }, async db => {
+        if (cleanIdempotencyKey) {
+          const existing = await db.query(
+            `SELECT * FROM business_updates WHERE organization_id = $1::uuid AND id = $2 LIMIT 1`,
+            [ctx.organizationId, id]
+          );
+          if (existing.rows[0]) {
+            return mapUpdateRow(existing.rows[0]);
+          }
+        }
         let res: any;
         try {
           await db.query(`SAVEPOINT sp_bupd_create_s3b`);
@@ -679,7 +728,9 @@ export const businessUpdateService = {
                $9, $10, $11::jsonb, $12,
                $13, $14, $15, $16, $17::jsonb,
                $18, $19, $20::timestamptz, $21::timestamptz, $22, $23::timestamptz, $23::timestamptz
-             ) RETURNING *`,
+             )
+             ON CONFLICT (id) DO NOTHING
+             RETURNING *`,
             [
               id,
               ctx.organizationId,
@@ -689,7 +740,7 @@ export const businessUpdateService = {
               input.imageUrl ?? null,
               input.attachmentUrl ?? null,
               input.attachmentName ?? null,
-              input.audienceRule || (input.targetCustomerId ? 'INDIVIDUAL' : targetCustomerIds.length > 0 ? 'SELECTED_CUSTOMERS' : 'ALL_ELIGIBLE'),
+              effectiveAudienceRule,
               input.targetCustomerId ?? null,
               JSON.stringify(targetCustomerIds),
               input.targetSegmentId ?? null,
@@ -719,7 +770,9 @@ export const businessUpdateService = {
                $1, $2::uuid, $3, $4, $5, $6, $7, $8,
                $9, $10, $11, $12, $13::jsonb,
                $14, $15, $16::timestamptz, $17::timestamptz, $18, $19::timestamptz, $19::timestamptz
-             ) RETURNING *`,
+             )
+             ON CONFLICT (id) DO NOTHING
+             RETURNING *`,
             [
               id,
               ctx.organizationId,
@@ -729,7 +782,7 @@ export const businessUpdateService = {
               input.imageUrl ?? null,
               input.attachmentUrl ?? null,
               input.attachmentName ?? null,
-              input.audienceRule || (input.targetCustomerId ? 'INDIVIDUAL' : 'ALL_ELIGIBLE'),
+              effectiveAudienceRule,
               input.targetCustomerId ?? null,
               input.targetProjectId ?? null,
               input.targetLocation ?? null,
@@ -743,11 +796,26 @@ export const businessUpdateService = {
             ]
           );
         }
+        if (!res.rows[0]) {
+          const existing = await db.query(
+            `SELECT * FROM business_updates WHERE organization_id = $1::uuid AND id = $2 LIMIT 1`,
+            [ctx.organizationId, id]
+          );
+          if (existing.rows[0]) return mapUpdateRow(existing.rows[0]);
+        }
         return mapUpdateRow(res.rows[0]);
       });
     }
 
     const db = getDb();
+    if (cleanIdempotencyKey) {
+      const existing = db
+        .prepare(`SELECT * FROM business_updates WHERE organization_id = ? AND id = ?`)
+        .get(ctx.organizationId, id);
+      if (existing) {
+        return mapUpdateRow(existing);
+      }
+    }
 
     db.prepare(
       `INSERT INTO business_updates (
@@ -755,7 +823,8 @@ export const businessUpdateService = {
          audience_rule, target_customer_id, target_customer_ids_json, target_segment_id,
          target_project_id, target_location, routing_mode, destination_url, channels_json,
          template_id, status, scheduled_at, expires_at, created_by, created_at, updated_at
-       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+       ON CONFLICT(id) DO NOTHING`
     ).run(
       id,
       ctx.organizationId,
@@ -765,7 +834,7 @@ export const businessUpdateService = {
       input.imageUrl ?? null,
       input.attachmentUrl ?? null,
       input.attachmentName ?? null,
-      input.audienceRule || (input.targetCustomerId ? 'INDIVIDUAL' : targetCustomerIds.length > 0 ? 'SELECTED_CUSTOMERS' : 'ALL_ELIGIBLE'),
+      effectiveAudienceRule,
       input.targetCustomerId ?? null,
       JSON.stringify(targetCustomerIds),
       input.targetSegmentId ?? null,
@@ -1043,10 +1112,9 @@ export const businessUpdateService = {
 
       if (samplePreviews.length < 5) {
         const linkInfo = await relationshipSpaceService.issueShortShareLink(ctx, { customerId: c.id, rotateIfExists: false }).catch(() => null);
-        const spaceUrl = linkInfo
-          ? config.publicAppUrl
-            ? `${config.publicAppUrl}${linkInfo.shortRelationshipPath}`
-            : linkInfo.shortRelationshipPath
+        const builtLink = linkInfo ? buildCustomerRelationshipUrl(linkInfo.shortRelationshipPath) : null;
+        const spaceUrl = builtLink
+          ? builtLink.shareUrl || builtLink.effectiveUrl || linkInfo!.shortRelationshipPath
           : '/r/personal-space';
         const tRes = renderRetentionCampaignMessage(input.title, {
           customerName: c.customer_name,
@@ -1098,7 +1166,7 @@ export const businessUpdateService = {
       samplePreviews,
       channelCostGuidance: channels.map(ch => ({ channel: ch, ...CHANNEL_COST_GUIDANCE[ch] })),
       routingMode: input.routingMode || 'EXPLICIT',
-      publicDomainConfigured: Boolean(config.publicAppUrl),
+      publicDomainConfigured: resolvePublicAppUrl().externalShareSafe,
     };
   },
 
@@ -1302,9 +1370,10 @@ export const businessUpdateService = {
           shortPath = '';
         }
         const canonicalSpaceUrl = shortPath
-          ? config.publicAppUrl
-            ? `${config.publicAppUrl}${shortPath}`
-            : shortPath
+          ? (() => {
+              const built = buildCustomerRelationshipUrl(shortPath);
+              return built.shareUrl || built.effectiveUrl || shortPath;
+            })()
           : '';
 
         const titleRendered = renderRetentionCampaignMessage(upd.title, {
@@ -1346,18 +1415,21 @@ export const businessUpdateService = {
         });
         if (psInserted) personalSpaceDelivered++;
 
-        // In-app Customer Notification record
+        // In-app Customer Notification record + live WebSocket notification.created broadcast
         try {
+          const notifId = `vntf_${crypto.randomUUID().slice(0, 12)}`;
+          let insertedNotifRow: any = null;
           if (usePg) {
-            await withPostgresTransaction({ tenantContext: ctx }, async pg => {
-              await pg.query(
+            insertedNotifRow = await withPostgresTransaction({ tenantContext: ctx }, async pg => {
+              const r = await pg.query(
                 `INSERT INTO viyaan_notifications (
                    id, organization_id, audience_type, customer_id, user_id, event_type, priority,
                    title, body, deep_link, group_key, dedupe_key, is_read, delivery_channel, metadata_json, created_at
                  ) VALUES ($1, $2::uuid, 'CUSTOMER', $3, NULL, $4, 'RELEVANT', $5, $6, $7, $8, $9, false, 'IN_APP', $10::jsonb, $11::timestamptz)
-                 ON CONFLICT (organization_id, dedupe_key) WHERE dedupe_key IS NOT NULL DO NOTHING`,
+                 ON CONFLICT (organization_id, dedupe_key) WHERE dedupe_key IS NOT NULL DO NOTHING
+                 RETURNING *`,
                 [
-                  `vntf_${crypto.randomUUID().slice(0, 12)}`,
+                  notifId,
                   ctx.organizationId,
                   c.id,
                   upd.category,
@@ -1370,15 +1442,17 @@ export const businessUpdateService = {
                   now,
                 ]
               );
+              return r.rows[0] || null;
             });
           } else {
-            db!.prepare(
-              `INSERT OR IGNORE INTO viyaan_notifications (
+            const info = db!.prepare(
+              `INSERT INTO viyaan_notifications (
                  id, organization_id, audience_type, customer_id, user_id, event_type, priority,
                  title, body, deep_link, group_key, dedupe_key, is_read, delivery_channel, metadata_json, created_at
-               ) VALUES (?, ?, 'CUSTOMER', ?, NULL, ?, 'RELEVANT', ?, ?, ?, ?, ?, 0, 'IN_APP', ?, ?)`
+               ) VALUES (?, ?, 'CUSTOMER', ?, NULL, ?, 'RELEVANT', ?, ?, ?, ?, ?, 0, 'IN_APP', ?, ?)
+               ON CONFLICT(organization_id, dedupe_key) WHERE dedupe_key IS NOT NULL DO NOTHING`
             ).run(
-              `vntf_${crypto.randomUUID().slice(0, 12)}`,
+              notifId,
               ctx.organizationId,
               c.id,
               upd.category,
@@ -1390,6 +1464,36 @@ export const businessUpdateService = {
               JSON.stringify({ updateId, category: upd.category }),
               now
             );
+            if (info.changes > 0) {
+              insertedNotifRow = db!.prepare(`SELECT * FROM viyaan_notifications WHERE id = ?`).get(notifId);
+            }
+          }
+          if (insertedNotifRow) {
+            publishConnectEvent({
+              type: 'notification.created',
+              organizationId: ctx.organizationId,
+              audience: 'STAFF_AND_CUSTOMER',
+              customerId: c.id,
+              payload: {
+                notification: {
+                  id: String(insertedNotifRow.id),
+                  organizationId: ctx.organizationId,
+                  audienceType: 'CUSTOMER',
+                  customerId: c.id,
+                  userId: null,
+                  eventType: String(insertedNotifRow.event_type || upd.category),
+                  priority: String(insertedNotifRow.priority || 'RELEVANT'),
+                  title: String(insertedNotifRow.title),
+                  body: String(insertedNotifRow.body),
+                  deepLink: insertedNotifRow.deep_link ?? null,
+                  isRead: false,
+                  readAt: null,
+                  deliveryChannel: String(insertedNotifRow.delivery_channel || 'IN_APP'),
+                  metadata: { updateId, category: upd.category },
+                  createdAt: String(insertedNotifRow.created_at || now),
+                },
+              },
+            });
           }
         } catch {}
 
@@ -1479,6 +1583,8 @@ export const businessUpdateService = {
                   category: upd.category,
                   deepLink: safeDestUrl || shortPath || '/',
                   icon: orgLogoUrl,
+                  subscriptionId: sub.id,
+                  audienceType: 'CUSTOMER',
                 },
                 idempotencyKey: `bupd_push:${updateId}:${c.id}:${sub.id}`,
               });
@@ -1662,18 +1768,32 @@ export const businessUpdateService = {
   },
 
   /**
-   * H1 + M1: Durable O(1) asynchronous campaign publish entrypoint (called by HTTP POST /:updateId/publish).
-   * Freezes a keyset snapshot cutoff timestamp (`snapshotCutoffAt`) without executing an unbounded
-   * synchronous audience query or huge JSON array inside the HTTP request. Returns HTTP 202 promptly
-   * and delegates keyset-paginated materialization to DurableCommunicationWorker (no 5,000-row cap).
+   * H1 + M1 + Bug A Production Hardening:
+   * - For INDIVIDUAL customer updates (Customer 360 single-recipient updates): publishes immediately
+   *   and reliably — persisting the update, Personal Space delivery, atomic customer notification +
+   *   WEB_PUSH outbox via `notificationIntelligenceService.emitNotification()` (with instant live WS
+   *   `notification.created`), and failing honestly if notification creation fails. Works identically
+   *   on both Migration 0001–0040 and 0001–0043 schemas.
+   * - For multi-recipient / bulk campaigns: enqueues O(1) keyset async materialization on Migration 0042+
+   *   via SAVEPOINT, and gracefully falls back to bounded `publishUpdate()` on pre-0042 PostgreSQL schemas
+   *   instead of failing with HTTP 500 (`42703: column "audience_snapshot_json" does not exist`).
    */
   async enqueueAsyncPublish(
     ctx: ScopeContext,
     updateId: string
   ): Promise<{
     accepted: true;
+    correlationId: string;
     update: BusinessUpdateRecord;
+    updateId: string;
+    notificationId?: string | null;
+    outboxMessageId?: string | null;
+    deliveryState: 'QUEUED' | 'DELIVERED' | 'SENT' | 'FAILED';
+    retryable: boolean;
     totalRecipients: number;
+    personalSpaceDelivered?: number;
+    webPushQueued?: number;
+    fallbackReason?: string | null;
     materializationStatus: 'QUEUED' | 'COMPLETED';
     materializationCursor: number;
     materializationTotal: number;
@@ -1681,7 +1801,397 @@ export const businessUpdateService = {
     assertStaffContext(ctx);
     const usePg = isPostgresEnabled();
     const now = new Date().toISOString();
+    const correlationId =
+      'requestId' in ctx && ctx.requestId ? String(ctx.requestId) : `pub_${crypto.randomUUID().slice(0, 10)}`;
 
+    // Load current update and verify state first
+    const existingRow = usePg
+      ? await withPostgresTransaction({ readOnly: true, tenantContext: ctx }, async pg => {
+          const r = await pg.query(
+            `SELECT * FROM business_updates WHERE organization_id = $1::uuid AND id = $2 LIMIT 1`,
+            [ctx.organizationId, updateId]
+          );
+          return r.rows[0] || null;
+        })
+      : getDb()
+          .prepare(`SELECT * FROM business_updates WHERE organization_id = ? AND id = ?`)
+          .get(ctx.organizationId, updateId);
+
+    if (!existingRow) {
+      throw new TenantDomainError(404, 'UPDATE_NOT_FOUND', 'Business update not found in this organization.');
+    }
+    const existingUpdate = mapUpdateRow(existingRow);
+    if (existingUpdate.status === 'ARCHIVED' || existingUpdate.status === 'CANCELLED') {
+      throw new TenantDomainError(
+        409,
+        'UPDATE_NOT_PUBLISHABLE',
+        `Cannot publish update in '${existingUpdate.status}' status.`
+      );
+    }
+
+    // ── PATH 1: INDIVIDUAL Single-Customer Update (Customer 360 direct publish) ──
+    if (existingUpdate.audienceRule === 'INDIVIDUAL') {
+      const targetCustomerId = String(existingUpdate.targetCustomerId || '').trim();
+      if (!targetCustomerId) {
+        throw new TenantDomainError(400, 'TARGET_CUSTOMER_REQUIRED', 'Individual update requires a valid target customer.');
+      }
+
+      let customerRecord: { id: string; customer_name: string; city: string | null } | null = null;
+      let companyName = 'Your Company';
+      if (usePg) {
+        const lookup = await withPostgresTransaction({ readOnly: true, tenantContext: ctx }, async pg => {
+          const cRes = await pg.query<{ id: string; customer_name: string; city: string | null }>(
+            `SELECT id, customer_name, city FROM customers
+             WHERE organization_id = $1::uuid AND id = $2
+               AND COALESCE(UPPER(customer_status), 'ACTIVE') NOT IN ('DELETED', 'MERGED')
+             LIMIT 1`,
+            [ctx.organizationId, targetCustomerId]
+          );
+          const oRes = await pg.query<{ display_name: string }>(
+            `SELECT display_name FROM organizations WHERE id = $1::uuid LIMIT 1`,
+            [ctx.organizationId]
+          );
+          return {
+            cust: cRes.rows[0] || null,
+            orgName: String(oRes.rows[0]?.display_name || 'Your Company'),
+          };
+        });
+        customerRecord = lookup.cust;
+        companyName = lookup.orgName;
+      } else {
+        const db = getDb();
+        customerRecord =
+          (db
+            .prepare(
+              `SELECT id, customer_name, city FROM customers
+               WHERE organization_id = ? AND id = ? AND deleted_at IS NULL
+                 AND COALESCE(UPPER(customer_status), 'ACTIVE') NOT IN ('DELETED', 'MERGED')
+               LIMIT 1`
+            )
+            .get(ctx.organizationId, targetCustomerId) as any) || null;
+        const oRow = db.prepare(`SELECT display_name FROM saas_organizations WHERE id = ?`).get(ctx.organizationId) as any;
+        companyName = String(oRow?.display_name || 'Your Company');
+      }
+
+      if (!customerRecord) {
+        throw new TenantDomainError(404, 'CUSTOMER_NOT_FOUND', 'Target customer was not found in this organization.');
+      }
+
+      const chunkCtxMap = await loadCustomerChunkContext(ctx, [customerRecord], existingUpdate.targetProjectId);
+      const pCtx = chunkCtxMap.get(customerRecord.id) || {
+        customerId: customerRecord.id,
+        customerName: customerRecord.customer_name,
+        city: customerRecord.city,
+        phone: null,
+        email: null,
+        telegramChatId: null,
+        projectName: null,
+        bookingReference: null,
+        purchaseAmount: null,
+        lastPurchaseDate: null,
+      };
+      let shortPath = '';
+      try {
+        const linkRes = await relationshipSpaceService.issueShortShareLink(ctx, {
+          customerId: customerRecord.id,
+          rotateIfExists: false,
+        });
+        shortPath = linkRes.shortRelationshipPath;
+      } catch {}
+
+      const builtSpaceUrl = shortPath ? buildCustomerRelationshipUrl(shortPath) : null;
+      const canonicalSpaceUrl = builtSpaceUrl
+        ? builtSpaceUrl.shareUrl || builtSpaceUrl.effectiveUrl || shortPath
+        : '';
+      const safeDestUrl = sanitizeCampaignDestinationUrl(existingUpdate.destinationUrl);
+
+      const titleRendered = renderRetentionCampaignMessage(existingUpdate.title, {
+        customerName: customerRecord.customer_name,
+        companyName,
+        campaignName: existingUpdate.title,
+        projectName: pCtx.projectName,
+        bookingReference: pCtx.bookingReference,
+        purchaseAmount: pCtx.purchaseAmount,
+        lastPurchaseDate: pCtx.lastPurchaseDate,
+        customerCity: pCtx.city,
+        relationshipSpaceUrl: canonicalSpaceUrl,
+        businessUpdateUrl: safeDestUrl || canonicalSpaceUrl,
+      }).rendered;
+      const bodyRendered = renderRetentionCampaignMessage(existingUpdate.message, {
+        customerName: customerRecord.customer_name,
+        companyName,
+        campaignName: existingUpdate.title,
+        projectName: pCtx.projectName,
+        bookingReference: pCtx.bookingReference,
+        purchaseAmount: pCtx.purchaseAmount,
+        lastPurchaseDate: pCtx.lastPurchaseDate,
+        customerCity: pCtx.city,
+        relationshipSpaceUrl: canonicalSpaceUrl,
+        businessUpdateUrl: safeDestUrl || canonicalSpaceUrl,
+      }).rendered;
+
+      const priorStatus = existingUpdate.status;
+
+      // Step 1: Persist PUBLISHED status & Personal Space delivery record (schema-compatible with 0036–0043)
+      const persistedUpdate = usePg
+        ? await withPostgresTransaction({ tenantContext: ctx }, async pg => {
+            let updRow: any;
+            try {
+              await pg.query(`SAVEPOINT sp_bupd_ind_pub`);
+              const r = await pg.query(
+                `UPDATE business_updates
+                 SET status = 'PUBLISHED',
+                     published_at = COALESCE(published_at, $1::timestamptz),
+                     materialization_cursor = 1,
+                     materialization_total = 1,
+                     materialization_status = 'COMPLETED',
+                     scheduled_claimed_at = NULL,
+                     updated_at = $1::timestamptz
+                 WHERE organization_id = $2::uuid AND id = $3
+                 RETURNING *`,
+                [now, ctx.organizationId, updateId]
+              );
+              updRow = r.rows[0];
+              await pg.query(`RELEASE SAVEPOINT sp_bupd_ind_pub`);
+            } catch (colErr: any) {
+              if (colErr?.code !== '42703') throw colErr;
+              await pg.query(`ROLLBACK TO SAVEPOINT sp_bupd_ind_pub`);
+              const r = await pg.query(
+                `UPDATE business_updates
+                 SET status = 'PUBLISHED',
+                     published_at = COALESCE(published_at, $1::timestamptz),
+                     updated_at = $1::timestamptz
+                 WHERE organization_id = $2::uuid AND id = $3
+                 RETURNING *`,
+                [now, ctx.organizationId, updateId]
+              );
+              updRow = r.rows[0];
+            }
+            await pg.query(
+              `INSERT INTO business_update_deliveries (
+                 id, organization_id, update_id, customer_id, rendered_title, rendered_body, relationship_space_url,
+                 channel, delivery_status, outbox_message_id, error_message, created_at, updated_at
+               ) VALUES ($1, $2::uuid, $3, $4, $5, $6, $7, 'PERSONAL_SPACE', 'DELIVERED', NULL, NULL, $8::timestamptz, $8::timestamptz)
+               ON CONFLICT (organization_id, update_id, customer_id, channel) DO NOTHING`,
+              [
+                `bdel_${crypto.randomUUID().slice(0, 12)}`,
+                ctx.organizationId,
+                updateId,
+                customerRecord!.id,
+                titleRendered,
+                bodyRendered,
+                canonicalSpaceUrl || null,
+                now,
+              ]
+            );
+            return mapUpdateRow(updRow);
+          })
+        : (() => {
+            const db = getDb();
+            db.transaction(() => {
+              db.prepare(
+                `UPDATE business_updates
+                 SET status = 'PUBLISHED',
+                     published_at = COALESCE(published_at, ?),
+                     materialization_cursor = 1,
+                     materialization_total = 1,
+                     materialization_status = 'COMPLETED',
+                     scheduled_claimed_at = NULL,
+                     updated_at = ?
+                 WHERE organization_id = ? AND id = ?`
+              ).run(now, now, ctx.organizationId, updateId);
+              db.prepare(
+                `INSERT OR IGNORE INTO business_update_deliveries (
+                   id, organization_id, update_id, customer_id, rendered_title, rendered_body, relationship_space_url,
+                   channel, delivery_status, outbox_message_id, error_message, created_at, updated_at
+                 ) VALUES (?, ?, ?, ?, ?, ?, ?, 'PERSONAL_SPACE', 'DELIVERED', NULL, NULL, ?, ?)`
+              ).run(
+                `bdel_${crypto.randomUUID().slice(0, 12)}`,
+                ctx.organizationId,
+                updateId,
+                customerRecord!.id,
+                titleRendered,
+                bodyRendered,
+                canonicalSpaceUrl || null,
+                now,
+                now
+              );
+            })();
+            return mapUpdateRow(
+              db.prepare(`SELECT * FROM business_updates WHERE organization_id = ? AND id = ?`).get(ctx.organizationId, updateId)
+            );
+          })();
+
+      // Step 2: Emit atomic customer notification + WEB_PUSH outbox + live WS `notification.created`!
+      // If notification persistence/enqueue fails, revert update back to priorStatus and fail honestly (zero false success).
+      let emitted: Awaited<ReturnType<typeof notificationIntelligenceService.emitNotification>>;
+      try {
+        emitted = await notificationIntelligenceService.emitNotification(ctx, {
+          audienceType: 'CUSTOMER',
+          customerId: customerRecord.id,
+          eventType: existingUpdate.category,
+          title: titleRendered.slice(0, 180),
+          body: bodyRendered.slice(0, 1000),
+          deepLink: safeDestUrl || shortPath || null,
+          groupKey: `bupd:${updateId}`,
+          dedupeKey: `bupd_inapp:${updateId}:${customerRecord.id}`,
+          metadata: {
+            updateId,
+            category: existingUpdate.category,
+            correlationId,
+          },
+        });
+      } catch (notifErr) {
+        if (priorStatus !== 'PUBLISHED') {
+          try {
+            if (usePg) {
+              await withPostgresTransaction({ tenantContext: ctx }, async pg => {
+                await pg.query(
+                  `UPDATE business_updates SET status = $1, published_at = NULL, updated_at = $2::timestamptz WHERE organization_id = $3::uuid AND id = $4`,
+                  [priorStatus, new Date().toISOString(), ctx.organizationId, updateId]
+                );
+                await pg.query(
+                  `DELETE FROM business_update_deliveries WHERE organization_id = $1::uuid AND update_id = $2 AND customer_id = $3`,
+                  [ctx.organizationId, updateId, customerRecord!.id]
+                );
+              });
+            } else {
+              const db = getDb();
+              db.transaction(() => {
+                db.prepare(`UPDATE business_updates SET status = ?, published_at = NULL, updated_at = ? WHERE organization_id = ? AND id = ?`).run(
+                  priorStatus,
+                  new Date().toISOString(),
+                  ctx.organizationId,
+                  updateId
+                );
+                db.prepare(`DELETE FROM business_update_deliveries WHERE organization_id = ? AND update_id = ? AND customer_id = ?`).run(
+                  ctx.organizationId,
+                  updateId,
+                  customerRecord!.id
+                );
+              })();
+            }
+          } catch {}
+        }
+        throw notifErr;
+      }
+
+      // Step 3: Record honest WEB_PUSH delivery row + Customer 360 activity (idempotent)
+      const pushDeliveryStatus = emitted.webPushQueued ? 'QUEUED' : 'SUPPRESSED';
+      try {
+        const actor = 'userId' in ctx && ctx.userId ? ctx.userId : 'system';
+        const actorUuid = isValidUuid(actor) ? actor : null;
+        if (usePg) {
+          await withPostgresTransaction({ tenantContext: ctx }, async pg => {
+            if (existingUpdate.channels.includes('WEB_PUSH')) {
+              await pg.query(
+                `INSERT INTO business_update_deliveries (
+                   id, organization_id, update_id, customer_id, rendered_title, rendered_body, relationship_space_url,
+                   channel, delivery_status, outbox_message_id, error_message, created_at, updated_at
+                 ) VALUES ($1, $2::uuid, $3, $4, $5, $6, $7, 'WEB_PUSH', $8, $9, $10, $11::timestamptz, $11::timestamptz)
+                 ON CONFLICT (organization_id, update_id, customer_id, channel) DO NOTHING`,
+                [
+                  `bdel_${crypto.randomUUID().slice(0, 12)}`,
+                  ctx.organizationId,
+                  updateId,
+                  customerRecord!.id,
+                  titleRendered,
+                  bodyRendered,
+                  canonicalSpaceUrl || null,
+                  pushDeliveryStatus,
+                  emitted.notification.outboxMessageId,
+                  emitted.webPushQueued ? null : (emitted.fallbackReason || 'In-app only; no active Web Push device'),
+                  now,
+                ]
+              );
+            }
+            await pg.query(
+              `INSERT INTO customer_activities (
+                 id, organization_id, customer_id, activity_type, title, details, source, dedupe_key, performed_by, occurred_at, created_at
+               ) VALUES ($1, $2::uuid, $3, 'UPDATE_PUBLISHED', $4, $5::jsonb, 'BUSINESS_UPDATES', $6, $7::uuid, $8::timestamptz, $8::timestamptz)
+               ON CONFLICT (organization_id, dedupe_key) DO NOTHING`,
+              [
+                `act_${crypto.randomUUID().slice(0, 12)}`,
+                ctx.organizationId,
+                customerRecord!.id,
+                `Published update: ${titleRendered}`,
+                JSON.stringify({ updateId, notificationId: emitted.notification.id, category: existingUpdate.category, correlationId }),
+                `bupd_pub:${updateId}:${customerRecord!.id}`,
+                actorUuid,
+                now,
+              ]
+            );
+          });
+        } else {
+          const db = getDb();
+          if (existingUpdate.channels.includes('WEB_PUSH')) {
+            db.prepare(
+              `INSERT OR IGNORE INTO business_update_deliveries (
+                 id, organization_id, update_id, customer_id, rendered_title, rendered_body, relationship_space_url,
+                 channel, delivery_status, outbox_message_id, error_message, created_at, updated_at
+               ) VALUES (?, ?, ?, ?, ?, ?, ?, 'WEB_PUSH', ?, ?, ?, ?, ?)`
+            ).run(
+              `bdel_${crypto.randomUUID().slice(0, 12)}`,
+              ctx.organizationId,
+              updateId,
+              customerRecord.id,
+              titleRendered,
+              bodyRendered,
+              canonicalSpaceUrl || null,
+              pushDeliveryStatus,
+              emitted.notification.outboxMessageId,
+              emitted.webPushQueued ? null : (emitted.fallbackReason || 'In-app only; no active Web Push device'),
+              now,
+              now
+            );
+          }
+          db.prepare(
+            `INSERT OR IGNORE INTO customer_activities (
+               id, organization_id, customer_id, activity_type, title, details, source, dedupe_key, performed_by, occurred_at, created_at
+             ) VALUES (?, ?, ?, 'UPDATE_PUBLISHED', ?, ?, 'BUSINESS_UPDATES', ?, ?, ?, ?)`
+          ).run(
+            `act_${crypto.randomUUID().slice(0, 12)}`,
+            ctx.organizationId,
+            customerRecord.id,
+            `Published update: ${titleRendered}`,
+            JSON.stringify({ updateId, notificationId: emitted.notification.id, category: existingUpdate.category, correlationId }),
+            `bupd_pub:${updateId}:${customerRecord.id}`,
+            actor,
+            now,
+            now
+          );
+        }
+      } catch {}
+
+      console.info('[BusinessUpdate] Individual update published', {
+        correlationId,
+        organizationId: ctx.organizationId,
+        updateId,
+        notificationId: emitted.notification.id,
+        outboxMessageId: emitted.notification.outboxMessageId,
+        webPushQueued: emitted.webPushQueued,
+      });
+
+      return {
+        accepted: true,
+        correlationId,
+        update: persistedUpdate,
+        updateId: persistedUpdate.id,
+        notificationId: emitted.notification.id,
+        outboxMessageId: emitted.notification.outboxMessageId,
+        deliveryState: emitted.webPushQueued ? 'QUEUED' : 'DELIVERED',
+        retryable: false,
+        totalRecipients: 1,
+        personalSpaceDelivered: 1,
+        webPushQueued: emitted.webPushQueued ? 1 : 0,
+        fallbackReason: emitted.fallbackReason || null,
+        materializationStatus: 'COMPLETED',
+        materializationCursor: 1,
+        materializationTotal: 1,
+      };
+    }
+
+    // ── PATH 2: Multi-Recipient / Bulk Campaign Async Queue (with pre-0042 schema fallback) ──
     const snapshot = {
       mode: 'KEYSET' as const,
       snapshotCutoffAt: now,
@@ -1692,48 +2202,37 @@ export const businessUpdateService = {
       frozenAt: now,
     };
 
-    let upd: BusinessUpdateRecord;
+    let upd: BusinessUpdateRecord | null = null;
+    let needsLegacyFallback = false;
+
     if (usePg) {
-      upd = await withPostgresTransaction({ tenantContext: ctx }, async pg => {
-        const curRes = await pg.query(
-          `SELECT * FROM business_updates WHERE organization_id = $1::uuid AND id = $2 LIMIT 1`,
-          [ctx.organizationId, updateId]
-        );
-        if (!curRes.rows[0]) {
-          throw new TenantDomainError(404, 'UPDATE_NOT_FOUND', 'Business update not found in this organization.');
+      await withPostgresTransaction({ tenantContext: ctx }, async pg => {
+        try {
+          await pg.query(`SAVEPOINT sp_bupd_enqueue_s3b`);
+          const updRes = await pg.query(
+            `UPDATE business_updates
+             SET status = 'PUBLISHED',
+                 published_at = COALESCE(published_at, $1::timestamptz),
+                 audience_snapshot_json = $2::jsonb,
+                 materialization_cursor = 0,
+                 materialization_total = 0,
+                 materialization_status = 'QUEUED',
+                 scheduled_claimed_at = NULL,
+                 updated_at = $1::timestamptz
+             WHERE organization_id = $3::uuid AND id = $4
+             RETURNING *`,
+            [now, JSON.stringify(snapshot), ctx.organizationId, updateId]
+          );
+          upd = mapUpdateRow(updRes.rows[0]);
+          await pg.query(`RELEASE SAVEPOINT sp_bupd_enqueue_s3b`);
+        } catch (colErr: any) {
+          if (colErr?.code !== '42703') throw colErr;
+          await pg.query(`ROLLBACK TO SAVEPOINT sp_bupd_enqueue_s3b`);
+          needsLegacyFallback = true;
         }
-        const mapped = mapUpdateRow(curRes.rows[0]);
-        if (mapped.status === 'ARCHIVED' || mapped.status === 'CANCELLED') {
-          throw new TenantDomainError(409, 'UPDATE_NOT_PUBLISHABLE', `Cannot publish update in '${mapped.status}' status.`);
-        }
-        const updRes = await pg.query(
-          `UPDATE business_updates
-           SET status = 'PUBLISHED',
-               published_at = COALESCE(published_at, $1::timestamptz),
-               audience_snapshot_json = $2::jsonb,
-               materialization_cursor = 0,
-               materialization_total = 0,
-               materialization_status = 'QUEUED',
-               scheduled_claimed_at = NULL,
-               updated_at = $1::timestamptz
-           WHERE organization_id = $3::uuid AND id = $4
-           RETURNING *`,
-          [now, JSON.stringify(snapshot), ctx.organizationId, updateId]
-        );
-        return mapUpdateRow(updRes.rows[0]);
       });
     } else {
       const db = getDb();
-      const row = db
-        .prepare(`SELECT * FROM business_updates WHERE organization_id = ? AND id = ?`)
-        .get(ctx.organizationId, updateId) as any;
-      if (!row) {
-        throw new TenantDomainError(404, 'UPDATE_NOT_FOUND', 'Business update not found in this organization.');
-      }
-      const mapped = mapUpdateRow(row);
-      if (mapped.status === 'ARCHIVED' || mapped.status === 'CANCELLED') {
-        throw new TenantDomainError(409, 'UPDATE_NOT_PUBLISHABLE', `Cannot publish update in '${mapped.status}' status.`);
-      }
       db.prepare(
         `UPDATE business_updates
          SET status = 'PUBLISHED',
@@ -1751,11 +2250,38 @@ export const businessUpdateService = {
       );
     }
 
+    if (needsLegacyFallback || !upd) {
+      // Pre-0042 PostgreSQL database: execute bounded publishUpdate() cleanly instead of throwing 42703
+      const pubRes = await this.publishUpdate(ctx, updateId);
+      return {
+        accepted: true,
+        correlationId,
+        update: pubRes.update,
+        updateId: pubRes.update.id,
+        notificationId: null,
+        outboxMessageId: null,
+        deliveryState: pubRes.webPushQueued > 0 ? 'QUEUED' : 'DELIVERED',
+        retryable: false,
+        totalRecipients: pubRes.totalRecipients,
+        personalSpaceDelivered: pubRes.personalSpaceDelivered,
+        webPushQueued: pubRes.webPushQueued,
+        materializationStatus: 'COMPLETED',
+        materializationCursor: pubRes.totalRecipients,
+        materializationTotal: pubRes.totalRecipients,
+      };
+    }
+
     import('../../workers/commWorker.ts').then(m => m.triggerInProcessCommWorkerDrain()).catch(() => {});
 
     return {
       accepted: true,
+      correlationId,
       update: upd,
+      updateId: upd.id,
+      notificationId: null,
+      outboxMessageId: null,
+      deliveryState: 'QUEUED',
+      retryable: false,
       totalRecipients: 0,
       materializationStatus: 'QUEUED',
       materializationCursor: 0,
@@ -1995,9 +2521,10 @@ export const businessUpdateService = {
         shortPath = '';
       }
       const canonicalSpaceUrl = shortPath
-        ? config.publicAppUrl
-          ? `${config.publicAppUrl}${shortPath}`
-          : shortPath
+        ? (() => {
+            const built = buildCustomerRelationshipUrl(shortPath);
+            return built.shareUrl || built.effectiveUrl || shortPath;
+          })()
         : '';
 
       const titleRendered = renderRetentionCampaignMessage(upd.title, {
@@ -2106,7 +2633,15 @@ export const businessUpdateService = {
               recipientAddress: sub.endpoint,
               subject: titleRendered,
               bodyText: bodyRendered,
-              payload: { updateId, campaignId: updateId, category: upd.category, deepLink: safeDestUrl || shortPath || '/', icon: orgLogoUrl },
+              payload: {
+                updateId,
+                campaignId: updateId,
+                category: upd.category,
+                deepLink: safeDestUrl || shortPath || '/',
+                icon: orgLogoUrl,
+                subscriptionId: sub.id,
+                audienceType: 'CUSTOMER',
+              },
               idempotencyKey: `bupd_push:${updateId}:${c.id}:${sub.id}`,
             });
             if (!enq.suppressed) {
@@ -2205,18 +2740,21 @@ export const businessUpdateService = {
         }
       }
 
-      // L1: In-app customer notification record (idempotent)
+      // L1: In-app customer notification record (idempotent) + live WebSocket notification.created broadcast
       try {
+        const notifId = `vntf_${crypto.randomUUID().slice(0, 12)}`;
+        let insertedNotifRow: any = null;
         if (usePg) {
-          await withPostgresTransaction({ tenantContext: ctx }, async pg => {
-            await pg.query(
+          insertedNotifRow = await withPostgresTransaction({ tenantContext: ctx }, async pg => {
+            const r = await pg.query(
               `INSERT INTO viyaan_notifications (
                  id, organization_id, audience_type, customer_id, user_id, event_type, priority,
                  title, body, deep_link, group_key, dedupe_key, is_read, delivery_channel, metadata_json, created_at
                ) VALUES ($1, $2::uuid, 'CUSTOMER', $3, NULL, $4, 'RELEVANT', $5, $6, $7, $8, $9, false, 'IN_APP', $10::jsonb, $11::timestamptz)
-               ON CONFLICT (organization_id, dedupe_key) WHERE dedupe_key IS NOT NULL DO NOTHING`,
+               ON CONFLICT (organization_id, dedupe_key) WHERE dedupe_key IS NOT NULL DO NOTHING
+               RETURNING *`,
               [
-                `vntf_${crypto.randomUUID().slice(0, 12)}`,
+                notifId,
                 ctx.organizationId,
                 c.id,
                 upd.category,
@@ -2229,17 +2767,19 @@ export const businessUpdateService = {
                 now,
               ]
             );
+            return r.rows[0] || null;
           });
         } else {
-          db!
+          const info = db!
             .prepare(
-              `INSERT OR IGNORE INTO viyaan_notifications (
+              `INSERT INTO viyaan_notifications (
                  id, organization_id, audience_type, customer_id, user_id, event_type, priority,
                  title, body, deep_link, group_key, dedupe_key, is_read, delivery_channel, metadata_json, created_at
-               ) VALUES (?, ?, 'CUSTOMER', ?, NULL, ?, 'RELEVANT', ?, ?, ?, ?, ?, 0, 'IN_APP', ?, ?)`
+               ) VALUES (?, ?, 'CUSTOMER', ?, NULL, ?, 'RELEVANT', ?, ?, ?, ?, ?, 0, 'IN_APP', ?, ?)
+               ON CONFLICT(organization_id, dedupe_key) WHERE dedupe_key IS NOT NULL DO NOTHING`
             )
             .run(
-              `vntf_${crypto.randomUUID().slice(0, 12)}`,
+              notifId,
               ctx.organizationId,
               c.id,
               upd.category,
@@ -2251,6 +2791,36 @@ export const businessUpdateService = {
               JSON.stringify({ updateId, category: upd.category }),
               now
             );
+          if (info.changes > 0) {
+            insertedNotifRow = db!.prepare(`SELECT * FROM viyaan_notifications WHERE id = ?`).get(notifId);
+          }
+        }
+        if (insertedNotifRow) {
+          publishConnectEvent({
+            type: 'notification.created',
+            organizationId: ctx.organizationId,
+            audience: 'STAFF_AND_CUSTOMER',
+            customerId: c.id,
+            payload: {
+              notification: {
+                id: String(insertedNotifRow.id),
+                organizationId: ctx.organizationId,
+                audienceType: 'CUSTOMER',
+                customerId: c.id,
+                userId: null,
+                eventType: String(insertedNotifRow.event_type || upd.category),
+                priority: String(insertedNotifRow.priority || 'RELEVANT'),
+                title: String(insertedNotifRow.title),
+                body: String(insertedNotifRow.body),
+                deepLink: insertedNotifRow.deep_link ?? null,
+                isRead: false,
+                readAt: null,
+                deliveryChannel: String(insertedNotifRow.delivery_channel || 'IN_APP'),
+                metadata: { updateId, category: upd.category },
+                createdAt: String(insertedNotifRow.created_at || now),
+              },
+            },
+          });
         }
       } catch {}
 

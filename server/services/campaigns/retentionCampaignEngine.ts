@@ -26,6 +26,7 @@ import {
   universalCommEngine,
 } from '../communications/universalCommEngine.ts';
 import { webPushService } from '../communications/webPushService.ts';
+import { buildCustomerRelationshipUrl } from '../relationship/publicUrlPolicy.ts';
 import { relationshipSpaceService } from '../relationship/relationshipSpaceService.ts';
 import { isValidUuid, TenantDomainError } from '../tenant/types.ts';
 
@@ -1097,11 +1098,12 @@ export async function sendBoundedTestCampaign(
 
   const results: Array<{ recipient: string; finalStatus: string; providerMessageId: string | null; errorMessage?: string | null }> = [];
   const safeDest = sanitizeCampaignDestinationUrl(input.destinationUrl);
+  const previewLink = buildCustomerRelationshipUrl('/r/test-preview');
   const rendered = renderRetentionCampaignMessage(input.message, {
     customerName: 'Test Recipient',
     companyName: 'Your Workspace',
     campaignName: input.title,
-    relationshipSpaceUrl: safeDest || (config.publicAppUrl ? `${config.publicAppUrl}/r/test-preview` : '/r/test-preview'),
+    relationshipSpaceUrl: safeDest || previewLink.shareUrl || previewLink.effectiveUrl || '/r/test-preview',
   }).rendered;
 
   for (const recipient of uniqueRecips) {

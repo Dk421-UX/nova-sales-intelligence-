@@ -298,6 +298,7 @@ export const DEFAULT_CORS_ALLOWED_HEADERS = [
   'X-Organization-Id',
   'X-Organization-Slug',
   'X-Request-Id',
+  'X-Idempotency-Key',
 ];
 
 export function createCorsMiddleware(getOptions: () => EvaluateCorsOptions) {

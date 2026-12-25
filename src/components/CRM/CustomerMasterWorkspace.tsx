@@ -182,6 +182,21 @@ export const CustomerMasterWorkspace: React.FC<CustomerMasterWorkspaceProps> = (
   const [updMessage, setUpdMessage] = useState('');
   const [updCategory, setUpdCategory] = useState<'CUSTOMER_UPDATE' | 'PROJECT_UPDATE' | 'BOOKING_UPDATE' | 'APPOINTMENT_REMINDER'>('CUSTOMER_UPDATE');
   const [updSending, setUpdSending] = useState(false);
+  const [updPublishFeedback, setUpdPublishFeedback] = useState<{
+    customerId: string;
+    status: 'IDLE' | 'PUBLISHING' | 'PUBLISHED' | 'FAILED';
+    message: string | null;
+    code?: string | null;
+    correlationId?: string | null;
+    retryable?: boolean;
+    updateId?: string | null;
+    notificationId?: string | null;
+    deliveryState?: string | null;
+    webPushQueued?: number;
+    fallbackReason?: string | null;
+  } | null>(null);
+  const updDraftAttemptRef = useRef<{ fingerprint: string; idempotencyKey: string } | null>(null);
+  const updInFlightRef = useRef(false);
 
   // WhatsApp click-to-chat composer state (user-initiated only; respects opt-outs)
   const [waComposer, setWaComposer] = useState<{
@@ -451,6 +466,7 @@ export const CustomerMasterWorkspace: React.FC<CustomerMasterWorkspaceProps> = (
       } | null;
       keepCurrentTab?: boolean;
       forceRefresh?: boolean;
+      keepUpdateDrawerOpen?: boolean;
     }
   ) => {
     const coord = profileLoadCoordinatorRef.current;
@@ -470,6 +486,8 @@ export const CustomerMasterWorkspace: React.FC<CustomerMasterWorkspaceProps> = (
           setCommHistory(null);
           setWaComposer(opts?.initialWaComposer ?? null);
           setWaManualItemId(null);
+          setUpdPublishFeedback(null);
+          updDraftAttemptRef.current = null;
           setDeleteModal({
             open: false,
             loading: false,
@@ -488,7 +506,9 @@ export const CustomerMasterWorkspace: React.FC<CustomerMasterWorkspaceProps> = (
         }
 
         setIsEditingCustomer(false);
-        setShowSendUpdate(false);
+        if (!opts?.keepUpdateDrawerOpen) {
+          setShowSendUpdate(false);
+        }
         setShowLogInteraction(false);
         setShowScheduleFollowup(false);
         setMoreMenuOpen(false);
@@ -775,31 +795,95 @@ export const CustomerMasterWorkspace: React.FC<CustomerMasterWorkspaceProps> = (
     }
   };
 
+  const generateUpdateIdempotencyKey = (prefix: string) => {
+    try {
+      if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
+        return `${prefix}:${crypto.randomUUID()}`;
+      }
+    } catch {
+      // Fallback below
+    }
+    return `${prefix}:${Date.now().toString(36)}:${Math.random().toString(36).slice(2, 12)}`;
+  };
+
+  const handleResetIndividualUpdateFeedback = () => {
+    setUpdPublishFeedback(null);
+    updDraftAttemptRef.current = null;
+  };
+
   const handleSendIndividualUpdate = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!selectedProfile?.customer?.id || !updTitle.trim() || !updMessage.trim()) return;
+    const customerId = selectedProfile?.customer?.id;
+    const trimmedTitle = updTitle.trim();
+    const trimmedMessage = updMessage.trim();
+    if (!customerId || !trimmedTitle || !trimmedMessage || updInFlightRef.current) return;
+
+    updInFlightRef.current = true;
     setUpdSending(true);
     setErrorMsg(null);
+    setUpdPublishFeedback({
+      customerId,
+      status: 'PUBLISHING',
+      message: `Publishing update to ${selectedProfile.customer.customer_name}'s Personal Space and queueing notification…`,
+    });
+
+    const fingerprint = JSON.stringify([customerId, updCategory, trimmedTitle, trimmedMessage]);
+    let idempotencyKey: string;
+    if (updDraftAttemptRef.current && updDraftAttemptRef.current.fingerprint === fingerprint) {
+      idempotencyKey = updDraftAttemptRef.current.idempotencyKey;
+    } else {
+      idempotencyKey = generateUpdateIdempotencyKey('c360');
+      updDraftAttemptRef.current = { fingerprint, idempotencyKey };
+    }
+
     try {
       const created = await api.createBusinessUpdate({
-        title: updTitle.trim(),
-        message: updMessage.trim(),
+        title: trimmedTitle,
+        message: trimmedMessage,
         category: updCategory,
         audienceRule: 'INDIVIDUAL',
-        targetCustomerId: selectedProfile.customer.id,
+        targetCustomerId: customerId,
         channels: ['PERSONAL_SPACE', 'WEB_PUSH'],
+        idempotencyKey,
       });
       const pub = await api.publishBusinessUpdate(created.update.id);
-      setNoticeMsg(
-        `Update published to ${selectedProfile.customer.customer_name}'s Personal Space${pub.webPushQueued > 0 ? ' and queued for browser notification.' : '.'}`
-      );
+      const pushQueued = Number(pub.webPushQueued || 0);
+      const summaryMessage =
+        pushQueued > 0
+          ? `Published to ${selectedProfile.customer.customer_name}'s Personal Space, live notification sent, and browser push queued.`
+          : pub.fallbackReason
+            ? `Published to ${selectedProfile.customer.customer_name}'s Personal Space and live in-app notification sent (${pub.fallbackReason})`
+            : `Published to ${selectedProfile.customer.customer_name}'s Personal Space and live in-app notification sent.`;
+
+      updDraftAttemptRef.current = null;
       setUpdTitle('');
       setUpdMessage('');
-      setShowSendUpdate(false);
-      await handleOpenProfile(selectedProfile.customer.id, { forceRefresh: true });
+      setNoticeMsg(summaryMessage);
+      setUpdPublishFeedback({
+        customerId,
+        status: 'PUBLISHED',
+        message: summaryMessage,
+        correlationId: pub.correlationId || created.correlationId || null,
+        updateId: pub.updateId || created.update.id,
+        notificationId: pub.notificationId || null,
+        deliveryState: pub.deliveryState || (pushQueued > 0 ? 'QUEUED' : 'DELIVERED'),
+        webPushQueued: pushQueued,
+        fallbackReason: pub.fallbackReason || null,
+      });
+      await handleOpenProfile(customerId, { keepCurrentTab: true, forceRefresh: true, keepUpdateDrawerOpen: true });
     } catch (err: any) {
-      setErrorMsg(err?.message || 'Unable to publish update right now.');
+      const errMessage = err?.message || 'Unable to publish update right now.';
+      setErrorMsg(errMessage);
+      setUpdPublishFeedback({
+        customerId,
+        status: 'FAILED',
+        message: errMessage,
+        code: err?.code || null,
+        correlationId: err?.correlationId || null,
+        retryable: err?.retryable !== false,
+      });
     } finally {
+      updInFlightRef.current = false;
       setUpdSending(false);
     }
   };
@@ -1043,6 +1127,7 @@ export const CustomerMasterWorkspace: React.FC<CustomerMasterWorkspaceProps> = (
     handleRevokePersonalSpace,
     loadCustomerCommHistory,
     handleSendIndividualUpdate,
+    handleResetIndividualUpdateFeedback,
     handleLogQuickInteraction,
     handleScheduleQuickFollowup,
     handleCompleteInlineFollowup,
@@ -1071,6 +1156,7 @@ export const CustomerMasterWorkspace: React.FC<CustomerMasterWorkspaceProps> = (
     handleRevokePersonalSpace,
     loadCustomerCommHistory,
     handleSendIndividualUpdate,
+    handleResetIndividualUpdateFeedback,
     handleLogQuickInteraction,
     handleScheduleQuickFollowup,
     handleCompleteInlineFollowup,
@@ -1099,6 +1185,7 @@ export const CustomerMasterWorkspace: React.FC<CustomerMasterWorkspaceProps> = (
       onRevokePersonalSpace: () => panelHandlersRef.current.handleRevokePersonalSpace(),
       onRefreshCommHistory: (cid: string) => panelHandlersRef.current.loadCustomerCommHistory(cid),
       onSendIndividualUpdate: (e: React.FormEvent) => panelHandlersRef.current.handleSendIndividualUpdate(e),
+      onResetIndividualUpdateFeedback: () => panelHandlersRef.current.handleResetIndividualUpdateFeedback(),
       onLogQuickInteraction: (e: React.FormEvent) => panelHandlersRef.current.handleLogQuickInteraction(e),
       onScheduleQuickFollowup: (e: React.FormEvent) => panelHandlersRef.current.handleScheduleQuickFollowup(e),
       onCompleteInlineFollowup: (fid: string) => panelHandlersRef.current.handleCompleteInlineFollowup(fid),
@@ -1517,6 +1604,7 @@ export const CustomerMasterWorkspace: React.FC<CustomerMasterWorkspaceProps> = (
               updMessage={updMessage}
               setUpdMessage={setUpdMessage}
               updSending={updSending}
+              updPublishFeedback={updPublishFeedback?.customerId === selectedProfile.customer.id ? updPublishFeedback : null}
               showLogInteraction={showLogInteraction}
               setShowLogInteraction={setShowLogInteraction}
               interactionType={interactionType}
@@ -1599,6 +1687,7 @@ export const CustomerMasterWorkspace: React.FC<CustomerMasterWorkspaceProps> = (
               onLogUrlCopied={handleLogUrlCopied}
               onRefreshCommHistory={stablePanelHandlers.onRefreshCommHistory}
               onSendIndividualUpdate={stablePanelHandlers.onSendIndividualUpdate}
+              onResetIndividualUpdateFeedback={stablePanelHandlers.onResetIndividualUpdateFeedback}
               onLogQuickInteraction={stablePanelHandlers.onLogQuickInteraction}
               onScheduleQuickFollowup={stablePanelHandlers.onScheduleQuickFollowup}
               onCompleteInlineFollowup={stablePanelHandlers.onCompleteInlineFollowup}

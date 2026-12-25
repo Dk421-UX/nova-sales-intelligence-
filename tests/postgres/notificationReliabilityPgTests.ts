@@ -25,6 +25,7 @@ import {
 } from '../../server/db/postgres/index.ts';
 import { universalCommEngine } from '../../server/services/communications/universalCommEngine.ts';
 import { webPushService } from '../../server/services/communications/webPushService.ts';
+import { businessUpdateService } from '../../server/services/connect/businessUpdateService.ts';
 import {
   createPostgresListenBridge,
   type ConnectRealtimeEvent,
@@ -68,6 +69,10 @@ export interface NotificationPgValidationEvidence {
   listenEventsReceived: number;
   shutdownPidStillActive: boolean;
   pooledListeningChannelsAfterStop: number;
+  individualUpdatePublished: boolean;
+  individualUpdateIdempotentRows: number;
+  individualUpdateCrossTenantBlocked: boolean;
+  individualUpdateFailureRollbackVerified: boolean;
 }
 
 export async function runNotificationReliabilityPgTests(): Promise<NotificationPgValidationEvidence> {
@@ -525,7 +530,166 @@ export async function runNotificationReliabilityPgTests(): Promise<NotificationP
     `No pooled client may retain LISTEN channels after bridge.stop() (found ${pooledListeningChannelsAfterStop})`
   );
 
-  // Clean up test organizations (cascades notifications/outbox/subscriptions; keep DB alive)
+  // =========================================================================
+  // OBJECTIVE 7: Individual Customer Update Publishing (Bug A) on Real PG 16
+  //   - Cross-tenant rejection (404) under restricted nova_app RLS
+  //   - End-to-end atomic publish (business_updates + deliveries + notification + WEB_PUSH outbox)
+  //   - Idempotent double-submit & retry (zero duplicate rows)
+  //   - Notification failure rollback to DRAFT + clean retry recovery
+  // =========================================================================
+  let individualUpdateCrossTenantBlocked = false;
+  try {
+    await businessUpdateService.createUpdate(ctxA, {
+      title: 'PG16 Cross Tenant Spoof',
+      message: 'Must be blocked under nova_app RLS.',
+      audienceRule: 'INDIVIDUAL',
+      targetCustomerId: custB,
+      channels: ['PERSONAL_SPACE', 'WEB_PUSH'],
+    });
+  } catch (err: any) {
+    individualUpdateCrossTenantBlocked = err?.statusCode === 404;
+  }
+  assert(
+    individualUpdateCrossTenantBlocked,
+    'PG16 Bug A: createUpdate(INDIVIDUAL) targeting cross-tenant customer must fail with 404'
+  );
+
+  const pgUpdateIdemKey = `pg16-upd-${crypto.randomUUID().slice(0, 10)}`;
+  const pgCreated1 = await businessUpdateService.createUpdate(ctxA, {
+    title: 'PG16 Individual Site Progress Update',
+    message: 'Foundation inspection completed. Photos uploaded in your Relationship Space.',
+    category: 'PROJECT_UPDATE',
+    audienceRule: 'INDIVIDUAL',
+    targetCustomerId: custA,
+    channels: ['PERSONAL_SPACE', 'WEB_PUSH'],
+    idempotencyKey: pgUpdateIdemKey,
+  });
+  const pgCreatedDup = await businessUpdateService.createUpdate(ctxA, {
+    title: 'PG16 Individual Site Progress Update',
+    message: 'Foundation inspection completed. Photos uploaded in your Relationship Space.',
+    category: 'PROJECT_UPDATE',
+    audienceRule: 'INDIVIDUAL',
+    targetCustomerId: custA,
+    channels: ['PERSONAL_SPACE', 'WEB_PUSH'],
+    idempotencyKey: pgUpdateIdemKey,
+  });
+  assert(
+    pgCreated1.id === pgCreatedDup.id,
+    `PG16 Bug A: Duplicate createUpdate with same idempotencyKey must return same ID (${pgCreated1.id} vs ${pgCreatedDup.id})`
+  );
+
+  const pgPub1 = await businessUpdateService.enqueueAsyncPublish(ctxA, pgCreated1.id);
+  const pgPubDup = await businessUpdateService.enqueueAsyncPublish(ctxA, pgCreated1.id);
+  assert(
+    pgPub1.accepted &&
+      pgPub1.deliveryState === 'QUEUED' &&
+      pgPub1.personalSpaceDelivered === 1 &&
+      pgPub1.webPushQueued === 1 &&
+      Boolean(pgPub1.notificationId) &&
+      Boolean(pgPub1.outboxMessageId) &&
+      pgPubDup.accepted &&
+      pgPubDup.notificationId === pgPub1.notificationId,
+    `PG16 Bug A: Individual enqueueAsyncPublish failed or was not idempotent (deliveryState=${pgPub1.deliveryState})`
+  );
+
+  const pgUpdateCounts = await withTenantTransaction(ctxA, async db => {
+    const u = await db.query<{ c: string }>(
+      `SELECT COUNT(*)::text AS c FROM business_updates WHERE organization_id = $1::uuid AND id = $2 AND status = 'PUBLISHED'`,
+      [orgA, pgCreated1.id]
+    );
+    const d = await db.query<{ c: string }>(
+      `SELECT COUNT(*)::text AS c FROM business_update_deliveries WHERE organization_id = $1::uuid AND update_id = $2 AND channel = 'PERSONAL_SPACE'`,
+      [orgA, pgCreated1.id]
+    );
+    const n = await db.query<{ c: string }>(
+      `SELECT COUNT(*)::text AS c FROM viyaan_notifications WHERE organization_id = $1::uuid AND dedupe_key = $2`,
+      [orgA, `bupd_inapp:${pgCreated1.id}:${custA}`]
+    );
+    const o = await db.query<{ payload_text: string }>(
+      `SELECT payload_json::text AS payload_text FROM comm_outbox_messages WHERE organization_id = $1::uuid AND idempotency_key = $2`,
+      [orgA, `push:bupd_inapp:${pgCreated1.id}:${custA}:${regSub.id}`]
+    );
+    return {
+      updates: Number(u.rows[0]?.c || 0),
+      deliveries: Number(d.rows[0]?.c || 0),
+      notifications: Number(n.rows[0]?.c || 0),
+      outboxRows: o.rows,
+    };
+  });
+  assert(
+    pgUpdateCounts.updates === 1 &&
+      pgUpdateCounts.deliveries === 1 &&
+      pgUpdateCounts.notifications === 1 &&
+      pgUpdateCounts.outboxRows.length === 1 &&
+      !pgUpdateCounts.outboxRows[0].payload_text.includes(clientP256dh) &&
+      !pgUpdateCounts.outboxRows[0].payload_text.includes(clientAuthSecret),
+    `PG16 Bug A: Expected exact 1/1/1/1 secret-free rows, got updates=${pgUpdateCounts.updates}, deliveries=${pgUpdateCounts.deliveries}, notifications=${pgUpdateCounts.notifications}, outbox=${pgUpdateCounts.outboxRows.length}`
+  );
+
+  // Failure rollback & clean retry recovery on real PG 16
+  const pgFailIdemKey = `pg16-fail-${crypto.randomUUID().slice(0, 10)}`;
+  const pgFailDraft = await businessUpdateService.createUpdate(ctxA, {
+    title: 'PG16 Rollback Check Update',
+    message: 'Must revert to DRAFT if notification fails.',
+    category: 'CUSTOMER_UPDATE',
+    audienceRule: 'INDIVIDUAL',
+    targetCustomerId: custA,
+    channels: ['PERSONAL_SPACE', 'WEB_PUSH'],
+    idempotencyKey: pgFailIdemKey,
+  });
+  const origPgEmit = notificationIntelligenceService.emitNotification;
+  let pgPublishErrPropagated = false;
+  (notificationIntelligenceService as any).emitNotification = async () => {
+    throw new Error('PG16_SIMULATED_PUBLISH_NOTIF_FAILURE');
+  };
+  try {
+    await businessUpdateService.enqueueAsyncPublish(ctxA, pgFailDraft.id);
+  } catch (err: any) {
+    pgPublishErrPropagated = /PG16_SIMULATED_PUBLISH_NOTIF_FAILURE/.test(String(err?.message || ''));
+  } finally {
+    (notificationIntelligenceService as any).emitNotification = origPgEmit;
+  }
+
+  const afterPgPubFail = await withTenantTransaction(ctxA, async db => {
+    const u = await db.query<{ status: string; published_at: string | null }>(
+      `SELECT status, published_at FROM business_updates WHERE organization_id = $1::uuid AND id = $2`,
+      [orgA, pgFailDraft.id]
+    );
+    const d = await db.query<{ c: string }>(
+      `SELECT COUNT(*)::text AS c FROM business_update_deliveries WHERE organization_id = $1::uuid AND update_id = $2`,
+      [orgA, pgFailDraft.id]
+    );
+    const n = await db.query<{ c: string }>(
+      `SELECT COUNT(*)::text AS c FROM viyaan_notifications WHERE organization_id = $1::uuid AND dedupe_key = $2`,
+      [orgA, `bupd_inapp:${pgFailDraft.id}:${custA}`]
+    );
+    return {
+      status: u.rows[0]?.status || '',
+      publishedAt: u.rows[0]?.published_at ?? null,
+      deliveries: Number(d.rows[0]?.c || 0),
+      notifications: Number(n.rows[0]?.c || 0),
+    };
+  });
+  const pgRetryPub = await businessUpdateService.enqueueAsyncPublish(ctxA, pgFailDraft.id);
+  const individualUpdateFailureRollbackVerified =
+    pgPublishErrPropagated &&
+    afterPgPubFail.status === 'DRAFT' &&
+    afterPgPubFail.publishedAt === null &&
+    afterPgPubFail.deliveries === 0 &&
+    afterPgPubFail.notifications === 0 &&
+    pgRetryPub.accepted &&
+    pgRetryPub.deliveryState === 'QUEUED';
+  assert(
+    individualUpdateFailureRollbackVerified,
+    `PG16 Bug A: Failed publish rollback + retry check failed (status=${afterPgPubFail.status}, del=${afterPgPubFail.deliveries}, notif=${afterPgPubFail.notifications})`
+  );
+
+  // Clean up test organizations (delete child audit/activity/relationship/update rows first; keep DB alive)
+  await adminPool.query(`DELETE FROM business_update_deliveries WHERE organization_id IN ($1::uuid, $2::uuid)`, [orgA, orgB]);
+  await adminPool.query(`DELETE FROM business_updates WHERE organization_id IN ($1::uuid, $2::uuid)`, [orgA, orgB]);
+  await adminPool.query(`DELETE FROM customer_activities WHERE organization_id IN ($1::uuid, $2::uuid)`, [orgA, orgB]);
+  await adminPool.query(`DELETE FROM customer_relationship_spaces WHERE organization_id IN ($1::uuid, $2::uuid)`, [orgA, orgB]);
+  await adminPool.query(`DELETE FROM audit_logs WHERE organization_id IN ($1::uuid, $2::uuid)`, [orgA, orgB]);
   await adminPool.query(`DELETE FROM customers WHERE organization_id IN ($1::uuid, $2::uuid)`, [orgA, orgB]);
   await adminPool.query(`DELETE FROM organizations WHERE id IN ($1::uuid, $2::uuid)`, [orgA, orgB]);
 
@@ -552,5 +716,9 @@ export async function runNotificationReliabilityPgTests(): Promise<NotificationP
     listenEventsReceived: receivedEvents.length,
     shutdownPidStillActive,
     pooledListeningChannelsAfterStop,
+    individualUpdatePublished: pgPub1.accepted && pgUpdateCounts.updates === 1,
+    individualUpdateIdempotentRows: pgUpdateCounts.updates,
+    individualUpdateCrossTenantBlocked,
+    individualUpdateFailureRollbackVerified,
   };
 }

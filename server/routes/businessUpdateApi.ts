@@ -1,6 +1,7 @@
 /**
  * VIYAAN CONNECT — Universal Business Update Publishing API (`/api/crm/updates/*`)
  */
+import crypto from 'crypto';
 import express, { Response } from 'express';
 import { z } from 'zod';
 import { authenticateToken, AuthRequest } from '../middleware/auth.ts';
@@ -9,12 +10,53 @@ import { businessUpdateService } from '../services/connect/businessUpdateService
 import { TenantDomainError } from '../services/tenant/types.ts';
 import { withSaasTenant } from './saasApi.ts';
 
-function handleUpdateError(res: Response, err: unknown, fallback = 'Business update request failed.') {
+function resolveCorrelationId(req: AuthRequest): string {
+  return (
+    req.tenantContext?.requestId ||
+    String((req as any).requestId || '') ||
+    `pub_${crypto.randomUUID().slice(0, 10)}`
+  );
+}
+
+function handleUpdateError(
+  req: AuthRequest,
+  res: Response,
+  err: unknown,
+  fallback = 'Business update request failed.'
+) {
+  const correlationId = resolveCorrelationId(req);
   if (err instanceof TenantDomainError) {
-    return res.status(err.statusCode).json({ error: err.message, code: err.code });
+    const retryable = err.statusCode === 429 || err.statusCode >= 500;
+    return res.status(err.statusCode).json({
+      success: false,
+      error: err.message,
+      code: err.code,
+      retryable,
+      correlationId,
+    });
   }
-  console.error('[Business Updates API Error]', { message: err instanceof Error ? err.message : 'unknown error' });
-  return res.status(500).json({ error: fallback });
+  const pgCode = typeof (err as any)?.code === 'string' ? String((err as any).code) : null;
+  const isTransientPg = pgCode === '40001' || pgCode === '40P01' || pgCode === '57P01' || pgCode === '53300';
+  const safeCode = pgCode === '42703' ? 'SCHEMA_MIGRATION_PENDING' : isTransientPg ? 'TRANSIENT_DATABASE_ERROR' : 'UPDATE_PUBLISH_ERROR';
+  const safeMessage =
+    pgCode === '42703'
+      ? 'Database schema update required for bulk campaign metadata; please retry or contact your administrator.'
+      : isTransientPg
+        ? 'Temporary database contention occurred. Please retry publishing.'
+        : fallback;
+  console.error('[Business Updates API Error]', {
+    correlationId,
+    organizationId: req.tenantContext?.organizationId || null,
+    pgCode,
+    message: err instanceof Error ? err.message : 'unknown error',
+  });
+  return res.status(isTransientPg ? 503 : 500).json({
+    success: false,
+    error: safeMessage,
+    code: safeCode,
+    retryable: true,
+    correlationId,
+  });
 }
 
 const categoryEnum = z.enum([
@@ -69,6 +111,7 @@ const createUpdateSchema = z.object({
   status: z.enum(['DRAFT', 'REVIEW', 'SCHEDULED']).optional(),
   scheduledAt: z.string().trim().max(64).nullable().optional(),
   expiresAt: z.string().trim().max(64).nullable().optional(),
+  idempotencyKey: z.string().trim().min(4).max(160).nullable().optional(),
 }).strict();
 
 const previewSchema = z.object({
@@ -105,7 +148,7 @@ businessUpdateRouter.get('/', authenticateToken, withSaasTenant('org:read'), asy
     });
     res.json({ success: true, updates });
   } catch (err) {
-    handleUpdateError(res, err, 'Failed to load published updates.');
+    handleUpdateError(req, res, err, 'Failed to load published updates.');
   }
 });
 
@@ -114,16 +157,20 @@ businessUpdateRouter.post('/preview', authenticateToken, withSaasTenant('org:rea
     const preview = await businessUpdateService.previewAudienceAndContent(req.tenantContext!, req.body);
     res.json({ success: true, preview });
   } catch (err) {
-    handleUpdateError(res, err, 'Failed to preview update audience and personalization.');
+    handleUpdateError(req, res, err, 'Failed to preview update audience and personalization.');
   }
 });
 
 businessUpdateRouter.post('/', authenticateToken, withSaasTenant('projects:write'), rateLimit('business-updates-create', 40, 60_000), validateBody(createUpdateSchema), async (req: AuthRequest, res: Response) => {
   try {
-    const update = await businessUpdateService.createUpdate(req.tenantContext!, req.body);
-    res.status(201).json({ success: true, update });
+    const headerIdem = typeof req.headers['x-idempotency-key'] === 'string' ? req.headers['x-idempotency-key'].trim() : null;
+    const update = await businessUpdateService.createUpdate(req.tenantContext!, {
+      ...req.body,
+      idempotencyKey: req.body.idempotencyKey || headerIdem || null,
+    });
+    res.status(201).json({ success: true, update, correlationId: resolveCorrelationId(req) });
   } catch (err) {
-    handleUpdateError(res, err, 'Failed to create business update.');
+    handleUpdateError(req, res, err, 'Failed to create business update.');
   }
 });
 
@@ -133,7 +180,7 @@ businessUpdateRouter.get('/:updateId', authenticateToken, withSaasTenant('org:re
     if (!detail) return res.status(404).json({ error: 'Business update not found.' });
     res.json({ success: true, ...detail });
   } catch (err) {
-    handleUpdateError(res, err, 'Failed to load business update details.');
+    handleUpdateError(req, res, err, 'Failed to load business update details.');
   }
 });
 
@@ -142,17 +189,18 @@ businessUpdateRouter.patch('/:updateId', authenticateToken, withSaasTenant('proj
     const update = await businessUpdateService.editDraftUpdate(req.tenantContext!, String(req.params.updateId), req.body);
     res.json({ success: true, update });
   } catch (err) {
-    handleUpdateError(res, err, 'Failed to update draft.');
+    handleUpdateError(req, res, err, 'Failed to update draft.');
   }
 });
 
 businessUpdateRouter.post('/:updateId/publish', authenticateToken, withSaasTenant('projects:write'), rateLimit('business-updates-publish', 20, 60_000), async (req: AuthRequest, res: Response) => {
   try {
-    // H1: Return HTTP 202 Accepted promptly; DurableCommunicationWorker materializes recipients in bounded chunks.
+    // Individual customer updates publish & emit live notifications immediately;
+    // multi-recipient campaigns enqueue O(1) async materialization (HTTP 202) with pre-0042 schema fallback.
     const result = await businessUpdateService.enqueueAsyncPublish(req.tenantContext!, String(req.params.updateId));
     res.status(202).json({ success: true, ...result });
   } catch (err) {
-    handleUpdateError(res, err, 'Failed to enqueue campaign for publishing.');
+    handleUpdateError(req, res, err, 'Failed to enqueue campaign for publishing.');
   }
 });
 
@@ -161,7 +209,7 @@ businessUpdateRouter.post('/test-send', authenticateToken, withSaasTenant('proje
     const result = await businessUpdateService.sendTestCampaign(req.tenantContext!, req.body);
     res.json({ success: true, ...result });
   } catch (err) {
-    handleUpdateError(res, err, 'Failed to send test campaign.');
+    handleUpdateError(req, res, err, 'Failed to send test campaign.');
   }
 });
 
@@ -170,7 +218,7 @@ businessUpdateRouter.post('/:updateId/pause', authenticateToken, withSaasTenant(
     const result = await businessUpdateService.pauseUpdate(req.tenantContext!, String(req.params.updateId));
     res.json({ success: true, ...result });
   } catch (err) {
-    handleUpdateError(res, err, 'Failed to pause campaign.');
+    handleUpdateError(req, res, err, 'Failed to pause campaign.');
   }
 });
 
@@ -179,7 +227,7 @@ businessUpdateRouter.post('/:updateId/resume', authenticateToken, withSaasTenant
     const result = await businessUpdateService.resumeUpdate(req.tenantContext!, String(req.params.updateId));
     res.json({ success: true, ...result });
   } catch (err) {
-    handleUpdateError(res, err, 'Failed to resume campaign.');
+    handleUpdateError(req, res, err, 'Failed to resume campaign.');
   }
 });
 
@@ -188,7 +236,7 @@ businessUpdateRouter.get('/:updateId/analytics', authenticateToken, withSaasTena
     const analytics = await businessUpdateService.getCampaignAnalytics(req.tenantContext!, String(req.params.updateId));
     res.json({ success: true, analytics });
   } catch (err) {
-    handleUpdateError(res, err, 'Failed to load campaign analytics.');
+    handleUpdateError(req, res, err, 'Failed to load campaign analytics.');
   }
 });
 
@@ -197,7 +245,7 @@ businessUpdateRouter.post('/:updateId/cancel-pending', authenticateToken, withSa
     const result = await businessUpdateService.cancelPendingDeliveries(req.tenantContext!, String(req.params.updateId));
     res.json({ success: true, ...result });
   } catch (err) {
-    handleUpdateError(res, err, 'Failed to cancel pending update deliveries.');
+    handleUpdateError(req, res, err, 'Failed to cancel pending update deliveries.');
   }
 });
 
@@ -206,6 +254,6 @@ businessUpdateRouter.post('/:updateId/archive', authenticateToken, withSaasTenan
     const update = await businessUpdateService.archiveUpdate(req.tenantContext!, String(req.params.updateId));
     res.json({ success: true, update });
   } catch (err) {
-    handleUpdateError(res, err, 'Failed to archive business update.');
+    handleUpdateError(req, res, err, 'Failed to archive business update.');
   }
 });
