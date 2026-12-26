@@ -3512,6 +3512,21 @@ export const api = {
       'Unable to preview update audience.'
     );
   },
+  async uploadBusinessUpdateNotificationImage(file: File) {
+    const formData = new FormData();
+    formData.append('file', file);
+    return request<{
+      success: boolean;
+      imageUrl: string;
+      mimeType: string;
+      sizeBytes: number;
+      provider: string;
+    }>(
+      '/crm/updates/notification-image',
+      { method: 'POST', headers: getCrmHeaders(), body: formData },
+      'Unable to upload notification banner image.'
+    );
+  },
   async createBusinessUpdate(payload: any) {
     const extraHeaders: Record<string, string> = { 'Content-Type': 'application/json' };
     if (typeof payload?.idempotencyKey === 'string' && payload.idempotencyKey.trim()) {

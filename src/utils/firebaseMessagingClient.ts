@@ -66,6 +66,7 @@ export interface ForegroundPushPayload {
   body: string;
   url: string;
   icon?: string;
+  image?: string;
   tag?: string;
   notificationId?: string;
   category?: string;
@@ -765,6 +766,7 @@ export async function subscribeForegroundFcmMessages(
       body,
       url,
       icon: data.icon || notif.icon || undefined,
+      image: data.image || notif.image || undefined,
       tag: data.tag || undefined,
       notificationId: data.notificationId || undefined,
       category: data.category || undefined,

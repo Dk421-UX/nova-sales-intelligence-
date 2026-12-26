@@ -13,7 +13,14 @@ import { TenantDomainError } from '../tenant/types.ts';
 import { decryptProviderSecret } from './providers/credentialVault.ts';
 import { getProviderAdapter, resolveProviderForDispatch } from './providers/providerRegistry.ts';
 import { DecryptedProviderRuntimeConfig, ExecutionChannelType, ProviderName } from './providers/types.ts';
-import { issuePushTelemetryToken, webPushService } from './webPushService.ts';
+import {
+  buildSignedCustomerPushLaunchPath,
+  containsRawRelationshipSpaceToken,
+  extractSafeRelationshipSection,
+  issuePushTelemetryToken,
+  sanitizePublicNotificationImageUrl,
+  webPushService,
+} from './webPushService.ts';
 import { fcmPushService } from './fcmPushService.ts';
 
 export type UniversalCommChannel = 'WHATSAPP' | 'SMS' | 'TELEGRAM' | 'EMAIL' | 'WEB_PUSH';
@@ -1525,6 +1532,45 @@ export const universalCommEngine = {
         typeof msg.payload?.timestamp === 'number' && Number.isFinite(msg.payload.timestamp)
           ? msg.payload.timestamp
           : Date.parse(msg.createdAt) || Date.now();
+      const resolvedImage = sanitizePublicNotificationImageUrl(
+        typeof msg.payload?.image === 'string'
+          ? msg.payload.image
+          : typeof msg.payload?.imageUrl === 'string'
+            ? msg.payload.imageUrl
+            : null
+      );
+      const isCustomerPush =
+        msg.payload?.audienceType === 'CUSTOMER' ||
+        (Boolean(msg.customerId) && msg.messageCategory !== 'STAFF_NOTIFICATION');
+      const rawDeepLink = typeof msg.payload?.deepLink === 'string' ? msg.payload.deepLink : null;
+      const resolvedSection =
+        typeof msg.payload?.section === 'string' && msg.payload.section.trim()
+          ? msg.payload.section.trim()
+          : extractSafeRelationshipSection(rawDeepLink);
+      // Zero-token-leak deep linking: for Customer Relationship Space notifications, issue a signed
+      // opaque `/api/public/push-open?t=...` launch path so raw `/r/<token>` credentials are NEVER
+      // sent inside FCM or Web Push provider payloads.
+      let resolvedPushUrl: string | null = rawDeepLink;
+      if (isCustomerPush && msg.customerId) {
+        const shouldUseSignedLauncher =
+          !rawDeepLink ||
+          rawDeepLink === '/' ||
+          containsRawRelationshipSpaceToken(rawDeepLink);
+        if (shouldUseSignedLauncher) {
+          try {
+            resolvedPushUrl = buildSignedCustomerPushLaunchPath({
+              organizationId: msg.organizationId,
+              customerId: msg.customerId,
+              updateId: typeof msg.payload?.updateId === 'string' ? msg.payload.updateId : null,
+              notificationId: typeof msg.payload?.notificationId === 'string' ? msg.payload.notificationId : null,
+              section: resolvedSection,
+            });
+          } catch {
+            resolvedPushUrl = '/';
+          }
+        }
+      }
+      const resolvedActionTitle = isCustomerPush ? 'Open Space' : 'View';
 
       if (isFcmJob) {
         const fcmTokenId =
@@ -1536,10 +1582,12 @@ export const universalCommEngine = {
           customerId: msg.customerId || null,
           title: msg.subject || 'Notification',
           body: msg.bodyText,
-          url: typeof msg.payload?.deepLink === 'string' ? msg.payload.deepLink : null,
+          url: resolvedPushUrl,
           tag: resolvedTag,
           icon: typeof msg.payload?.icon === 'string' ? msg.payload.icon : null,
           badge: typeof msg.payload?.badge === 'string' ? msg.payload.badge : null,
+          image: resolvedImage,
+          actionTitle: resolvedActionTitle,
           category: typeof msg.payload?.category === 'string' ? msg.payload.category : null,
           notificationId: typeof msg.payload?.notificationId === 'string' ? msg.payload.notificationId : null,
           requireInteraction: resolvedRequireInteraction,
@@ -1577,10 +1625,12 @@ export const universalCommEngine = {
           subject: process.env.VAPID_SUBJECT || 'mailto:notifications@viyaan.ai',
           title: msg.subject || 'Notification',
           body: msg.bodyText,
-          url: typeof msg.payload?.deepLink === 'string' ? msg.payload.deepLink : null,
+          url: resolvedPushUrl,
           tag: resolvedTag,
           icon: typeof msg.payload?.icon === 'string' ? msg.payload.icon : null,
           badge: typeof msg.payload?.badge === 'string' ? msg.payload.badge : null,
+          image: resolvedImage,
+          actionTitle: resolvedActionTitle,
           category: typeof msg.payload?.category === 'string' ? msg.payload.category : null,
           playSound: Boolean(msg.payload?.playSound),
           requireInteraction: resolvedRequireInteraction,

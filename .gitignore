@@ -36,6 +36,7 @@ nova_explorer.db*
 
 # Uploads & Generated Media
 uploads/
+public_notification_media/
 private_object_storage/
 temp/
 tmp/

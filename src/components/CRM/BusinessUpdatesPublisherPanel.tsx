@@ -65,6 +65,8 @@ export const BusinessUpdatesPublisherPanel: React.FC<BusinessUpdatesPublisherPan
   const [targetProjectId, setTargetProjectId] = useState('');
   const [targetLocation, setTargetLocation] = useState('');
   const [selectedIdsText, setSelectedIdsText] = useState('');
+  const [imageUrl, setImageUrl] = useState('');
+  const [imageUploading, setImageUploading] = useState(false);
   const [destinationUrl, setDestinationUrl] = useState('');
   const [routingMode, setRoutingMode] = useState<'EXPLICIT' | 'AUTO_LOWEST_COST'>('EXPLICIT');
   const [scheduledAt, setScheduledAt] = useState('');
@@ -138,6 +140,7 @@ export const BusinessUpdatesPublisherPanel: React.FC<BusinessUpdatesPublisherPan
       targetLocation: audienceRule === 'LOCATION' ? targetLocation.trim() || null : null,
       ...(targetCustomerIds ? { targetCustomerIds } : {}),
       routingMode,
+      imageUrl: imageUrl.trim() || null,
       destinationUrl: destinationUrl.trim() || null,
       channels,
       ...(statusOverride ? { status: statusOverride } : {}),
@@ -203,6 +206,7 @@ export const BusinessUpdatesPublisherPanel: React.FC<BusinessUpdatesPublisherPan
           : `Saved draft "${created.update.title}".`
       );
       setTitle('');
+      setImageUrl('');
       setPreview(null);
       setScheduledAt('');
       setConfirmSend(false);
@@ -258,6 +262,7 @@ export const BusinessUpdatesPublisherPanel: React.FC<BusinessUpdatesPublisherPan
           : `Campaign queued: Personal Space=${pub.personalSpaceDelivered}, Push=${pub.webPushQueued}, Email=${pub.emailQueued || 0}, WhatsApp=${pub.whatsappQueued}, SMS=${pub.smsQueued || 0}, Telegram=${pub.telegramQueued || 0} (Suppressed=${pub.suppressedCount}).`
       );
       setTitle('');
+      setImageUrl('');
       setPreview(null);
       setConfirmSend(false);
       await loadUpdates();
@@ -371,6 +376,104 @@ export const BusinessUpdatesPublisherPanel: React.FC<BusinessUpdatesPublisherPan
             onChange={e => setScheduledAt(e.target.value)}
             aria-label="Optional schedule date and time"
           />
+        </div>
+
+        {/* Optional Rich Notification Banner Image & Emoji Quick-Insert */}
+        <div
+          style={{
+            padding: '0.65rem 0.8rem',
+            borderRadius: 8,
+            background: 'rgba(15,23,42,0.55)',
+            border: '1px solid rgba(148,163,184,0.2)',
+            display: 'flex',
+            flexDirection: 'column',
+            gap: '0.45rem',
+          }}
+        >
+          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '0.5rem', flexWrap: 'wrap' }}>
+            <span style={{ fontSize: '0.76rem', color: '#e2e8f0', fontWeight: 600 }}>
+              Optional Rich Android Notification Image (Big-Picture Banner)
+            </span>
+            <div style={{ display: 'flex', gap: '0.4rem', alignItems: 'center', flexWrap: 'wrap' }}>
+              <label className="btn btn-secondary btn-sm" style={{ cursor: imageUploading || working ? 'not-allowed' : 'pointer', fontSize: '0.72rem' }}>
+                {imageUploading ? 'Uploading…' : 'Upload PNG/JPG/WebP'}
+                <input
+                  type="file"
+                  accept="image/png,image/jpeg,image/webp"
+                  disabled={imageUploading || working}
+                  style={{ display: 'none' }}
+                  onChange={async e => {
+                    const f = e.target.files?.[0];
+                    e.currentTarget.value = '';
+                    if (!f) return;
+                    setImageUploading(true);
+                    setError(null);
+                    try {
+                      const uploaded = await api.uploadBusinessUpdateNotificationImage(f);
+                      setImageUrl(uploaded.imageUrl);
+                    } catch (err: any) {
+                      setError(err?.message || 'Unable to upload notification banner image.');
+                    } finally {
+                      setImageUploading(false);
+                    }
+                  }}
+                />
+              </label>
+              {imageUrl && (
+                <button
+                  type="button"
+                  className="btn btn-secondary btn-sm"
+                  disabled={working}
+                  onClick={() => setImageUrl('')}
+                  style={{ fontSize: '0.72rem', color: '#fca5a5' }}
+                >
+                  Remove Image
+                </button>
+              )}
+            </div>
+          </div>
+          <input
+            type="url"
+            value={imageUrl}
+            disabled={working || imageUploading}
+            onChange={e => setImageUrl(e.target.value)}
+            placeholder="Or paste an approved public HTTPS banner image URL (recommended 1200x600, <= 1 MB)"
+          />
+          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '0.5rem', flexWrap: 'wrap' }}>
+            <span style={{ fontSize: '0.69rem', color: '#94a3b8' }}>
+              Non-confidential public banner images only. Never include private customer documents or personal data.
+            </span>
+            <div style={{ display: 'flex', gap: '0.25rem', alignItems: 'center' }}>
+              <span style={{ fontSize: '0.7rem', color: '#94a3b8' }}>Emojis:</span>
+              {['🔔', '🎉', '📄', '🏡', '✅', '📅'].map(em => (
+                <button
+                  key={em}
+                  type="button"
+                  className="btn btn-secondary btn-sm"
+                  onClick={() => setTitle(prev => `${prev}${prev && !prev.endsWith(' ') ? ' ' : ''}${em}`)}
+                  style={{ fontSize: '0.74rem', padding: '0.1rem 0.35rem' }}
+                >
+                  {em}
+                </button>
+              ))}
+            </div>
+          </div>
+          {imageUrl.trim() && (
+            <img
+              src={imageUrl.trim()}
+              alt="Campaign rich notification banner preview"
+              onError={e => {
+                (e.currentTarget as HTMLImageElement).style.display = 'none';
+              }}
+              style={{
+                width: '100%',
+                maxHeight: 165,
+                objectFit: 'cover',
+                borderRadius: 8,
+                border: '1px solid rgba(56,189,248,0.28)',
+              }}
+            />
+          )}
         </div>
 
         {/* Personalization Variable Chips */}

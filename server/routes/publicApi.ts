@@ -147,6 +147,147 @@ publicRouter.post(
   }
 );
 
+// Zero-token-leak Customer Push Notification Deep-Link Launcher (`GET /api/public/push-open?t=<signedToken>`)
+// Mounted before resolvePublicWorkspace so Android/desktop notification clicks securely resolve the
+// customer's active Relationship Space server-side WITHOUT ever putting raw `/r/<token>` credentials
+// inside third-party FCM payloads, push requests, or outbox rows.
+publicRouter.get(
+  '/push-open',
+  rateLimit('public_push_open', 120, 60_000),
+  async (req: PublicRequest, res: Response) => {
+    res.setHeader('Cache-Control', 'no-store, private');
+    res.setHeader('Referrer-Policy', 'no-referrer');
+    res.setHeader('X-Robots-Tag', 'noindex, nofollow');
+
+    const rawToken = typeof req.query.t === 'string' ? req.query.t.trim() : '';
+    if (!rawToken) {
+      return res.status(400).json({ success: false, code: 'MISSING_LAUNCH_TOKEN', error: 'Missing notification link token.' });
+    }
+
+    try {
+      const { verifyPushLaunchToken } = await import('../services/communications/webPushService.ts');
+      const verified = verifyPushLaunchToken(rawToken);
+      if (!verified.valid) {
+        return res.status(401).json({
+          success: false,
+          code: verified.reason || 'INVALID_LAUNCH_TOKEN',
+          error: 'This notification link is invalid or has expired.',
+        });
+      }
+
+      const { organizationId, customerId, updateId, section } = verified;
+      const { isPostgresEnabled, withPostgresTransaction } = await import('../db/postgres/index.ts');
+      const { getDb } = await import('../db/database.ts');
+
+      // Fail-closed authorization check: customer MUST be active (not deleted/merged) and
+      // MUST already possess an ACTIVE Relationship Space & ACTIVE token (never reactivate revoked spaces).
+      let isActiveSpace = false;
+      if (isPostgresEnabled()) {
+        isActiveSpace = await withPostgresTransaction(
+          { readOnly: true, tenantContext: { source: 'system', organizationId } },
+          async pg => {
+            const r = await pg.query<{ ok: number }>(
+              `SELECT 1 AS ok
+               FROM customers c
+               JOIN customer_relationship_spaces s
+                 ON s.organization_id = c.organization_id AND s.customer_id = c.id AND s.status = 'ACTIVE'
+               JOIN relationship_space_tokens t
+                 ON t.organization_id = s.organization_id AND t.relationship_space_id = s.id AND t.status = 'ACTIVE'
+               WHERE c.organization_id = $1::uuid
+                 AND c.id = $2
+                 AND c.deleted_at IS NULL
+                 AND COALESCE(UPPER(c.customer_status), 'ACTIVE') NOT IN ('DELETED', 'MERGED')
+               LIMIT 1`,
+              [organizationId, customerId]
+            );
+            return Boolean(r.rows[0]);
+          }
+        );
+      } else {
+        const row = getDb()
+          .prepare(
+            `SELECT 1 AS ok
+             FROM customers c
+             JOIN customer_relationship_spaces s
+               ON s.organization_id = c.organization_id AND s.customer_id = c.id AND s.status = 'ACTIVE'
+             JOIN relationship_space_tokens t
+               ON t.organization_id = s.organization_id AND t.relationship_space_id = s.id AND t.status = 'ACTIVE'
+             WHERE c.organization_id = ?
+               AND c.id = ?
+               AND c.deleted_at IS NULL
+               AND COALESCE(UPPER(c.customer_status), 'ACTIVE') NOT IN ('DELETED', 'MERGED')
+             LIMIT 1`
+          )
+          .get(organizationId, customerId);
+        isActiveSpace = Boolean(row);
+      }
+
+      if (!isActiveSpace) {
+        return res.status(404).json({
+          success: false,
+          code: 'RELATIONSHIP_SPACE_UNAVAILABLE',
+          error: 'This customer Relationship Space is no longer active.',
+        });
+      }
+
+      const { relationshipSpaceService } = await import('../services/relationship/relationshipSpaceService.ts');
+      const sysUid = '00000000-0000-4000-8000-000000000001';
+      const systemCtx = {
+        source: 'staff' as const,
+        organizationId,
+        userId: sysUid,
+        membershipId: sysUid,
+        membershipVersion: 1,
+        roleKeys: ['SYSTEM_PUSH_LAUNCHER'] as readonly string[],
+        permissions: ['org:read'] as any,
+        requestId: `push_open_${Date.now()}`,
+      };
+
+      const linkRes = await relationshipSpaceService.issueShortShareLink(systemCtx, {
+        customerId,
+        rotateIfExists: false,
+      });
+      const shortPath = String(linkRes.shortRelationshipPath || '').trim();
+      if (!shortPath.startsWith('/r/') || shortPath.startsWith('//')) {
+        return res.status(404).json({
+          success: false,
+          code: 'RELATIONSHIP_SPACE_UNAVAILABLE',
+          error: 'Unable to resolve customer Relationship Space.',
+        });
+      }
+
+      const queryPart = updateId ? `?update=${encodeURIComponent(updateId)}` : '';
+      const hashPart = section ? `#${section}` : '';
+      return res.redirect(302, `${shortPath}${queryPart}${hashPart}`);
+    } catch {
+      return res.status(500).json({ success: false, code: 'PUSH_OPEN_ERROR', error: 'Unable to open notification destination.' });
+    }
+  }
+);
+
+// Publicly fetchable non-confidential notification banner images (local/fallback store when Supabase Storage is inactive)
+// Strictly limited to content-addressed PNG/JPG/WebP filenames; never accesses /uploads/* or private tenant data.
+publicRouter.get(
+  '/notification-media/:filename',
+  rateLimit('public_notification_media', 240, 60_000),
+  async (req: PublicRequest, res: Response) => {
+    try {
+      const { getLocalPublicNotificationImage } = await import('../services/storage/objectStorage.ts');
+      const asset = getLocalPublicNotificationImage(String(req.params.filename || ''));
+      if (!asset) {
+        return res.status(404).json({ success: false, error: 'Notification image not found.' });
+      }
+      res.setHeader('Content-Type', asset.mimeType);
+      res.setHeader('Cache-Control', 'public, max-age=86400, immutable');
+      res.setHeader('X-Content-Type-Options', 'nosniff');
+      res.setHeader('Cross-Origin-Resource-Policy', 'cross-origin');
+      return res.status(200).send(asset.buffer);
+    } catch {
+      return res.status(500).json({ success: false, error: 'Unable to load notification image.' });
+    }
+  }
+);
+
 publicRouter.use(resolvePublicWorkspace);
 
 // 0. Public storefront brand metadata (safe public fields only; zero employee/private data)

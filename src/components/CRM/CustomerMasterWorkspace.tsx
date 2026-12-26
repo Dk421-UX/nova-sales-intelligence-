@@ -180,6 +180,8 @@ export const CustomerMasterWorkspace: React.FC<CustomerMasterWorkspaceProps> = (
   const [showSendUpdate, setShowSendUpdate] = useState(false);
   const [updTitle, setUpdTitle] = useState('');
   const [updMessage, setUpdMessage] = useState('');
+  const [updImageUrl, setUpdImageUrl] = useState('');
+  const [updImageUploading, setUpdImageUploading] = useState(false);
   const [updCategory, setUpdCategory] = useState<'CUSTOMER_UPDATE' | 'PROJECT_UPDATE' | 'BOOKING_UPDATE' | 'APPOINTMENT_REMINDER'>('CUSTOMER_UPDATE');
   const [updSending, setUpdSending] = useState(false);
   const [updPublishFeedback, setUpdPublishFeedback] = useState<{
@@ -811,11 +813,25 @@ export const CustomerMasterWorkspace: React.FC<CustomerMasterWorkspaceProps> = (
     updDraftAttemptRef.current = null;
   };
 
+  const handleUploadIndividualUpdateImage = useCallback(async (file: File) => {
+    setUpdImageUploading(true);
+    setErrorMsg(null);
+    try {
+      const res = await api.uploadBusinessUpdateNotificationImage(file);
+      setUpdImageUrl(res.imageUrl);
+    } catch (err: any) {
+      setErrorMsg(err?.message || 'Unable to upload notification banner image.');
+    } finally {
+      setUpdImageUploading(false);
+    }
+  }, []);
+
   const handleSendIndividualUpdate = async (e: React.FormEvent) => {
     e.preventDefault();
     const customerId = selectedProfile?.customer?.id;
     const trimmedTitle = updTitle.trim();
     const trimmedMessage = updMessage.trim();
+    const trimmedImageUrl = updImageUrl.trim();
     if (!customerId || !trimmedTitle || !trimmedMessage || updInFlightRef.current) return;
 
     updInFlightRef.current = true;
@@ -827,7 +843,7 @@ export const CustomerMasterWorkspace: React.FC<CustomerMasterWorkspaceProps> = (
       message: `Publishing update to ${selectedProfile.customer.customer_name}'s Personal Space and queueing notification…`,
     });
 
-    const fingerprint = JSON.stringify([customerId, updCategory, trimmedTitle, trimmedMessage]);
+    const fingerprint = JSON.stringify([customerId, updCategory, trimmedTitle, trimmedMessage, trimmedImageUrl]);
     let idempotencyKey: string;
     if (updDraftAttemptRef.current && updDraftAttemptRef.current.fingerprint === fingerprint) {
       idempotencyKey = updDraftAttemptRef.current.idempotencyKey;
@@ -841,6 +857,7 @@ export const CustomerMasterWorkspace: React.FC<CustomerMasterWorkspaceProps> = (
         title: trimmedTitle,
         message: trimmedMessage,
         category: updCategory,
+        ...(trimmedImageUrl ? { imageUrl: trimmedImageUrl } : {}),
         audienceRule: 'INDIVIDUAL',
         targetCustomerId: customerId,
         channels: ['PERSONAL_SPACE', 'WEB_PUSH'],
@@ -858,6 +875,7 @@ export const CustomerMasterWorkspace: React.FC<CustomerMasterWorkspaceProps> = (
       updDraftAttemptRef.current = null;
       setUpdTitle('');
       setUpdMessage('');
+      setUpdImageUrl('');
       setNoticeMsg(summaryMessage);
       setUpdPublishFeedback({
         customerId,
@@ -1603,6 +1621,10 @@ export const CustomerMasterWorkspace: React.FC<CustomerMasterWorkspaceProps> = (
               setUpdTitle={setUpdTitle}
               updMessage={updMessage}
               setUpdMessage={setUpdMessage}
+              updImageUrl={updImageUrl}
+              setUpdImageUrl={setUpdImageUrl}
+              updImageUploading={updImageUploading}
+              onUploadUpdateImage={handleUploadIndividualUpdateImage}
               updSending={updSending}
               updPublishFeedback={updPublishFeedback?.customerId === selectedProfile.customer.id ? updPublishFeedback : null}
               showLogInteraction={showLogInteraction}

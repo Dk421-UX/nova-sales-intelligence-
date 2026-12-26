@@ -3,12 +3,19 @@
  */
 import crypto from 'crypto';
 import express, { Response } from 'express';
+import multer from 'multer';
 import { z } from 'zod';
 import { authenticateToken, AuthRequest } from '../middleware/auth.ts';
 import { rateLimit, validateBody } from '../middleware/security.ts';
 import { businessUpdateService } from '../services/connect/businessUpdateService.ts';
+import { MAX_NOTIFICATION_IMAGE_BYTES, putPublicNotificationImage } from '../services/storage/objectStorage.ts';
 import { TenantDomainError } from '../services/tenant/types.ts';
 import { withSaasTenant } from './saasApi.ts';
+
+const notificationImageUpload = multer({
+  storage: multer.memoryStorage(),
+  limits: { fileSize: MAX_NOTIFICATION_IMAGE_BYTES, files: 1 },
+});
 
 function resolveCorrelationId(req: AuthRequest): string {
   return (
@@ -95,7 +102,7 @@ const createUpdateSchema = z.object({
   title: z.string().trim().min(2).max(200),
   message: z.string().trim().min(2).max(4000),
   category: categoryEnum.optional(),
-  imageUrl: z.string().trim().max(500).nullable().optional(),
+  imageUrl: z.string().trim().max(1000).nullable().optional(),
   attachmentUrl: z.string().trim().max(500).nullable().optional(),
   attachmentName: z.string().trim().max(180).nullable().optional(),
   audienceRule: audienceEnum.optional(),
@@ -160,6 +167,57 @@ businessUpdateRouter.post('/preview', authenticateToken, withSaasTenant('org:rea
     handleUpdateError(req, res, err, 'Failed to preview update audience and personalization.');
   }
 });
+
+businessUpdateRouter.post(
+  '/notification-image',
+  authenticateToken,
+  withSaasTenant('projects:write'),
+  rateLimit('business-updates-image-upload', 20, 60_000),
+  (req, res, next) => {
+    notificationImageUpload.single('file')(req, res, (err: any) => {
+      if (err) {
+        const isTooLarge = err?.code === 'LIMIT_FILE_SIZE';
+        return res.status(isTooLarge ? 413 : 400).json({
+          success: false,
+          code: isTooLarge ? 'IMAGE_TOO_LARGE' : 'IMAGE_UPLOAD_ERROR',
+          error: isTooLarge
+            ? 'Notification image must be 1 MB or smaller (recommended: 1200x600 JPEG/PNG/WebP).'
+            : err?.message || 'Unable to process uploaded notification image.',
+        });
+      }
+      return next();
+    });
+  },
+  async (req: AuthRequest, res: Response) => {
+    try {
+      const file = (req as any).file as Express.Multer.File | undefined;
+      if (!file || !file.buffer) {
+        return res.status(400).json({
+          success: false,
+          code: 'IMAGE_REQUIRED',
+          error: 'Please select a PNG, JPEG, or WebP banner image to upload.',
+        });
+      }
+      const stored = await putPublicNotificationImage({
+        organizationId: req.tenantContext!.organizationId,
+        buffer: file.buffer,
+      });
+      return res.status(201).json({
+        success: true,
+        imageUrl: stored.imageUrl,
+        mimeType: stored.mimeType,
+        sizeBytes: stored.sizeBytes,
+        provider: stored.provider,
+      });
+    } catch (err: any) {
+      return res.status(400).json({
+        success: false,
+        code: 'INVALID_NOTIFICATION_IMAGE',
+        error: err?.message || 'Unable to store notification image.',
+      });
+    }
+  }
+);
 
 businessUpdateRouter.post('/', authenticateToken, withSaasTenant('projects:write'), rateLimit('business-updates-create', 40, 60_000), validateBody(createUpdateSchema), async (req: AuthRequest, res: Response) => {
   try {

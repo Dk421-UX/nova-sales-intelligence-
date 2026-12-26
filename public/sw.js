@@ -35,6 +35,29 @@ function sanitizePublicIconUrl(rawUrl, fallbackUrl) {
   }
 }
 
+function sanitizePublicImageUrl(rawUrl) {
+  const candidate = typeof rawUrl === 'string' ? rawUrl.trim() : '';
+  if (!candidate || candidate.length > 1000 || /[\r\n\0]/.test(candidate)) return undefined;
+  if (candidate.startsWith('/')) {
+    if (candidate.startsWith('//') || candidate.toLowerCase().startsWith('/uploads/')) {
+      return undefined;
+    }
+    return candidate;
+  }
+  try {
+    const parsed = new URL(candidate);
+    if (parsed.protocol !== 'https:') return undefined;
+    if (parsed.pathname.toLowerCase().startsWith('/uploads/')) return undefined;
+    const host = parsed.hostname.toLowerCase();
+    if (host === 'localhost' || host === '127.0.0.1' || host === '0.0.0.0' || host === '::1' || host === '[::1]') {
+      return undefined;
+    }
+    return parsed.toString();
+  } catch {
+    return undefined;
+  }
+}
+
 function sendPushTelemetry(receiptToken, eventName) {
   if (!receiptToken || typeof receiptToken !== 'string' || typeof fetch !== 'function') {
     return Promise.resolve();
@@ -103,6 +126,8 @@ function parseIncomingPushPayload(event) {
     url: '/',
     icon: DEFAULT_PUSH_ICON,
     badge: DEFAULT_PUSH_BADGE,
+    image: undefined,
+    actionTitle: undefined,
     tag: undefined,
     notificationId: undefined,
     category: 'systemAlert',
@@ -133,6 +158,8 @@ function parseIncomingPushPayload(event) {
     const rawUrl = fcmData.url || fcmOptions.link || fcmNotif.click_action || parsed.url;
     const rawIcon = fcmData.icon || fcmNotif.icon || parsed.icon;
     const rawBadge = fcmData.badge || fcmNotif.badge || parsed.badge;
+    const rawImage = fcmData.image || fcmNotif.image || parsed.image;
+    const rawActionTitle = fcmData.actionTitle || parsed.actionTitle;
     const rawTag = fcmData.tag || fcmNotif.tag || parsed.tag;
     const rawNotifId = fcmData.notificationId || parsed.notificationId;
     const rawCategory = fcmData.category || parsed.category;
@@ -156,6 +183,8 @@ function parseIncomingPushPayload(event) {
       url: typeof rawUrl === 'string' && rawUrl.trim() ? rawUrl.trim() : defaults.url,
       icon: sanitizePublicIconUrl(rawIcon, DEFAULT_PUSH_ICON),
       badge: sanitizePublicIconUrl(rawBadge, DEFAULT_PUSH_BADGE),
+      image: sanitizePublicImageUrl(rawImage),
+      actionTitle: typeof rawActionTitle === 'string' && rawActionTitle.trim() ? rawActionTitle.trim().slice(0, 40) : undefined,
       tag: typeof rawTag === 'string' && rawTag.trim() ? rawTag.trim() : undefined,
       notificationId: typeof rawNotifId === 'string' && rawNotifId.trim() ? rawNotifId.trim() : undefined,
       category: typeof rawCategory === 'string' && rawCategory.trim() ? rawCategory.trim() : defaults.category,
@@ -207,7 +236,7 @@ self.addEventListener('push', event => {
 
   // Explicitly set silent: false so Android Chrome / Windows Chrome / Edge use the OS default
   // notification sound wherever permitted by device & OS settings (never silently suppressed).
-  const options = {
+  const baseOptions = {
     body: data.body,
     icon: data.icon,
     badge: data.badge,
@@ -219,7 +248,14 @@ self.addEventListener('push', event => {
     vibrate: [200, 100, 200],
   };
   if (data.tag) {
-    options.tag = data.tag;
+    baseOptions.tag = data.tag;
+  }
+  const options = { ...baseOptions };
+  if (data.image) {
+    options.image = data.image;
+  }
+  if (data.actionTitle) {
+    options.actions = [{ action: 'open', title: data.actionTitle }];
   }
 
   const handlePushDelivery = async () => {
@@ -257,15 +293,17 @@ self.addEventListener('push', event => {
     // For FCM foreground tabs, deliver via in-app foreground notification banner + refresh without
     // spawning a duplicate OS notification banner (Chrome permits omitting showNotification when a
     // same-origin window client has visibilityState === 'visible').
+    const isCustomerPushLaunch = targetPathname === '/api/public/push-open';
     let hasFocusedMatchingRelationshipTab = false;
     for (const client of clientList) {
       let matchesSpace = false;
       try {
         const parsedClient = new URL(client.url);
+        const isCustomerSpaceTab = parsedClient.pathname.startsWith('/r/');
+        const exactPathMatch = targetPathname.startsWith('/r/') && parsedClient.pathname === targetPathname;
         if (
           parsedClient.origin === self.location.origin &&
-          targetPathname.startsWith('/r/') &&
-          parsedClient.pathname === targetPathname &&
+          (exactPathMatch || (isCustomerPushLaunch && isCustomerSpaceTab)) &&
           client.visibilityState === 'visible' &&
           client.focused === true
         ) {
@@ -284,6 +322,7 @@ self.addEventListener('push', event => {
             body: data.body,
             url: data.url,
             icon: data.icon,
+            image: data.image,
             tag: data.tag,
             notificationId: data.notificationId,
             category: data.category,
@@ -298,6 +337,10 @@ self.addEventListener('push', event => {
     if (shouldShowOsNotification) {
       await self.registration
         .showNotification(data.title, options)
+        .catch(() =>
+          // Graceful fallback: preserve icon, badge, tag, sound, and click data even if image/actions fail
+          self.registration.showNotification(data.title, baseOptions)
+        )
         .catch(() =>
           self.registration.showNotification(data.title, {
             body: data.body,
@@ -345,17 +388,20 @@ self.addEventListener('notificationclick', event => {
         } catch {}
       }
 
-      const chosen = exactPathClient || sameOriginClient;
+      const isSignedPushLauncher = targetPathname === '/api/public/push-open';
+      const chosen = isSignedPushLauncher ? sameOriginClient : exactPathClient || sameOriginClient;
       if (chosen) {
-        try {
-          chosen.postMessage({
-            type: 'VIYAAN_NOTIFICATION_CLICKED',
-            url: resolvedUrl,
-            deepLink: rawTarget,
-            notificationId: notifData.notificationId || null,
-          });
-        } catch {}
-        if (chosen.url !== resolvedUrl && 'navigate' in chosen) {
+        if (!isSignedPushLauncher) {
+          try {
+            chosen.postMessage({
+              type: 'VIYAAN_NOTIFICATION_CLICKED',
+              url: resolvedUrl,
+              deepLink: rawTarget,
+              notificationId: notifData.notificationId || null,
+            });
+          } catch {}
+        }
+        if ((isSignedPushLauncher || chosen.url !== resolvedUrl) && 'navigate' in chosen) {
           return Promise.resolve(chosen.navigate(resolvedUrl))
             .then(navigated => (navigated && 'focus' in navigated ? navigated.focus() : chosen.focus()))
             .catch(() => (self.clients.openWindow ? self.clients.openWindow(resolvedUrl) : undefined));

@@ -8022,8 +8022,353 @@ export async function runViyaanMasterUpgradeTests(assert: AssertFn) {
           bulkFcmOutbox[0].provider_name === 'firebase_fcm' &&
           String(bulkFcmOutbox[0].recipient_address).startsWith('fcm:') &&
           !JSON.stringify(bulkFcmOutbox).includes(fcmOnlyDeviceTok) &&
+          !JSON.stringify(bulkFcmOutbox).includes(fcmOnlyRawTok) &&
           spaceOverview.dashboard?.activePushDeviceCount === 1,
         'FCM 66.8: Bulk PUSH_SUBSCRIBED campaigns preview & enqueue firebase_fcm outbox jobs for FCM-only customers (zero raw tokens) and Relationship Space overview reports activePushDeviceCount=1'
+      );
+
+      // 66.9 Authentic PNG brand assets, SSRF-safe notification image validation, and public banner upload/serve security
+      const fsMod = await import('fs');
+      const pathMod = await import('path');
+      const logoPngBuf = fsMod.readFileSync(pathMod.resolve(process.cwd(), 'public', 'viyaan-ai-logo.png'));
+      const badgePngBuf = fsMod.readFileSync(pathMod.resolve(process.cwd(), 'public', 'push-badge.png'));
+      const pngMagic = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+      const {
+        sanitizePublicNotificationImageUrl,
+        issuePushLaunchToken,
+        verifyPushLaunchToken,
+      } = await import('../server/services/communications/webPushService.ts');
+      const { putPublicNotificationImage } = await import('../server/services/storage/objectStorage.ts');
+      const { publicRouter } = await import('../server/routes/publicApi.ts');
+
+      const validHttpsImg = sanitizePublicNotificationImageUrl('https://cdn.viyaan.example/banners/launch-1200x600.jpg');
+      const badHttpImg = sanitizePublicNotificationImageUrl('http://cdn.viyaan.example/banners/launch.jpg');
+      const badUploadsImg = sanitizePublicNotificationImageUrl('/uploads/private-invoice.png');
+      const badMetadataImg = sanitizePublicNotificationImageUrl('https://169.254.169.254/latest/meta-data');
+      const badPrivateIpImg = sanitizePublicNotificationImageUrl('https://10.0.0.5/internal.png');
+      const badDataImg = sanitizePublicNotificationImageUrl('data:image/png;base64,iVBORw0KGgo=');
+
+      const storedBanner = await putPublicNotificationImage({
+        organizationId: fcmOnlyOrg,
+        buffer: badgePngBuf,
+      });
+      let svgRejected = false;
+      try {
+        await putPublicNotificationImage({
+          organizationId: fcmOnlyOrg,
+          buffer: Buffer.from('<svg xmlns="http://www.w3.org/2000/svg"><script>alert(1)</script></svg>', 'utf8'),
+        });
+      } catch {
+        svgRejected = true;
+      }
+      let oversizeRejected = false;
+      try {
+        await putPublicNotificationImage({
+          organizationId: fcmOnlyOrg,
+          buffer: Buffer.concat([pngMagic, Buffer.alloc(1024 * 1024 + 64)]),
+        });
+      } catch {
+        oversizeRejected = true;
+      }
+
+      const pubMediaApp = express();
+      pubMediaApp.use('/api/public', publicRouter);
+      const pubMediaSrv = await new Promise<http.Server>(resolve => {
+        const s = pubMediaApp.listen(0, '127.0.0.1', () => resolve(s));
+      });
+      const pubMediaBase = `http://127.0.0.1:${(pubMediaSrv.address() as any).port}`;
+      try {
+        const mediaFetch = await fetch(`${pubMediaBase}${storedBanner.imageUrl.replace(/^https?:\/\/[^/]+/, '')}`);
+        const traversalFetch = await fetch(`${pubMediaBase}/api/public/notification-media/..%2Fsecret.png`);
+
+        assert(
+          logoPngBuf.subarray(0, 8).equals(pngMagic) &&
+            badgePngBuf.subarray(0, 8).equals(pngMagic) &&
+            validHttpsImg === 'https://cdn.viyaan.example/banners/launch-1200x600.jpg' &&
+            badHttpImg === null &&
+            badUploadsImg === null &&
+            badMetadataImg === null &&
+            badPrivateIpImg === null &&
+            badDataImg === null &&
+            svgRejected &&
+            oversizeRejected &&
+            sanitizePublicNotificationImageUrl(storedBanner.imageUrl) === storedBanner.imageUrl &&
+            mediaFetch.status === 200 &&
+            (mediaFetch.headers.get('content-type') || '').includes('image/png') &&
+            (mediaFetch.headers.get('x-content-type-options') || '').toLowerCase() === 'nosniff' &&
+            traversalFetch.status === 404,
+          'FCM 66.9: Authentic PNG brand assets verified, SSRF/unsafe image URLs blocked, SVG/oversized uploads rejected, and public notification media served safely'
+        );
+
+        // 66.10 Zero raw URL-token leakage in FCM payloads + signed /api/public/push-open deep-link & revocation enforcement
+        const rawTokenLeakCheckMsg = buildFcmWebPushMessage({
+          token: fcmTok1,
+          title: 'VIYAAN AI — Rich Update 🔔',
+          body: 'வணக்கம்! Your document is ready.',
+          url: `/r/${fcmOnlyRawTok}`,
+          image: 'https://cdn.viyaan.example/banners/rich-1200x600.png',
+        }) as any;
+
+        const richIndUpd = await businessUpdateService.createUpdate(fcmOnlyCtx, {
+          title: 'VIYAAN AI — Document Ready 🔔',
+          message: 'வணக்கம் {{customer_name}}, your document is ready in your Relationship Space.',
+          category: 'BOOKING_UPDATE',
+          imageUrl: 'https://cdn.viyaan.example/banners/doc-ready.png',
+          audienceRule: 'INDIVIDUAL',
+          targetCustomerId: fcmOnlyCust,
+          channels: ['PERSONAL_SPACE', 'WEB_PUSH'],
+        });
+        await businessUpdateService.enqueueAsyncPublish(fcmOnlyCtx, richIndUpd.id);
+        const richOutboxRow = db
+          .prepare(`SELECT * FROM comm_outbox_messages WHERE organization_id = ? AND customer_id = ? AND provider_name = 'firebase_fcm' AND payload_json LIKE ? ORDER BY created_at DESC LIMIT 1`)
+          .get(fcmOnlyOrg, fcmOnlyCust, `%${richIndUpd.id}%`) as any;
+
+        const capturedRichFcm: any[] = [];
+        const richDispatch = await universalCommEngine.dispatchClaimedMessage(
+          {
+            id: richOutboxRow.id,
+            organizationId: richOutboxRow.organization_id,
+            customerId: richOutboxRow.customer_id,
+            campaignId: richOutboxRow.campaign_id,
+            channel: 'WEB_PUSH',
+            providerName: richOutboxRow.provider_name,
+            messageCategory: richOutboxRow.message_category,
+            recipientAddress: richOutboxRow.recipient_address,
+            templateId: null,
+            subject: richOutboxRow.subject,
+            bodyText: richOutboxRow.body_text,
+            payload: JSON.parse(richOutboxRow.payload_json),
+            idempotencyKey: richOutboxRow.idempotency_key,
+            status: 'PROCESSING',
+            priority: 100,
+            attemptCount: 0,
+            maxAttempts: 5,
+            scheduledFor: richOutboxRow.scheduled_for,
+            nextRetryAt: null,
+            leaseOwner: 'test_worker',
+            leaseExpiresAt: null,
+            providerMessageId: null,
+            errorClass: null,
+            errorCode: null,
+            errorMessage: null,
+            sentAt: null,
+            deliveredAt: null,
+            deadLetteredAt: null,
+            createdBy: 'test',
+            createdAt: richOutboxRow.created_at,
+            updatedAt: richOutboxRow.updated_at,
+          },
+          {
+            messagingSendImpl: async msg => {
+              capturedRichFcm.push(msg);
+              return 'projects/viyaan-ai-fcm-prod/messages/msg_rich_6610';
+            },
+          }
+        );
+
+        const launchedPath = String(capturedRichFcm[0]?.data?.url || '');
+        const openValidRes = await fetch(`${pubMediaBase}${launchedPath}`, { redirect: 'manual' });
+        const openLocation = openValidRes.headers.get('location') || '';
+        const openTamperedRes = await fetch(`${pubMediaBase}${launchedPath}X`, { redirect: 'manual' });
+        const expiredTok = issuePushLaunchToken({
+          organizationId: fcmOnlyOrg,
+          customerId: fcmOnlyCust,
+          ttlSeconds: 60,
+          nowSec: Math.floor(Date.now() / 1000) - 3600,
+        });
+        const verifyExpired = verifyPushLaunchToken(expiredTok);
+        const openExpiredRes = await fetch(`${pubMediaBase}/api/public/push-open?t=${encodeURIComponent(expiredTok)}`, {
+          redirect: 'manual',
+        });
+
+        // Revoke space and confirm /api/public/push-open fails closed (404)
+        db.prepare(`UPDATE customer_relationship_spaces SET status = 'REVOKED' WHERE organization_id = ? AND customer_id = ?`).run(
+          fcmOnlyOrg,
+          fcmOnlyCust
+        );
+        const openRevokedRes = await fetch(`${pubMediaBase}${launchedPath}`, { redirect: 'manual' });
+        // Restore ACTIVE for any subsequent checks
+        db.prepare(`UPDATE customer_relationship_spaces SET status = 'ACTIVE' WHERE organization_id = ? AND customer_id = ?`).run(
+          fcmOnlyOrg,
+          fcmOnlyCust
+        );
+
+        assert(
+          rawTokenLeakCheckMsg.data.url === '/' &&
+            !JSON.stringify(rawTokenLeakCheckMsg).includes(fcmOnlyRawTok) &&
+            rawTokenLeakCheckMsg.data.image === 'https://cdn.viyaan.example/banners/rich-1200x600.png' &&
+            richDispatch.finalStatus === 'SENT' &&
+            capturedRichFcm.length === 1 &&
+            capturedRichFcm[0].data.image === 'https://cdn.viyaan.example/banners/doc-ready.png' &&
+            capturedRichFcm[0].data.actionTitle === 'Open Space' &&
+            launchedPath.startsWith('/api/public/push-open?t=') &&
+            !JSON.stringify(capturedRichFcm[0]).includes(fcmOnlyRawTok) &&
+            !String(richOutboxRow.payload_json).includes(fcmOnlyRawTok) &&
+            openValidRes.status === 302 &&
+            (openValidRes.headers.get('cache-control') || '').toLowerCase().includes('no-store') &&
+            (openValidRes.headers.get('referrer-policy') || '').toLowerCase() === 'no-referrer' &&
+            openLocation.startsWith(`/r/${fcmOnlyRawTok}?update=${richIndUpd.id}`) &&
+            openTamperedRes.status === 401 &&
+            verifyExpired.valid === false &&
+            openExpiredRes.status === 401 &&
+            openRevokedRes.status === 404,
+          'FCM 66.10: Raw customer URL tokens never leak into outbox or FCM payloads; signed /api/public/push-open redirects 302 to exact Relationship Space and blocks tampered/expired/revoked access'
+        );
+      } finally {
+        await new Promise<void>(resolve => pubMediaSrv.close(() => resolve()));
+        try {
+          const testMediaFile = pathMod.resolve(process.cwd(), 'public_notification_media', storedBanner.storageKey);
+          if (fsMod.existsSync(testMediaFile)) fsMod.unlinkSync(testMediaFile);
+        } catch {}
+      }
+
+      // 66.11 Unified /sw.js rich Android image rendering, unsafe image stripping, 2-tier image-failure fallback & signed launcher click navigation
+      const vmMod = await import('vm');
+      const swSource6611 = fsMod.readFileSync(pathMod.resolve(process.cwd(), 'public', 'sw.js'), 'utf8');
+      const swListeners6611: Record<string, (e: any) => void> = {};
+      const swShown6611: Array<{ title: string; options: any }> = [];
+      const swOpenedUrls6611: string[] = [];
+      let failNextImageNotification = false;
+
+      const swCtx6611: any = {
+        location: { origin: 'https://viyaan-ai.example' },
+        URL,
+        Map,
+        Date,
+        Promise,
+        fetch: async () => ({ ok: true }),
+        addEventListener: (ev: string, fn: (e: any) => void) => {
+          swListeners6611[ev] = fn;
+        },
+        clients: {
+          claim: async () => undefined,
+          matchAll: async () => [],
+          openWindow: async (u: string) => {
+            swOpenedUrls6611.push(u);
+          },
+        },
+        registration: {
+          showNotification: async (title: string, options: any) => {
+            if (failNextImageNotification && options?.image) {
+              failNextImageNotification = false;
+              throw new Error('Simulated Android image decode error');
+            }
+            swShown6611.push({ title, options });
+          },
+        },
+      };
+      swCtx6611.self = swCtx6611;
+      vmMod.runInNewContext(swSource6611, swCtx6611);
+
+      const fireSwPush = async (payload: any) => {
+        let p: Promise<any> = Promise.resolve();
+        swListeners6611.push({
+          data: { json: () => payload, text: () => JSON.stringify(payload) },
+          waitUntil: (pr: Promise<any>) => {
+            p = pr;
+          },
+        });
+        await p;
+      };
+
+      // (a) Rich notification with valid HTTPS image + action
+      await fireSwPush({
+        data: {
+          viyaanProvider: 'FCM',
+          title: 'VIYAAN AI 🔔',
+          body: 'வணக்கம்! Rich banner ready.',
+          url: '/api/public/push-open?t=signed_demo_tok',
+          icon: '/viyaan-ai-logo.png',
+          badge: '/push-badge.png',
+          image: 'https://cdn.viyaan.example/banners/rich-hero.png',
+          actionTitle: 'Open Space',
+          tag: 'rich-6611-a',
+          timestamp: String(Date.now()),
+        },
+      });
+      // (b) Unsafe image stripped without blocking text notification
+      await fireSwPush({
+        data: {
+          viyaanProvider: 'FCM',
+          title: 'Unsafe Image Stripped',
+          body: 'Text must still show.',
+          url: '/api/public/push-open?t=signed_demo_tok2',
+          image: '/uploads/private-secret.png',
+          tag: 'rich-6611-b',
+        },
+      });
+      // (c) Simulated image error triggers Tier 2 fallback keeping icon/badge/tag/data
+      failNextImageNotification = true;
+      await fireSwPush({
+        data: {
+          viyaanProvider: 'FCM',
+          title: 'Fallback Keeps Branding',
+          body: 'Text survives broken image.',
+          url: '/api/public/push-open?t=signed_demo_tok3',
+          image: 'https://cdn.viyaan.example/banners/broken.png',
+          tag: 'rich-6611-c',
+        },
+      });
+      // (d) Click opens signed launcher path cleanly
+      let clickWait: Promise<any> = Promise.resolve();
+      swListeners6611.notificationclick({
+        notification: {
+          close: () => undefined,
+          data: { url: '/api/public/push-open?t=signed_demo_tok' },
+        },
+        waitUntil: (pr: Promise<any>) => {
+          clickWait = pr;
+        },
+      });
+      await clickWait;
+
+      assert(
+        swShown6611.length === 3 &&
+          swShown6611[0].options.image === 'https://cdn.viyaan.example/banners/rich-hero.png' &&
+          swShown6611[0].options.icon === '/viyaan-ai-logo.png' &&
+          swShown6611[0].options.badge === '/push-badge.png' &&
+          swShown6611[0].options.actions?.[0]?.title === 'Open Space' &&
+          swShown6611[0].options.silent === false &&
+          swShown6611[1].options.image === undefined &&
+          swShown6611[1].options.icon === '/viyaan-ai-logo.png' &&
+          swShown6611[2].options.image === undefined &&
+          swShown6611[2].options.icon === '/viyaan-ai-logo.png' &&
+          swShown6611[2].options.badge === '/push-badge.png' &&
+          swShown6611[2].options.tag === 'rich-6611-c' &&
+          swOpenedUrls6611[0] === 'https://viyaan-ai.example/api/public/push-open?t=signed_demo_tok',
+        'FCM 66.11: /sw.js renders rich Android NotificationOptions.image + actions, strips unsafe images, degrades gracefully without losing branding on image error, and navigates via signed push-open launcher'
+      );
+
+      // 66.12 Business update creation rejects unsafe imageUrl with 400 INVALID_NOTIFICATION_IMAGE_URL & preserves valid imageUrl in bulk outbox
+      let unsafeUpdRejected = false;
+      try {
+        await businessUpdateService.createUpdate(fcmOnlyCtx, {
+          title: 'Bad Image Test',
+          message: 'Should reject /uploads image URL.',
+          imageUrl: '/uploads/private-doc.png',
+          audienceRule: 'PUSH_SUBSCRIBED',
+          channels: ['PERSONAL_SPACE', 'WEB_PUSH'],
+        });
+      } catch (err: any) {
+        unsafeUpdRejected = err?.statusCode === 400 && err?.code === 'INVALID_NOTIFICATION_IMAGE_URL';
+      }
+      const richBulkUpd = await businessUpdateService.createUpdate(fcmOnlyCtx, {
+        title: '🎉 Rich Bulk Banner',
+        message: 'Check out our new launch banner!',
+        imageUrl: 'https://cdn.viyaan.example/banners/bulk-launch.webp',
+        audienceRule: 'PUSH_SUBSCRIBED',
+        channels: ['PERSONAL_SPACE', 'WEB_PUSH'],
+      });
+      await businessUpdateService.publishUpdate(fcmOnlyCtx, richBulkUpd.id);
+      const richBulkOutbox = db
+        .prepare(`SELECT payload_json FROM comm_outbox_messages WHERE organization_id = ? AND campaign_id = ? AND provider_name = 'firebase_fcm'`)
+        .get(fcmOnlyOrg, richBulkUpd.id) as any;
+      const richBulkPayload = richBulkOutbox ? JSON.parse(richBulkOutbox.payload_json) : {};
+      assert(
+        unsafeUpdRejected &&
+          richBulkPayload.image === 'https://cdn.viyaan.example/banners/bulk-launch.webp' &&
+          !String(richBulkOutbox?.payload_json || '').includes(fcmOnlyRawTok),
+        'FCM 66.12: Business updates reject unsafe imageUrl (400) and propagate validated rich banner image into bulk FCM outbox with zero raw URL token'
       );
     } finally {
       resetFcmAdminCacheForTests();

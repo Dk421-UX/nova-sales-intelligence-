@@ -19,7 +19,13 @@ import {
   isWithinQuietHours,
   universalCommEngine,
 } from '../communications/universalCommEngine.ts';
-import { mapEventTypeToStaffCategory, webPushService } from '../communications/webPushService.ts';
+import {
+  containsRawRelationshipSpaceToken,
+  extractSafeRelationshipSection,
+  mapEventTypeToStaffCategory,
+  sanitizePublicNotificationImageUrl,
+  webPushService,
+} from '../communications/webPushService.ts';
 import { fcmPushService } from '../communications/fcmPushService.ts';
 import { publishConnectEvent } from '../connect/realtimeGateway.ts';
 import { TenantDomainError } from '../tenant/types.ts';
@@ -106,6 +112,7 @@ export const notificationIntelligenceService = {
       priority?: NotificationPriority;
       title: string;
       body: string;
+      imageUrl?: string | null;
       deepLink?: string | null;
       groupKey?: string | null;
       dedupeKey?: string | null;
@@ -199,6 +206,14 @@ export const notificationIntelligenceService = {
             input.metadata && typeof input.metadata.updateId === 'string' && input.metadata.updateId.trim()
               ? input.metadata.updateId.trim()
               : null;
+          const safePushImage = sanitizePublicNotificationImageUrl(
+            input.imageUrl ??
+              (input.metadata && typeof input.metadata.imageUrl === 'string' ? input.metadata.imageUrl : null)
+          );
+          const safeSection = extractSafeRelationshipSection(input.deepLink);
+          // Never store raw `/r/<token>` customer credentials inside outbox JSON; worker signs an opaque launch URL at dispatch time.
+          const outboxSafeDeepLink =
+            input.deepLink && !containsRawRelationshipSpaceToken(input.deepLink) ? input.deepLink : null;
 
           // Customer Relationship Space FCM targets (strictly isolated to CUSTOMER audience)
           for (const tok of fcmTokens.slice(0, 10)) {
@@ -210,7 +225,9 @@ export const notificationIntelligenceService = {
               payload: {
                 pushProvider: 'FCM',
                 fcmTokenId: tok.id,
-                deepLink: input.deepLink || null,
+                deepLink: outboxSafeDeepLink,
+                ...(safeSection ? { section: safeSection } : {}),
+                ...(safePushImage ? { image: safePushImage } : {}),
                 notificationId: id,
                 ...(linkedUpdateId ? { updateId: linkedUpdateId } : {}),
                 priority,
@@ -235,7 +252,9 @@ export const notificationIntelligenceService = {
               recipientAddress: sub.endpoint,
               payload: {
                 pushProvider: 'VAPID',
-                deepLink: input.deepLink || null,
+                deepLink: outboxSafeDeepLink,
+                ...(safeSection ? { section: safeSection } : {}),
+                ...(safePushImage ? { image: safePushImage } : {}),
                 notificationId: id,
                 ...(linkedUpdateId ? { updateId: linkedUpdateId } : {}),
                 priority,

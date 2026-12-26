@@ -32,10 +32,12 @@ import { withPostgresTransaction } from '../../db/postgres/transaction.ts';
 import { assertStaffContext, runScopedRead, runScopedWrite, ScopeContext } from '../../repositories/types.ts';
 import { TenantDomainError } from '../tenant/types.ts';
 import {
+  containsRawRelationshipSpaceToken,
   DEFAULT_PUBLIC_NOTIFICATION_BADGE,
   DEFAULT_PUBLIC_NOTIFICATION_ICON,
   parseRetryAfterSeconds,
   sanitizePublicNotificationIconUrl,
+  sanitizePublicNotificationImageUrl,
 } from './webPushService.ts';
 
 export type FcmDevicePlatform = 'ANDROID_CHROME' | 'WINDOWS_CHROME' | 'EDGE' | 'IOS_PWA' | 'WEB';
@@ -188,14 +190,25 @@ export function sanitizeFcmErrorMessage(raw: string): string {
 /**
  * Validates that a notification deep-link is a safe same-origin relative path (or canonical
  * PUBLIC_APP_URL path) to prevent open-redirect attacks.
+ * By default blocks raw customer Relationship Space tokens (`/r/<token>`) from ever leaking
+ * into external FCM payloads; callers must use signed `/api/public/push-open?t=...` paths instead.
  */
-export function sanitizeSameOriginDeepLink(rawUrl?: string | null): string {
+export function sanitizeSameOriginDeepLink(
+  rawUrl?: string | null,
+  opts?: { allowRawRelationshipToken?: boolean }
+): string {
   const raw = String(rawUrl || '').trim();
   if (!raw || raw.startsWith('//') || /^(javascript|data|vbscript):/i.test(raw) || /[\r\n\0]/.test(raw)) {
     return '/';
   }
+  const rejectIfRawToken = (pathCandidate: string): string => {
+    if (!opts?.allowRawRelationshipToken && containsRawRelationshipSpaceToken(pathCandidate)) {
+      return '/';
+    }
+    return pathCandidate;
+  };
   if (raw.startsWith('/')) {
-    return raw.slice(0, 400);
+    return rejectIfRawToken(raw.slice(0, 600));
   }
   const canonicalOrigin = config.publicAppUrl ? config.publicAppUrl.replace(/\/+$/, '') : '';
   if (canonicalOrigin) {
@@ -203,7 +216,7 @@ export function sanitizeSameOriginDeepLink(rawUrl?: string | null): string {
       const parsed = new URL(raw);
       const allowed = new URL(canonicalOrigin);
       if (parsed.origin === allowed.origin) {
-        return `${parsed.pathname}${parsed.search}${parsed.hash}`.slice(0, 400) || '/';
+        return rejectIfRawToken(`${parsed.pathname}${parsed.search}${parsed.hash}`.slice(0, 600) || '/');
       }
     } catch {}
   }
@@ -451,6 +464,8 @@ export function buildFcmWebPushMessage(input: {
   url?: string | null;
   icon?: string | null;
   badge?: string | null;
+  image?: string | null;
+  actionTitle?: string | null;
   tag?: string | null;
   category?: string | null;
   notificationId?: string | null;
@@ -461,6 +476,20 @@ export function buildFcmWebPushMessage(input: {
   const safePath = sanitizeSameOriginDeepLink(input.url);
   const safeIcon = sanitizePublicNotificationIconUrl(input.icon || DEFAULT_PUBLIC_NOTIFICATION_ICON);
   const safeBadge = sanitizePublicNotificationIconUrl(input.badge || DEFAULT_PUBLIC_NOTIFICATION_BADGE);
+  const safeImageRaw = sanitizePublicNotificationImageUrl(input.image);
+  const canonicalHttpsOrigin =
+    config.publicAppUrl && /^https:\/\//i.test(config.publicAppUrl) && !/localhost|127\.0\.0\.1/i.test(config.publicAppUrl)
+      ? config.publicAppUrl.replace(/\/+$/, '')
+      : null;
+  // Resolve relative public-media paths against canonical HTTPS origin so Android Chrome can fetch reliably
+  const safeImage =
+    safeImageRaw && safeImageRaw.startsWith('/') && canonicalHttpsOrigin
+      ? `${canonicalHttpsOrigin}${safeImageRaw}`
+      : safeImageRaw;
+  const safeActionTitle =
+    typeof input.actionTitle === 'string' && input.actionTitle.trim()
+      ? input.actionTitle.trim().slice(0, 40)
+      : 'Open Space';
   const safeTitle = truncateUnicodeSafe(input.title || 'VIYAAN AI Notification', MAX_FCM_TITLE_CODEPOINTS) || 'VIYAAN AI Notification';
   let safeBody = truncateUnicodeSafe(input.body || 'You have a new update in your personal space.', MAX_FCM_BODY_CODEPOINTS) || 'You have a new update in your personal space.';
   const ts =
@@ -479,10 +508,12 @@ export function buildFcmWebPushMessage(input: {
       url: safePath,
       icon: safeIcon,
       badge: safeBadge,
+      actionTitle: safeActionTitle,
       category: safeCategory,
       timestamp: String(ts),
       requireInteraction: input.requireInteraction ? 'true' : 'false',
     };
+    if (safeImage) out.image = safeImage;
     if (safeTag) out.tag = safeTag;
     if (safeNotifId) out.notificationId = safeNotifId;
     if (input.telemetryToken) out.telemetryToken = String(input.telemetryToken).trim();
@@ -497,10 +528,6 @@ export function buildFcmWebPushMessage(input: {
     data = buildData(safeBody);
   }
 
-  const canonicalHttpsOrigin =
-    config.publicAppUrl && /^https:\/\//i.test(config.publicAppUrl) && !/localhost|127\.0\.0\.1/i.test(config.publicAppUrl)
-      ? config.publicAppUrl.replace(/\/+$/, '')
-      : null;
   const fcmLink = canonicalHttpsOrigin ? `${canonicalHttpsOrigin}${safePath}` : safePath;
 
   return {
@@ -1070,6 +1097,8 @@ export const fcmPushService = {
     url?: string | null;
     icon?: string | null;
     badge?: string | null;
+    image?: string | null;
+    actionTitle?: string | null;
     tag?: string | null;
     category?: string | null;
     notificationId?: string | null;
@@ -1104,6 +1133,8 @@ export const fcmPushService = {
       url: input.url,
       icon: input.icon,
       badge: input.badge,
+      image: input.image,
+      actionTitle: input.actionTitle,
       tag: input.tag,
       category: input.category,
       notificationId: input.notificationId,

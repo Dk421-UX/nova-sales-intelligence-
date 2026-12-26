@@ -22,7 +22,7 @@ import {
   NotificationCategoryPreferences,
   universalCommEngine,
 } from '../communications/universalCommEngine.ts';
-import { webPushService } from '../communications/webPushService.ts';
+import { sanitizePublicNotificationImageUrl, webPushService } from '../communications/webPushService.ts';
 import { fcmPushService } from '../communications/fcmPushService.ts';
 import { notificationIntelligenceService } from '../notifications/notificationIntelligenceService.ts';
 import { buildCustomerRelationshipUrl, resolvePublicAppUrl } from '../relationship/publicUrlPolicy.ts';
@@ -717,6 +717,14 @@ export const businessUpdateService = {
     const targetCustomerIds = Array.from(new Set((input.targetCustomerIds || []).map(x => String(x || '').trim()).filter(Boolean)));
     const routingMode: ChannelRoutingMode = input.routingMode === 'AUTO_LOWEST_COST' ? 'AUTO_LOWEST_COST' : 'EXPLICIT';
     const safeDestUrl = sanitizeCampaignDestinationUrl(input.destinationUrl);
+    const safeImageUrl = sanitizePublicNotificationImageUrl(input.imageUrl);
+    if (input.imageUrl && String(input.imageUrl).trim() && !safeImageUrl) {
+      throw new TenantDomainError(
+        400,
+        'INVALID_NOTIFICATION_IMAGE_URL',
+        'Notification image must be a valid public HTTPS image URL or uploaded notification banner (private /uploads paths and local network URLs are not permitted).'
+      );
+    }
     const effectiveAudienceRule: BusinessUpdateAudienceRule =
       input.audienceRule || (input.targetCustomerId ? 'INDIVIDUAL' : targetCustomerIds.length > 0 ? 'SELECTED_CUSTOMERS' : 'ALL_ELIGIBLE');
 
@@ -783,7 +791,7 @@ export const businessUpdateService = {
               input.title.trim().slice(0, 200),
               input.message.trim().slice(0, 4000),
               input.category || 'ANNOUNCEMENT',
-              input.imageUrl ?? null,
+              safeImageUrl,
               input.attachmentUrl ?? null,
               input.attachmentName ?? null,
               effectiveAudienceRule,
@@ -825,7 +833,7 @@ export const businessUpdateService = {
               input.title.trim().slice(0, 200),
               input.message.trim().slice(0, 4000),
               input.category || 'ANNOUNCEMENT',
-              input.imageUrl ?? null,
+              safeImageUrl,
               input.attachmentUrl ?? null,
               input.attachmentName ?? null,
               effectiveAudienceRule,
@@ -924,6 +932,21 @@ export const businessUpdateService = {
     }>
   ): Promise<BusinessUpdateRecord> {
     assertStaffContext(ctx);
+    let sanitizedPatchImage: string | null | undefined = undefined;
+    if (patch.imageUrl !== undefined) {
+      if (patch.imageUrl === null || !String(patch.imageUrl).trim()) {
+        sanitizedPatchImage = null;
+      } else {
+        sanitizedPatchImage = sanitizePublicNotificationImageUrl(patch.imageUrl);
+        if (!sanitizedPatchImage) {
+          throw new TenantDomainError(
+            400,
+            'INVALID_NOTIFICATION_IMAGE_URL',
+            'Notification image must be a valid public HTTPS image URL or uploaded notification banner.'
+          );
+        }
+      }
+    }
     if (isPostgresEnabled()) {
       return withPostgresTransaction({ tenantContext: ctx }, async db => {
         const curRes = await db.query(
@@ -959,7 +982,7 @@ export const businessUpdateService = {
             (patch.title ?? existing.title).trim().slice(0, 200),
             (patch.message ?? existing.message).trim().slice(0, 4000),
             patch.category ?? existing.category,
-            patch.imageUrl !== undefined ? patch.imageUrl : existing.imageUrl,
+            sanitizedPatchImage !== undefined ? sanitizedPatchImage : existing.imageUrl,
             patch.attachmentUrl !== undefined ? patch.attachmentUrl : existing.attachmentUrl,
             patch.attachmentName !== undefined ? patch.attachmentName : existing.attachmentName,
             patch.audienceRule ?? existing.audienceRule,
@@ -1009,7 +1032,7 @@ export const businessUpdateService = {
       (patch.title ?? existing.title).trim().slice(0, 200),
       (patch.message ?? existing.message).trim().slice(0, 4000),
       patch.category ?? existing.category,
-      patch.imageUrl !== undefined ? patch.imageUrl : existing.imageUrl,
+      sanitizedPatchImage !== undefined ? sanitizedPatchImage : existing.imageUrl,
       patch.attachmentUrl !== undefined ? patch.attachmentUrl : existing.attachmentUrl,
       patch.attachmentName !== undefined ? patch.attachmentName : existing.attachmentName,
       patch.audienceRule ?? existing.audienceRule,
@@ -1640,8 +1663,10 @@ export const businessUpdateService = {
                   updateId,
                   campaignId: updateId,
                   category: upd.category,
-                  deepLink: safeDestUrl || shortPath || '/',
+                  deepLink: safeDestUrl || null,
+                  section: 'updates',
                   icon: orgLogoUrl,
+                  ...(upd.imageUrl ? { image: sanitizePublicNotificationImageUrl(upd.imageUrl) } : {}),
                   audienceType: 'CUSTOMER',
                 },
                 idempotencyKey: `bupd_fcm:${updateId}:${c.id}:${tok.id}`,
@@ -1665,8 +1690,10 @@ export const businessUpdateService = {
                   updateId,
                   campaignId: updateId,
                   category: upd.category,
-                  deepLink: safeDestUrl || shortPath || '/',
+                  deepLink: safeDestUrl || null,
+                  section: 'updates',
                   icon: orgLogoUrl,
+                  ...(upd.imageUrl ? { image: sanitizePublicNotificationImageUrl(upd.imageUrl) } : {}),
                   subscriptionId: sub.id,
                   audienceType: 'CUSTOMER',
                 },
@@ -2116,6 +2143,7 @@ export const businessUpdateService = {
           eventType: existingUpdate.category,
           title: titleRendered.slice(0, 180),
           body: bodyRendered.slice(0, 1000),
+          imageUrl: existingUpdate.imageUrl ? sanitizePublicNotificationImageUrl(existingUpdate.imageUrl) : null,
           deepLink: safeDestUrl || shortPath || null,
           groupKey: `bupd:${updateId}`,
           dedupeKey: `bupd_inapp:${updateId}:${customerRecord.id}`,
@@ -2123,6 +2151,7 @@ export const businessUpdateService = {
             updateId,
             category: existingUpdate.category,
             correlationId,
+            ...(existingUpdate.imageUrl ? { imageUrl: sanitizePublicNotificationImageUrl(existingUpdate.imageUrl) } : {}),
           },
         });
       } catch (notifErr) {
@@ -2729,8 +2758,10 @@ export const businessUpdateService = {
                 updateId,
                 campaignId: updateId,
                 category: upd.category,
-                deepLink: safeDestUrl || shortPath || '/',
+                deepLink: safeDestUrl || null,
+                section: 'updates',
                 icon: orgLogoUrl,
+                ...(upd.imageUrl ? { image: sanitizePublicNotificationImageUrl(upd.imageUrl) } : {}),
                 audienceType: 'CUSTOMER',
               },
               idempotencyKey: `bupd_fcm:${updateId}:${c.id}:${tok.id}`,
@@ -2754,8 +2785,10 @@ export const businessUpdateService = {
                 updateId,
                 campaignId: updateId,
                 category: upd.category,
-                deepLink: safeDestUrl || shortPath || '/',
+                deepLink: safeDestUrl || null,
+                section: 'updates',
                 icon: orgLogoUrl,
+                ...(upd.imageUrl ? { image: sanitizePublicNotificationImageUrl(upd.imageUrl) } : {}),
                 subscriptionId: sub.id,
                 audienceType: 'CUSTOMER',
               },

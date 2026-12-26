@@ -480,6 +480,7 @@ export const CustomerRelationshipSpaceView: React.FC<CustomerRelationshipSpaceVi
               body: String(msg.payload.body || ''),
               url: String(msg.payload.url || '/'),
               icon: typeof msg.payload.icon === 'string' ? msg.payload.icon : undefined,
+              image: typeof msg.payload.image === 'string' ? msg.payload.image : undefined,
               tag: typeof msg.payload.tag === 'string' ? msg.payload.tag : undefined,
               notificationId: typeof msg.payload.notificationId === 'string' ? msg.payload.notificationId : undefined,
               category: typeof msg.payload.category === 'string' ? msg.payload.category : undefined,
@@ -1409,6 +1410,23 @@ export const CustomerRelationshipSpaceView: React.FC<CustomerRelationshipSpaceVi
                 <p style={{ margin: 0, fontSize: '0.82rem', color: '#e2e8f0', lineHeight: 1.45 }}>
                   {foregroundToast.body}
                 </p>
+              )}
+              {foregroundToast.image && (
+                <img
+                  src={foregroundToast.image}
+                  alt=""
+                  onError={e => {
+                    (e.currentTarget as HTMLImageElement).style.display = 'none';
+                  }}
+                  style={{
+                    marginTop: '0.5rem',
+                    width: '100%',
+                    maxHeight: 160,
+                    objectFit: 'cover',
+                    borderRadius: 8,
+                    border: '1px solid rgba(148,163,184,0.22)',
+                  }}
+                />
               )}
             </button>
             <button

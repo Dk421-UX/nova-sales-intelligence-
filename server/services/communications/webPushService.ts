@@ -70,6 +70,71 @@ export function sanitizePublicNotificationIconUrl(rawUrl?: string | null): strin
 }
 
 /**
+ * Validates and sanitizes an optional large rich-notification hero image URL.
+ * Strictly requires either:
+ * - A public HTTPS URL passing SSRF/private-IP/metadata checks (never `/uploads/*`, never `http://`, never `data:`/`javascript:`), OR
+ * - A safe root-relative public media path (`/public-media/...` or `/layouts/...` or `/viyaan-ai-logo.png`, never `/uploads/*`, never `/api/*`, never `//`).
+ * Returns `null` if omitted or invalid so image failure never blocks text notification delivery.
+ */
+export function sanitizePublicNotificationImageUrl(rawUrl?: string | null): string | null {
+  const raw = String(rawUrl || '').trim();
+  if (!raw || /[\r\n\0]/.test(raw) || raw.length > 1000) {
+    return null;
+  }
+  if (raw.startsWith('/')) {
+    const isAllowedPublicMediaPath = /^\/api\/public\/notification-media\/notif-[a-f0-9]{24}\.(?:png|jpg|webp)$/i.test(raw);
+    if (
+      raw.startsWith('//') ||
+      /^\/uploads(?:\/|$)/i.test(raw) ||
+      (/^\/api(?:\/|$)/i.test(raw) && !isAllowedPublicMediaPath) ||
+      raw.includes('..')
+    ) {
+      return null;
+    }
+    return raw;
+  }
+  try {
+    const safeHttps = validateOutboundUrlSyntax(raw, {
+      requireHttpsAlways: true,
+      errorCode: 'INVALID_NOTIFICATION_IMAGE_URL',
+      label: 'notification image URL',
+    });
+    const parsed = new URL(safeHttps);
+    if (parsed.protocol !== 'https:' || /^\/uploads(?:\/|$)/i.test(parsed.pathname)) {
+      return null;
+    }
+    return parsed.href;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Extracts a safe Relationship Space section hash (e.g. `#updates`, `#bookings`, `#notifications`, `#documents`)
+ * while stripping any raw `/r/<token>` credential from a deep-link string.
+ */
+export function extractSafeRelationshipSection(rawDeepLink?: string | null): string | null {
+  const raw = String(rawDeepLink || '').trim();
+  if (!raw) return null;
+  const hashIdx = raw.indexOf('#');
+  if (hashIdx === -1) return null;
+  const section = raw.slice(hashIdx + 1).trim().toLowerCase().replace(/[^a-z0-9_-]/g, '');
+  if (['updates', 'bookings', 'notifications', 'documents', 'overview', 'requests', 'settings'].includes(section)) {
+    return section;
+  }
+  return null;
+}
+
+/**
+ * Returns true if a URL/path contains a raw customer Relationship Space bearer token (`/r/<token>`).
+ */
+export function containsRawRelationshipSpaceToken(rawUrl?: string | null): boolean {
+  const raw = String(rawUrl || '').trim();
+  if (!raw) return false;
+  return /(?:^|\/)r\/[A-Za-z0-9_-]{12,}/i.test(raw);
+}
+
+/**
  * Parses an HTTP `Retry-After` response header (delta-seconds or IMF-fixdate / HTTP-date)
  * into a safe bounded retry delay in seconds `[1, 3600]`. Returns `null` if absent or invalid.
  */
@@ -197,6 +262,8 @@ export function buildSafeWebPushPayloadJson(input: {
   tag?: string | null;
   icon?: string | null;
   badge?: string | null;
+  image?: string | null;
+  actionTitle?: string | null;
   category?: string | null;
   playSound?: boolean;
   requireInteraction?: boolean;
@@ -205,6 +272,11 @@ export function buildSafeWebPushPayloadJson(input: {
 }): string {
   const safeIcon = sanitizePublicNotificationIconUrl(input.icon);
   const safeBadge = sanitizePublicNotificationIconUrl(input.badge || DEFAULT_PUBLIC_NOTIFICATION_BADGE);
+  const safeImage = sanitizePublicNotificationImageUrl(input.image);
+  const safeActionTitle =
+    typeof input.actionTitle === 'string' && input.actionTitle.trim()
+      ? input.actionTitle.trim().slice(0, 40)
+      : null;
   const resolvedTimestamp =
     typeof input.timestamp === 'number' && Number.isFinite(input.timestamp) && input.timestamp > 0
       ? Math.floor(input.timestamp)
@@ -212,7 +284,7 @@ export function buildSafeWebPushPayloadJson(input: {
   const baseObj: Record<string, unknown> = {
     title: truncateCodePoints(String(input.title || 'VIYAAN AI Notification'), 180),
     body: String(input.body || ''),
-    url: typeof input.url === 'string' && input.url.trim() ? input.url.trim().slice(0, 300) : '/',
+    url: typeof input.url === 'string' && input.url.trim() ? input.url.trim().slice(0, 600) : '/',
     icon: safeIcon,
     badge: safeBadge,
     category: input.category || 'systemAlert',
@@ -221,6 +293,8 @@ export function buildSafeWebPushPayloadJson(input: {
     timestamp: resolvedTimestamp,
     sentAt: new Date(resolvedTimestamp).toISOString(),
   };
+  if (safeImage) baseObj.image = safeImage;
+  if (safeActionTitle) baseObj.actionTitle = safeActionTitle;
   if (input.tag) baseObj.tag = String(input.tag).slice(0, 120);
   if (input.telemetryToken) baseObj.telemetryToken = String(input.telemetryToken);
 
@@ -330,6 +404,129 @@ export function verifyPushTelemetryToken(
     jti: parsed.jti,
     exp: parsed.exp,
   };
+}
+
+function getPushLaunchSigningKey(): Buffer {
+  const rawSecret = String(process.env.RELATIONSHIP_LINK_SECRET || config.jwtSecret || '').trim();
+  if (!rawSecret) {
+    throw new Error('Push launch signing secret is not configured.');
+  }
+  return crypto.createHash('sha256').update('viyaan_push_launch_v1:').update(rawSecret).digest();
+}
+
+/**
+ * Issues a short-lived, opaque, HMAC-SHA256 signed customer Relationship Space launch token.
+ * Used in `/api/public/push-open?t=<token>` so raw customer `/r/<token>` bearer credentials are
+ * NEVER placed into third-party FCM payloads, push provider requests, or outbox rows.
+ */
+export function issuePushLaunchToken(input: {
+  organizationId: string;
+  customerId: string;
+  updateId?: string | null;
+  notificationId?: string | null;
+  section?: string | null;
+  ttlSeconds?: number;
+  nowSec?: number;
+}): string {
+  const nowSec = input.nowSec ?? Math.floor(Date.now() / 1000);
+  const ttl = Math.min(14 * 86400, Math.max(60, input.ttlSeconds ?? 7 * 86400));
+  const payload: Record<string, unknown> = {
+    v: 1,
+    o: String(input.organizationId),
+    c: String(input.customerId),
+    exp: nowSec + ttl,
+  };
+  if (input.updateId && String(input.updateId).trim()) {
+    payload.u = String(input.updateId).trim().slice(0, 80);
+  }
+  if (input.notificationId && String(input.notificationId).trim()) {
+    payload.n = String(input.notificationId).trim().slice(0, 80);
+  }
+  const safeSection = extractSafeRelationshipSection(input.section ? `#${String(input.section).replace(/^#/, '')}` : null);
+  if (safeSection) {
+    payload.s = safeSection;
+  }
+  const payloadB64 = Buffer.from(JSON.stringify(payload), 'utf8').toString('base64url');
+  const sig = crypto.createHmac('sha256', getPushLaunchSigningKey()).update(payloadB64).digest('base64url');
+  return `${payloadB64}.${sig}`;
+}
+
+export function verifyPushLaunchToken(
+  token: string,
+  nowSec = Math.floor(Date.now() / 1000)
+):
+  | {
+      valid: true;
+      organizationId: string;
+      customerId: string;
+      updateId: string | null;
+      notificationId: string | null;
+      section: string | null;
+      exp: number;
+    }
+  | { valid: false; reason: string } {
+  const raw = String(token || '').trim();
+  const dot = raw.indexOf('.');
+  if (dot <= 0 || dot === raw.length - 1 || raw.indexOf('.', dot + 1) !== -1 || raw.length > 512) {
+    return { valid: false, reason: 'MALFORMED_TOKEN' };
+  }
+  const payloadB64 = raw.slice(0, dot);
+  const sigB64 = raw.slice(dot + 1);
+  let expectedSig: Buffer;
+  let actualSig: Buffer;
+  try {
+    expectedSig = crypto.createHmac('sha256', getPushLaunchSigningKey()).update(payloadB64).digest();
+    actualSig = Buffer.from(sigB64, 'base64url');
+  } catch {
+    return { valid: false, reason: 'INVALID_SIGNATURE_ENCODING' };
+  }
+  if (expectedSig.length !== actualSig.length || !crypto.timingSafeEqual(expectedSig, actualSig)) {
+    return { valid: false, reason: 'INVALID_SIGNATURE' };
+  }
+  let parsed: any;
+  try {
+    parsed = JSON.parse(Buffer.from(payloadB64, 'base64url').toString('utf8'));
+  } catch {
+    return { valid: false, reason: 'INVALID_PAYLOAD' };
+  }
+  if (
+    !parsed ||
+    parsed.v !== 1 ||
+    typeof parsed.o !== 'string' ||
+    !isValidUuid(parsed.o) ||
+    typeof parsed.c !== 'string' ||
+    !parsed.c.trim() ||
+    typeof parsed.exp !== 'number'
+  ) {
+    return { valid: false, reason: 'INVALID_CLAIMS' };
+  }
+  if (parsed.exp <= nowSec) {
+    return { valid: false, reason: 'TOKEN_EXPIRED' };
+  }
+  return {
+    valid: true,
+    organizationId: parsed.o,
+    customerId: parsed.c.trim(),
+    updateId: typeof parsed.u === 'string' && parsed.u.trim() ? parsed.u.trim() : null,
+    notificationId: typeof parsed.n === 'string' && parsed.n.trim() ? parsed.n.trim() : null,
+    section:
+      typeof parsed.s === 'string'
+        ? extractSafeRelationshipSection(`#${parsed.s}`)
+        : null,
+    exp: parsed.exp,
+  };
+}
+
+export function buildSignedCustomerPushLaunchPath(input: {
+  organizationId: string;
+  customerId: string;
+  updateId?: string | null;
+  notificationId?: string | null;
+  section?: string | null;
+  ttlSeconds?: number;
+}): string {
+  const tok = issuePushLaunchToken(input);
+  return `/api/public/push-open?t=${encodeURIComponent(tok)}`;
 }
 
 export interface VapidKeyPair {
@@ -2393,6 +2590,8 @@ export const webPushService = {
     tag?: string | null;
     icon?: string | null;
     badge?: string | null;
+    image?: string | null;
+    actionTitle?: string | null;
     category?: string | null;
     playSound?: boolean;
     requireInteraction?: boolean;
@@ -2482,6 +2681,8 @@ export const webPushService = {
       tag: input.tag,
       icon: input.icon,
       badge: input.badge,
+      image: input.image,
+      actionTitle: input.actionTitle,
       category: input.category,
       playSound: input.playSound,
       requireInteraction: input.requireInteraction,

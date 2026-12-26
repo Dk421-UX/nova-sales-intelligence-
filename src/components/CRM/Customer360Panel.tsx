@@ -170,6 +170,10 @@ export interface Customer360PanelProps {
   setUpdTitle: (v: string) => void;
   updMessage: string;
   setUpdMessage: (v: string) => void;
+  updImageUrl?: string;
+  setUpdImageUrl?: (v: string) => void;
+  updImageUploading?: boolean;
+  onUploadUpdateImage?: (file: File) => void;
   updSending: boolean;
   updPublishFeedback?: {
     customerId: string;
@@ -318,6 +322,10 @@ export const Customer360Panel = React.memo<Customer360PanelProps>(props => {
     setUpdTitle,
     updMessage,
     setUpdMessage,
+    updImageUrl = '',
+    setUpdImageUrl,
+    updImageUploading = false,
+    onUploadUpdateImage,
     updSending,
     updPublishFeedback,
     onResetIndividualUpdateFeedback,
@@ -1202,8 +1210,23 @@ export const Customer360Panel = React.memo<Customer360PanelProps>(props => {
                 disabled={updSending}
                 value={updTitle}
                 onChange={e => setUpdTitle(e.target.value)}
-                placeholder="Update headline *"
+                placeholder="Update headline * (e.g. VIYAAN AI — Important Update 🔔)"
               />
+              <div style={{ display: 'flex', gap: '0.3rem', flexWrap: 'wrap', alignItems: 'center' }}>
+                <span style={{ fontSize: '0.7rem', color: '#94a3b8' }}>Quick Emojis:</span>
+                {['🔔', '🎉', '📄', '🏡', '✅', '📅', '⭐'].map(em => (
+                  <button
+                    key={em}
+                    type="button"
+                    className="btn btn-secondary btn-sm"
+                    disabled={updSending}
+                    onClick={() => setUpdTitle(`${updTitle}${updTitle && !updTitle.endsWith(' ') ? ' ' : ''}${em}`)}
+                    style={{ fontSize: '0.75rem', padding: '0.12rem 0.4rem' }}
+                  >
+                    {em}
+                  </button>
+                ))}
+              </div>
               <textarea
                 rows={3}
                 required
@@ -1213,6 +1236,85 @@ export const Customer360Panel = React.memo<Customer360PanelProps>(props => {
                 placeholder="Write the update message for this customer…"
                 style={{ padding: '0.55rem', borderRadius: 6, background: '#070b14', color: '#fff', border: '1px solid var(--border-medium)' }}
               />
+
+              {/* Optional Rich Android Notification Banner Image */}
+              {setUpdImageUrl && (
+                <div
+                  style={{
+                    padding: '0.6rem 0.7rem',
+                    borderRadius: 8,
+                    background: 'rgba(15,23,42,0.55)',
+                    border: '1px solid rgba(148,163,184,0.2)',
+                    display: 'flex',
+                    flexDirection: 'column',
+                    gap: '0.45rem',
+                  }}
+                >
+                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '0.5rem', flexWrap: 'wrap' }}>
+                    <span style={{ fontSize: '0.74rem', color: '#e2e8f0', fontWeight: 600 }}>
+                      Optional Rich Notification Image (Android Big-Picture Banner)
+                    </span>
+                    <div style={{ display: 'flex', gap: '0.4rem', alignItems: 'center' }}>
+                      {onUploadUpdateImage && (
+                        <label
+                          className="btn btn-secondary btn-sm"
+                          style={{ cursor: updImageUploading || updSending ? 'not-allowed' : 'pointer', fontSize: '0.72rem' }}
+                        >
+                          {updImageUploading ? 'Uploading…' : 'Upload PNG/JPG/WebP'}
+                          <input
+                            type="file"
+                            accept="image/png,image/jpeg,image/webp"
+                            disabled={updImageUploading || updSending}
+                            style={{ display: 'none' }}
+                            onChange={e => {
+                              const f = e.target.files?.[0];
+                              e.currentTarget.value = '';
+                              if (f) onUploadUpdateImage(f);
+                            }}
+                          />
+                        </label>
+                      )}
+                      {updImageUrl && (
+                        <button
+                          type="button"
+                          className="btn btn-secondary btn-sm"
+                          disabled={updSending}
+                          onClick={() => setUpdImageUrl('')}
+                          style={{ fontSize: '0.72rem', color: '#fca5a5' }}
+                        >
+                          Remove Image
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                  <input
+                    type="url"
+                    disabled={updSending || updImageUploading}
+                    value={updImageUrl}
+                    onChange={e => setUpdImageUrl(e.target.value)}
+                    placeholder="Or paste an approved public HTTPS banner image URL (recommended 1200x600, <= 1 MB)"
+                  />
+                  <span style={{ fontSize: '0.68rem', color: '#94a3b8' }}>
+                    Public banner images only (announcements, offers, project views). Never upload private customer documents or confidential data.
+                  </span>
+                  {updImageUrl.trim() && (
+                    <img
+                      src={updImageUrl.trim()}
+                      alt="Notification banner preview"
+                      onError={e => {
+                        (e.currentTarget as HTMLImageElement).style.display = 'none';
+                      }}
+                      style={{
+                        width: '100%',
+                        maxHeight: 150,
+                        objectFit: 'cover',
+                        borderRadius: 8,
+                        border: '1px solid rgba(56,189,248,0.28)',
+                      }}
+                    />
+                  )}
+                </div>
+              )}
 
               {updPreviewOpen && (
                 <div
@@ -1227,7 +1329,10 @@ export const Customer360Panel = React.memo<Customer360PanelProps>(props => {
                   }}
                 >
                   <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', fontSize: '0.7rem', color: '#94a3b8' }}>
-                    <span>Customer Notification &amp; Personal Space Preview</span>
+                    <span style={{ display: 'inline-flex', alignItems: 'center', gap: '0.35rem' }}>
+                      <img src="/viyaan-ai-logo.png" alt="VIYAAN AI" style={{ width: 16, height: 16, borderRadius: 4 }} />
+                      <strong style={{ color: '#e2e8f0' }}>VIYAAN AI</strong> • Android Notification Preview
+                    </span>
                     <span style={{ color: '#38bdf8', fontWeight: 600 }}>{categoryLabel}</span>
                   </div>
                   <div style={{ fontSize: '0.86rem', fontWeight: 600, color: '#f8fafc' }}>
@@ -1236,6 +1341,23 @@ export const Customer360Panel = React.memo<Customer360PanelProps>(props => {
                   <div style={{ fontSize: '0.8rem', color: '#cbd5e1', whiteSpace: 'pre-wrap', lineHeight: 1.45 }}>
                     {updMessage.trim() || '(Write the customer update message to preview)'}
                   </div>
+                  {updImageUrl.trim() && (
+                    <img
+                      src={updImageUrl.trim()}
+                      alt="Expanded Android notification image preview"
+                      onError={e => {
+                        (e.currentTarget as HTMLImageElement).style.display = 'none';
+                      }}
+                      style={{
+                        marginTop: '0.25rem',
+                        width: '100%',
+                        maxHeight: 165,
+                        objectFit: 'cover',
+                        borderRadius: 8,
+                        border: '1px solid rgba(148,163,184,0.25)',
+                      }}
+                    />
+                  )}
                   <div style={{ fontSize: '0.71rem', color: '#94a3b8', marginTop: '0.15rem' }}>
                     Destination: {personalSpace?.effectiveUrl || `${customer.customer_name}'s Personal Relationship Space`}
                   </div>

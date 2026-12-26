@@ -353,3 +353,149 @@ export async function deleteTenantLogoObject(organizationId: string, storageKey:
   }
   return false;
 }
+
+// =========================================================================
+// PUBLIC NOTIFICATION BANNER IMAGE STORAGE (STRICTLY NON-CONFIDENTIAL MEDIA)
+// =========================================================================
+export const PUBLIC_NOTIFICATION_MEDIA_BUCKET = 'public-notification-media';
+export const MAX_NOTIFICATION_IMAGE_BYTES = 1 * 1024 * 1024; // 1 MB (Android Chrome big-picture optimal ceiling)
+const SAFE_PUBLIC_NOTIF_FILENAME_RE = /^notif-[a-f0-9]{24}\.(?:png|jpg|webp)$/;
+
+function getLocalPublicNotificationMediaRoot(): string {
+  return path.resolve(config.uploadsDir, '..', 'public_notification_media');
+}
+
+async function ensurePublicNotificationMediaBucket(): Promise<boolean> {
+  if (!isSupabaseConfigured()) return false;
+  const supabase = getSupabaseAdmin();
+  if (!supabase) return false;
+  const { data: buckets, error } = await supabase.storage.listBuckets();
+  if (error) {
+    throw new Error(`Unable to inspect Supabase storage buckets: ${error.message}`);
+  }
+  if (!(buckets || []).some(b => b.name === PUBLIC_NOTIFICATION_MEDIA_BUCKET)) {
+    const { error: createErr } = await supabase.storage.createBucket(PUBLIC_NOTIFICATION_MEDIA_BUCKET, {
+      public: true,
+      fileSizeLimit: MAX_NOTIFICATION_IMAGE_BYTES,
+      allowedMimeTypes: ['image/png', 'image/jpeg', 'image/webp'],
+    });
+    if (createErr && !createErr.message?.toLowerCase().includes('already exists')) {
+      throw new Error(`Unable to provision public notification media bucket: ${createErr.message}`);
+    }
+  }
+  return true;
+}
+
+/**
+ * Stores an approved, non-confidential rich notification banner image (PNG/JPG/WebP <= 1 MB).
+ * Uses public Supabase Storage bucket `public-notification-media` in production (strictly isolated
+ * from private `tenant-imports` and `/uploads/*`), with safe local fallback in dev/test.
+ */
+export async function putPublicNotificationImage(input: {
+  organizationId: string;
+  buffer: Buffer;
+}): Promise<{
+  provider: 'supabase-public' | 'local-public';
+  imageUrl: string;
+  storageKey: string;
+  mimeType: 'image/png' | 'image/jpeg' | 'image/webp';
+  sizeBytes: number;
+  sha256: string;
+}> {
+  if (!input.buffer || input.buffer.length === 0) {
+    throw new Error('Notification image file is empty.');
+  }
+  if (input.buffer.length > MAX_NOTIFICATION_IMAGE_BYTES) {
+    throw new Error('Notification image must be 1 MB or smaller for reliable Android delivery.');
+  }
+  const detected = detectValidLogoImageType(input.buffer);
+  if (!detected) {
+    throw new Error('Unsupported image format. Only PNG, JPEG, and WebP images are permitted (SVG/HTML blocked).');
+  }
+
+  const sha256 = crypto.createHash('sha256').update(input.buffer).digest('hex');
+  const filename = `notif-${sha256.slice(0, 24)}${detected.ext}`;
+  const safeOrg = sanitizeSegment(input.organizationId);
+  const storageKey = `org/${safeOrg}/notifications/${filename}`;
+
+  const useSupabase =
+    isSupabaseConfigured() &&
+    config.nodeEnv !== 'test' &&
+    process.env.NOTIFICATION_MEDIA_STORAGE_DRIVER !== 'local';
+
+  if (useSupabase) {
+    const supabase = getSupabaseAdmin();
+    if (supabase) {
+      try {
+        await ensurePublicNotificationMediaBucket();
+        const { error } = await supabase.storage
+          .from(PUBLIC_NOTIFICATION_MEDIA_BUCKET)
+          .upload(storageKey, input.buffer, {
+            contentType: detected.mimeType,
+            cacheControl: '86400',
+            upsert: true,
+          });
+        if (error) {
+          throw new Error(`Supabase public notification image upload failed: ${error.message}`);
+        }
+        const { data: pubData } = supabase.storage
+          .from(PUBLIC_NOTIFICATION_MEDIA_BUCKET)
+          .getPublicUrl(storageKey);
+        if (pubData?.publicUrl && /^https:\/\//i.test(pubData.publicUrl)) {
+          return {
+            provider: 'supabase-public',
+            imageUrl: pubData.publicUrl,
+            storageKey,
+            mimeType: detected.mimeType,
+            sizeBytes: input.buffer.length,
+            sha256,
+          };
+        }
+      } catch (err: any) {
+        console.warn(
+          '[ObjectStorage] Supabase public notification media upload unavailable; falling back to local public media:',
+          err?.message || err
+        );
+      }
+    }
+  }
+
+  const root = getLocalPublicNotificationMediaRoot();
+  fs.mkdirSync(root, { recursive: true });
+  const fullPath = path.resolve(root, filename);
+  if (!fullPath.startsWith(root + path.sep)) {
+    throw new Error('Resolved notification image path escaped media directory.');
+  }
+  fs.writeFileSync(fullPath, input.buffer);
+
+  const canonicalOrigin =
+    config.publicAppUrl && /^https:\/\//i.test(config.publicAppUrl) && !/localhost|127\.0\.0\.1/i.test(config.publicAppUrl)
+      ? config.publicAppUrl.replace(/\/+$/, '')
+      : '';
+  const publicPath = `/api/public/notification-media/${filename}`;
+
+  return {
+    provider: 'local-public',
+    imageUrl: canonicalOrigin ? `${canonicalOrigin}${publicPath}` : publicPath,
+    storageKey: filename,
+    mimeType: detected.mimeType,
+    sizeBytes: input.buffer.length,
+    sha256,
+  };
+}
+
+export function getLocalPublicNotificationImage(
+  rawFilename: string
+): { buffer: Buffer; mimeType: 'image/png' | 'image/jpeg' | 'image/webp' } | null {
+  const filename = String(rawFilename || '').trim();
+  if (!SAFE_PUBLIC_NOTIF_FILENAME_RE.test(filename)) return null;
+  const root = getLocalPublicNotificationMediaRoot();
+  const fullPath = path.resolve(root, filename);
+  if (!fullPath.startsWith(root + path.sep) || !fs.existsSync(fullPath)) {
+    return null;
+  }
+  const buffer = fs.readFileSync(fullPath);
+  const detected = detectValidLogoImageType(buffer);
+  if (!detected) return null;
+  return { buffer, mimeType: detected.mimeType };
+}

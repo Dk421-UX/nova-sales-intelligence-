@@ -458,13 +458,22 @@ export async function runViyaanConnectFinalAcceptanceTests(assert: AssertFn) {
     .all(ctxA.organizationId, `bupd_push:${bulkDraft.id}:%`) as any[];
   const pranavPushMsg = bulkOutbox.find(m => m.customer_id === pranav!.id);
   const arunPushMsg = bulkOutbox.find(m => m.customer_id === arun!.id);
+  const bulkDeliveries = db
+    .prepare(`SELECT customer_id, relationship_space_url FROM business_update_deliveries WHERE organization_id = ? AND update_id = ? AND channel = 'PERSONAL_SPACE'`)
+    .all(ctxA.organizationId, bulkDraft.id) as any[];
+  const pranavDel = bulkDeliveries.find(d => d.customer_id === pranav!.id);
+  const arunDel = bulkDeliveries.find(d => d.customer_id === arun!.id);
   assert(
-    Boolean(pranavPushMsg && arunPushMsg) &&
-      JSON.parse(pranavPushMsg.payload_json).deepLink === linkFirst.shortRelationshipPath &&
-      JSON.parse(arunPushMsg.payload_json).deepLink === arunLink.shortRelationshipPath &&
+    Boolean(pranavPushMsg && arunPushMsg && pranavDel && arunDel) &&
+      String(pranavDel.relationship_space_url || '').endsWith(linkFirst.shortRelationshipPath) &&
+      String(arunDel.relationship_space_url || '').endsWith(arunLink.shortRelationshipPath) &&
+      !String(pranavPushMsg.payload_json).includes(linkFirst.shortCode) &&
+      !String(pranavPushMsg.payload_json).includes(arunLink.shortCode) &&
+      !String(arunPushMsg.payload_json).includes(arunLink.shortCode) &&
+      !String(arunPushMsg.payload_json).includes(linkFirst.shortCode) &&
       !pranavPushMsg.body_text.includes(arunLink.shortCode) &&
       !arunPushMsg.body_text.includes(linkFirst.shortCode),
-    'TEST H: Per-recipient push payloads route each customer strictly to their OWN personal space URL'
+    'TEST H: Per-recipient push payloads route each customer strictly to their OWN personal space without leaking raw /r/<token> credentials in outbox JSON'
   );
 
   // TEST M: Simulate mid-processing worker crash (expired lease) & verify recovery without duplicate send
