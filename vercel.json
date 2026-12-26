@@ -44,6 +44,14 @@
       "destination": "https://nova-property-explorer.onrender.com/uploads/:path*"
     },
     {
+      "source": "/s/:orgSlug",
+      "destination": "https://nova-property-explorer.onrender.com/api/public/app-shell/:orgSlug"
+    },
+    {
+      "source": "/s/:orgSlug/:path*",
+      "destination": "https://nova-property-explorer.onrender.com/api/public/app-shell/:orgSlug"
+    },
+    {
       "source": "/((?!api|layouts|uploads).*)",
       "destination": "/index.html"
     }

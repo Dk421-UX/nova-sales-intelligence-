@@ -939,7 +939,191 @@ export async function runNotificationReliabilityPgTests(): Promise<NotificationP
     `Customer hard-delete did not cascade-delete customer_fcm_tokens (remaining=${afterHardDeleteCnt.rows[0]?.c})`
   );
 
+  // =========================================================================
+  // OBJECTIVE 8: Migration 0045 Multi-Tenant Branding, Device Sessions (FORCE RLS) & Smart Recall on PG16
+  // =========================================================================
+  const m45RlsMeta = await adminPool.query<{ relname: string; relrowsecurity: boolean; relforcerowsecurity: boolean }>(
+    `SELECT c.relname, c.relrowsecurity, c.relforcerowsecurity
+     FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+     WHERE n.nspname = 'public' AND c.relname IN ('relationship_space_device_sessions', 'update_recall_jobs')
+     ORDER BY c.relname`
+  );
+  assert(
+    m45RlsMeta.rows.length === 2 && m45RlsMeta.rows.every(r => r.relrowsecurity && r.relforcerowsecurity),
+    `Migration 0045 tables must have ENABLE + FORCE ROW LEVEL SECURITY on PostgreSQL 16`
+  );
+
+  // 8.1 Verify PG resolvePublicSpaceByToken() loads REAL tenant branding (not hardcoded defaults!) and isolates Org A vs Org B
+  const { resolvePublicTenantBrandingBySlug } = await import('../../server/services/branding/tenantBrandingService.ts');
+  const { relationshipSpaceService } = await import('../../server/services/relationship/relationshipSpaceService.ts');
+  const {
+    createDeviceSessionFromRawToken,
+    resolveActiveDeviceSession,
+    revokeDeviceSession,
+  } = await import('../../server/services/relationship/spaceSessionService.ts');
+  const { updateRecallService } = await import('../../server/services/connect/updateRecallService.ts');
+
+  const orgASlugRes = await adminPool.query<{ slug: string }>(`SELECT slug FROM organizations WHERE id = $1::uuid`, [orgA]);
+  const orgBSlugRes = await adminPool.query<{ slug: string }>(`SELECT slug FROM organizations WHERE id = $1::uuid`, [orgB]);
+  const pgSlugA = orgASlugRes.rows[0].slug;
+  const pgSlugB = orgBSlugRes.rows[0].slug;
+
+  await adminPool.query(
+    `INSERT INTO organization_settings (organization_id, branding, business_email, contact_phone, public_catalog_enabled, locale, timezone)
+     VALUES ($1::uuid, $2::jsonb, 'care@pg-org-a.example', '+919840099991', true, 'en-IN', 'Asia/Kolkata')
+     ON CONFLICT (organization_id) DO UPDATE SET branding = EXCLUDED.branding, business_email = EXCLUDED.business_email, contact_phone = EXCLUDED.contact_phone`,
+    [
+      orgA,
+      JSON.stringify({
+        brandName: 'Nova PG16 Brand',
+        shortName: 'NovaPG',
+        tagline: 'Verified PG16 Tenant A',
+        primaryColor: '#e11d48',
+        themeColor: '#e11d48',
+        backgroundColor: '#090d16',
+        logoUrl: 'https://cdn.pg-org-a.example/brand/logo-a.png',
+      }),
+    ]
+  );
+  await adminPool.query(
+    `INSERT INTO organization_settings (organization_id, branding, business_email, contact_phone, public_catalog_enabled, locale, timezone)
+     VALUES ($1::uuid, $2::jsonb, 'care@pg-org-b.example', '+919840099992', true, 'en-IN', 'Asia/Kolkata')
+     ON CONFLICT (organization_id) DO UPDATE SET branding = EXCLUDED.branding, business_email = EXCLUDED.business_email, contact_phone = EXCLUDED.contact_phone`,
+    [
+      orgB,
+      JSON.stringify({
+        brandName: 'Emerald PG16 Brand',
+        shortName: 'EmeraldPG',
+        tagline: 'Verified PG16 Tenant B',
+        primaryColor: '#10b981',
+        themeColor: '#10b981',
+      }),
+    ]
+  );
+
+  const pgBrandA = await resolvePublicTenantBrandingBySlug(pgSlugA);
+  const pgBrandB = await resolvePublicTenantBrandingBySlug(pgSlugB);
+  const pgSpaceLinkA = await relationshipSpaceService.issueShortShareLink(ctxA, { customerId: custA, rotateIfExists: true });
+  const pgRawTokA = pgSpaceLinkA.shortRelationshipPath.split('/').pop()!;
+  const pgSpaceOverviewA = await relationshipSpaceService.resolvePublicSpaceByToken(pgRawTokA);
+
+  assert(
+    pgBrandA?.primaryColor === '#e11d48' &&
+      pgBrandB?.primaryColor === '#10b981' &&
+      pgSpaceOverviewA.organization.displayName === 'Nova PG16 Brand' &&
+      pgSpaceOverviewA.organization.primaryColor === '#e11d48' &&
+      pgSpaceOverviewA.organization.logoUrl === 'https://cdn.pg-org-a.example/brand/logo-a.png' &&
+      pgSpaceOverviewA.organization.supportEmail === 'care@pg-org-a.example',
+    `PG16 resolvePublicSpaceByToken() failed to load real tenant branding: ${JSON.stringify(pgSpaceOverviewA.organization)}`
+  );
+
+  // 8.2 PG16 Device Session creation, cross-tenant slug blocking, FORCE RLS isolation, single-device logout, and token rotation invalidation
+  const pgSess1 = await createDeviceSessionFromRawToken({ rawToken: pgRawTokA, deviceLabel: 'PG16 Device 1' });
+  const pgSess2 = await createDeviceSessionFromRawToken({ rawToken: pgRawTokA, deviceLabel: 'PG16 Device 2' });
+  const pgSessOk = await resolveActiveDeviceSession({ rawSessionToken: pgSess1.rawSessionToken, orgSlug: pgSlugA });
+  const pgSessWrongOrg = await resolveActiveDeviceSession({ rawSessionToken: pgSess1.rawSessionToken, orgSlug: pgSlugB });
+
+  const sessOrgBLeak = await withTenantTransaction(ctxB, async db => {
+    const r = await db.query(`SELECT id FROM relationship_space_device_sessions WHERE id = $1`, [pgSess1.sessionId]);
+    return r.rows.length;
+  });
+
+  await revokeDeviceSession({ rawSessionToken: pgSess1.rawSessionToken, orgSlug: pgSlugA });
+  const pgSess1AfterLogout = await resolveActiveDeviceSession({ rawSessionToken: pgSess1.rawSessionToken, orgSlug: pgSlugA });
+  const pgSess2StillActive = await resolveActiveDeviceSession({ rawSessionToken: pgSess2.rawSessionToken, orgSlug: pgSlugA });
+
+  // Rotate token -> pgSess2 MUST immediately fail resolution via active_token_version check & revocation!
+  await relationshipSpaceService.rotateToken(ctxA, custA, 'PG16 session invalidation test');
+  const pgSess2AfterRotate = await resolveActiveDeviceSession({ rawSessionToken: pgSess2.rawSessionToken, orgSlug: pgSlugA });
+
+  assert(
+    Boolean(pgSessOk && pgSessOk.customerId === custA) &&
+      pgSessWrongOrg === null &&
+      sessOrgBLeak === 0 &&
+      pgSess1AfterLogout === null &&
+      Boolean(pgSess2StillActive) &&
+      pgSess2AfterRotate === null,
+    `PG16 Device Session lifecycle/RLS/rotation invalidation check failed`
+  );
+
+  // 8.3 PG16 Smart Recall: schedule, FOR UPDATE SKIP LOCKED claim, distinct opened/viewed/acknowledged, FORCE RLS & auto-cancel on acknowledge
+  const pgRecallUpd = await businessUpdateService.createUpdate(ctxA, {
+    title: 'PG16 Smart Recall Update 🔔',
+    message: 'Testing durable PG16 recall scheduling and auto-cancellation.',
+    category: 'BOOKING_UPDATE',
+    audienceRule: 'INDIVIDUAL',
+    targetCustomerId: custA,
+    channels: ['PERSONAL_SPACE', 'WEB_PUSH'],
+    recallPolicy: {
+      enabled: true,
+      stopOn: 'ACKNOWLEDGED',
+      channels: ['WEB_PUSH'],
+      steps: [{ delayHours: 1 }, { delayHours: 2 }],
+    },
+  });
+  await businessUpdateService.enqueueAsyncPublish(ctxA, pgRecallUpd.id);
+
+  // Verify FORCE RLS blocks Org B from reading Org A recall jobs
+  const recallOrgBLeak = await withTenantTransaction(ctxB, async db => {
+    const r = await db.query(`SELECT id FROM update_recall_jobs WHERE update_id = $1`, [pgRecallUpd.id]);
+    return r.rows.length;
+  });
+
+  const pgOpened = await updateRecallService.recordUpdateEngagement({
+    organizationId: orgA,
+    customerId: custA,
+    updateId: pgRecallUpd.id,
+    action: 'OPENED',
+  });
+  const pgViewed = await updateRecallService.recordUpdateEngagement({
+    organizationId: orgA,
+    customerId: custA,
+    updateId: pgRecallUpd.id,
+    action: 'VIEWED',
+  });
+
+  // Re-activate an FCM token and trigger step 1 due recall via PG FOR UPDATE SKIP LOCKED
+  await fcmPushService.registerCustomerToken(ctxA, {
+    customerId: custA,
+    token: `pg16_recall_fcm_${crypto.randomUUID()}_${'q'.repeat(64)}`,
+    deviceLabel: 'PG16 Recall Android',
+    platform: 'ANDROID_CHROME',
+  });
+  await adminPool.query(
+    `UPDATE update_recall_jobs SET scheduled_for = NOW() - INTERVAL '2 minutes' WHERE organization_id = $1::uuid AND update_id = $2 AND step_number = 1`,
+    [orgA, pgRecallUpd.id]
+  );
+  const pgRecallTick = await updateRecallService.processDueUpdateRecalls('pg16-recall-worker', 10);
+
+  // Acknowledge -> cancels step 2 pending recall atomically!
+  const pgAck = await updateRecallService.recordUpdateEngagement({
+    organizationId: orgA,
+    customerId: custA,
+    updateId: pgRecallUpd.id,
+    action: 'ACKNOWLEDGED',
+  });
+  const pgFunnel = await updateRecallService.getUpdateEngagementFunnel(ctxA, pgRecallUpd.id);
+
+  assert(
+    recallOrgBLeak === 0 &&
+      Boolean(pgOpened.openedAt) &&
+      pgOpened.viewedAt === null &&
+      pgOpened.cancelledRecallJobs === 0 &&
+      Boolean(pgViewed.viewedAt) &&
+      pgViewed.acknowledgedAt === null &&
+      pgRecallTick.queued >= 1 &&
+      Boolean(pgAck.acknowledgedAt) &&
+      pgAck.cancelledRecallJobs === 1 &&
+      pgFunnel.opened === 1 &&
+      pgFunnel.viewed === 1 &&
+      pgFunnel.acknowledged === 1 &&
+      pgFunnel.recalls.cancelledByEngagement === 1,
+    `PG16 Smart Recall / engagement funnel verification failed: tick=${JSON.stringify(pgRecallTick)}, ack=${JSON.stringify(pgAck)}, funnel=${JSON.stringify(pgFunnel)}`
+  );
+
   // Clean up test organizations (delete child audit/activity/relationship/update rows first; keep DB alive)
+  await adminPool.query(`DELETE FROM update_recall_jobs WHERE organization_id IN ($1::uuid, $2::uuid)`, [orgA, orgB]);
+  await adminPool.query(`DELETE FROM relationship_space_device_sessions WHERE organization_id IN ($1::uuid, $2::uuid)`, [orgA, orgB]);
   await adminPool.query(`DELETE FROM business_update_deliveries WHERE organization_id IN ($1::uuid, $2::uuid)`, [orgA, orgB]);
   await adminPool.query(`DELETE FROM business_updates WHERE organization_id IN ($1::uuid, $2::uuid)`, [orgA, orgB]);
   await adminPool.query(`DELETE FROM customer_activities WHERE organization_id IN ($1::uuid, $2::uuid)`, [orgA, orgB]);

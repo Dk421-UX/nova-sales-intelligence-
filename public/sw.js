@@ -11,6 +11,7 @@
 const DEFAULT_PUSH_ICON = '/viyaan-ai-logo.png';
 const DEFAULT_PUSH_BADGE = '/push-badge.png';
 const TELEMETRY_ENDPOINT = '/api/public/push-telemetry';
+const STATIC_CACHE_NAME = 'viyaan-static-shell-v1';
 const DUPLICATE_TAG_WINDOW_MS = 15000;
 const MAX_RECENT_TAG_ENTRIES = 50;
 
@@ -153,6 +154,9 @@ function parseIncomingPushPayload(event) {
       Boolean(parsed.fcmOptions) ||
       (Boolean(parsed.data) && !parsed.title && !parsed.body);
 
+    const rawCompanyName = fcmData.companyName || parsed.companyName;
+    const companyName = typeof rawCompanyName === 'string' && rawCompanyName.trim() ? rawCompanyName.trim().slice(0, 80) : '';
+    const fallbackTitle = companyName ? companyName + ' Update' : defaults.title;
     const rawTitle = fcmData.title || fcmNotif.title || parsed.title;
     const rawBody = fcmData.body || fcmNotif.body || parsed.body;
     const rawUrl = fcmData.url || fcmOptions.link || fcmNotif.click_action || parsed.url;
@@ -178,7 +182,8 @@ function parseIncomingPushPayload(event) {
 
     return {
       source: isFcm ? 'FCM' : 'WEB_PUSH',
-      title: typeof rawTitle === 'string' && rawTitle.trim() ? rawTitle.trim() : defaults.title,
+      companyName: companyName || undefined,
+      title: typeof rawTitle === 'string' && rawTitle.trim() ? rawTitle.trim() : fallbackTitle,
       body: typeof rawBody === 'string' && rawBody.trim() ? rawBody.trim() : defaults.body,
       url: typeof rawUrl === 'string' && rawUrl.trim() ? rawUrl.trim() : defaults.url,
       icon: sanitizePublicIconUrl(rawIcon, DEFAULT_PUSH_ICON),
@@ -207,7 +212,52 @@ self.addEventListener('install', () => {
 });
 
 self.addEventListener('activate', event => {
-  event.waitUntil(self.clients.claim());
+  event.waitUntil(
+    (async () => {
+      try {
+        if (typeof caches !== 'undefined') {
+          const keys = await caches.keys();
+          await Promise.all(
+            keys.filter(k => k.startsWith('viyaan-static-shell-') && k !== STATIC_CACHE_NAME).map(k => caches.delete(k))
+          );
+        }
+      } catch {}
+      await self.clients.claim();
+    })()
+  );
+});
+
+// Strict safe static-asset caching ONLY (hashed JS/CSS bundles + public icons/brand assets).
+// SECURITY INVARIANT: NEVER caches `/api/r/*`, `/api/public/space-session/*`, `/api/public/push-open*`,
+// `/api/crm/*`, `/api/saas/*`, or any private customer JSON/document response.
+self.addEventListener('fetch', event => {
+  if (!event || !event.request || event.request.method !== 'GET') return;
+  let parsedUrl;
+  try {
+    parsedUrl = new URL(event.request.url);
+  } catch {
+    return;
+  }
+  if (parsedUrl.origin !== self.location.origin) return;
+  const p = parsedUrl.pathname;
+  const isSafeStaticAsset =
+    p.startsWith('/assets/') ||
+    p === '/viyaan-ai-logo.png' ||
+    p === '/push-badge.png' ||
+    p.startsWith('/api/public/brand-assets/');
+  if (!isSafeStaticAsset || typeof caches === 'undefined') return;
+
+  event.respondWith(
+    caches.open(STATIC_CACHE_NAME).then(async cache => {
+      const cached = await cache.match(event.request);
+      if (cached) return cached;
+      const networkResp = await fetch(event.request);
+      if (networkResp && networkResp.ok && networkResp.status === 200) {
+        cache.put(event.request, networkResp.clone()).catch(() => {});
+      }
+      return networkResp;
+    })
+  );
 });
 
 self.addEventListener('push', event => {

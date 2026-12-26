@@ -254,6 +254,21 @@ export const App: React.FC = () => {
     );
   }
 
+  // Layer C — Company-Branded Installable Customer Space PWA (/s/:orgSlug)
+  if (route.view === 'tenant_space') {
+    return (
+      <div className="app-container">
+        <LazyBoundary label="Customer Space" resetKey={`tenant_space:${route.orgSlug}`}>
+          <CustomerRelationshipSpaceView
+            orgSlug={route.orgSlug}
+            onOpenPortal={orgSlug => go({ view: 'portal', orgSlug })}
+            onReturnHome={() => go({ view: 'landing' })}
+          />
+        </LazyBoundary>
+      </div>
+    );
+  }
+
   // Layer C — Configured Tenant Public Property Explorer (e.g. NOVA Life Space)
   const isSignedIn = Boolean(localStorage.getItem('nova_auth_token'));
   const activeOrg = api.getActiveOrganizationId();

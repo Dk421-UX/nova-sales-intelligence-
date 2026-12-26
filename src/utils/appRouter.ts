@@ -149,11 +149,14 @@ export type ParsedAppRoute =
   | { view: 'home'; showcaseSlug: string }
   | { view: 'project'; showcaseSlug: string; projectSlug: string }
   | { view: 'portal'; orgSlug: string }
-  | { view: 'relationship'; token: string };
+  | { view: 'relationship'; token: string; search?: string; hash?: string }
+  | { view: 'tenant_space'; orgSlug: string; search?: string; hash?: string };
 
-export function parseAppLocation(loc: { pathname: string; search: string } = window.location): ParsedAppRoute {
+export function parseAppLocation(loc: { pathname: string; search: string; hash?: string } = window.location): ParsedAppRoute {
   const pathname = (loc.pathname || '/').replace(/\/+$/, '') || '/';
   const params = new URLSearchParams(loc.search || '');
+  const preservedSearch = loc.search || '';
+  const preservedHash = loc.hash || '';
 
   // Backward-compatible query params
   const inviteToken = params.get('inviteToken') || '';
@@ -214,10 +217,16 @@ export function parseAppLocation(loc: { pathname: string; search: string } = win
     return { view: 'portal', orgSlug: decodeURIComponent(portalMatch[1]) };
   }
 
-  // /r/:token (Phase 4 Permanent Customer Relationship Space)
+  // /r/:token (Phase 4 Permanent Customer Relationship Space — preserve ?update= and #section)
   const relMatch = pathname.match(/^\/r\/([^/]+)$/);
   if (relMatch) {
-    return { view: 'relationship', token: decodeURIComponent(relMatch[1]) };
+    return { view: 'relationship', token: decodeURIComponent(relMatch[1]), search: preservedSearch, hash: preservedHash };
+  }
+
+  // /s/:orgSlug (Multi-Tenant Company-Branded Installable Customer Space PWA)
+  const tenantSpaceMatch = pathname.match(/^\/s\/([^/]+)(?:\/.*)?$/);
+  if (tenantSpaceMatch) {
+    return { view: 'tenant_space', orgSlug: decodeURIComponent(tenantSpaceMatch[1]), search: preservedSearch, hash: preservedHash };
   }
 
   // /showcase/:slug
@@ -260,13 +269,15 @@ export function buildAppPath(route: ParsedAppRoute): string {
     case 'portal':
       return `/portal/${encodeURIComponent(route.orgSlug)}`;
     case 'relationship':
-      return `/r/${encodeURIComponent(route.token)}`;
+      return `/r/${encodeURIComponent(route.token)}${route.search || ''}${route.hash || ''}`;
+    case 'tenant_space':
+      return `/s/${encodeURIComponent(route.orgSlug)}${route.search || ''}${route.hash || ''}`;
   }
 }
 
 export function navigateToRoute(route: ParsedAppRoute, replace = false): string {
   const nextUrl = buildAppPath(route);
-  const currentUrl = `${window.location.pathname}${window.location.search}`;
+  const currentUrl = `${window.location.pathname}${window.location.search}${window.location.hash || ''}`;
   if (nextUrl === currentUrl) return nextUrl;
   if (replace) {
     window.history.replaceState({ appRoute: route }, '', nextUrl);

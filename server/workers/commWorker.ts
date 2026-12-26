@@ -294,6 +294,11 @@ export class DurableCommunicationWorker {
       const { campaignAutomationService } = await import('../services/intelligence/campaignAutomationService.ts');
       triggered += await campaignAutomationService.processActiveAutomations(10);
     } catch {}
+    try {
+      const { updateRecallService } = await import('../services/connect/updateRecallService.ts');
+      const recallRes = await updateRecallService.processDueUpdateRecalls(this.workerId, 10);
+      triggered += recallRes.queued;
+    } catch {}
     return triggered;
   }
 

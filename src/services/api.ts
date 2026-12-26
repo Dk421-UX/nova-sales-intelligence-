@@ -3389,9 +3389,53 @@ export const api = {
       'Unable to record WhatsApp action.'
     );
   },
-  // Passwordless Customer Personal Space Interactive APIs (/api/r/:token/*)
+  // Passwordless Customer Personal Space Interactive APIs (/api/r/:token/* OR cookie-backed /api/public/space-session/:orgSlug/*)
+  async getPublicTenantBranding(orgSlug: string) {
+    return request<{ success: boolean; branding: any }>(
+      `/public/tenants/${encodeURIComponent(orgSlug)}/branding`,
+      {},
+      'Unable to load company branding.'
+    );
+  },
+  async exchangeRelationshipTokenForSession(token: string, deviceLabel?: string | null) {
+    return request<{
+      success: boolean;
+      orgSlug: string;
+      appPath: string;
+      expiresAt: string;
+      overview: any;
+    }>(
+      '/public/space-session/exchange',
+      {
+        method: 'POST',
+        credentials: 'include',
+        headers: { 'Content-Type': 'application/json', 'X-Requested-With': 'viyaan-space' },
+        body: JSON.stringify({ token, ...(deviceLabel ? { deviceLabel } : {}) }),
+      },
+      'Unable to initialize secure device session.'
+    );
+  },
+  async getSpaceSessionOverview(orgSlug: string) {
+    return request<{ success: boolean; overview: any; session?: { expiresAt: string; orgSlug: string } }>(
+      `/public/space-session/${encodeURIComponent(orgSlug)}`,
+      { credentials: 'include' },
+      'Unable to load customer space session.'
+    );
+  },
+  async logoutSpaceSession(orgSlug: string, payload?: { fcmToken?: string; pushEndpoint?: string }) {
+    return request<{ success: boolean; signedOut: boolean }>(
+      `/public/space-session/${encodeURIComponent(orgSlug)}/logout`,
+      {
+        method: 'POST',
+        credentials: 'include',
+        headers: { 'Content-Type': 'application/json', 'X-Requested-With': 'viyaan-space' },
+        body: JSON.stringify(payload || {}),
+      },
+      'Unable to sign out of this device.'
+    );
+  },
   async getPublicSpaceNotifications(
-    token: string,
+    target: string | { sessionOrgSlug: string },
     opts?: { limit?: number; offset?: number; unreadOnly?: boolean }
   ) {
     const q = new URLSearchParams();
@@ -3399,6 +3443,10 @@ export const api = {
     if (opts?.offset) q.set('offset', String(opts.offset));
     if (opts?.unreadOnly) q.set('unreadOnly', 'true');
     const qs = q.toString();
+    const isSess = typeof target === 'object';
+    const path = isSess
+      ? `/public/space-session/${encodeURIComponent(target.sessionOrgSlug)}/notifications${qs ? `?${qs}` : ''}`
+      : `/r/${encodeURIComponent(target)}/notifications${qs ? `?${qs}` : ''}`;
     return request<{
       success: boolean;
       notifications: any[];
@@ -3417,48 +3465,96 @@ export const api = {
       vapidReady?: boolean;
       pushDiagnostics?: any;
     }>(
-      `/r/${encodeURIComponent(token)}/notifications${qs ? `?${qs}` : ''}`,
-      {},
+      path,
+      isSess ? { credentials: 'include' } : {},
       'Unable to load notifications.'
     );
   },
-  async markPublicSpaceNotificationRead(token: string, notificationId: string) {
+  async markPublicSpaceNotificationRead(target: string | { sessionOrgSlug: string }, notificationId: string) {
+    const isSess = typeof target === 'object';
+    const path = isSess
+      ? `/public/space-session/${encodeURIComponent(target.sessionOrgSlug)}/notifications/${encodeURIComponent(notificationId)}/read`
+      : `/r/${encodeURIComponent(target)}/notifications/${encodeURIComponent(notificationId)}/read`;
     return request<{ success: boolean; notification: any }>(
-      `/r/${encodeURIComponent(token)}/notifications/${encodeURIComponent(notificationId)}/read`,
-      { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' },
+      path,
+      {
+        method: 'POST',
+        ...(isSess ? { credentials: 'include' as const } : {}),
+        headers: { 'Content-Type': 'application/json', ...(isSess ? { 'X-Requested-With': 'viyaan-space' } : {}) },
+        body: '{}',
+      },
       'Unable to mark notification as read.'
     );
   },
-  async markAllPublicSpaceNotificationsRead(token: string) {
+  async markAllPublicSpaceNotificationsRead(target: string | { sessionOrgSlug: string }) {
+    const isSess = typeof target === 'object';
+    const path = isSess
+      ? `/public/space-session/${encodeURIComponent(target.sessionOrgSlug)}/notifications/read-all`
+      : `/r/${encodeURIComponent(target)}/notifications/read-all`;
     return request<{ success: boolean; updatedCount: number }>(
-      `/r/${encodeURIComponent(token)}/notifications/read-all`,
-      { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' },
+      path,
+      {
+        method: 'POST',
+        ...(isSess ? { credentials: 'include' as const } : {}),
+        headers: { 'Content-Type': 'application/json', ...(isSess ? { 'X-Requested-With': 'viyaan-space' } : {}) },
+        body: '{}',
+      },
       'Unable to mark all notifications as read.'
     );
   },
-  async getPublicSpaceWsTicket(token: string) {
+  async getPublicSpaceWsTicket(target: string | { sessionOrgSlug: string }) {
+    const isSess = typeof target === 'object';
+    const path = isSess
+      ? `/public/space-session/${encodeURIComponent(target.sessionOrgSlug)}/ws-ticket`
+      : `/r/${encodeURIComponent(target)}/ws-ticket`;
     return request<{ success: boolean; ticket: string; expiresInSeconds: number }>(
-      `/r/${encodeURIComponent(token)}/ws-ticket`,
-      { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' },
+      path,
+      {
+        method: 'POST',
+        ...(isSess ? { credentials: 'include' as const } : {}),
+        headers: { 'Content-Type': 'application/json', ...(isSess ? { 'X-Requested-With': 'viyaan-space' } : {}) },
+        body: '{}',
+      },
       'Unable to establish live notification connection.'
     );
   },
-  async subscribePublicSpacePush(token: string, payload: { endpoint: string; p256dh: string; authSecret: string; deviceLabel?: string | null }) {
+  async subscribePublicSpacePush(
+    target: string | { sessionOrgSlug: string },
+    payload: { endpoint: string; p256dh: string; authSecret: string; deviceLabel?: string | null }
+  ) {
+    const isSess = typeof target === 'object';
+    const path = isSess
+      ? `/public/space-session/${encodeURIComponent(target.sessionOrgSlug)}/notifications/push-subscribe`
+      : `/r/${encodeURIComponent(target)}/notifications/push-subscribe`;
     return request<{ success: boolean; subscription: any }>(
-      `/r/${encodeURIComponent(token)}/notifications/push-subscribe`,
-      { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload) },
+      path,
+      {
+        method: 'POST',
+        ...(isSess ? { credentials: 'include' as const } : {}),
+        headers: { 'Content-Type': 'application/json', ...(isSess ? { 'X-Requested-With': 'viyaan-space' } : {}) },
+        body: JSON.stringify(payload),
+      },
       'Unable to activate browser notifications.'
     );
   },
-  async unsubscribePublicSpacePush(token: string, endpoint?: string) {
+  async unsubscribePublicSpacePush(target: string | { sessionOrgSlug: string }, endpoint?: string) {
+    const isSess = typeof target === 'object';
+    const path = isSess
+      ? `/public/space-session/${encodeURIComponent(target.sessionOrgSlug)}/notifications/push-subscribe`
+      : `/r/${encodeURIComponent(target)}/notifications/push-subscribe`;
     return request<{ success: boolean; remainingActiveDevices: number }>(
-      `/r/${encodeURIComponent(token)}/notifications/push-subscribe`,
-      { method: 'DELETE', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(endpoint ? { endpoint } : {}) },
+      path,
+      {
+        method: 'DELETE',
+        ...(isSess ? { credentials: 'include' as const } : {}),
+        headers: { 'Content-Type': 'application/json', ...(isSess ? { 'X-Requested-With': 'viyaan-space' } : {}) },
+        body: JSON.stringify(endpoint ? { endpoint } : {}),
+      },
       'Unable to disable browser notifications.'
     );
   },
   async registerPublicSpaceFcmToken(
-    token: string,
+    target: string | { sessionOrgSlug: string },
     payload: {
       token: string;
       deviceLabel?: string | null;
@@ -3467,45 +3563,153 @@ export const api = {
       replacedVapidEndpoint?: string | null;
     }
   ) {
+    const isSess = typeof target === 'object';
+    const path = isSess
+      ? `/public/space-session/${encodeURIComponent(target.sessionOrgSlug)}/notifications/fcm-token`
+      : `/r/${encodeURIComponent(target)}/notifications/fcm-token`;
     return request<{ success: boolean; device: any; replacedPrevious: boolean }>(
-      `/r/${encodeURIComponent(token)}/notifications/fcm-token`,
-      { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload) },
+      path,
+      {
+        method: 'POST',
+        ...(isSess ? { credentials: 'include' as const } : {}),
+        headers: { 'Content-Type': 'application/json', ...(isSess ? { 'X-Requested-With': 'viyaan-space' } : {}) },
+        body: JSON.stringify(payload),
+      },
       'Unable to register device for push notifications.'
     );
   },
-  async verifyPublicSpaceFcmTokenStatus(token: string, fcmToken: string) {
+  async verifyPublicSpaceFcmTokenStatus(target: string | { sessionOrgSlug: string }, fcmToken: string) {
+    const isSess = typeof target === 'object';
+    const path = isSess
+      ? `/public/space-session/${encodeURIComponent(target.sessionOrgSlug)}/notifications/fcm-token/status`
+      : `/r/${encodeURIComponent(target)}/notifications/fcm-token/status`;
     return request<{ success: boolean; registered: boolean; status: string; device: any | null }>(
-      `/r/${encodeURIComponent(token)}/notifications/fcm-token/status`,
-      { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ token: fcmToken }) },
+      path,
+      {
+        method: 'POST',
+        ...(isSess ? { credentials: 'include' as const } : {}),
+        headers: { 'Content-Type': 'application/json', ...(isSess ? { 'X-Requested-With': 'viyaan-space' } : {}) },
+        body: JSON.stringify({ token: fcmToken }),
+      },
       'Unable to verify device notification status.'
     );
   },
-  async revokePublicSpaceFcmToken(token: string, fcmToken?: string) {
+  async revokePublicSpaceFcmToken(target: string | { sessionOrgSlug: string }, fcmToken?: string) {
+    const isSess = typeof target === 'object';
+    const path = isSess
+      ? `/public/space-session/${encodeURIComponent(target.sessionOrgSlug)}/notifications/fcm-token`
+      : `/r/${encodeURIComponent(target)}/notifications/fcm-token`;
     return request<{ success: boolean; revokedCount: number; remainingActiveDevices: number }>(
-      `/r/${encodeURIComponent(token)}/notifications/fcm-token`,
-      { method: 'DELETE', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(fcmToken ? { token: fcmToken } : {}) },
+      path,
+      {
+        method: 'DELETE',
+        ...(isSess ? { credentials: 'include' as const } : {}),
+        headers: { 'Content-Type': 'application/json', ...(isSess ? { 'X-Requested-With': 'viyaan-space' } : {}) },
+        body: JSON.stringify(fcmToken ? { token: fcmToken } : {}),
+      },
       'Unable to disable device push notifications.'
     );
   },
-  async updatePublicSpaceNotificationPrefs(token: string, payload: any) {
+  async updatePublicSpaceNotificationPrefs(target: string | { sessionOrgSlug: string }, payload: any) {
+    const isSess = typeof target === 'object';
+    const path = isSess
+      ? `/public/space-session/${encodeURIComponent(target.sessionOrgSlug)}/notifications/preferences`
+      : `/r/${encodeURIComponent(target)}/notifications/preferences`;
     return request<{ success: boolean; preferences: any }>(
-      `/r/${encodeURIComponent(token)}/notifications/preferences`,
-      { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload) },
+      path,
+      {
+        method: 'PUT',
+        ...(isSess ? { credentials: 'include' as const } : {}),
+        headers: { 'Content-Type': 'application/json', ...(isSess ? { 'X-Requested-With': 'viyaan-space' } : {}) },
+        body: JSON.stringify(payload),
+      },
       'Unable to save notification preferences.'
     );
   },
-  async submitPublicSpaceRequest(token: string, payload: { subject?: string; message: string }) {
+  async submitPublicSpaceRequest(target: string | { sessionOrgSlug: string }, payload: { subject?: string; message: string }) {
+    const isSess = typeof target === 'object';
+    const path = isSess
+      ? `/public/space-session/${encodeURIComponent(target.sessionOrgSlug)}/requests`
+      : `/r/${encodeURIComponent(target)}/requests`;
     return request<{ success: boolean; requestId: string; message: string }>(
-      `/r/${encodeURIComponent(token)}/requests`,
-      { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload) },
+      path,
+      {
+        method: 'POST',
+        ...(isSess ? { credentials: 'include' as const } : {}),
+        headers: { 'Content-Type': 'application/json', ...(isSess ? { 'X-Requested-With': 'viyaan-space' } : {}) },
+        body: JSON.stringify(payload),
+      },
       'Unable to send your request right now.'
     );
   },
-  async markPublicSpaceUpdateViewed(token: string, updateId: string) {
-    return request<{ success: boolean; recorded: boolean }>(
-      `/r/${encodeURIComponent(token)}/updates/${encodeURIComponent(updateId)}/viewed`,
-      { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' },
+  async markPublicSpaceUpdateOpened(target: string | { sessionOrgSlug: string }, updateId: string) {
+    const isSess = typeof target === 'object';
+    const path = isSess
+      ? `/public/space-session/${encodeURIComponent(target.sessionOrgSlug)}/updates/${encodeURIComponent(updateId)}/opened`
+      : `/r/${encodeURIComponent(target)}/updates/${encodeURIComponent(updateId)}/opened`;
+    return request<{ success: boolean; recorded: boolean; openedAt?: string | null; viewedAt?: string | null; acknowledgedAt?: string | null; cancelledRecallJobs?: number }>(
+      path,
+      {
+        method: 'POST',
+        ...(isSess ? { credentials: 'include' as const } : {}),
+        headers: { 'Content-Type': 'application/json', ...(isSess ? { 'X-Requested-With': 'viyaan-space' } : {}) },
+        body: '{}',
+      },
+      'Unable to record update open.'
+    );
+  },
+  async markPublicSpaceUpdateViewed(target: string | { sessionOrgSlug: string }, updateId: string) {
+    const isSess = typeof target === 'object';
+    const path = isSess
+      ? `/public/space-session/${encodeURIComponent(target.sessionOrgSlug)}/updates/${encodeURIComponent(updateId)}/viewed`
+      : `/r/${encodeURIComponent(target)}/updates/${encodeURIComponent(updateId)}/viewed`;
+    return request<{ success: boolean; recorded: boolean; openedAt?: string | null; viewedAt?: string | null; acknowledgedAt?: string | null; cancelledRecallJobs?: number }>(
+      path,
+      {
+        method: 'POST',
+        ...(isSess ? { credentials: 'include' as const } : {}),
+        headers: { 'Content-Type': 'application/json', ...(isSess ? { 'X-Requested-With': 'viyaan-space' } : {}) },
+        body: '{}',
+      },
       'Unable to mark update viewed.'
+    );
+  },
+  async markPublicSpaceUpdateAcknowledge(target: string | { sessionOrgSlug: string }, updateId: string) {
+    const isSess = typeof target === 'object';
+    const path = isSess
+      ? `/public/space-session/${encodeURIComponent(target.sessionOrgSlug)}/updates/${encodeURIComponent(updateId)}/acknowledge`
+      : `/r/${encodeURIComponent(target)}/updates/${encodeURIComponent(updateId)}/acknowledge`;
+    return request<{ success: boolean; recorded: boolean; openedAt?: string | null; viewedAt?: string | null; acknowledgedAt?: string | null; cancelledRecallJobs?: number }>(
+      path,
+      {
+        method: 'POST',
+        ...(isSess ? { credentials: 'include' as const } : {}),
+        headers: { 'Content-Type': 'application/json', ...(isSess ? { 'X-Requested-With': 'viyaan-space' } : {}) },
+        body: '{}',
+      },
+      'Unable to acknowledge update.'
+    );
+  },
+  async getBusinessUpdateEngagementFunnel(updateId: string) {
+    return request<{ success: boolean; funnel: any }>(
+      `/crm/updates/${encodeURIComponent(updateId)}/engagement-funnel`,
+      { headers: getCrmHeaders() },
+      'Unable to load update engagement funnel.'
+    );
+  },
+  async getBusinessUpdateChannelReadiness() {
+    return request<{
+      success: boolean;
+      readiness: {
+        webPush: { ready: boolean; detail: string };
+        email: { ready: boolean; detail: string };
+        whatsapp: { ready: boolean; detail: string };
+        sms: { ready: boolean; detail: string };
+      };
+    }>(
+      '/crm/updates/channel-readiness',
+      { headers: getCrmHeaders() },
+      'Unable to check communication channel readiness.'
     );
   },
   // Universal Business Update Publishing APIs (/api/crm/updates/*)

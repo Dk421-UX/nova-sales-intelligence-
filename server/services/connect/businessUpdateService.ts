@@ -96,6 +96,7 @@ export interface BusinessUpdateRecord {
   materializationCursor?: number;
   materializationTotal?: number;
   materializationStatus?: string;
+  recallPolicy?: Record<string, unknown> | null;
   createdBy: string;
   createdAt: string;
   updatedAt: string;
@@ -114,7 +115,9 @@ export interface BusinessUpdateDeliveryRecord {
   outboxMessageId: string | null;
   providerMessageId: string | null;
   errorMessage: string | null;
+  openedAt?: string | null;
   viewedAt: string | null;
+  acknowledgedAt?: string | null;
   createdAt: string;
   updatedAt: string;
 }
@@ -160,6 +163,7 @@ function mapUpdateRow(r: any): BusinessUpdateRecord {
     materializationCursor: Number(r.materialization_cursor || 0),
     materializationTotal: Number(r.materialization_total || 0),
     materializationStatus: String(r.materialization_status || 'IDLE'),
+    recallPolicy: parseJsonSafe<Record<string, unknown>>(r.recall_policy_json, {}),
     createdBy: String(r.created_by || 'system'),
     createdAt: String(r.created_at),
     updatedAt: String(r.updated_at),
@@ -180,7 +184,9 @@ function mapDeliveryRow(r: any): BusinessUpdateDeliveryRecord {
     outboxMessageId: r.outbox_message_id ?? null,
     providerMessageId: r.provider_message_id ?? null,
     errorMessage: r.error_message ?? null,
-    viewedAt: r.viewed_at ?? null,
+    openedAt: r.opened_at ? String(r.opened_at) : null,
+    viewedAt: r.viewed_at ? String(r.viewed_at) : null,
+    acknowledgedAt: r.acknowledged_at ? String(r.acknowledged_at) : null,
     createdAt: String(r.created_at),
     updatedAt: String(r.updated_at),
   };
@@ -697,6 +703,7 @@ export const businessUpdateService = {
       scheduledAt?: string | null;
       expiresAt?: string | null;
       idempotencyKey?: string | null;
+      recallPolicy?: Record<string, unknown> | null;
     }
   ): Promise<BusinessUpdateRecord> {
     assertStaffContext(ctx);
@@ -768,20 +775,21 @@ export const businessUpdateService = {
             return mapUpdateRow(existing.rows[0]);
           }
         }
+        const recallPolicyJson = JSON.stringify(input.recallPolicy || {});
         let res: any;
         try {
-          await db.query(`SAVEPOINT sp_bupd_create_s3b`);
+          await db.query(`SAVEPOINT sp_bupd_create_s45`);
           res = await db.query(
             `INSERT INTO business_updates (
                id, organization_id, title, message, category, image_url, attachment_url, attachment_name,
                audience_rule, target_customer_id, target_customer_ids_json, target_segment_id,
                target_project_id, target_location, routing_mode, destination_url, channels_json,
-               template_id, status, scheduled_at, expires_at, created_by, created_at, updated_at
+               template_id, status, scheduled_at, expires_at, recall_policy_json, created_by, created_at, updated_at
              ) VALUES (
                $1, $2::uuid, $3, $4, $5, $6, $7, $8,
                $9, $10, $11::jsonb, $12,
                $13, $14, $15, $16, $17::jsonb,
-               $18, $19, $20::timestamptz, $21::timestamptz, $22, $23::timestamptz, $23::timestamptz
+               $18, $19, $20::timestamptz, $21::timestamptz, $22::jsonb, $23, $24::timestamptz, $24::timestamptz
              )
              ON CONFLICT (id) DO NOTHING
              RETURNING *`,
@@ -807,48 +815,96 @@ export const businessUpdateService = {
               initialStatus,
               input.scheduledAt ?? null,
               input.expiresAt ?? null,
+              recallPolicyJson,
               actor,
               now,
             ]
           );
-          await db.query(`RELEASE SAVEPOINT sp_bupd_create_s3b`);
-        } catch (err: any) {
-          if (err?.code !== '42703') throw err;
-          await db.query(`ROLLBACK TO SAVEPOINT sp_bupd_create_s3b`);
-          res = await db.query(
-            `INSERT INTO business_updates (
-               id, organization_id, title, message, category, image_url, attachment_url, attachment_name,
-               audience_rule, target_customer_id, target_project_id, target_location, channels_json,
-               template_id, status, scheduled_at, expires_at, created_by, created_at, updated_at
-             ) VALUES (
-               $1, $2::uuid, $3, $4, $5, $6, $7, $8,
-               $9, $10, $11, $12, $13::jsonb,
-               $14, $15, $16::timestamptz, $17::timestamptz, $18, $19::timestamptz, $19::timestamptz
-             )
-             ON CONFLICT (id) DO NOTHING
-             RETURNING *`,
-            [
-              id,
-              ctx.organizationId,
-              input.title.trim().slice(0, 200),
-              input.message.trim().slice(0, 4000),
-              input.category || 'ANNOUNCEMENT',
-              safeImageUrl,
-              input.attachmentUrl ?? null,
-              input.attachmentName ?? null,
-              effectiveAudienceRule,
-              input.targetCustomerId ?? null,
-              input.targetProjectId ?? null,
-              input.targetLocation ?? null,
-              JSON.stringify(channels),
-              input.templateId ?? null,
-              initialStatus,
-              input.scheduledAt ?? null,
-              input.expiresAt ?? null,
-              actor,
-              now,
-            ]
-          );
+          await db.query(`RELEASE SAVEPOINT sp_bupd_create_s45`);
+        } catch (err45: any) {
+          if (err45?.code !== '42703') throw err45;
+          await db.query(`ROLLBACK TO SAVEPOINT sp_bupd_create_s45`);
+          try {
+            await db.query(`SAVEPOINT sp_bupd_create_s3b`);
+            res = await db.query(
+              `INSERT INTO business_updates (
+                 id, organization_id, title, message, category, image_url, attachment_url, attachment_name,
+                 audience_rule, target_customer_id, target_customer_ids_json, target_segment_id,
+                 target_project_id, target_location, routing_mode, destination_url, channels_json,
+                 template_id, status, scheduled_at, expires_at, created_by, created_at, updated_at
+               ) VALUES (
+                 $1, $2::uuid, $3, $4, $5, $6, $7, $8,
+                 $9, $10, $11::jsonb, $12,
+                 $13, $14, $15, $16, $17::jsonb,
+                 $18, $19, $20::timestamptz, $21::timestamptz, $22, $23::timestamptz, $23::timestamptz
+               )
+               ON CONFLICT (id) DO NOTHING
+               RETURNING *`,
+              [
+                id,
+                ctx.organizationId,
+                input.title.trim().slice(0, 200),
+                input.message.trim().slice(0, 4000),
+                input.category || 'ANNOUNCEMENT',
+                safeImageUrl,
+                input.attachmentUrl ?? null,
+                input.attachmentName ?? null,
+                effectiveAudienceRule,
+                input.targetCustomerId ?? null,
+                JSON.stringify(targetCustomerIds),
+                input.targetSegmentId ?? null,
+                input.targetProjectId ?? null,
+                input.targetLocation ?? null,
+                routingMode,
+                safeDestUrl,
+                JSON.stringify(channels),
+                input.templateId ?? null,
+                initialStatus,
+                input.scheduledAt ?? null,
+                input.expiresAt ?? null,
+                actor,
+                now,
+              ]
+            );
+            await db.query(`RELEASE SAVEPOINT sp_bupd_create_s3b`);
+          } catch (err: any) {
+            if (err?.code !== '42703') throw err;
+            await db.query(`ROLLBACK TO SAVEPOINT sp_bupd_create_s3b`);
+            res = await db.query(
+              `INSERT INTO business_updates (
+                 id, organization_id, title, message, category, image_url, attachment_url, attachment_name,
+                 audience_rule, target_customer_id, target_project_id, target_location, channels_json,
+                 template_id, status, scheduled_at, expires_at, created_by, created_at, updated_at
+               ) VALUES (
+                 $1, $2::uuid, $3, $4, $5, $6, $7, $8,
+                 $9, $10, $11, $12, $13::jsonb,
+                 $14, $15, $16::timestamptz, $17::timestamptz, $18, $19::timestamptz, $19::timestamptz
+               )
+               ON CONFLICT (id) DO NOTHING
+               RETURNING *`,
+              [
+                id,
+                ctx.organizationId,
+                input.title.trim().slice(0, 200),
+                input.message.trim().slice(0, 4000),
+                input.category || 'ANNOUNCEMENT',
+                safeImageUrl,
+                input.attachmentUrl ?? null,
+                input.attachmentName ?? null,
+                effectiveAudienceRule,
+                input.targetCustomerId ?? null,
+                input.targetProjectId ?? null,
+                input.targetLocation ?? null,
+                JSON.stringify(channels),
+                input.templateId ?? null,
+                initialStatus,
+                input.scheduledAt ?? null,
+                input.expiresAt ?? null,
+                actor,
+                now,
+              ]
+            );
+          }
         }
         if (!res.rows[0]) {
           const existing = await db.query(
@@ -876,8 +932,8 @@ export const businessUpdateService = {
          id, organization_id, title, message, category, image_url, attachment_url, attachment_name,
          audience_rule, target_customer_id, target_customer_ids_json, target_segment_id,
          target_project_id, target_location, routing_mode, destination_url, channels_json,
-         template_id, status, scheduled_at, expires_at, created_by, created_at, updated_at
-       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         template_id, status, scheduled_at, expires_at, recall_policy_json, created_by, created_at, updated_at
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
        ON CONFLICT(id) DO NOTHING`
     ).run(
       id,
@@ -885,7 +941,7 @@ export const businessUpdateService = {
       input.title.trim().slice(0, 200),
       input.message.trim().slice(0, 4000),
       input.category || 'ANNOUNCEMENT',
-      input.imageUrl ?? null,
+      safeImageUrl,
       input.attachmentUrl ?? null,
       input.attachmentName ?? null,
       effectiveAudienceRule,
@@ -901,6 +957,7 @@ export const businessUpdateService = {
       initialStatus,
       input.scheduledAt ?? null,
       input.expiresAt ?? null,
+      JSON.stringify(input.recallPolicy || {}),
       actor,
       now,
       now
@@ -1487,7 +1544,20 @@ export const businessUpdateService = {
           outboxMessageId: null,
           errorMessage: null,
         });
-        if (psInserted) personalSpaceDelivered++;
+        if (psInserted) {
+          personalSpaceDelivered++;
+          if (upd.recallPolicy && (upd.recallPolicy as any).enabled) {
+            try {
+              const { updateRecallService } = await import('./updateRecallService.ts');
+              await updateRecallService.scheduleRecallsForUpdate({
+                organizationId: ctx.organizationId,
+                updateId: upd.id,
+                customerIds: [c.id],
+                policyRaw: upd.recallPolicy,
+              });
+            } catch {}
+          }
+        }
 
         // In-app Customer Notification record + live WebSocket notification.created broadcast
         try {
@@ -1904,6 +1974,7 @@ export const businessUpdateService = {
     totalRecipients: number;
     personalSpaceDelivered?: number;
     webPushQueued?: number;
+    recallScheduledCount?: number;
     fallbackReason?: string | null;
     materializationStatus: 'QUEUED' | 'COMPLETED';
     materializationCursor: number;
@@ -2276,6 +2347,20 @@ export const businessUpdateService = {
         }
       } catch {}
 
+      let recallScheduledCount = 0;
+      if (existingUpdate.recallPolicy && (existingUpdate.recallPolicy as any).enabled) {
+        try {
+          const { updateRecallService } = await import('./updateRecallService.ts');
+          const rRes = await updateRecallService.scheduleRecallsForUpdate({
+            organizationId: ctx.organizationId,
+            updateId: persistedUpdate.id,
+            customerIds: [customerRecord.id],
+            policyRaw: existingUpdate.recallPolicy,
+          });
+          recallScheduledCount = rRes.scheduledCount;
+        } catch {}
+      }
+
       console.info('[BusinessUpdate] Individual update published', {
         correlationId,
         organizationId: ctx.organizationId,
@@ -2283,6 +2368,7 @@ export const businessUpdateService = {
         notificationId: emitted.notification.id,
         outboxMessageId: emitted.notification.outboxMessageId,
         webPushQueued: emitted.webPushQueued,
+        recallScheduledCount,
       });
 
       return {
@@ -2297,6 +2383,7 @@ export const businessUpdateService = {
         totalRecipients: 1,
         personalSpaceDelivered: 1,
         webPushQueued: emitted.queuedDeviceCount ?? (emitted.webPushQueued ? 1 : 0),
+        recallScheduledCount,
         fallbackReason: emitted.fallbackReason || null,
         materializationStatus: 'COMPLETED',
         materializationCursor: 1,
@@ -2676,7 +2763,20 @@ export const businessUpdateService = {
         outboxMessageId: null,
         errorMessage: null,
       });
-      if (psInserted) personalSpaceDelivered++;
+      if (psInserted) {
+        personalSpaceDelivered++;
+        if (upd.recallPolicy && (upd.recallPolicy as any).enabled) {
+          try {
+            const { updateRecallService } = await import('./updateRecallService.ts');
+            await updateRecallService.scheduleRecallsForUpdate({
+              organizationId: ctx.organizationId,
+              updateId: upd.id,
+              customerIds: [c.id],
+              policyRaw: upd.recallPolicy,
+            });
+          } catch {}
+        }
+      }
 
       const prefs = await universalCommEngine.getNotificationPreferences(ctx, c.id);
       const [activeSubs, activeFcmTokens] = upd.channels.includes('WEB_PUSH')

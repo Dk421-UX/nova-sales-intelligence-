@@ -43,6 +43,11 @@ import {
 } from '../services/tenant/sessionStore.ts';
 import { config } from '../config.ts';
 import {
+  clearTenantBrandLogo,
+  uploadAndPersistTenantBrandLogo,
+  validateAndMergeBrandingUpdate,
+} from '../services/branding/tenantBrandingService.ts';
+import {
   assertNoPrivilegeEscalation,
   invalidateTenantContextCache,
   listOrganizationMembers,
@@ -475,9 +480,17 @@ saasRouter.patch('/workspaces/:organizationId/config', authenticateToken, withSa
   try {
     const orgId = req.tenantContext!.organizationId;
     if (isPostgresEnabled()) {
+      let mergedBranding: Record<string, unknown> | undefined = undefined;
+      if (req.body.branding !== undefined) {
+        const curRes = await withPostgresTransaction({ readOnly: true, tenantContext: req.tenantContext }, async db => {
+          const r = await db.query<{ branding: any }>(`SELECT branding FROM organization_settings WHERE organization_id = $1::uuid LIMIT 1`, [orgId]);
+          return r.rows[0]?.branding || {};
+        });
+        mergedBranding = validateAndMergeBrandingUpdate(curRes, req.body.branding as Record<string, unknown>);
+      }
       await updateOrganizationSettings(orgId, {
         displayName: req.body.displayName,
-        branding: req.body.branding,
+        branding: mergedBranding,
         publicCatalogEnabled: req.body.publicCatalogEnabled,
         locale: req.body.locale,
         timezone: req.body.timezone,
@@ -489,7 +502,7 @@ saasRouter.patch('/workspaces/:organizationId/config', authenticateToken, withSa
         req.body.country !== undefined ||
         req.body.enabledModules !== undefined
       ) {
-        await withPostgresTransaction({}, async db => {
+        await withPostgresTransaction({ tenantContext: req.tenantContext }, async db => {
           await db.query(
             `UPDATE organization_settings
              SET business_category = COALESCE($2, business_category),
@@ -510,7 +523,7 @@ saasRouter.patch('/workspaces/:organizationId/config', authenticateToken, withSa
           );
         });
       }
-      return res.json({ success: true });
+      return res.json({ success: true, branding: mergedBranding });
     }
 
     const db = getDb();
@@ -519,7 +532,10 @@ saasRouter.patch('/workspaces/:organizationId/config', authenticateToken, withSa
       db.prepare(`UPDATE saas_organizations SET display_name = ?, updated_at = ? WHERE id = ?`).run(req.body.displayName, now, orgId);
     }
     const existing = db.prepare(`SELECT * FROM saas_organization_settings WHERE organization_id = ?`).get(orgId) as any;
-    const nextBranding = req.body.branding !== undefined ? req.body.branding : JSON.parse(existing?.branding || '{}');
+    const nextBranding =
+      req.body.branding !== undefined
+        ? validateAndMergeBrandingUpdate(existing?.branding || '{}', req.body.branding as Record<string, unknown>)
+        : JSON.parse(existing?.branding || '{}');
     const nextPublic = req.body.publicCatalogEnabled !== undefined ? (req.body.publicCatalogEnabled ? 1 : 0) : existing?.public_catalog_enabled;
     const nextCat = req.body.businessCategory ?? existing?.business_category ?? 'real_estate';
     const nextBusinessEmail = req.body.businessEmail !== undefined ? req.body.businessEmail : (existing?.business_email ?? null);
@@ -531,13 +547,13 @@ saasRouter.patch('/workspaces/:organizationId/config', authenticateToken, withSa
        SET branding = ?, public_catalog_enabled = ?, business_category = ?, business_email = ?, contact_phone = ?, country = ?, enabled_modules = ?, updated_at = ?
        WHERE organization_id = ?`
     ).run(JSON.stringify(nextBranding), nextPublic, nextCat, nextBusinessEmail, nextContactPhone, nextCountry, JSON.stringify(nextModules), now, orgId);
-    return res.json({ success: true });
+    return res.json({ success: true, branding: nextBranding });
   } catch (err) {
     handleSaasError(res, err, 'Failed to update workspace configuration.');
   }
 });
 
-// Private, Organization-Isolated Company Logo Upload / Fetch / Delete
+// Organization-Isolated Company Logo Upload / Fetch / Delete (durable public brand assets + PWA/notification icon derivatives)
 saasRouter.post(
   '/workspaces/:organizationId/logo',
   authenticateToken,
@@ -549,6 +565,14 @@ saasRouter.post(
       if (!req.file?.buffer) {
         return res.status(400).json({ error: 'Logo image file is required.', code: 'LOGO_REQUIRED' });
       }
+      // 1. Store durable public brand logo + 192x192 / 512x512 / maskable 512x512 PNG icons
+      //    (fails explicitly in production if durable object storage is unavailable; never silently falls back).
+      const publicBrandAssets = await uploadAndPersistTenantBrandLogo({
+        organizationId: orgId,
+        buffer: req.file.buffer,
+      });
+
+      // 2. Preserve existing private workspace logo key for staff preview compatibility
       const previousKey = await getWorkspaceLogoKey(orgId);
       const stored = await putTenantLogoObject({ organizationId: orgId, buffer: req.file.buffer });
       await setWorkspaceLogoKey(orgId, stored.storageKey);
@@ -559,11 +583,23 @@ saasRouter.post(
           // Best-effort cleanup of replaced logo
         }
       }
-      res.status(201).json({ success: true, hasLogo: true, mimeType: stored.mimeType, sizeBytes: stored.sizeBytes });
+      res.status(201).json({
+        success: true,
+        hasLogo: true,
+        mimeType: stored.mimeType,
+        sizeBytes: stored.sizeBytes,
+        publicBrandAssets,
+      });
     } catch (err: any) {
       const message = err instanceof Error ? err.message : 'Failed to upload company logo.';
-      const status = message.includes('Invalid logo') || message.includes('exceeds') || message.includes('empty') ? 400 : 500;
-      res.status(status).json({ error: message });
+      const isValidation =
+        message.includes('Invalid logo') ||
+        message.includes('Unsupported branding image') ||
+        message.includes('exceeds') ||
+        message.includes('empty');
+      const isStorageUnavailable = message.includes('Durable company logo storage') || message.includes('Durable object storage');
+      const status = isValidation ? 400 : isStorageUnavailable ? 503 : 500;
+      res.status(status).json({ error: message, code: isStorageUnavailable ? 'BRANDING_STORAGE_UNAVAILABLE' : undefined });
     }
   }
 );
@@ -604,6 +640,7 @@ saasRouter.delete(
           // Best-effort delete
         }
       }
+      await clearTenantBrandLogo(orgId).catch(() => {});
       await setWorkspaceLogoKey(orgId, null);
       res.json({ success: true, hasLogo: false });
     } catch (err) {

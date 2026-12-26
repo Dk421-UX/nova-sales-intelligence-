@@ -11,6 +11,7 @@ import { isPostgresEnabled } from '../db/postgres/pool.ts';
 import { PublicContext, publicWorkspaceRepository } from '../repositories/index.ts';
 import { tenantDomainService } from '../services/tenantDomainService.ts';
 import { TenantDomainError } from '../services/tenant/types.ts';
+import { tenantPwaPublicRouter } from './spaceSessionApi.ts';
 
 export const publicRouter = Router();
 
@@ -287,6 +288,9 @@ publicRouter.get(
     }
   }
 );
+
+// Multi-tenant public branding, dynamic PWA manifest, initial HTML shell & HttpOnly customer device sessions
+publicRouter.use(tenantPwaPublicRouter);
 
 publicRouter.use(resolvePublicWorkspace);
 

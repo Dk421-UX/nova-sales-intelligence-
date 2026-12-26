@@ -461,6 +461,7 @@ export function buildFcmWebPushMessage(input: {
   token: string;
   title: string;
   body: string;
+  companyName?: string | null;
   url?: string | null;
   icon?: string | null;
   badge?: string | null;
@@ -474,14 +475,18 @@ export function buildFcmWebPushMessage(input: {
   telemetryToken?: string | null;
 }): FcmMessage {
   const safePath = sanitizeSameOriginDeepLink(input.url);
-  const safeIcon = sanitizePublicNotificationIconUrl(input.icon || DEFAULT_PUBLIC_NOTIFICATION_ICON);
+  const safeIconRaw = sanitizePublicNotificationIconUrl(input.icon || DEFAULT_PUBLIC_NOTIFICATION_ICON);
   const safeBadge = sanitizePublicNotificationIconUrl(input.badge || DEFAULT_PUBLIC_NOTIFICATION_BADGE);
   const safeImageRaw = sanitizePublicNotificationImageUrl(input.image);
   const canonicalHttpsOrigin =
     config.publicAppUrl && /^https:\/\//i.test(config.publicAppUrl) && !/localhost|127\.0\.0\.1/i.test(config.publicAppUrl)
       ? config.publicAppUrl.replace(/\/+$/, '')
       : null;
-  // Resolve relative public-media paths against canonical HTTPS origin so Android Chrome can fetch reliably
+  // Resolve relative public brand/media paths against canonical HTTPS origin so Android Chrome can fetch reliably
+  const safeIcon =
+    safeIconRaw.startsWith('/') && canonicalHttpsOrigin && safeIconRaw.startsWith('/api/public/brand-assets/')
+      ? `${canonicalHttpsOrigin}${safeIconRaw}`
+      : safeIconRaw;
   const safeImage =
     safeImageRaw && safeImageRaw.startsWith('/') && canonicalHttpsOrigin
       ? `${canonicalHttpsOrigin}${safeImageRaw}`
@@ -490,7 +495,12 @@ export function buildFcmWebPushMessage(input: {
     typeof input.actionTitle === 'string' && input.actionTitle.trim()
       ? input.actionTitle.trim().slice(0, 40)
       : 'Open Space';
-  const safeTitle = truncateUnicodeSafe(input.title || 'VIYAAN AI Notification', MAX_FCM_TITLE_CODEPOINTS) || 'VIYAAN AI Notification';
+  const safeCompanyName =
+    typeof input.companyName === 'string' && input.companyName.trim()
+      ? input.companyName.trim().slice(0, 80)
+      : '';
+  const fallbackTitle = safeCompanyName ? `${safeCompanyName} Update` : 'VIYAAN AI Notification';
+  const safeTitle = truncateUnicodeSafe(input.title || fallbackTitle, MAX_FCM_TITLE_CODEPOINTS) || fallbackTitle;
   let safeBody = truncateUnicodeSafe(input.body || 'You have a new update in your personal space.', MAX_FCM_BODY_CODEPOINTS) || 'You have a new update in your personal space.';
   const ts =
     typeof input.timestamp === 'number' && Number.isFinite(input.timestamp) && input.timestamp > 0
@@ -513,6 +523,7 @@ export function buildFcmWebPushMessage(input: {
       timestamp: String(ts),
       requireInteraction: input.requireInteraction ? 'true' : 'false',
     };
+    if (safeCompanyName) out.companyName = safeCompanyName;
     if (safeImage) out.image = safeImage;
     if (safeTag) out.tag = safeTag;
     if (safeNotifId) out.notificationId = safeNotifId;
@@ -1094,6 +1105,7 @@ export const fcmPushService = {
     customerId?: string | null;
     title: string;
     body: string;
+    companyName?: string | null;
     url?: string | null;
     icon?: string | null;
     badge?: string | null;
@@ -1130,6 +1142,7 @@ export const fcmPushService = {
       token: tokenRec.token,
       title: input.title,
       body: input.body,
+      companyName: input.companyName,
       url: input.url,
       icon: input.icon,
       badge: input.badge,

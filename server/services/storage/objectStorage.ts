@@ -508,3 +508,208 @@ export function getLocalPublicNotificationImage(
   if (!detected) return null;
   return { buffer, mimeType: detected.mimeType };
 }
+
+// =========================================================================
+// PUBLIC MULTI-TENANT COMPANY BRANDING ASSET STORAGE (DURABLE OBJECT STORE)
+// =========================================================================
+export const PUBLIC_TENANT_BRANDING_BUCKET = 'public-tenant-branding';
+export type TenantBrandAssetKind = 'logo' | 'icon192' | 'icon512' | 'maskable512' | 'badge';
+const SAFE_PUBLIC_BRAND_FILENAME_RE = /^(?:logo|icon192|icon512|maskable512|badge)-[a-f0-9]{24}\.(?:png|jpg|webp)$/;
+
+function getLocalPublicBrandAssetsRoot(): string {
+  return path.resolve(config.uploadsDir, '..', 'public_tenant_branding');
+}
+
+async function ensurePublicTenantBrandingBucket(): Promise<boolean> {
+  if (!isSupabaseConfigured()) return false;
+  const supabase = getSupabaseAdmin();
+  if (!supabase) return false;
+  const { data: buckets, error } = await supabase.storage.listBuckets();
+  if (error) {
+    throw new Error(`Unable to inspect Supabase branding storage buckets: ${error.message}`);
+  }
+  if (!(buckets || []).some(b => b.name === PUBLIC_TENANT_BRANDING_BUCKET)) {
+    const { error: createErr } = await supabase.storage.createBucket(PUBLIC_TENANT_BRANDING_BUCKET, {
+      public: true,
+      fileSizeLimit: MAX_LOGO_FILE_BYTES,
+      allowedMimeTypes: ['image/png', 'image/jpeg', 'image/webp'],
+    });
+    if (createErr && !createErr.message?.toLowerCase().includes('already exists')) {
+      throw new Error(`Unable to provision public tenant branding bucket: ${createErr.message}`);
+    }
+  }
+  return true;
+}
+
+/**
+ * Stores a validated, content-addressed public company branding asset (logo / PWA icon / badge).
+ * Strict durability guarantee: in production (unless BRANDING_STORAGE_DRIVER=local is explicitly
+ * opted in), Supabase Storage failures throw rather than silently falling back to ephemeral disk.
+ */
+export async function putPublicTenantBrandAsset(input: {
+  organizationId: string;
+  kind: TenantBrandAssetKind;
+  buffer: Buffer;
+}): Promise<{
+  provider: 'supabase-public' | 'local-dev';
+  publicUrl: string;
+  storageKey: string;
+  filename: string;
+  mimeType: 'image/png' | 'image/jpeg' | 'image/webp';
+  sizeBytes: number;
+  sha256: string;
+}> {
+  if (!input.buffer || input.buffer.length === 0) {
+    throw new Error('Branding image file is empty.');
+  }
+  if (input.buffer.length > MAX_LOGO_FILE_BYTES) {
+    throw new Error('Branding image exceeds maximum size of 2 MB.');
+  }
+  const detected = detectValidLogoImageType(input.buffer);
+  if (!detected) {
+    throw new Error('Unsupported branding image format. Only PNG, JPEG, and WebP are permitted (SVG/HTML blocked).');
+  }
+
+  const safeOrg = sanitizeSegment(input.organizationId);
+  const sha256 = crypto.createHash('sha256').update(input.buffer).digest('hex');
+  const filename = `${input.kind}-${sha256.slice(0, 24)}${detected.ext}`;
+  const storageKey = `org/${safeOrg}/brand/${filename}`;
+
+  const explicitLocalDriver = process.env.BRANDING_STORAGE_DRIVER === 'local';
+  const requireDurableStore = config.nodeEnv === 'production' && !explicitLocalDriver;
+  const shouldUseSupabase = isSupabaseConfigured() && config.nodeEnv !== 'test' && !explicitLocalDriver;
+
+  if (shouldUseSupabase) {
+    const supabase = getSupabaseAdmin();
+    if (!supabase) {
+      if (requireDurableStore) {
+        throw new Error('Durable Supabase branding storage client is not initialized.');
+      }
+    } else {
+      try {
+        let uploadRes = await supabase.storage
+          .from(PUBLIC_TENANT_BRANDING_BUCKET)
+          .upload(storageKey, input.buffer, {
+            contentType: detected.mimeType,
+            cacheControl: '31536000',
+            upsert: true,
+          });
+        if (uploadRes.error && /not found|does not exist/i.test(uploadRes.error.message || '')) {
+          await ensurePublicTenantBrandingBucket();
+          uploadRes = await supabase.storage
+            .from(PUBLIC_TENANT_BRANDING_BUCKET)
+            .upload(storageKey, input.buffer, {
+              contentType: detected.mimeType,
+              cacheControl: '31536000',
+              upsert: true,
+            });
+        }
+        if (uploadRes.error) {
+          throw new Error(`Supabase branding asset upload failed: ${uploadRes.error.message}`);
+        }
+        const { data: pubData } = supabase.storage
+          .from(PUBLIC_TENANT_BRANDING_BUCKET)
+          .getPublicUrl(storageKey);
+        if (!pubData?.publicUrl || !/^https:\/\//i.test(pubData.publicUrl)) {
+          throw new Error('Supabase branding storage did not return a valid HTTPS public URL.');
+        }
+        return {
+          provider: 'supabase-public',
+          publicUrl: pubData.publicUrl,
+          storageKey,
+          filename,
+          mimeType: detected.mimeType,
+          sizeBytes: input.buffer.length,
+          sha256,
+        };
+      } catch (err: any) {
+        if (requireDurableStore) {
+          throw new Error(
+            `Durable company logo storage unavailable (${err?.message || 'Supabase Storage error'}). Refusing ephemeral local storage in production.`
+          );
+        }
+        console.warn(
+          '[ObjectStorage] Supabase branding upload unavailable in non-production mode; using local-dev asset store:',
+          err?.message || err
+        );
+      }
+    }
+  } else if (requireDurableStore) {
+    throw new Error(
+      'Durable object storage (SUPABASE_URL + SUPABASE_SERVICE_ROLE_KEY) is required for company branding logos in production.'
+    );
+  }
+
+  const root = getLocalPublicBrandAssetsRoot();
+  const orgDir = path.resolve(root, safeOrg);
+  if (!orgDir.startsWith(root + path.sep)) {
+    throw new Error('Invalid organization brand asset directory.');
+  }
+  fs.mkdirSync(orgDir, { recursive: true });
+  const fullPath = path.resolve(orgDir, filename);
+  if (!fullPath.startsWith(orgDir + path.sep)) {
+    throw new Error('Resolved brand asset path escaped tenant directory.');
+  }
+  fs.writeFileSync(fullPath, input.buffer);
+
+  const canonicalOrigin =
+    config.publicAppUrl && /^https:\/\//i.test(config.publicAppUrl) && !/localhost|127\.0\.0\.1/i.test(config.publicAppUrl)
+      ? config.publicAppUrl.replace(/\/+$/, '')
+      : '';
+  const publicPath = `/api/public/brand-assets/${encodeURIComponent(safeOrg)}/${encodeURIComponent(filename)}`;
+
+  return {
+    provider: 'local-dev',
+    publicUrl: canonicalOrigin ? `${canonicalOrigin}${publicPath}` : publicPath,
+    storageKey,
+    filename,
+    mimeType: detected.mimeType,
+    sizeBytes: input.buffer.length,
+    sha256,
+  };
+}
+
+export function getLocalPublicTenantBrandAsset(
+  organizationId: string,
+  rawFilename: string
+): { buffer: Buffer; mimeType: 'image/png' | 'image/jpeg' | 'image/webp' } | null {
+  const safeOrg = sanitizeSegment(organizationId);
+  const filename = String(rawFilename || '').trim();
+  if (!safeOrg || !SAFE_PUBLIC_BRAND_FILENAME_RE.test(filename)) return null;
+  const root = getLocalPublicBrandAssetsRoot();
+  const orgDir = path.resolve(root, safeOrg);
+  const fullPath = path.resolve(orgDir, filename);
+  if (!orgDir.startsWith(root + path.sep) || !fullPath.startsWith(orgDir + path.sep) || !fs.existsSync(fullPath)) {
+    return null;
+  }
+  const buffer = fs.readFileSync(fullPath);
+  const detected = detectValidLogoImageType(buffer);
+  if (!detected) return null;
+  return { buffer, mimeType: detected.mimeType };
+}
+
+export async function deletePublicTenantBrandAsset(organizationId: string, storageKey: string): Promise<boolean> {
+  const safeOrg = sanitizeSegment(organizationId);
+  const normalizedKey = String(storageKey || '').replace(/\\/g, '/').trim();
+  if (!normalizedKey.startsWith(`org/${safeOrg}/brand/`)) {
+    throw new Error('Cross-company brand asset deletion denied.');
+  }
+  let deleted = false;
+  if (isSupabaseConfigured() && config.nodeEnv !== 'test' && process.env.BRANDING_STORAGE_DRIVER !== 'local') {
+    const supabase = getSupabaseAdmin();
+    if (supabase) {
+      const { error } = await supabase.storage.from(PUBLIC_TENANT_BRANDING_BUCKET).remove([normalizedKey]);
+      if (!error) deleted = true;
+    }
+  }
+  const filename = normalizedKey.slice(`org/${safeOrg}/brand/`.length);
+  if (SAFE_PUBLIC_BRAND_FILENAME_RE.test(filename)) {
+    const root = getLocalPublicBrandAssetsRoot();
+    const fullPath = path.resolve(root, safeOrg, filename);
+    if (fullPath.startsWith(path.resolve(root, safeOrg) + path.sep) && fs.existsSync(fullPath)) {
+      fs.unlinkSync(fullPath);
+      deleted = true;
+    }
+  }
+  return deleted;
+}

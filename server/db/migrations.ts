@@ -3024,4 +3024,84 @@ export function runMigrations(db: DatabaseType = getDb()) {
     applyM47();
     console.log('[Migration] Applied: 047_customer_fcm_push_tokens');
   }
+
+  // Migration 048: Multi-Tenant Branded Customer PWA, Device Sessions,
+  // Distinct Engagement Tracking (opened/viewed/acknowledged), and Smart Recall Jobs
+  const m48Exists = db.prepare('SELECT 1 FROM schema_migrations WHERE version = 48').get();
+  if (!m48Exists) {
+    const safeAlter48 = (sql: string) => {
+      try {
+        db.exec(sql);
+      } catch {
+        // Column may already exist
+      }
+    };
+    const applyM48 = db.transaction(() => {
+      safeAlter48(`ALTER TABLE business_update_deliveries ADD COLUMN opened_at TEXT;`);
+      safeAlter48(`ALTER TABLE business_update_deliveries ADD COLUMN acknowledged_at TEXT;`);
+      safeAlter48(`ALTER TABLE business_updates ADD COLUMN recall_policy_json TEXT NOT NULL DEFAULT '{}';`);
+      db.exec(`
+        CREATE TABLE IF NOT EXISTS relationship_space_device_sessions (
+          id TEXT PRIMARY KEY,
+          organization_id TEXT NOT NULL,
+          relationship_space_id TEXT NOT NULL,
+          customer_id TEXT NOT NULL,
+          token_version INTEGER NOT NULL DEFAULT 1,
+          session_token_hash TEXT NOT NULL UNIQUE,
+          device_label TEXT,
+          user_agent_hash TEXT,
+          status TEXT NOT NULL DEFAULT 'ACTIVE',
+          expires_at TEXT NOT NULL,
+          last_seen_at TEXT NOT NULL,
+          revoked_at TEXT,
+          revoke_reason TEXT,
+          created_at TEXT NOT NULL,
+          updated_at TEXT NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS update_recall_jobs (
+          id TEXT PRIMARY KEY,
+          organization_id TEXT NOT NULL,
+          update_id TEXT NOT NULL,
+          customer_id TEXT NOT NULL,
+          step_number INTEGER NOT NULL,
+          channels_json TEXT NOT NULL DEFAULT '["WEB_PUSH","EMAIL"]',
+          stop_on TEXT NOT NULL DEFAULT 'VIEWED',
+          scheduled_for TEXT NOT NULL,
+          status TEXT NOT NULL DEFAULT 'PENDING',
+          outbox_message_id TEXT,
+          selected_channel TEXT,
+          stop_reason TEXT,
+          lease_owner TEXT,
+          lease_expires_at TEXT,
+          attempt_count INTEGER NOT NULL DEFAULT 0,
+          created_at TEXT NOT NULL,
+          updated_at TEXT NOT NULL,
+          UNIQUE (organization_id, update_id, customer_id, step_number)
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_sq_rsds_org_cust_status
+          ON relationship_space_device_sessions (organization_id, customer_id, status, expires_at DESC);
+
+        CREATE INDEX IF NOT EXISTS idx_sq_rsds_space_ver
+          ON relationship_space_device_sessions (organization_id, relationship_space_id, token_version, status);
+
+        CREATE INDEX IF NOT EXISTS idx_sq_urj_due
+          ON update_recall_jobs (status, scheduled_for);
+
+        CREATE INDEX IF NOT EXISTS idx_sq_urj_org_update_cust
+          ON update_recall_jobs (organization_id, update_id, customer_id, status);
+
+        CREATE INDEX IF NOT EXISTS idx_sq_urj_org_cust_sent
+          ON update_recall_jobs (organization_id, customer_id, status, updated_at DESC);
+      `);
+      db.prepare('INSERT INTO schema_migrations (version, name, applied_at) VALUES (?, ?, ?)').run(
+        48,
+        '048_branded_pwa_and_smart_recall',
+        new Date().toISOString()
+      );
+    });
+    applyM48();
+    console.log('[Migration] Applied: 048_branded_pwa_and_smart_recall');
+  }
 }

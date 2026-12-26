@@ -38,14 +38,31 @@ export const TeamSettingsWorkspace: React.FC<TeamSettingsWorkspaceProps> = ({
   const [inviteRole, setInviteRole] = useState('ANALYST');
   const [latestInviteToken, setLatestInviteToken] = useState<string | null>(null);
 
-  // Settings form
+  // Settings & Multi-Tenant Customer App Branding form
+  const [orgSlug, setOrgSlug] = useState('');
   const [displayName, setDisplayName] = useState('');
+  const [shortName, setShortName] = useState('');
   const [businessCategory, setBusinessCategory] = useState('real_estate');
   const [businessEmail, setBusinessEmail] = useState('');
   const [contactPhone, setContactPhone] = useState('');
+  const [websiteUrl, setWebsiteUrl] = useState('');
   const [country, setCountry] = useState('India');
   const [publicCatalogEnabled, setPublicCatalogEnabled] = useState(false);
+  const [customerAppEnabled, setCustomerAppEnabled] = useState(true);
   const [brandTagline, setBrandTagline] = useState('');
+  const [primaryColor, setPrimaryColor] = useState('#d4af37');
+  const [secondaryColor, setSecondaryColor] = useState('#1e293b');
+  const [accentColor, setAccentColor] = useState('#38bdf8');
+  const [backgroundColor, setBackgroundColor] = useState('#070b14');
+  const [themeColor, setThemeColor] = useState('#0a0d12');
+  const [publicBrandLogoUrl, setPublicBrandLogoUrl] = useState<string | null>(null);
+  const [brandStorageProvider, setBrandStorageProvider] = useState<string | null>(null);
+  const [recallEnabled, setRecallEnabled] = useState(true);
+  const [recallFirstHours, setRecallFirstHours] = useState(24);
+  const [recallSecondHours, setRecallSecondHours] = useState(72);
+  const [recallCooldownHours, setRecallCooldownHours] = useState(24);
+  const [recallMaxPer7Days, setRecallMaxPer7Days] = useState(4);
+  const [recallStopOn, setRecallStopOn] = useState<'OPENED' | 'VIEWED' | 'ACKNOWLEDGED'>('VIEWED');
   const [enabledModules, setEnabledModules] = useState<string[]>([]);
   const [logoUrl, setLogoUrl] = useState<string | null>(null);
   const [logoBusy, setLogoBusy] = useState(false);
@@ -59,13 +76,32 @@ export const TeamSettingsWorkspace: React.FC<TeamSettingsWorkspaceProps> = ({
         api.listWorkspaceMembers(organizationId).catch(() => ({ members: [] })),
         api.listWorkspaceInvitations(organizationId).catch(() => ({ invitations: [] })),
       ]);
+      const b = cfgRes.settings?.branding || {};
+      const rd = b.recallDefaults || {};
+      setOrgSlug(cfgRes.organization?.slug || '');
       setDisplayName(cfgRes.organization?.displayName || '');
+      setShortName(String(b.shortName || cfgRes.organization?.displayName || '').slice(0, 16));
       setBusinessCategory(cfgRes.settings?.businessCategory || 'real_estate');
-      setBusinessEmail(cfgRes.settings?.businessEmail || '');
-      setContactPhone(cfgRes.settings?.contactPhone || '');
+      setBusinessEmail(cfgRes.settings?.businessEmail || b.supportEmail || '');
+      setContactPhone(cfgRes.settings?.contactPhone || b.supportPhone || '');
+      setWebsiteUrl(String(b.websiteUrl || ''));
       setCountry(cfgRes.settings?.country || 'India');
       setPublicCatalogEnabled(Boolean(cfgRes.settings?.publicCatalogEnabled));
-      setBrandTagline(String(cfgRes.settings?.branding?.tagline || ''));
+      setCustomerAppEnabled(b.customerAppEnabled !== false);
+      setBrandTagline(String(b.tagline || ''));
+      setPrimaryColor(String(b.primaryColor || '#d4af37'));
+      setSecondaryColor(String(b.secondaryColor || '#1e293b'));
+      setAccentColor(String(b.accentColor || '#38bdf8'));
+      setBackgroundColor(String(b.backgroundColor || '#070b14'));
+      setThemeColor(String(b.themeColor || b.primaryColor || '#0a0d12'));
+      setPublicBrandLogoUrl(b.publicBrandAssets?.logoUrl || b.logoUrl || null);
+      setBrandStorageProvider(b.publicBrandAssets?.storageProvider || null);
+      setRecallEnabled(rd.enabled !== false);
+      setRecallFirstHours(Number(rd.firstReminderHours || 24));
+      setRecallSecondHours(Number(rd.secondReminderHours || 72));
+      setRecallCooldownHours(Number(rd.cooldownHours || 24));
+      setRecallMaxPer7Days(Number(rd.maxPer7Days || 4));
+      setRecallStopOn(rd.stopOn === 'OPENED' || rd.stopOn === 'ACKNOWLEDGED' ? rd.stopOn : 'VIEWED');
       setEnabledModules(cfgRes.settings?.enabledModules || ALL_MODULES.map(m => m.key));
       setMembers(memRes.members || []);
       setInvitations(invRes.invitations || []);
@@ -186,7 +222,28 @@ export const TeamSettingsWorkspace: React.FC<TeamSettingsWorkspaceProps> = ({
         contactPhone: contactPhone.trim() || null,
         country,
         publicCatalogEnabled,
-        branding: { brandName: displayName.trim(), tagline: brandTagline.trim() },
+        branding: {
+          brandName: displayName.trim(),
+          shortName: (shortName.trim() || displayName.trim()).slice(0, 16),
+          tagline: brandTagline.trim(),
+          primaryColor,
+          secondaryColor,
+          accentColor,
+          backgroundColor,
+          themeColor,
+          supportEmail: businessEmail.trim() || null,
+          supportPhone: contactPhone.trim() || null,
+          websiteUrl: websiteUrl.trim() || null,
+          customerAppEnabled,
+          recallDefaults: {
+            enabled: recallEnabled,
+            firstReminderHours: recallFirstHours,
+            secondReminderHours: recallSecondHours,
+            cooldownHours: recallCooldownHours,
+            maxPer7Days: recallMaxPer7Days,
+            stopOn: recallStopOn,
+          },
+        },
         enabledModules,
       });
       setSuccessMsg('Company settings saved.');
@@ -410,6 +467,118 @@ export const TeamSettingsWorkspace: React.FC<TeamSettingsWorkspaceProps> = ({
             <div>
               <label style={{ display: 'block', fontSize: '0.78rem', color: 'var(--text-secondary)', marginBottom: '0.35rem' }}>Company Tagline</label>
               <input type="text" value={brandTagline} onChange={e => setBrandTagline(e.target.value)} style={{ width: '100%' }} />
+            </div>
+            <div>
+              <label style={{ display: 'block', fontSize: '0.78rem', color: 'var(--text-secondary)', marginBottom: '0.35rem' }}>App Short Name (Home Screen, max 16 chars)</label>
+              <input type="text" maxLength={16} value={shortName} onChange={e => setShortName(e.target.value)} placeholder="Nova Space" style={{ width: '100%' }} />
+            </div>
+            <div>
+              <label style={{ display: 'block', fontSize: '0.78rem', color: 'var(--text-secondary)', marginBottom: '0.35rem' }}>Website URL (HTTPS)</label>
+              <input type="url" value={websiteUrl} onChange={e => setWebsiteUrl(e.target.value)} placeholder="https://company.com" style={{ width: '100%' }} />
+            </div>
+          </div>
+
+          {/* Multi-Tenant Brand Theme Palette & Customer App Preview */}
+          <div style={{ padding: '1rem', borderRadius: 10, background: 'rgba(15,23,42,0.65)', border: '1px solid var(--border-subtle)', display: 'flex', flexDirection: 'column', gap: '0.85rem' }}>
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '0.5rem' }}>
+              <div>
+                <strong style={{ color: '#fff', fontSize: '0.9rem' }}>Customer App Branding &amp; Theme Palette</strong>
+                <div style={{ fontSize: '0.76rem', color: 'var(--text-muted)' }}>
+                  Applied dynamically to your company&apos;s Customer Relationship Space ({orgSlug ? `/s/${orgSlug}` : '/s/your-company'}), installable PWA manifest, and push notifications.
+                  {brandStorageProvider ? ` Logo store: ${brandStorageProvider}.` : ''}
+                </div>
+              </div>
+              <label style={{ display: 'inline-flex', alignItems: 'center', gap: '0.45rem', fontSize: '0.8rem', color: '#e2e8f0', cursor: 'pointer' }}>
+                <input type="checkbox" checked={customerAppEnabled} onChange={e => setCustomerAppEnabled(e.target.checked)} />
+                Enable Installable Customer App
+              </label>
+            </div>
+            <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(145px, 1fr))', gap: '0.65rem' }}>
+              {[
+                { label: 'Primary Color', val: primaryColor, set: setPrimaryColor },
+                { label: 'Secondary Color', val: secondaryColor, set: setSecondaryColor },
+                { label: 'Accent Color', val: accentColor, set: setAccentColor },
+                { label: 'Background Color', val: backgroundColor, set: setBackgroundColor },
+                { label: 'Theme / Status Bar', val: themeColor, set: setThemeColor },
+              ].map(c => (
+                <label key={c.label} style={{ display: 'flex', flexDirection: 'column', gap: '0.3rem', fontSize: '0.75rem', color: 'var(--text-secondary)' }}>
+                  {c.label}
+                  <div style={{ display: 'flex', gap: '0.4rem', alignItems: 'center' }}>
+                    <input type="color" value={/^#[0-9a-fA-F]{6}$/.test(c.val) ? c.val : '#d4af37'} onChange={e => c.set(e.target.value)} style={{ width: 34, height: 30, padding: 2, borderRadius: 6 }} />
+                    <input type="text" value={c.val} onChange={e => c.set(e.target.value)} maxLength={7} style={{ width: 88, fontSize: '0.78rem' }} />
+                  </div>
+                </label>
+              ))}
+            </div>
+            {/* Live Customer App & Push Notification Preview */}
+            <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(240px, 1fr))', gap: '0.75rem' }}>
+              <div style={{ padding: '0.85rem', borderRadius: 12, background: backgroundColor, border: `1px solid ${primaryColor}55`, borderTop: `3px solid ${primaryColor}` }}>
+                <div style={{ display: 'flex', alignItems: 'center', gap: '0.6rem' }}>
+                  {logoUrl || publicBrandLogoUrl ? (
+                    <img src={logoUrl || publicBrandLogoUrl || ''} alt="Brand preview" style={{ width: 34, height: 34, objectFit: 'contain', borderRadius: 8 }} />
+                  ) : (
+                    <div style={{ width: 34, height: 34, borderRadius: 8, background: `${primaryColor}25`, color: primaryColor, display: 'flex', alignItems: 'center', justifyContent: 'center', fontWeight: 800 }}>
+                      {(displayName || 'C').slice(0, 1).toUpperCase()}
+                    </div>
+                  )}
+                  <div>
+                    <div style={{ fontSize: '0.76rem', fontWeight: 800, color: primaryColor, letterSpacing: '0.08em', textTransform: 'uppercase' }}>{displayName || 'Company Name'}</div>
+                    <div style={{ fontSize: '0.72rem', color: '#94a3b8' }}>{brandTagline || 'Customer Relationship Space'}</div>
+                  </div>
+                </div>
+              </div>
+              <div style={{ padding: '0.85rem', borderRadius: 12, background: '#0f172a', border: '1px solid rgba(148,163,184,0.22)' }}>
+                <div style={{ fontSize: '0.68rem', color: '#94a3b8', marginBottom: 4 }}>Notification Preview (uses company icon)</div>
+                <div style={{ display: 'flex', alignItems: 'center', gap: '0.6rem' }}>
+                  <img src={logoUrl || publicBrandLogoUrl || '/viyaan-ai-logo.png'} alt="Notification icon" style={{ width: 32, height: 32, objectFit: 'contain', borderRadius: 6 }} />
+                  <div>
+                    <div style={{ fontSize: '0.8rem', fontWeight: 700, color: '#fff' }}>{displayName || 'Your Company'}</div>
+                    <div style={{ fontSize: '0.74rem', color: '#cbd5e1' }}>Your project update is ready in your personal space.</div>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          {/* Smart Recall Reminder Governance */}
+          <div style={{ padding: '1rem', borderRadius: 10, background: 'rgba(15,23,42,0.65)', border: '1px solid var(--border-subtle)', display: 'flex', flexDirection: 'column', gap: '0.75rem' }}>
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '0.5rem' }}>
+              <div>
+                <strong style={{ color: '#fff', fontSize: '0.9rem' }}>Smart Recall Engagement Defaults</strong>
+                <div style={{ fontSize: '0.76rem', color: 'var(--text-muted)' }}>
+                  Automatically reminds customers about unread updates via consented &amp; verified channels, stopping immediately when engaged.
+                </div>
+              </div>
+              <label style={{ display: 'inline-flex', alignItems: 'center', gap: '0.45rem', fontSize: '0.8rem', color: '#e2e8f0', cursor: 'pointer' }}>
+                <input type="checkbox" checked={recallEnabled} onChange={e => setRecallEnabled(e.target.checked)} />
+                Allow Smart Recall Reminders
+              </label>
+            </div>
+            <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(150px, 1fr))', gap: '0.65rem' }}>
+              <label style={{ fontSize: '0.75rem', color: 'var(--text-secondary)' }}>
+                1st Reminder (hours)
+                <input type="number" min={1} max={168} value={recallFirstHours} onChange={e => setRecallFirstHours(Number(e.target.value) || 24)} style={{ width: '100%', marginTop: 4 }} />
+              </label>
+              <label style={{ fontSize: '0.75rem', color: 'var(--text-secondary)' }}>
+                2nd Reminder (hours)
+                <input type="number" min={2} max={336} value={recallSecondHours} onChange={e => setRecallSecondHours(Number(e.target.value) || 72)} style={{ width: '100%', marginTop: 4 }} />
+              </label>
+              <label style={{ fontSize: '0.75rem', color: 'var(--text-secondary)' }}>
+                Customer Cooldown (hrs)
+                <input type="number" min={1} max={168} value={recallCooldownHours} onChange={e => setRecallCooldownHours(Number(e.target.value) || 24)} style={{ width: '100%', marginTop: 4 }} />
+              </label>
+              <label style={{ fontSize: '0.75rem', color: 'var(--text-secondary)' }}>
+                Max Reminders / 7d
+                <input type="number" min={1} max={10} value={recallMaxPer7Days} onChange={e => setRecallMaxPer7Days(Number(e.target.value) || 4)} style={{ width: '100%', marginTop: 4 }} />
+              </label>
+              <label style={{ fontSize: '0.75rem', color: 'var(--text-secondary)' }}>
+                Stop Reminders When
+                <select value={recallStopOn} onChange={e => setRecallStopOn(e.target.value as any)} style={{ width: '100%', marginTop: 4, padding: '0.45rem', background: 'var(--bg-surface-raised)', color: '#fff', border: '1px solid var(--border-medium)', borderRadius: 6 }}>
+                  <option value="OPENED">Update Opened</option>
+                  <option value="VIEWED">Update Viewed</option>
+                  <option value="ACKNOWLEDGED">Update Acknowledged</option>
+                </select>
+              </label>
             </div>
           </div>
 

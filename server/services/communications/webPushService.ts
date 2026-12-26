@@ -49,18 +49,35 @@ const MAX_WEB_PUSH_PLAINTEXT_BYTES = 3600;
  */
 export function sanitizePublicNotificationIconUrl(rawUrl?: string | null): string {
   const raw = String(rawUrl || '').trim();
-  if (!raw || /[\r\n\0]/.test(raw) || raw.length > 300) {
+  if (!raw || /[\r\n\0]/.test(raw) || raw.length > 500) {
     return DEFAULT_PUBLIC_NOTIFICATION_ICON;
   }
+  const isAllowedBrandOrMediaPath = (pathname: string) =>
+    /^\/api\/public\/brand-assets\/[A-Za-z0-9._-]{1,80}\/(?:logo|icon192|icon512|maskable512|badge)-[a-f0-9]{24}\.(?:png|jpg|webp)$/i.test(pathname) ||
+    /^\/api\/public\/notification-media\/notif-[a-f0-9]{24}\.(?:png|jpg|webp)$/i.test(pathname);
+  const isBlocked = (pathname: string) =>
+    !pathname ||
+    pathname === '/' ||
+    /\.(?:svg|svgz|html?|xhtml|js|mjs|cjs|xml|json)$/i.test(pathname) ||
+    /^\/uploads(?:\/|$)/i.test(pathname) ||
+    /^\/r(?:\/|$)/i.test(pathname) ||
+    (/^\/api(?:\/|$)/i.test(pathname) && !isAllowedBrandOrMediaPath(pathname));
+
   if (raw.startsWith('/')) {
-    if (raw.startsWith('//') || /^\/uploads(?:\/|$)/i.test(raw)) {
+    const pathOnly = raw.split(/[?#]/, 1)[0];
+    if (raw.startsWith('//') || raw.includes('..') || isBlocked(pathOnly)) {
       return DEFAULT_PUBLIC_NOTIFICATION_ICON;
     }
     return raw;
   }
   try {
-    const parsed = new URL(raw);
-    if (parsed.protocol !== 'https:' || /^\/uploads(?:\/|$)/i.test(parsed.pathname)) {
+    const safeHttps = validateOutboundUrlSyntax(raw, {
+      requireHttpsAlways: true,
+      errorCode: 'INVALID_NOTIFICATION_ICON_URL',
+      label: 'notification icon URL',
+    });
+    const parsed = new URL(safeHttps);
+    if (parsed.protocol !== 'https:' || isBlocked(parsed.pathname)) {
       return DEFAULT_PUBLIC_NOTIFICATION_ICON;
     }
     return parsed.href;
@@ -82,7 +99,8 @@ export function sanitizePublicNotificationImageUrl(rawUrl?: string | null): stri
     return null;
   }
   const isAllowedPublicMediaPath = (pathname: string) =>
-    /^\/api\/public\/notification-media\/notif-[a-f0-9]{24}\.(?:png|jpg|webp)$/i.test(pathname);
+    /^\/api\/public\/notification-media\/notif-[a-f0-9]{24}\.(?:png|jpg|webp)$/i.test(pathname) ||
+    /^\/api\/public\/brand-assets\/[A-Za-z0-9._-]{1,80}\/(?:logo|icon192|icon512|maskable512|badge)-[a-f0-9]{24}\.(?:png|jpg|webp)$/i.test(pathname);
   const isBlockedPathname = (pathname: string) =>
     !pathname ||
     pathname === '/' ||

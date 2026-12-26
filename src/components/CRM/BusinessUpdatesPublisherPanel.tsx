@@ -83,6 +83,18 @@ export const BusinessUpdatesPublisherPanel: React.FC<BusinessUpdatesPublisherPan
   const [testRecipient, setTestRecipient] = useState('');
   const [testWorking, setTestWorking] = useState(false);
 
+  // Smart Recall & verified channel readiness state
+  const [recallEnabled, setRecallEnabled] = useState(false);
+  const [recallDelayHours, setRecallDelayHours] = useState(24);
+  const [recallStopOn, setRecallStopOn] = useState<'OPENED' | 'VIEWED' | 'ACKNOWLEDGED'>('VIEWED');
+  const [channelReadiness, setChannelReadiness] = useState<{
+    webPush: { ready: boolean; detail: string };
+    email: { ready: boolean; detail: string };
+    whatsapp: { ready: boolean; detail: string };
+    sms: { ready: boolean; detail: string };
+  } | null>(null);
+  const [selectedFunnel, setSelectedFunnel] = useState<any | null>(null);
+
   // Preview, confirmation, and analytics state
   const [preview, setPreview] = useState<any | null>(null);
   const [confirmSend, setConfirmSend] = useState(false);
@@ -113,6 +125,10 @@ export const BusinessUpdatesPublisherPanel: React.FC<BusinessUpdatesPublisherPan
 
   useEffect(() => {
     void loadUpdates();
+    api
+      .getBusinessUpdateChannelReadiness()
+      .then(res => setChannelReadiness(res.readiness || null))
+      .catch(() => setChannelReadiness(null));
   }, [organizationId]);
 
   const buildPayload = (statusOverride?: 'DRAFT' | 'SCHEDULED') => {
@@ -143,6 +159,30 @@ export const BusinessUpdatesPublisherPanel: React.FC<BusinessUpdatesPublisherPan
       imageUrl: imageUrl.trim() || null,
       destinationUrl: destinationUrl.trim() || null,
       channels,
+      ...(recallEnabled
+        ? {
+            recallPolicy: {
+              enabled: true,
+              stopOn: recallStopOn,
+              steps: [{ delayHours: recallDelayHours }],
+              channels: (
+                [
+                  ...(sendWebPush ? ['WEB_PUSH'] : []),
+                  ...(sendEmail ? ['EMAIL'] : []),
+                  ...(sendWhatsApp ? ['WHATSAPP'] : []),
+                  ...(sendSms ? ['SMS'] : []),
+                ] as Array<'WEB_PUSH' | 'EMAIL' | 'WHATSAPP' | 'SMS'>
+              ).length > 0
+                ? ([
+                    ...(sendWebPush ? ['WEB_PUSH'] : []),
+                    ...(sendEmail ? ['EMAIL'] : []),
+                    ...(sendWhatsApp ? ['WHATSAPP'] : []),
+                    ...(sendSms ? ['SMS'] : []),
+                  ] as Array<'WEB_PUSH' | 'EMAIL' | 'WHATSAPP' | 'SMS'>)
+                : ['WEB_PUSH', 'EMAIL'],
+            },
+          }
+        : {}),
       ...(statusOverride ? { status: statusOverride } : {}),
       ...(statusOverride === 'SCHEDULED' && scheduledAt ? { scheduledAt: new Date(scheduledAt).toISOString() } : {}),
     };
@@ -283,8 +323,12 @@ export const BusinessUpdatesPublisherPanel: React.FC<BusinessUpdatesPublisherPan
     setAnalyticsLoadingId(updateId);
     setError(null);
     try {
-      const res = await api.getBusinessUpdateAnalytics(updateId);
+      const [res, funnelRes] = await Promise.all([
+        api.getBusinessUpdateAnalytics(updateId),
+        api.getBusinessUpdateEngagementFunnel(updateId).catch(() => null),
+      ]);
       setSelectedAnalytics(res.analytics);
+      setSelectedFunnel(funnelRes?.funnel || null);
     } catch (err: any) {
       setError(err?.message || 'Unable to load truthful campaign analytics.');
     } finally {
@@ -515,20 +559,63 @@ export const BusinessUpdatesPublisherPanel: React.FC<BusinessUpdatesPublisherPan
             <input type="checkbox" checked readOnly /> Personal Space <span style={{ color: '#34d399', fontSize: '0.7rem' }}>(Free)</span>
           </label>
           <label style={{ display: 'inline-flex', alignItems: 'center', gap: '0.35rem', cursor: 'pointer' }}>
-            <input type="checkbox" checked={sendWebPush} onChange={e => setSendWebPush(e.target.checked)} /> Browser Push <span style={{ color: '#34d399', fontSize: '0.7rem' }}>(Free)</span>
+            <input type="checkbox" checked={sendWebPush} onChange={e => setSendWebPush(e.target.checked)} /> Browser Push{' '}
+            <span style={{ color: channelReadiness?.webPush.ready === false ? '#fca5a5' : '#34d399', fontSize: '0.7rem' }}>
+              ({channelReadiness ? (channelReadiness.webPush.ready ? 'Ready' : 'Not Configured') : 'Free'})
+            </span>
           </label>
           <label style={{ display: 'inline-flex', alignItems: 'center', gap: '0.35rem', cursor: 'pointer' }}>
             <input type="checkbox" checked={sendTelegram} onChange={e => setSendTelegram(e.target.checked)} /> Telegram Bot <span style={{ color: '#34d399', fontSize: '0.7rem' }}>(Free)</span>
           </label>
           <label style={{ display: 'inline-flex', alignItems: 'center', gap: '0.35rem', cursor: 'pointer' }}>
-            <input type="checkbox" checked={sendEmail} onChange={e => setSendEmail(e.target.checked)} /> Email <span style={{ color: '#7dd3fc', fontSize: '0.7rem' }}>(Provider)</span>
+            <input type="checkbox" checked={sendEmail} onChange={e => setSendEmail(e.target.checked)} /> Email{' '}
+            <span style={{ color: channelReadiness?.email.ready ? '#6ee7b7' : '#fbbf24', fontSize: '0.7rem' }}>
+              ({channelReadiness ? (channelReadiness.email.ready ? 'Ready' : 'Not Configured') : 'Provider'})
+            </span>
           </label>
           <label style={{ display: 'inline-flex', alignItems: 'center', gap: '0.35rem', cursor: 'pointer' }}>
-            <input type="checkbox" checked={sendWhatsApp} onChange={e => setSendWhatsApp(e.target.checked)} /> WhatsApp Cloud API <span style={{ color: '#fbbf24', fontSize: '0.7rem' }}>(Paid · Opt-in)</span>
+            <input type="checkbox" checked={sendWhatsApp} onChange={e => setSendWhatsApp(e.target.checked)} /> WhatsApp Cloud API{' '}
+            <span style={{ color: channelReadiness?.whatsapp.ready ? '#6ee7b7' : '#fbbf24', fontSize: '0.7rem' }}>
+              ({channelReadiness ? (channelReadiness.whatsapp.ready ? 'Ready · Template' : 'Not Configured') : 'Paid · Opt-in'})
+            </span>
           </label>
           <label style={{ display: 'inline-flex', alignItems: 'center', gap: '0.35rem', cursor: 'pointer' }}>
-            <input type="checkbox" checked={sendSms} onChange={e => setSendSms(e.target.checked)} /> SMS (India DLT) <span style={{ color: '#fbbf24', fontSize: '0.7rem' }}>(Paid · Opt-in)</span>
+            <input type="checkbox" checked={sendSms} onChange={e => setSendSms(e.target.checked)} /> SMS (India DLT){' '}
+            <span style={{ color: channelReadiness?.sms.ready ? '#6ee7b7' : '#fbbf24', fontSize: '0.7rem' }}>
+              ({channelReadiness ? (channelReadiness.sms.ready ? 'Ready · DLT' : 'Not Configured') : 'Paid · Opt-in'})
+            </span>
           </label>
+        </div>
+
+        {/* Smart Recall Automatic Unread Follow-Up */}
+        <div style={{ padding: '0.7rem 0.85rem', borderRadius: 10, background: 'rgba(15,23,42,0.55)', border: '1px solid rgba(56,189,248,0.22)', display: 'flex', flexWrap: 'wrap', gap: '0.75rem', alignItems: 'center' }}>
+          <label style={{ display: 'inline-flex', alignItems: 'center', gap: '0.4rem', fontSize: '0.8rem', color: '#e2e8f0', fontWeight: 600, cursor: 'pointer' }}>
+            <input type="checkbox" checked={recallEnabled} onChange={e => setRecallEnabled(e.target.checked)} />
+            Smart Recall Reminder (auto-remind if unread)
+          </label>
+          {recallEnabled && (
+            <>
+              <label style={{ display: 'inline-flex', alignItems: 'center', gap: '0.35rem', fontSize: '0.76rem', color: '#cbd5e1' }}>
+                After (hrs):
+                <input
+                  type="number"
+                  min={1}
+                  max={168}
+                  value={recallDelayHours}
+                  onChange={e => setRecallDelayHours(Number(e.target.value) || 24)}
+                  style={{ width: 64 }}
+                />
+              </label>
+              <label style={{ display: 'inline-flex', alignItems: 'center', gap: '0.35rem', fontSize: '0.76rem', color: '#cbd5e1' }}>
+                Stop when:
+                <select value={recallStopOn} onChange={e => setRecallStopOn(e.target.value as any)}>
+                  <option value="OPENED">Opened</option>
+                  <option value="VIEWED">Viewed</option>
+                  <option value="ACKNOWLEDGED">Acknowledged</option>
+                </select>
+              </label>
+            </>
+          )}
         </div>
 
         {/* Bounded Test Campaign Row */}
@@ -634,7 +721,11 @@ export const BusinessUpdatesPublisherPanel: React.FC<BusinessUpdatesPublisherPan
               { label: 'Push SW Received', val: selectedAnalytics.funnel.pushSwReceived },
               { label: 'Push Display Req OK', val: selectedAnalytics.funnel.pushDisplayRequestSucceeded },
               { label: 'Notification Clicked', val: selectedAnalytics.funnel.notificationClicked },
-              { label: 'Space Viewed', val: selectedAnalytics.funnel.relationshipSpaceViewed },
+              { label: 'Opened', val: selectedFunnel ? selectedFunnel.opened : '—' },
+              { label: 'Space Viewed', val: selectedFunnel ? selectedFunnel.viewed : selectedAnalytics.funnel.relationshipSpaceViewed },
+              { label: 'Acknowledged', val: selectedFunnel ? selectedFunnel.acknowledged : '—' },
+              { label: 'Recall Pending / Sent', val: selectedFunnel ? `${selectedFunnel.recalls.pending} / ${selectedFunnel.recalls.queued}` : '—' },
+              { label: 'Recall Stopped (Engaged)', val: selectedFunnel ? selectedFunnel.recalls.cancelledByEngagement : '—' },
               { label: 'Failed / Suppressed', val: `${selectedAnalytics.funnel.failed} / ${selectedAnalytics.funnel.suppressed}` },
               { label: '30d Purchases (Corr.)', val: selectedAnalytics.funnel.postCampaignPurchases30d },
             ].map(item => (

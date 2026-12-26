@@ -8812,4 +8812,632 @@ export async function runViyaanMasterUpgradeTests(assert: AssertFn) {
       else process.env.FIREBASE_PRIVATE_KEY = prevKey;
     }
   }
+
+  // =========================================================================
+  // TEST GROUP 67: Multi-Tenant Branded Customer PWA, Secure Device Sessions & Smart Recall Engine
+  // =========================================================================
+  console.log('\n--- TEST GROUP 67: Multi-Tenant Branded Customer PWA, Device Sessions & Smart Recall ---');
+  {
+    const fsMod = await import('fs');
+    const pathMod = await import('path');
+    const vmMod = await import('vm');
+    const jwtMod = (await import('jsonwebtoken')).default;
+    const { config: appCfg } = await import('../server/config.ts');
+    const { resetRateLimitsForTests } = await import('../server/middleware/security.ts');
+    const { saasRouter } = await import('../server/routes/saasApi.ts');
+    const { publicRouter } = await import('../server/routes/publicApi.ts');
+    const { publicRelationshipRouter } = await import('../server/routes/relationshipApi.ts');
+    const { businessUpdateRouter } = await import('../server/routes/businessUpdateApi.ts');
+    const { putPublicTenantBrandAsset } = await import('../server/services/storage/objectStorage.ts');
+    const { decodePngToRgba } = await import('../server/services/branding/iconGenerator.ts');
+    const { clearTenantBrandLogo } = await import('../server/services/branding/tenantBrandingService.ts');
+    const { relationshipSpaceService } = await import('../server/services/relationship/relationshipSpaceService.ts');
+    const { fcmPushService, resetFcmAdminCacheForTests } = await import('../server/services/communications/fcmPushService.ts');
+    const { universalCommEngine } = await import('../server/services/communications/universalCommEngine.ts');
+    const { updateRecallService } = await import('../server/services/connect/updateRecallService.ts');
+    const { parseAppLocation, buildAppPath } = await import('../src/utils/appRouter.ts');
+    resetRateLimitsForTests();
+
+    const now67 = new Date().toISOString();
+    const orgA = crypto.randomUUID();
+    const orgB = crypto.randomUUID();
+    const slugA = `nova-t67-${orgA.slice(0, 6)}`;
+    const slugB = `emerald-t67-${orgB.slice(0, 6)}`;
+    const userA = crypto.randomUUID();
+    const userB = crypto.randomUUID();
+    const memA = crypto.randomUUID();
+    const memB = crypto.randomUUID();
+    const custA = `cust_t67_a_${crypto.randomUUID().slice(0, 8)}`;
+    const custB = `cust_t67_b_${crypto.randomUUID().slice(0, 8)}`;
+
+    db.prepare(`INSERT INTO saas_organizations (id, slug, display_name, status, created_at, updated_at) VALUES (?, ?, 'Nova Alpha Test', 'ACTIVE', ?, ?)`).run(orgA, slugA, now67, now67);
+    db.prepare(`INSERT INTO saas_organizations (id, slug, display_name, status, created_at, updated_at) VALUES (?, ?, 'Emerald Estates Test', 'ACTIVE', ?, ?)`).run(orgB, slugB, now67, now67);
+    db.prepare(`INSERT INTO saas_organization_settings (organization_id, branding, public_catalog_enabled, locale, timezone, business_email, contact_phone, created_at, updated_at) VALUES (?, '{}', 1, 'en-IN', 'Asia/Kolkata', 'care@nova-alpha.test', '+919840011111', ?, ?)`).run(orgA, now67, now67);
+    db.prepare(`INSERT INTO saas_organization_settings (organization_id, branding, public_catalog_enabled, locale, timezone, business_email, contact_phone, created_at, updated_at) VALUES (?, '{}', 1, 'en-IN', 'Asia/Kolkata', 'hello@emerald-estates.test', '+919840022222', ?, ?)`).run(orgB, now67, now67);
+    db.prepare(`INSERT INTO saas_users (id, auth_subject, username, email, display_name, password_hash, email_verified, is_active, created_at, updated_at) VALUES (?, ?, ?, ?, 'Admin A', 'hA', 1, 1, ?, ?)`).run(userA, userA, `adma_${userA.slice(0, 6)}`, `adma_${userA.slice(0, 6)}@t67.test`, now67, now67);
+    db.prepare(`INSERT INTO saas_users (id, auth_subject, username, email, display_name, password_hash, email_verified, is_active, created_at, updated_at) VALUES (?, ?, ?, ?, 'Admin B', 'hB', 1, 1, ?, ?)`).run(userB, userB, `admb_${userB.slice(0, 6)}`, `admb_${userB.slice(0, 6)}@t67.test`, now67, now67);
+    db.prepare(`INSERT INTO saas_memberships (id, organization_id, user_id, status, role_keys, permissions, version, created_at, updated_at) VALUES (?, ?, ?, 'ACTIVE', '["OWNER"]', '["org:read","org:manage","projects:write","customers:read","customers:write"]', 1, ?, ?)`).run(memA, orgA, userA, now67, now67);
+    db.prepare(`INSERT INTO saas_memberships (id, organization_id, user_id, status, role_keys, permissions, version, created_at, updated_at) VALUES (?, ?, ?, 'ACTIVE', '["OWNER"]', '["org:read","org:manage","projects:write","customers:read","customers:write"]', 1, ?, ?)`).run(memB, orgB, userB, now67, now67);
+    db.prepare(`INSERT INTO customers (id, organization_id, customer_name, city, customer_status, created_at, updated_at) VALUES (?, ?, 'Karthik Nova Customer', 'Chennai', 'ACTIVE', ?, ?)`).run(custA, orgA, now67, now67);
+    db.prepare(`INSERT INTO customers (id, organization_id, customer_name, city, customer_status, created_at, updated_at) VALUES (?, ?, 'Meera Emerald Customer', 'Coimbatore', 'ACTIVE', ?, ?)`).run(custB, orgB, now67, now67);
+
+    const ctxA: TenantContext = {
+      organizationId: orgA,
+      membershipId: memA,
+      userId: userA,
+      roleKeys: Object.freeze(['OWNER']),
+      permissions: Object.freeze(['org:read', 'org:manage', 'projects:write', 'customers:read', 'customers:write'] as any),
+      membershipVersion: 1,
+      requestId: crypto.randomUUID(),
+      source: 'staff',
+    };
+    const ctxB: TenantContext = {
+      organizationId: orgB,
+      membershipId: memB,
+      userId: userB,
+      roleKeys: Object.freeze(['OWNER']),
+      permissions: Object.freeze(['org:read', 'org:manage', 'projects:write', 'customers:read', 'customers:write'] as any),
+      membershipVersion: 1,
+      requestId: crypto.randomUUID(),
+      source: 'staff',
+    };
+
+    const jwtA = jwtMod.sign({ id: userA, username: 'adma', email: 'adma@t67.test', role: 'ADMIN', fullName: 'Admin A' }, appCfg.jwtSecret, { algorithm: 'HS256', expiresIn: '15m' });
+    const jwtB = jwtMod.sign({ id: userB, username: 'admb', email: 'admb@t67.test', role: 'ADMIN', fullName: 'Admin B' }, appCfg.jwtSecret, { algorithm: 'HS256', expiresIn: '15m' });
+
+    const t67App = express();
+    t67App.use(express.json({ limit: '1mb' }));
+    t67App.use('/api/saas', saasRouter);
+    t67App.use('/api/public', publicRouter);
+    t67App.use('/api/r', publicRelationshipRouter);
+    t67App.use('/api/crm/updates', businessUpdateRouter);
+    const t67Srv = await new Promise<http.Server>(resolve => {
+      const s = t67App.listen(0, '127.0.0.1', () => resolve(s));
+    });
+    const t67Base = `http://127.0.0.1:${(t67Srv.address() as any).port}`;
+
+    const prevNodeEnv = appCfg.nodeEnv;
+    const prevBrandDriver = process.env.BRANDING_STORAGE_DRIVER;
+    const prevSupaUrl = appCfg.supabaseUrl;
+    const prevSupaKey = appCfg.supabaseServiceRoleKey;
+    const prevSaJson67 = process.env.FIREBASE_SERVICE_ACCOUNT_JSON;
+
+    try {
+      // 67.1 Multi-tenant branding validation, pure-TS PNG 192/512/maskable icon derivatives, durable storage fail-closed guard & tenant isolation
+      const cfgA = await fetch(`${t67Base}/api/saas/workspaces/${orgA}/config`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${jwtA}`, 'X-Organization-Id': orgA },
+        body: JSON.stringify({
+          branding: {
+            brandName: 'Nova Alpha Test',
+            shortName: 'Nova Alpha',
+            tagline: 'Luxury Living <script>alert(1)</script>',
+            primaryColor: '#d4af37',
+            secondaryColor: '#1e293b',
+            accentColor: '#38bdf8',
+            backgroundColor: '#070b14',
+            themeColor: '#d4af37',
+            websiteUrl: 'https://nova-alpha.example',
+            customerAppEnabled: true,
+          },
+        }),
+      });
+      const cfgB = await fetch(`${t67Base}/api/saas/workspaces/${orgB}/config`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${jwtB}`, 'X-Organization-Id': orgB },
+        body: JSON.stringify({
+          branding: {
+            brandName: 'Emerald Estates Test',
+            shortName: 'Emerald',
+            tagline: 'Green Communities',
+            primaryColor: '#10b981',
+            backgroundColor: '#04120c',
+            themeColor: '#10b981',
+          },
+        }),
+      });
+      const badColorRes = await fetch(`${t67Base}/api/saas/workspaces/${orgA}/config`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${jwtA}`, 'X-Organization-Id': orgA },
+        body: JSON.stringify({ branding: { primaryColor: 'javascript:alert(1)' } }),
+      });
+
+      const realLogoPng = fsMod.readFileSync(pathMod.resolve(process.cwd(), 'public', 'viyaan-ai-logo.png'));
+      const logoFormA = new FormData();
+      logoFormA.append('logo', new Blob([realLogoPng], { type: 'image/png' }), 'nova-logo.png');
+      const logoUpA = await fetch(`${t67Base}/api/saas/workspaces/${orgA}/logo`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${jwtA}`, 'X-Organization-Id': orgA },
+        body: logoFormA,
+      });
+      const logoUpABody = await logoUpA.json();
+
+      const badSvgForm = new FormData();
+      badSvgForm.append('logo', new Blob(['<svg xmlns="http://www.w3.org/2000/svg"><script>alert(1)</script></svg>'], { type: 'image/svg+xml' }), 'xss.svg');
+      const badSvgUp = await fetch(`${t67Base}/api/saas/workspaces/${orgA}/logo`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${jwtA}`, 'X-Organization-Id': orgA },
+        body: badSvgForm,
+      });
+
+      const icon192Path = String(logoUpABody.publicBrandAssets?.icon192Url || '').replace(/^https?:\/\/[^/]+/, '');
+      const icon512Path = String(logoUpABody.publicBrandAssets?.icon512Url || '').replace(/^https?:\/\/[^/]+/, '');
+      const icon192Res = await fetch(`${t67Base}${icon192Path}`);
+      const icon192Buf = Buffer.from(await icon192Res.arrayBuffer());
+      const icon512Res = await fetch(`${t67Base}${icon512Path}`);
+      const icon512Buf = Buffer.from(await icon512Res.arrayBuffer());
+      const decoded192 = decodePngToRgba(icon192Buf);
+      const decoded512 = decodePngToRgba(icon512Buf);
+
+      const pubBrandARes = await fetch(`${t67Base}/api/public/tenants/${slugA}/branding`);
+      const pubBrandABody = await pubBrandARes.json();
+      const pubBrandBRes = await fetch(`${t67Base}/api/public/tenants/${slugB}/branding`);
+      const pubBrandBBody = await pubBrandBRes.json();
+
+      // Verify production refuses silent ephemeral fallback when durable storage is missing (zero network calls)
+      let prodRefusedEphemeral = false;
+      const prevEnvSupaUrl = process.env.SUPABASE_URL;
+      const prevEnvSupaSvc = process.env.SUPABASE_SERVICE_ROLE_KEY;
+      const prevEnvSupaSec = process.env.SUPABASE_SECRET_KEY;
+      try {
+        (appCfg as any).nodeEnv = 'production';
+        (appCfg as any).supabaseUrl = '';
+        (appCfg as any).supabaseServiceRoleKey = '';
+        delete process.env.SUPABASE_URL;
+        delete process.env.SUPABASE_SERVICE_ROLE_KEY;
+        delete process.env.SUPABASE_SECRET_KEY;
+        delete process.env.BRANDING_STORAGE_DRIVER;
+        await putPublicTenantBrandAsset({ organizationId: orgA, kind: 'logo', buffer: realLogoPng });
+      } catch (err: any) {
+        prodRefusedEphemeral = /Durable (object|company logo) storage/i.test(String(err?.message || ''));
+      } finally {
+        (appCfg as any).nodeEnv = prevNodeEnv;
+        (appCfg as any).supabaseUrl = prevSupaUrl;
+        (appCfg as any).supabaseServiceRoleKey = prevSupaKey;
+        if (prevEnvSupaUrl === undefined) delete process.env.SUPABASE_URL;
+        else process.env.SUPABASE_URL = prevEnvSupaUrl;
+        if (prevEnvSupaSvc === undefined) delete process.env.SUPABASE_SERVICE_ROLE_KEY;
+        else process.env.SUPABASE_SERVICE_ROLE_KEY = prevEnvSupaSvc;
+        if (prevEnvSupaSec === undefined) delete process.env.SUPABASE_SECRET_KEY;
+        else process.env.SUPABASE_SECRET_KEY = prevEnvSupaSec;
+        if (prevBrandDriver === undefined) delete process.env.BRANDING_STORAGE_DRIVER;
+        else process.env.BRANDING_STORAGE_DRIVER = prevBrandDriver;
+      }
+
+      assert(
+        cfgA.status === 200 &&
+          cfgB.status === 200 &&
+          badColorRes.status === 400 &&
+          logoUpA.status === 201 &&
+          logoUpABody.publicBrandAssets?.derivedFromSourcePixels === true &&
+          badSvgUp.status === 400 &&
+          icon192Res.status === 200 &&
+          (icon192Res.headers.get('content-type') || '').includes('image/png') &&
+          decoded192?.width === 192 &&
+          decoded192?.height === 192 &&
+          decoded512?.width === 512 &&
+          decoded512?.height === 512 &&
+          pubBrandARes.status === 200 &&
+          pubBrandBRes.status === 200 &&
+          pubBrandABody.branding.primaryColor === '#d4af37' &&
+          pubBrandABody.branding.displayName === 'Nova Alpha Test' &&
+          Boolean(pubBrandABody.branding.logoUrl) &&
+          pubBrandBBody.branding.primaryColor === '#10b981' &&
+          pubBrandBBody.branding.displayName === 'Emerald Estates Test' &&
+          pubBrandBBody.branding.logoUrl === null &&
+          !JSON.stringify(pubBrandABody).includes(custA) &&
+          !JSON.stringify(pubBrandABody).includes('Karthik') &&
+          prodRefusedEphemeral,
+        'Group 67.1: Multi-tenant branding validates hex/SVG, generates exact 192x192 & 512x512 PNG icons from uploaded logo, isolates tenants with zero PII, and refuses silent ephemeral storage in production'
+      );
+
+      // 67.2 Dynamic per-tenant PWA manifests + HTML-escaped initial app shell
+      const manARes = await fetch(`${t67Base}/api/public/tenants/${slugA}/manifest.webmanifest`);
+      const manA = await manARes.json();
+      const manBRes = await fetch(`${t67Base}/api/public/tenants/${slugB}/manifest.webmanifest`);
+      const manB = await manBRes.json();
+      const shellARes = await fetch(`${t67Base}/api/public/app-shell/${slugA}`);
+      const shellAHtml = await shellARes.text();
+
+      assert(
+        manARes.status === 200 &&
+          (manARes.headers.get('content-type') || '').includes('application/manifest+json') &&
+          manA.id === `/s/${slugA}` &&
+          manA.start_url === `/s/${slugA}` &&
+          manA.scope === `/s/${slugA}/` &&
+          manA.display === 'standalone' &&
+          manA.name === 'Nova Alpha Test' &&
+          manA.short_name === 'Nova Alpha' &&
+          manA.theme_color === '#d4af37' &&
+          manA.icons.some((i: any) => i.sizes === '192x192') &&
+          manA.icons.some((i: any) => i.sizes === '512x512' && i.purpose === 'maskable') &&
+          manB.id === `/s/${slugB}` &&
+          manB.name === 'Emerald Estates Test' &&
+          manB.theme_color === '#10b981' &&
+          !JSON.stringify(manA).includes(custA) &&
+          shellARes.status === 200 &&
+          (shellARes.headers.get('cache-control') || '').includes('no-store') &&
+          shellAHtml.includes(`<title>Nova Alpha Test`) &&
+          shellAHtml.includes(`/api/public/tenants/${slugA}/manifest.webmanifest`) &&
+          shellAHtml.includes(`content="#d4af37"`) &&
+          !shellAHtml.includes('<script>alert(1)</script>'),
+        'Group 67.2: Dynamic tenant manifests and initial HTML app shell inject distinct company metadata/icons with zero tokens/PII and strict HTML escaping'
+      );
+
+      // 67.3 Secure customer HttpOnly device sessions: exchange, cross-tenant rejection, CSRF enforcement, single-device logout, and token rotation invalidation
+      const spaceA = await relationshipSpaceService.issueShortShareLink(ctxA, { customerId: custA, rotateIfExists: true });
+      const rawTokA = spaceA.shortRelationshipPath.split('/').pop()!;
+      const spaceB = await relationshipSpaceService.issueShortShareLink(ctxB, { customerId: custB, rotateIfExists: true });
+      const rawTokB = spaceB.shortRelationshipPath.split('/').pop()!;
+
+      const exch1 = await fetch(`${t67Base}/api/public/space-session/exchange`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ token: rawTokA, deviceLabel: 'Pixel Android Chrome' }),
+      });
+      const exch1Body = await exch1.json();
+      const setCookie1 = exch1.headers.get('set-cookie') || '';
+      const cookie1Val = setCookie1.split(';')[0];
+
+      // Confirm DB stores ONLY hash, never raw session token
+      const rawSessTok1 = decodeURIComponent(cookie1Val.split('=')[1] || '');
+      const storedSessRows = db.prepare(`SELECT session_token_hash FROM relationship_space_device_sessions WHERE organization_id = ?`).all(orgA) as any[];
+
+      // Valid session read on Org A
+      const sessReadA = await fetch(`${t67Base}/api/public/space-session/${slugA}`, {
+        headers: { Cookie: cookie1Val },
+      });
+      const sessReadABody = await sessReadA.json();
+
+      // Cross-tenant reuse attempt on Org B -> 401 with Org B public branding only
+      const crossTenantSess = await fetch(`${t67Base}/api/public/space-session/${slugB}`, {
+        headers: { Cookie: cookie1Val },
+      });
+      const crossTenantBody = await crossTenantSess.json();
+
+      // CSRF protection: state-changing POST without X-Requested-With -> 403
+      const csrfBlocked = await fetch(`${t67Base}/api/public/space-session/${slugA}/ws-ticket`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Cookie: cookie1Val },
+        body: '{}',
+      });
+      const csrfAllowed = await fetch(`${t67Base}/api/public/space-session/${slugA}/ws-ticket`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Cookie: cookie1Val, 'X-Requested-With': 'viyaan-space' },
+        body: '{}',
+      });
+
+      // Second device session for same customer -> sign out device 1 -> device 2 stays active!
+      const exch2 = await fetch(`${t67Base}/api/public/space-session/exchange`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ token: rawTokA, deviceLabel: 'Windows Edge' }),
+      });
+      const cookie2Val = (exch2.headers.get('set-cookie') || '').split(';')[0];
+
+      const logoutDev1 = await fetch(`${t67Base}/api/public/space-session/${slugA}/logout`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Cookie: cookie1Val, 'X-Requested-With': 'viyaan-space' },
+        body: '{}',
+      });
+      const afterLogoutDev1 = await fetch(`${t67Base}/api/public/space-session/${slugA}`, {
+        headers: { Cookie: cookie1Val },
+      });
+      const afterLogoutDev2 = await fetch(`${t67Base}/api/public/space-session/${slugA}`, {
+        headers: { Cookie: cookie2Val },
+      });
+
+      // Staff rotates Customer A's token -> Device 2 MUST immediately fail with 401!
+      await relationshipSpaceService.rotateToken(ctxA, custA, 'Security rotation check');
+      const afterRotateDev2 = await fetch(`${t67Base}/api/public/space-session/${slugA}`, {
+        headers: { Cookie: cookie2Val },
+      });
+
+      assert(
+        exch1.status === 200 &&
+          exch1Body.orgSlug === slugA &&
+          exch1Body.appPath === `/s/${slugA}` &&
+          setCookie1.includes('HttpOnly') &&
+          setCookie1.includes('SameSite=Lax') &&
+          setCookie1.includes(`Path=/api/public/space-session/${slugA}`) &&
+          storedSessRows.length === 1 &&
+          storedSessRows[0].session_token_hash !== rawSessTok1 &&
+          sessReadA.status === 200 &&
+          sessReadABody.overview?.organization?.primaryColor === '#d4af37' &&
+          crossTenantSess.status === 401 &&
+          crossTenantBody.code === 'SPACE_SESSION_REQUIRED' &&
+          crossTenantBody.branding?.displayName === 'Emerald Estates Test' &&
+          !JSON.stringify(crossTenantBody).includes('Karthik') &&
+          csrfBlocked.status === 403 &&
+          csrfAllowed.status === 200 &&
+          logoutDev1.status === 200 &&
+          afterLogoutDev1.status === 401 &&
+          afterLogoutDev2.status === 200 &&
+          afterRotateDev2.status === 401 &&
+          Boolean(rawTokB),
+        'Group 67.3: Device sessions set tenant-scoped HttpOnly cookies (hashed in DB), block cross-tenant reuse & missing CSRF header, isolate single-device sign-out, and auto-invalidate on token rotation'
+      );
+
+      // 67.4 Tenant-branded FCM push notifications, /sw.js static-only cache isolation & ?update= route preservation
+      const { privateKey: rsaPriv67 } = crypto.generateKeyPairSync('rsa', { modulusLength: 2048 });
+      process.env.FIREBASE_SERVICE_ACCOUNT_JSON = JSON.stringify({
+        type: 'service_account',
+        project_id: 'viyaan-t67-test',
+        client_email: 'fcm@viyaan-t67-test.iam.gserviceaccount.com',
+        private_key: rsaPriv67.export({ type: 'pkcs8', format: 'pem' }).toString(),
+      });
+      resetFcmAdminCacheForTests();
+
+      // Re-issue active short token for Customer A after rotation
+      const spaceA2 = await relationshipSpaceService.issueShortShareLink(ctxA, { customerId: custA, rotateIfExists: true });
+      const rawTokA2 = spaceA2.shortRelationshipPath.split('/').pop()!;
+      const fcmTokA = `dFCM_T67_A_${crypto.randomUUID()}_${'x'.repeat(64)}`;
+      await fcmPushService.registerCustomerToken(ctxA, { customerId: custA, token: fcmTokA, deviceLabel: 'Android Chrome', platform: 'ANDROID_CHROME' });
+      await universalCommEngine.upsertNotificationPreferences(ctxA, custA, { webPushEnabled: true, optedOutAll: false });
+
+      // Test appRouter preserves ?update= and #section on /r/:token and /s/:orgSlug
+      const parsedRel = parseAppLocation({ pathname: `/r/${rawTokA2}`, search: '?update=bupd_xyz', hash: '#updates' });
+      const parsedTen = parseAppLocation({ pathname: `/s/${slugA}`, search: '?update=bupd_xyz', hash: '#updates' });
+
+      // Test /sw.js fetch handler caches ONLY safe static assets and NEVER caches /api/r/* or /api/public/space-session/*
+      const swSrc67 = fsMod.readFileSync(pathMod.resolve(process.cwd(), 'public', 'sw.js'), 'utf8');
+      const swListeners67: Record<string, (e: any) => void> = {};
+      const swCacheStore = new Map<string, any>();
+      const swCtx67: any = {
+        location: { origin: 'https://viyaan.example' },
+        URL,
+        Map,
+        Date,
+        Promise,
+        caches: {
+          open: async () => ({
+            match: async (req: any) => swCacheStore.get(req.url),
+            put: async (req: any, resp: any) => { swCacheStore.set(req.url, resp); },
+          }),
+          keys: async () => [],
+          delete: async () => true,
+        },
+        fetch: async (req: any) => ({ ok: true, status: 200, url: req.url, clone() { return { ...this }; } }),
+        addEventListener: (ev: string, fn: (e: any) => void) => { swListeners67[ev] = fn; },
+        clients: { claim: async () => undefined, matchAll: async () => [], openWindow: async () => undefined },
+        registration: { showNotification: async () => undefined },
+      };
+      swCtx67.self = swCtx67;
+      vmMod.runInNewContext(swSrc67, swCtx67);
+
+      let respondedAsset = false;
+      let assetPromise: Promise<any> = Promise.resolve();
+      swListeners67.fetch({
+        request: { method: 'GET', url: 'https://viyaan.example/assets/index-123.js' },
+        respondWith: (p: Promise<any>) => { respondedAsset = true; assetPromise = p; },
+      });
+      await assetPromise;
+
+      let respondedPrivateApi = false;
+      swListeners67.fetch({
+        request: { method: 'GET', url: `https://viyaan.example/api/public/space-session/${slugA}` },
+        respondWith: () => { respondedPrivateApi = true; },
+      });
+      let respondedTokenApi = false;
+      swListeners67.fetch({
+        request: { method: 'GET', url: `https://viyaan.example/api/r/${rawTokA2}` },
+        respondWith: () => { respondedTokenApi = true; },
+      });
+
+      // 67.5 Smart Recall Engine: publish with recallPolicy -> distinct OPENED / VIEWED / ACKNOWLEDGED -> worker dispatch -> quiet hours deferral -> cooldown -> unconfigured provider fail-closed -> auto-cancel on acknowledge
+      const recallCreateRes = await fetch(`${t67Base}/api/crm/updates`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${jwtA}`, 'X-Organization-Id': orgA },
+        body: JSON.stringify({
+          title: '🔔 Important Milestone Update',
+          message: 'Please review and acknowledge your updated agreement.',
+          category: 'BOOKING_UPDATE',
+          audienceRule: 'INDIVIDUAL',
+          targetCustomerId: custA,
+          channels: ['PERSONAL_SPACE', 'WEB_PUSH'],
+          recallPolicy: {
+            enabled: true,
+            stopOn: 'ACKNOWLEDGED',
+            channels: ['WEB_PUSH', 'EMAIL', 'WHATSAPP', 'SMS'],
+            steps: [{ delayHours: 1 }, { delayHours: 2 }],
+          },
+        }),
+      });
+      const recallCreateBody = await recallCreateRes.json();
+      const recallUpdId = recallCreateBody.update.id;
+
+      const recallPubRes = await fetch(`${t67Base}/api/crm/updates/${recallUpdId}/publish`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${jwtA}`, 'X-Organization-Id': orgA },
+      });
+      const recallPubBody = await recallPubRes.json();
+
+      // Verify initial FCM push carries Tenant A's exact company icon & companyName!
+      const initOutbox = db
+        .prepare(`SELECT * FROM comm_outbox_messages WHERE organization_id = ? AND customer_id = ? AND provider_name = 'firebase_fcm' AND payload_json LIKE ? ORDER BY created_at DESC LIMIT 1`)
+        .get(orgA, custA, `%${recallUpdId}%`) as any;
+      const capturedTenantFcm: any[] = [];
+      await universalCommEngine.dispatchClaimedMessage(
+        {
+          id: initOutbox.id,
+          organizationId: initOutbox.organization_id,
+          customerId: initOutbox.customer_id,
+          campaignId: initOutbox.campaign_id,
+          channel: 'WEB_PUSH',
+          providerName: initOutbox.provider_name,
+          messageCategory: initOutbox.message_category,
+          recipientAddress: initOutbox.recipient_address,
+          templateId: null,
+          subject: initOutbox.subject,
+          bodyText: initOutbox.body_text,
+          payload: JSON.parse(initOutbox.payload_json),
+          idempotencyKey: initOutbox.idempotency_key,
+          status: 'PROCESSING',
+          priority: 100,
+          attemptCount: 0,
+          maxAttempts: 5,
+          scheduledFor: initOutbox.scheduled_for,
+          nextRetryAt: null,
+          leaseOwner: 't67_worker',
+          leaseExpiresAt: null,
+          providerMessageId: null,
+          errorClass: null,
+          errorCode: null,
+          errorMessage: null,
+          sentAt: null,
+          deliveredAt: null,
+          deadLetteredAt: null,
+          createdBy: 'test',
+          createdAt: initOutbox.created_at,
+          updatedAt: initOutbox.updated_at,
+        },
+        {
+          messagingSendImpl: async msg => {
+            capturedTenantFcm.push(msg);
+            return 'projects/viyaan-t67-test/messages/msg_branded_67';
+          },
+        }
+      );
+
+      // Duplicate schedule call must be idempotent (0 additional rows)
+      const dupSched = await updateRecallService.scheduleRecallsForUpdate({
+        organizationId: orgA,
+        updateId: recallUpdId,
+        customerIds: [custA],
+        policyRaw: recallCreateBody.update.recallPolicy,
+      });
+
+      // Record OPENED -> opened_at set, viewed_at & acknowledged_at remain null, recall jobs remain PENDING
+      const openedRes = await fetch(`${t67Base}/api/r/${rawTokA2}/updates/${recallUpdId}/opened`, { method: 'POST' });
+      const openedBody = await openedRes.json();
+
+      // Record VIEWED -> viewed_at set, acknowledged_at remains null, recall jobs remain PENDING (stopOn=ACKNOWLEDGED)
+      const viewedRes = await fetch(`${t67Base}/api/r/${rawTokA2}/updates/${recallUpdId}/viewed`, { method: 'POST' });
+      const viewedBody = await viewedRes.json();
+
+      // Fast-forward step 1 & test quiet hours deferral first
+      const pastIso = new Date(Date.now() - 120_000).toISOString();
+      db.prepare(`UPDATE update_recall_jobs SET scheduled_for = ? WHERE organization_id = ? AND update_id = ? AND step_number = 1`).run(pastIso, orgA, recallUpdId);
+      await universalCommEngine.upsertNotificationPreferences(ctxA, custA, {
+        webPushEnabled: true,
+        optedOutAll: false,
+        quietHoursStart: '00:00',
+        quietHoursEnd: '23:59',
+      });
+      const qhTick = await updateRecallService.processDueUpdateRecalls('t67-recall', 10);
+
+      // Clear quiet hours, fast-forward step 1 again -> dispatches via WEB_PUSH!
+      await universalCommEngine.upsertNotificationPreferences(ctxA, custA, {
+        webPushEnabled: true,
+        optedOutAll: false,
+        quietHoursStart: null,
+        quietHoursEnd: null,
+      });
+      db.prepare(`UPDATE update_recall_jobs SET scheduled_for = ? WHERE organization_id = ? AND update_id = ? AND step_number = 1`).run(pastIso, orgA, recallUpdId);
+      const dispatchTick = await updateRecallService.processDueUpdateRecalls('t67-recall', 10);
+
+      // Fast-forward step 2 immediately -> deferred by 24h customer cooldown (frequency cap)!
+      db.prepare(`UPDATE update_recall_jobs SET scheduled_for = ? WHERE organization_id = ? AND update_id = ? AND step_number = 2`).run(pastIso, orgA, recallUpdId);
+      const cooldownTick = await updateRecallService.processDueUpdateRecalls('t67-recall', 10);
+
+      // Now Customer A explicitly ACKNOWLEDGES -> step 2 PENDING recall MUST atomically become CANCELLED!
+      const ackRes = await fetch(`${t67Base}/api/r/${rawTokA2}/updates/${recallUpdId}/acknowledge`, { method: 'POST' });
+      const ackBody = await ackRes.json();
+
+      // Check engagement funnel + channel readiness (unconfigured Email/WhatsApp/SMS MUST report ready: false!)
+      const funnelRes = await fetch(`${t67Base}/api/crm/updates/${recallUpdId}/engagement-funnel`, {
+        headers: { Authorization: `Bearer ${jwtA}`, 'X-Organization-Id': orgA },
+      });
+      const funnelBody = await funnelRes.json();
+
+      const readinessRes = await fetch(`${t67Base}/api/crm/updates/channel-readiness`, {
+        headers: { Authorization: `Bearer ${jwtA}`, 'X-Organization-Id': orgA },
+      });
+      const readinessBody = await readinessRes.json();
+
+      // Verify unconfigured channels fail closed (SUPPRESSED, never simulated!) on a separate update where WEB_PUSH is disabled
+      await universalCommEngine.upsertNotificationPreferences(ctxA, custA, { webPushEnabled: false, emailEnabled: true, whatsappEnabled: true, smsEnabled: true, optedOutAll: false });
+      const uncfgCreate = await fetch(`${t67Base}/api/crm/updates`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${jwtA}`, 'X-Organization-Id': orgA },
+        body: JSON.stringify({
+          title: 'Unconfigured Channel Guard',
+          message: 'Should suppress recall when Email/WhatsApp/SMS are unconfigured.',
+          category: 'CUSTOMER_UPDATE',
+          audienceRule: 'INDIVIDUAL',
+          targetCustomerId: custA,
+          channels: ['PERSONAL_SPACE'],
+          recallPolicy: { enabled: true, stopOn: 'VIEWED', channels: ['EMAIL', 'WHATSAPP', 'SMS'], steps: [{ delayHours: 1 }] },
+        }),
+      });
+      const uncfgUpdId = (await uncfgCreate.json()).update.id;
+      await fetch(`${t67Base}/api/crm/updates/${uncfgUpdId}/publish`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${jwtA}`, 'X-Organization-Id': orgA },
+      });
+      // Advance updated_at of prior recall past cooldown so unconfigured check hits channel selection directly
+      db.prepare(`UPDATE update_recall_jobs SET updated_at = ? WHERE organization_id = ? AND update_id = ?`).run(new Date(Date.now() - 48 * 3600 * 1000).toISOString(), orgA, recallUpdId);
+      db.prepare(`UPDATE update_recall_jobs SET scheduled_for = ? WHERE organization_id = ? AND update_id = ?`).run(pastIso, orgA, uncfgUpdId);
+      const suppressTick = await updateRecallService.processDueUpdateRecalls('t67-recall', 10);
+
+      // Verify customer-safe activity timeline includes UPDATE_OPENED, UPDATE_VIEWED, UPDATE_ACKNOWLEDGED
+      const spaceOverviewAfter = await relationshipSpaceService.resolvePublicSpaceByToken(rawTokA2);
+      const timelineTypes = new Set((spaceOverviewAfter.dashboard?.activityTimeline || []).map(a => a.activityType));
+
+      assert(
+        buildAppPath(parsedRel) === `/r/${rawTokA2}?update=bupd_xyz#updates` &&
+          buildAppPath(parsedTen) === `/s/${slugA}?update=bupd_xyz#updates` &&
+          respondedAsset &&
+          !respondedPrivateApi &&
+          !respondedTokenApi &&
+          capturedTenantFcm.length === 1 &&
+          capturedTenantFcm[0].data.companyName === 'Nova Alpha Test' &&
+          String(capturedTenantFcm[0].data.icon || '').includes(icon192Path) &&
+          recallCreateRes.status === 201 &&
+          recallPubRes.status === 202 &&
+          recallPubBody.recallScheduledCount === 2 &&
+          dupSched.scheduledCount === 0 &&
+          openedRes.status === 200 &&
+          Boolean(openedBody.openedAt) &&
+          openedBody.viewedAt === null &&
+          openedBody.acknowledgedAt === null &&
+          openedBody.cancelledRecallJobs === 0 &&
+          viewedRes.status === 200 &&
+          Boolean(viewedBody.viewedAt) &&
+          viewedBody.acknowledgedAt === null &&
+          viewedBody.cancelledRecallJobs === 0 &&
+          qhTick.deferred === 1 &&
+          dispatchTick.queued === 1 &&
+          cooldownTick.deferred === 1 &&
+          ackRes.status === 200 &&
+          Boolean(ackBody.acknowledgedAt) &&
+          ackBody.cancelledRecallJobs === 1 &&
+          funnelRes.status === 200 &&
+          funnelBody.funnel.opened === 1 &&
+          funnelBody.funnel.viewed === 1 &&
+          funnelBody.funnel.acknowledged === 1 &&
+          funnelBody.funnel.recalls.queued === 1 &&
+          funnelBody.funnel.recalls.cancelledByEngagement === 1 &&
+          readinessRes.status === 200 &&
+          readinessBody.readiness.email.ready === false &&
+          readinessBody.readiness.whatsapp.ready === false &&
+          readinessBody.readiness.sms.ready === false &&
+          suppressTick.suppressed === 1 &&
+          timelineTypes.has('UPDATE_OPENED') &&
+          timelineTypes.has('UPDATE_VIEWED') &&
+          timelineTypes.has('UPDATE_ACKNOWLEDGED'),
+        'Group 67.4 & 67.5: Branded FCM icon/name, /sw.js static-only cache guard, ?update= route preservation, distinct opened/viewed/acknowledged engagement, quiet hours, cooldown cap, unconfigured channel fail-closed, and auto-cancellation on acknowledge all pass'
+      );
+    } finally {
+      resetFcmAdminCacheForTests();
+      if (prevSaJson67 === undefined) delete process.env.FIREBASE_SERVICE_ACCOUNT_JSON;
+      else process.env.FIREBASE_SERVICE_ACCOUNT_JSON = prevSaJson67;
+      await new Promise<void>(resolve => t67Srv.close(() => resolve()));
+      await clearTenantBrandLogo(orgA).catch(() => {});
+      try {
+        const orgBrandDir = pathMod.resolve(process.cwd(), 'public_tenant_branding', orgA);
+        if (fsMod.existsSync(orgBrandDir)) fsMod.rmSync(orgBrandDir, { recursive: true, force: true });
+      } catch {}
+    }
+  }
 }

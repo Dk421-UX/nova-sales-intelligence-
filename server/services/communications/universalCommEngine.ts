@@ -661,7 +661,7 @@ function loadTenantProviderConfigSqlite(organizationId: string, channel: Univers
   }
 }
 
-async function loadTenantProviderConfig(organizationId: string, channel: UniversalCommChannel): Promise<DecryptedProviderRuntimeConfig | null> {
+export async function loadTenantProviderConfig(organizationId: string, channel: UniversalCommChannel): Promise<DecryptedProviderRuntimeConfig | null> {
   if (!isPostgresEnabled()) {
     return loadTenantProviderConfigSqlite(organizationId, channel);
   }
@@ -1571,6 +1571,32 @@ export const universalCommEngine = {
         }
       }
       const resolvedActionTitle = isCustomerPush ? 'Open Space' : 'View';
+      let resolvedIcon = typeof msg.payload?.icon === 'string' && msg.payload.icon.trim() ? msg.payload.icon : null;
+      let resolvedBadge = typeof msg.payload?.badge === 'string' && msg.payload.badge.trim() ? msg.payload.badge : null;
+      let resolvedCompanyName =
+        typeof msg.payload?.companyName === 'string' && msg.payload.companyName.trim()
+          ? msg.payload.companyName.trim()
+          : null;
+
+      if (isCustomerPush && (!resolvedIcon || !resolvedCompanyName)) {
+        try {
+          const { resolveTenantBrandingByOrgId } = await import('../branding/tenantBrandingService.ts');
+          const tenantBranding = await resolveTenantBrandingByOrgId(msg.organizationId);
+          if (tenantBranding) {
+            if (!resolvedIcon && tenantBranding.notificationIconUrl) {
+              resolvedIcon = tenantBranding.notificationIconUrl;
+            }
+            if (!resolvedBadge && tenantBranding.badgeUrl) {
+              resolvedBadge = tenantBranding.badgeUrl;
+            }
+            if (!resolvedCompanyName && tenantBranding.displayName) {
+              resolvedCompanyName = tenantBranding.displayName;
+            }
+          }
+        } catch {
+          // Best-effort branding lookup; never block delivery
+        }
+      }
 
       if (isFcmJob) {
         const fcmTokenId =
@@ -1580,12 +1606,13 @@ export const universalCommEngine = {
           organizationId: msg.organizationId,
           fcmTokenId,
           customerId: msg.customerId || null,
-          title: msg.subject || 'Notification',
+          title: msg.subject || (resolvedCompanyName ? `${resolvedCompanyName} Update` : 'Notification'),
           body: msg.bodyText,
+          companyName: resolvedCompanyName,
           url: resolvedPushUrl,
           tag: resolvedTag,
-          icon: typeof msg.payload?.icon === 'string' ? msg.payload.icon : null,
-          badge: typeof msg.payload?.badge === 'string' ? msg.payload.badge : null,
+          icon: resolvedIcon,
+          badge: resolvedBadge,
           image: resolvedImage,
           actionTitle: resolvedActionTitle,
           category: typeof msg.payload?.category === 'string' ? msg.payload.category : null,
@@ -1623,12 +1650,12 @@ export const universalCommEngine = {
                   ? 'CUSTOMER'
                   : null,
           subject: process.env.VAPID_SUBJECT || 'mailto:notifications@viyaan.ai',
-          title: msg.subject || 'Notification',
+          title: msg.subject || (resolvedCompanyName ? `${resolvedCompanyName} Update` : 'Notification'),
           body: msg.bodyText,
           url: resolvedPushUrl,
           tag: resolvedTag,
-          icon: typeof msg.payload?.icon === 'string' ? msg.payload.icon : null,
-          badge: typeof msg.payload?.badge === 'string' ? msg.payload.badge : null,
+          icon: resolvedIcon,
+          badge: resolvedBadge,
           image: resolvedImage,
           actionTitle: resolvedActionTitle,
           category: typeof msg.payload?.category === 'string' ? msg.payload.category : null,

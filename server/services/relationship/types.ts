@@ -56,12 +56,22 @@ export interface PublicRelationshipSpaceOverviewDto {
   organization: {
     slug: string;
     displayName: string;
+    shortName?: string;
     logoUrl?: string | null;
+    icon192Url?: string;
+    icon512Url?: string;
+    notificationIconUrl?: string;
     tagline: string | null;
     primaryColor: string;
+    secondaryColor?: string;
+    accentColor?: string;
+    backgroundColor?: string;
+    themeColor?: string;
     supportEmail: string | null;
     supportPhone: string | null;
     websiteUrl: string | null;
+    customerAppEnabled?: boolean;
+    assetVersion?: string | null;
     attribution?: string;
   };
   greetingName: string; // First name only or generic "Valued Customer" — never full PII
@@ -79,6 +89,12 @@ export interface PublicRelationshipSpaceOverviewDto {
   > & {
     relationshipStatus: RelationshipSpaceStatus;
     purchasesAndBookings: Array<Omit<RelationshipPurchaseDto, 'amount'>>;
+    activityTimeline?: Array<{
+      id: string;
+      activityType: string;
+      title: string;
+      occurredAt: string;
+    }>;
     vapidPublicKey?: string;
     activePushDeviceCount?: number;
     notificationPreferences?: {
@@ -136,7 +152,9 @@ export interface RelationshipUpdateDto {
   attachmentUrl?: string | null;
   attachmentName?: string | null;
   isPublishedUpdate?: boolean;
+  openedAt?: string | null;
   viewedAt?: string | null;
+  acknowledgedAt?: string | null;
 }
 
 export interface RelationshipPublicMessageDto {

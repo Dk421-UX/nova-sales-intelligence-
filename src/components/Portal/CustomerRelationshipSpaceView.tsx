@@ -1,5 +1,6 @@
-import React, { useCallback, useEffect, useReducer, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useReducer, useRef, useState } from 'react';
 import {
+  Activity,
   AlertCircle,
   Bell,
   BellOff,
@@ -11,6 +12,7 @@ import {
   FileText,
   Globe,
   Lock,
+  LogOut,
   Mail,
   MessageSquare,
   Phone,
@@ -18,7 +20,10 @@ import {
   Send,
   Settings,
   ShieldCheck,
+  Smartphone,
   Sparkles,
+  Wifi,
+  WifiOff,
 } from 'lucide-react';
 import { api } from '../../services/api.ts';
 import {
@@ -56,12 +61,39 @@ import {
 } from '../../utils/firebaseMessagingClient.ts';
 
 interface CustomerRelationshipSpaceViewProps {
-  token: string;
+  token?: string;
+  orgSlug?: string;
   onOpenPortal: (orgSlug: string) => void;
   onReturnHome: () => void;
 }
 
-type SpaceSection = 'updates' | 'projects' | 'bookings' | 'documents' | 'contact' | 'notifications' | 'settings';
+type SpaceSection = 'updates' | 'activity' | 'projects' | 'bookings' | 'documents' | 'contact' | 'notifications' | 'settings';
+
+function extractUpdateIdFromUrl(rawUrl?: string | null): string | null {
+  try {
+    const origin = typeof window !== 'undefined' ? window.location.origin : 'https://localhost';
+    const parsed = new URL(
+      rawUrl || (typeof window !== 'undefined' ? window.location.href : '/'),
+      origin
+    );
+    const upd = parsed.searchParams.get('update');
+    return upd && upd.trim() ? upd.trim() : null;
+  } catch {
+    return null;
+  }
+}
+
+function detectStandaloneDisplayMode(): boolean {
+  if (typeof window === 'undefined') return false;
+  try {
+    return (
+      window.matchMedia?.('(display-mode: standalone)').matches === true ||
+      Boolean((window.navigator as any)?.standalone)
+    );
+  } catch {
+    return false;
+  }
+}
 
 function formatCategoryLabel(cat: string): string {
   const map: Record<string, string> = {
@@ -119,14 +151,44 @@ function resolveSafeSpaceNavigation(deepLink: string | null | undefined, eventTy
 }
 
 export const CustomerRelationshipSpaceView: React.FC<CustomerRelationshipSpaceViewProps> = ({
-  token,
+  token: initialToken,
+  orgSlug: initialOrgSlug,
+  onOpenPortal,
   onReturnHome,
 }) => {
+  const [sessionOrgSlug, setSessionOrgSlug] = useState<string | null>(initialOrgSlug ? initialOrgSlug.toLowerCase() : null);
+  const [fallbackToken, setFallbackToken] = useState<string | null>(initialToken || null);
+  const [recoveryBranding, setRecoveryBranding] = useState<any | null>(null);
+  const [sessionSignedOut, setSessionSignedOut] = useState<boolean>(false);
+  const [signingOutDevice, setSigningOutDevice] = useState<boolean>(false);
+
+  // Unified API target: prefers HttpOnly cookie-backed session (`/api/public/space-session/:orgSlug`)
+  // and cleanly falls back to `/api/r/:token` if cookie exchange is unavailable.
+  const spaceTarget = useMemo<string | { sessionOrgSlug: string } | null>(() => {
+    if (sessionOrgSlug) return { sessionOrgSlug };
+    if (fallbackToken) return fallbackToken;
+    return null;
+  }, [sessionOrgSlug, fallbackToken]);
+  // Opaque UI storage scope key (never stores the raw customer token in localStorage)
+  const spaceScopeKey = sessionOrgSlug ? `org_${sessionOrgSlug}` : fallbackToken ? `tok_${fallbackToken.slice(-12)}` : 'space';
+
   const [overview, setOverview] = useState<any | null>(null);
   const [dashboard, setDashboard] = useState<any | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [activeSection, setActiveSection] = useState<SpaceSection>('updates');
+  const [focusedUpdateId, setFocusedUpdateId] = useState<string | null>(() => extractUpdateIdFromUrl());
+  const openedRecordedRef = useRef<Set<string>>(new Set());
+
+  // Online / Offline & PWA Install State
+  const [isOnline, setIsOnline] = useState<boolean>(() =>
+    typeof navigator !== 'undefined' ? navigator.onLine !== false : true
+  );
+  const [isStandalone, setIsStandalone] = useState<boolean>(() => detectStandaloneDisplayMode());
+  const [deferredInstallPrompt, setDeferredInstallPrompt] = useState<any | null>(null);
+  const [installDismissed, setInstallDismissed] = useState<boolean>(false);
+  const [installBusy, setInstallBusy] = useState<boolean>(false);
+  const [installFeedback, setInstallFeedback] = useState<string | null>(null);
 
   // Notifications & Browser Push state (never requests browser permission automatically on load)
   const [vapidPublicKey, setVapidPublicKey] = useState<string>('');
@@ -168,7 +230,7 @@ export const CustomerRelationshipSpaceView: React.FC<CustomerRelationshipSpaceVi
   const [thisDeviceSubscribed, setThisDeviceSubscribed] = useState(false);
   const [swActive, setSwActive] = useState(false);
   const [pushDiagnostics, setPushDiagnostics] = useState<CustomerPushServerDiagnostics | null>(null);
-  const [inviteDismissed, setInviteDismissed] = useState<boolean>(() => isPushInviteDismissedForSession(token));
+  const [inviteDismissed, setInviteDismissed] = useState<boolean>(() => isPushInviteDismissedForSession(spaceScopeKey));
   const [notificationsLoaded, setNotificationsLoaded] = useState(false);
   const [savingPrefs, setSavingPrefs] = useState(false);
 
@@ -192,7 +254,7 @@ export const CustomerRelationshipSpaceView: React.FC<CustomerRelationshipSpaceVi
   const [wsConnected, setWsConnected] = useState<boolean>(false);
   // localStorage remembers only the previous endpoint for best-effort cleanup after closed-tab rotation;
   // it NEVER suppresses authoritative once-per-page-load backend synchronization.
-  const storageMarkerKey = `viyaan_push_ep_${token.slice(-12)}`;
+  const storageMarkerKey = `viyaan_push_ep_${spaceScopeKey}`;
   const readPreviousEndpointHint = (): string | null => {
     try {
       return localStorage.getItem(storageMarkerKey);
@@ -221,13 +283,14 @@ export const CustomerRelationshipSpaceView: React.FC<CustomerRelationshipSpaceVi
   const NOTIF_PAGE_SIZE = 20;
 
   const refreshNotificationState = useCallback(async () => {
+    if (!spaceTarget) return;
     if (notifRefreshInFlightRef.current) {
       return notifRefreshInFlightRef.current;
     }
     dispatchNotif({ type: 'FETCH_START' });
     const run = (async () => {
       try {
-        const res = await api.getPublicSpaceNotifications(token, { limit: NOTIF_PAGE_SIZE, offset: 0 });
+        const res = await api.getPublicSpaceNotifications(spaceTarget, { limit: NOTIF_PAGE_SIZE, offset: 0 });
         if (res.vapidPublicKey) setVapidPublicKey(res.vapidPublicKey);
         if (typeof res.fcmReady === 'boolean') setFcmServerReady(res.fcmReady);
         setActiveDeviceCount(Number(res.activeDeviceCount || 0));
@@ -253,13 +316,13 @@ export const CustomerRelationshipSpaceView: React.FC<CustomerRelationshipSpaceVi
     })();
     notifRefreshInFlightRef.current = run;
     return run;
-  }, [token]);
+  }, [spaceTarget]);
 
   const handleLoadMoreNotifications = async () => {
-    if (notifLoadingMore || !notifHasMore) return;
+    if (!spaceTarget || notifLoadingMore || !notifHasMore) return;
     dispatchNotif({ type: 'LOAD_MORE_START' });
     try {
-      const res = await api.getPublicSpaceNotifications(token, {
+      const res = await api.getPublicSpaceNotifications(spaceTarget, {
         limit: NOTIF_PAGE_SIZE,
         offset: notifications.length,
       });
@@ -280,9 +343,10 @@ export const CustomerRelationshipSpaceView: React.FC<CustomerRelationshipSpaceVi
   };
 
   const handleMarkNotificationRead = async (notifId: string) => {
+    if (!spaceTarget) return;
     setMarkingNotifId(notifId);
     try {
-      const res = await api.markPublicSpaceNotificationRead(token, notifId);
+      const res = await api.markPublicSpaceNotificationRead(spaceTarget, notifId);
       dispatchNotif({
         type: 'MARK_READ_APPLIED',
         notificationId: notifId,
@@ -299,10 +363,10 @@ export const CustomerRelationshipSpaceView: React.FC<CustomerRelationshipSpaceVi
   };
 
   const handleMarkAllNotificationsRead = async () => {
-    if (markingAllRead || unreadCount === 0) return;
+    if (!spaceTarget || markingAllRead || unreadCount === 0) return;
     setMarkingAllRead(true);
     try {
-      await api.markAllPublicSpaceNotificationsRead(token);
+      await api.markAllPublicSpaceNotificationsRead(spaceTarget);
       dispatchNotif({ type: 'MARK_ALL_READ_APPLIED', readAt: new Date().toISOString() });
     } catch (err: any) {
       dispatchNotif({
@@ -318,6 +382,12 @@ export const CustomerRelationshipSpaceView: React.FC<CustomerRelationshipSpaceVi
     if (!notif.isRead) {
       void handleMarkNotificationRead(notif.id);
     }
+    const updId = notif?.metadata?.updateId || extractUpdateIdFromUrl(notif?.deepLink);
+    if (updId) {
+      setFocusedUpdateId(String(updId));
+      setActiveSection('updates');
+      return;
+    }
     const nav = resolveSafeSpaceNavigation(notif.deepLink, notif.eventType);
     if (nav.sameOriginHref && typeof window !== 'undefined') {
       window.location.assign(nav.sameOriginHref);
@@ -329,10 +399,9 @@ export const CustomerRelationshipSpaceView: React.FC<CustomerRelationshipSpaceVi
   };
 
   // Realtime WebSocket subscription via existing /ws/connect gateway + single-use ticket.
-  // Synchronizes notification.created & notification.updated across open tabs and recovers on reconnect/visibility.
   const spaceReady = Boolean(overview);
   useEffect(() => {
-    if (!token || !spaceReady) return;
+    if (!spaceTarget || !spaceReady) return;
     let active = true;
     let ws: WebSocket | null = null;
     let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
@@ -352,7 +421,7 @@ export const CustomerRelationshipSpaceView: React.FC<CustomerRelationshipSpaceVi
     const connect = async () => {
       if (!active) return;
       try {
-        const ticketRes = await api.getPublicSpaceWsTicket(token);
+        const ticketRes = await api.getPublicSpaceWsTicket(spaceTarget);
         if (!active || !ticketRes?.ticket) return;
         const wsUrl = resolveWebSocketUrl('/ws/connect', ticketRes.ticket);
         const socket = new WebSocket(wsUrl);
@@ -366,7 +435,6 @@ export const CustomerRelationshipSpaceView: React.FC<CustomerRelationshipSpaceVi
           setWsConnected(true);
           backoffMs = 2000;
           if (hasConnectedOnce) {
-            // Reconnected after a drop — pull any notifications missed while disconnected.
             void refreshNotificationState();
           }
           hasConnectedOnce = true;
@@ -430,35 +498,205 @@ export const CustomerRelationshipSpaceView: React.FC<CustomerRelationshipSpaceVi
         document.removeEventListener('visibilitychange', onVisibilityChange);
       }
     };
-  }, [token, spaceReady, refreshNotificationState]);
+  }, [spaceTarget, spaceReady, refreshNotificationState]);
 
+  // Online / offline detection & PWA beforeinstallprompt capture
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const onOnline = () => {
+      setIsOnline(true);
+      void refreshNotificationState();
+    };
+    const onOffline = () => setIsOnline(false);
+    const onBeforeInstall = (e: Event) => {
+      e.preventDefault();
+      setDeferredInstallPrompt(e);
+    };
+    const onAppInstalled = () => {
+      setDeferredInstallPrompt(null);
+      setIsStandalone(true);
+      setInstallFeedback('App installed on your home screen!');
+    };
+    window.addEventListener('online', onOnline);
+    window.addEventListener('offline', onOffline);
+    window.addEventListener('beforeinstallprompt', onBeforeInstall);
+    window.addEventListener('appinstalled', onAppInstalled);
+    return () => {
+      window.removeEventListener('online', onOnline);
+      window.removeEventListener('offline', onOffline);
+      window.removeEventListener('beforeinstallprompt', onBeforeInstall);
+      window.removeEventListener('appinstalled', onAppInstalled);
+    };
+  }, [refreshNotificationState]);
+
+  // Initial space load:
+  // - If opened via `/r/:token`, exchanges for a tenant-scoped HttpOnly device session cookie and transitions
+  //   browser URL cleanly to `/s/:orgSlug` (preserving `?update=` & `#section`), falling back to token mode safely.
+  // - If opened via `/s/:orgSlug`, resolves the HttpOnly device session cookie or shows company-branded Access Recovery.
   useEffect(() => {
     let active = true;
     setLoading(true);
     setError(null);
+    setRecoveryBranding(null);
+    setSessionSignedOut(false);
     dispatchNotif({ type: 'RESET' });
-    api
-      .getPublicRelationshipSpace(token)
-      .then(res => {
-        if (!active) return;
-        setOverview(res.overview);
-        const dash = res.overview?.dashboard || null;
-        setDashboard(dash);
-        if (dash?.vapidPublicKey) setVapidPublicKey(dash.vapidPublicKey);
-        if (typeof dash?.activePushDeviceCount === 'number') setActiveDeviceCount(dash.activePushDeviceCount);
-        if (dash?.notificationPreferences) setPrefs(dash.notificationPreferences);
-        void refreshNotificationState();
-      })
-      .catch((err: any) => {
+
+    const applyLoadedOverview = (ov: any) => {
+      setOverview(ov);
+      const dash = ov?.dashboard || null;
+      setDashboard(dash);
+      if (dash?.vapidPublicKey) setVapidPublicKey(dash.vapidPublicKey);
+      if (typeof dash?.activePushDeviceCount === 'number') setActiveDeviceCount(dash.activePushDeviceCount);
+      if (dash?.notificationPreferences) setPrefs(dash.notificationPreferences);
+    };
+
+    (async () => {
+      try {
+        if (initialToken) {
+          try {
+            const exchanged = await api.exchangeRelationshipTokenForSession(initialToken, detectDeviceLabel());
+            if (!active) return;
+            if (exchanged?.overview && exchanged.orgSlug) {
+              setSessionOrgSlug(exchanged.orgSlug.toLowerCase());
+              setFallbackToken(initialToken);
+              applyLoadedOverview(exchanged.overview);
+              // Transition URL bar to clean tenant-scoped PWA path `/s/<orgSlug>` preserving ?update= and #hash
+              if (typeof window !== 'undefined' && window.location.pathname.startsWith('/r/')) {
+                const preserved = `${window.location.search || ''}${window.location.hash || ''}`;
+                window.history.replaceState(
+                  { appRoute: { view: 'tenant_space', orgSlug: exchanged.orgSlug } },
+                  '',
+                  `/s/${encodeURIComponent(exchanged.orgSlug)}${preserved}`
+                );
+              }
+              return;
+            }
+          } catch {
+            // Fallback to direct token resolution if session cookie exchange is unavailable
+          }
+          const res = await api.getPublicRelationshipSpace(initialToken);
+          if (!active) return;
+          setFallbackToken(initialToken);
+          applyLoadedOverview(res.overview);
+          return;
+        }
+
+        if (initialOrgSlug) {
+          try {
+            const res = await api.getSpaceSessionOverview(initialOrgSlug);
+            if (!active) return;
+            setSessionOrgSlug(initialOrgSlug.toLowerCase());
+            applyLoadedOverview(res.overview);
+          } catch (err: any) {
+            if (!active) return;
+            if (err?.data?.branding) {
+              setRecoveryBranding(err.data.branding);
+            } else {
+              const bRes = await api.getPublicTenantBranding(initialOrgSlug).catch(() => null);
+              if (active && bRes?.branding) setRecoveryBranding(bRes.branding);
+            }
+            setError(
+              err?.message ||
+                'Your device session has expired or been signed out. Please reopen using your personal link from the company.'
+            );
+          }
+        }
+      } catch (err: any) {
         if (active) setError(err?.message || 'This personal link is no longer active or could not be found.');
-      })
-      .finally(() => {
+      } finally {
         if (active) setLoading(false);
-      });
+      }
+    })();
+
     return () => {
       active = false;
     };
-  }, [token]);
+  }, [initialToken, initialOrgSlug]);
+
+  // Refresh notifications once overview & spaceTarget are ready
+  useEffect(() => {
+    if (overview && spaceTarget) {
+      void refreshNotificationState();
+    }
+  }, [overview, spaceTarget, refreshNotificationState]);
+
+  // Dynamic tenant document head sync (title, theme-color, favicon, apple-touch-icon, manifest)
+  useEffect(() => {
+    if (typeof document === 'undefined') return;
+    const activeBrand = dashboard?.organization || overview?.organization || recoveryBranding;
+    if (!activeBrand?.slug) return;
+
+    const prevTitle = document.title;
+    document.title = `${activeBrand.displayName} — Customer Space`;
+
+    const setMeta = (name: string, value: string) => {
+      let el = document.querySelector(`meta[name="${name}"]`) as HTMLMetaElement | null;
+      if (!el) {
+        el = document.createElement('meta');
+        el.name = name;
+        document.head.appendChild(el);
+      }
+      el.content = value;
+    };
+    const setLink = (rel: string, href: string) => {
+      let el = document.querySelector(`link[rel="${rel}"]`) as HTMLLinkElement | null;
+      if (!el) {
+        el = document.createElement('link');
+        el.rel = rel;
+        document.head.appendChild(el);
+      }
+      el.href = href;
+    };
+
+    setMeta('theme-color', activeBrand.themeColor || activeBrand.primaryColor || '#0a0d12');
+    setMeta('apple-mobile-web-app-title', activeBrand.shortName || activeBrand.displayName);
+    if (activeBrand.icon192Url || activeBrand.logoUrl) {
+      const iconHref = activeBrand.icon192Url || activeBrand.logoUrl;
+      setLink('icon', iconHref);
+      setLink('apple-touch-icon', iconHref);
+    }
+    setLink('manifest', `/api/public/tenants/${encodeURIComponent(activeBrand.slug)}/manifest.webmanifest`);
+
+    return () => {
+      document.title = prevTitle;
+    };
+  }, [dashboard?.organization, overview?.organization, recoveryBranding]);
+
+  // Handle `?update=<updateId>` deep-link scroll, highlight, and genuine `OPENED` engagement tracking
+  useEffect(() => {
+    if (!focusedUpdateId || !spaceTarget || !dashboard?.updates) return;
+    const match = (dashboard.updates || []).find((u: any) => u.id === focusedUpdateId);
+    if (!match) return;
+    setActiveSection('updates');
+    if (match.isPublishedUpdate && !match.openedAt && !openedRecordedRef.current.has(focusedUpdateId)) {
+      openedRecordedRef.current.add(focusedUpdateId);
+      void api
+        .markPublicSpaceUpdateOpened(spaceTarget, focusedUpdateId)
+        .then(res => {
+          setDashboard((prev: any) =>
+            prev
+              ? {
+                  ...prev,
+                  updates: (prev.updates || []).map((u: any) =>
+                    u.id === focusedUpdateId
+                      ? { ...u, openedAt: res.openedAt || u.openedAt || new Date().toISOString() }
+                      : u
+                  ),
+                }
+              : prev
+          );
+        })
+        .catch(() => {});
+    }
+    if (typeof document !== 'undefined') {
+      setTimeout(() => {
+        const el = document.getElementById(`space-update-${focusedUpdateId}`);
+        if (el && typeof el.scrollIntoView === 'function') {
+          el.scrollIntoView({ behavior: 'smooth', block: 'center' });
+        }
+      }, 120);
+    }
+  }, [focusedUpdateId, spaceTarget, dashboard?.updates]);
 
   // Listen for Service Worker subscription rotation (`VIYAAN_PUSH_SUBSCRIPTION_CHANGED`)
   // serialized through the shared push operation coordinator.
@@ -491,12 +729,19 @@ export const CustomerRelationshipSpaceView: React.FC<CustomerRelationshipSpaceVi
         return;
       }
       if (msg.type === 'VIYAAN_NOTIFICATION_CLICKED') {
-        const nav = resolveSafeSpaceNavigation(msg.deepLink || msg.url);
-        if (nav.section) setActiveSection(nav.section);
+        const clickedUpdId = extractUpdateIdFromUrl(msg.deepLink || msg.url);
+        if (clickedUpdId) {
+          setFocusedUpdateId(clickedUpdId);
+          setActiveSection('updates');
+        } else {
+          const nav = resolveSafeSpaceNavigation(msg.deepLink || msg.url);
+          if (nav.section) setActiveSection(nav.section);
+        }
         void refreshNotificationState();
         return;
       }
       if (msg.type === 'VIYAAN_PUSH_SUBSCRIPTION_CHANGED') {
+        if (!spaceTarget) return;
         setPushWorking(true);
         // When FCM mode is active, synchronize rotated subscription strictly through Firebase FCM
         // (never register an FCM PushSubscription endpoint into the legacy VAPID table).
@@ -505,10 +750,10 @@ export const CustomerRelationshipSpaceView: React.FC<CustomerRelationshipSpaceVi
           void pushCoordinatorRef.current
             .run(async () =>
               restoreFcmActivationOnRefresh({
-                spaceToken: token,
+                spaceToken: spaceScopeKey,
                 onStateChange: st => setActivationState(st),
-                verifyTokenStatusWithBackend: fcmTok => api.verifyPublicSpaceFcmTokenStatus(token, fcmTok),
-                registerTokenWithBackend: payload => api.registerPublicSpaceFcmToken(token, payload),
+                verifyTokenStatusWithBackend: fcmTok => api.verifyPublicSpaceFcmTokenStatus(spaceTarget, fcmTok),
+                registerTokenWithBackend: payload => api.registerPublicSpaceFcmToken(spaceTarget, payload),
               })
             )
             .then(async ({ result, isLatest }) => {
@@ -547,7 +792,7 @@ export const CustomerRelationshipSpaceView: React.FC<CustomerRelationshipSpaceVi
               lastSyncedEndpoint: sessionSyncedEndpointRef.current,
               persistSubscription: async payload => {
                 const prevEp = sessionSyncedEndpointRef.current || previousEndpointHintRef.current;
-                await api.subscribePublicSpacePush(token, {
+                await api.subscribePublicSpacePush(spaceTarget, {
                   endpoint: payload.endpoint,
                   p256dh: payload.p256dh,
                   authSecret: payload.authSecret,
@@ -557,7 +802,7 @@ export const CustomerRelationshipSpaceView: React.FC<CustomerRelationshipSpaceVi
                 previousEndpointHintRef.current = payload.endpoint;
                 writePreviousEndpointHint(payload.endpoint);
                 if (prevEp && prevEp !== payload.endpoint) {
-                  await api.unsubscribePublicSpacePush(token, prevEp).catch(() => {});
+                  await api.unsubscribePublicSpacePush(spaceTarget, prevEp).catch(() => {});
                 }
               },
             })
@@ -585,7 +830,7 @@ export const CustomerRelationshipSpaceView: React.FC<CustomerRelationshipSpaceVi
     };
     navigator.serviceWorker.addEventListener('message', onSwMessage);
     return () => navigator.serviceWorker.removeEventListener('message', onSwMessage);
-  }, [token, vapidPublicKey, useFcmMode, refreshNotificationState]);
+  }, [spaceTarget, spaceScopeKey, vapidPublicKey, useFcmMode, refreshNotificationState]);
 
   // Foreground Firebase Messaging subscription (deduplicated against /sw.js VIYAAN_PUSH_RECEIVED)
   useEffect(() => {
@@ -614,13 +859,13 @@ export const CustomerRelationshipSpaceView: React.FC<CustomerRelationshipSpaceVi
   // Persistent FCM activation restoration on load / page refresh (NEVER requests permission on load).
   // Confirms actual backend registration before marking ACTIVE and auto-syncs rotated FCM tokens.
   useEffect(() => {
-    if (!notificationsLoaded || !useFcmMode) return;
+    if (!spaceTarget || !notificationsLoaded || !useFcmMode) return;
     if (prefs?.optedOutAll) {
       setThisDeviceSubscribed(false);
       setActivationState('NOT_ENABLED');
       return;
     }
-    const restoreKey = `${token}:${browserPermission}`;
+    const restoreKey = `${spaceScopeKey}:${browserPermission}`;
     if (fcmRestoredSessionKeyRef.current === restoreKey) return;
     fcmRestoredSessionKeyRef.current = restoreKey;
 
@@ -628,10 +873,10 @@ export const CustomerRelationshipSpaceView: React.FC<CustomerRelationshipSpaceVi
     void pushCoordinatorRef.current
       .run(async () =>
         restoreFcmActivationOnRefresh({
-          spaceToken: token,
+          spaceToken: spaceScopeKey,
           onStateChange: st => setActivationState(st),
-          verifyTokenStatusWithBackend: fcmTok => api.verifyPublicSpaceFcmTokenStatus(token, fcmTok),
-          registerTokenWithBackend: payload => api.registerPublicSpaceFcmToken(token, payload),
+          verifyTokenStatusWithBackend: fcmTok => api.verifyPublicSpaceFcmTokenStatus(spaceTarget, fcmTok),
+          registerTokenWithBackend: payload => api.registerPublicSpaceFcmToken(spaceTarget, payload),
         })
       )
       .then(async ({ result, isLatest }) => {
@@ -665,12 +910,12 @@ export const CustomerRelationshipSpaceView: React.FC<CustomerRelationshipSpaceVi
           setPushWorking(false);
         }
       });
-  }, [token, useFcmMode, notificationsLoaded, prefs?.optedOutAll, browserPermission, refreshNotificationState]);
+  }, [spaceTarget, spaceScopeKey, useFcmMode, notificationsLoaded, prefs?.optedOutAll, browserPermission, refreshNotificationState]);
 
   // Inspect local Service Worker readiness, browser permission changes, and subscription presence
   // strictly for THIS browser (never inferred from server activeDeviceCount).
   useEffect(() => {
-    setInviteDismissed(isPushInviteDismissedForSession(token));
+    setInviteDismissed(isPushInviteDismissedForSession(spaceScopeKey));
     if (!browserSupported) return;
     let mounted = true;
     let permStatus: PermissionStatus | null = null;
@@ -730,12 +975,12 @@ export const CustomerRelationshipSpaceView: React.FC<CustomerRelationshipSpaceVi
         permStatus.onchange = null;
       }
     };
-  }, [browserSupported, token]);
+  }, [browserSupported, spaceScopeKey]);
 
   // Authoritative once-per-page-load legacy VAPID reconciliation (skipped when FCM mode is active).
   // Never skips based on activeDeviceCount > 0 or localStorage; remains retryable on failure.
   useEffect(() => {
-    if (useFcmMode) return;
+    if (!spaceTarget || useFcmMode) return;
     const cleanKey = vapidPublicKey.trim();
     if (!notificationsLoaded || !browserSupported || cleanKey.length < 80) return;
     if (getBrowserNotificationPermission() !== 'granted' || prefs?.optedOutAll) {
@@ -743,7 +988,7 @@ export const CustomerRelationshipSpaceView: React.FC<CustomerRelationshipSpaceVi
       setActivationState(getBrowserNotificationPermission() === 'denied' ? 'PERMISSION_DENIED' : 'NOT_ENABLED');
       return;
     }
-    const sessionKey = `${token}:${cleanKey}`;
+    const sessionKey = `${spaceScopeKey}:${cleanKey}`;
     if (reconciledSessionKeyRef.current === sessionKey) return;
     reconciledSessionKeyRef.current = sessionKey;
 
@@ -757,7 +1002,7 @@ export const CustomerRelationshipSpaceView: React.FC<CustomerRelationshipSpaceVi
           sessionSyncedEndpoint: sessionSyncedEndpointRef.current,
           previousKnownEndpoint: previousEndpointHintRef.current,
           persistSubscription: async payload => {
-            await api.subscribePublicSpacePush(token, {
+            await api.subscribePublicSpacePush(spaceTarget, {
               endpoint: payload.endpoint,
               p256dh: payload.p256dh,
               authSecret: payload.authSecret,
@@ -768,7 +1013,7 @@ export const CustomerRelationshipSpaceView: React.FC<CustomerRelationshipSpaceVi
             writePreviousEndpointHint(payload.endpoint);
           },
           cleanupPreviousEndpoint: async oldEndpoint => {
-            await api.unsubscribePublicSpacePush(token, oldEndpoint);
+            await api.unsubscribePublicSpacePush(spaceTarget, oldEndpoint);
           },
         })
       )
@@ -802,10 +1047,10 @@ export const CustomerRelationshipSpaceView: React.FC<CustomerRelationshipSpaceVi
           setPushWorking(false);
         }
       });
-  }, [token, vapidPublicKey, browserSupported, notificationsLoaded, prefs?.optedOutAll, browserPermission, useFcmMode]);
+  }, [spaceTarget, spaceScopeKey, vapidPublicKey, browserSupported, notificationsLoaded, prefs?.optedOutAll, browserPermission, useFcmMode]);
 
   const handleDismissPushInvite = () => {
-    setPushInviteDismissedForSession(token, true);
+    setPushInviteDismissedForSession(spaceScopeKey, true);
     setInviteDismissed(true);
   };
 
@@ -823,7 +1068,7 @@ export const CustomerRelationshipSpaceView: React.FC<CustomerRelationshipSpaceVi
       setPushMessage('Notifications are still blocked in your browser settings. Allow notifications for this site, then try Check Permission again.');
       return;
     }
-    setPushInviteDismissedForSession(token, false);
+    setPushInviteDismissedForSession(spaceScopeKey, false);
     setInviteDismissed(false);
     if (permNow === 'granted' && currentSub) {
       reconciledSessionKeyRef.current = null;
@@ -836,6 +1081,7 @@ export const CustomerRelationshipSpaceView: React.FC<CustomerRelationshipSpaceVi
   };
 
   const handleEnableBrowserPush = async () => {
+    if (!spaceTarget) return;
     setPushWorking(true);
     setPushMessage(null);
     setPushMessageTone('info');
@@ -844,12 +1090,12 @@ export const CustomerRelationshipSpaceView: React.FC<CustomerRelationshipSpaceVi
       if (useFcmMode) {
         const { result: fcmOutcome, isLatest } = await pushCoordinatorRef.current.run(async () =>
           activateFcmOnCurrentBrowser({
-            spaceToken: token,
+            spaceToken: spaceScopeKey,
             onStateChange: st => setActivationState(st),
-            registerTokenWithBackend: payload => api.registerPublicSpaceFcmToken(token, payload),
+            registerTokenWithBackend: payload => api.registerPublicSpaceFcmToken(spaceTarget, payload),
             legacyVapidPublicKey: vapidPublicKey,
             restoreLegacyVapidSubscription: async payload => {
-              await api.subscribePublicSpacePush(token, {
+              await api.subscribePublicSpacePush(spaceTarget, {
                 endpoint: payload.endpoint,
                 p256dh: payload.p256dh,
                 authSecret: payload.authSecret,
@@ -860,7 +1106,7 @@ export const CustomerRelationshipSpaceView: React.FC<CustomerRelationshipSpaceVi
               writePreviousEndpointHint(payload.endpoint);
             },
             cleanupDeadVapidEndpoint: async deadEp => {
-              await api.unsubscribePublicSpacePush(token, deadEp).catch(() => {});
+              await api.unsubscribePublicSpacePush(spaceTarget, deadEp).catch(() => {});
             },
           })
         );
@@ -875,10 +1121,10 @@ export const CustomerRelationshipSpaceView: React.FC<CustomerRelationshipSpaceVi
 
         if (fcmOutcome.state === 'ACTIVE' && fcmOutcome.token) {
           currentFcmTokenRef.current = fcmOutcome.token;
-          fcmRestoredSessionKeyRef.current = `${token}:${permNow}`;
+          fcmRestoredSessionKeyRef.current = `${spaceScopeKey}:${permNow}`;
           setThisDeviceSubscribed(true);
           setPushSyncFailed(false);
-          setPushInviteDismissedForSession(token, false);
+          setPushInviteDismissedForSession(spaceScopeKey, false);
           setInviteDismissed(false);
           setPushMessageTone('success');
           setPushMessage('Notifications enabled! Important updates will now reach this device even when the tab is closed.');
@@ -888,7 +1134,6 @@ export const CustomerRelationshipSpaceView: React.FC<CustomerRelationshipSpaceVi
 
         currentFcmTokenRef.current = null;
         if (fcmOutcome.rollbackRestored) {
-          // Legacy VAPID fallback was safely restored so customer keeps receiving notifications
           setThisDeviceSubscribed(true);
           setPushSyncFailed(false);
           setPushMessageTone('warning');
@@ -941,10 +1186,9 @@ export const CustomerRelationshipSpaceView: React.FC<CustomerRelationshipSpaceVi
             ? previousEndpointHintRef.current
             : null);
 
-        // Reuse if already confirmed persisted to backend in this session (e.g. by just-completed reconciliation)
         if (sessionSyncedEndpointRef.current !== subResult.endpoint) {
           setActivationState('TOKEN_REGISTERING');
-          await api.subscribePublicSpacePush(token, {
+          await api.subscribePublicSpacePush(spaceTarget, {
             endpoint: subResult.endpoint,
             p256dh: subResult.p256dh,
             authSecret: subResult.authSecret,
@@ -955,9 +1199,8 @@ export const CustomerRelationshipSpaceView: React.FC<CustomerRelationshipSpaceVi
           writePreviousEndpointHint(subResult.endpoint);
         }
 
-        // Safe ordering: clean up stale backend endpoint ONLY AFTER new subscription is persisted
         if (prevEp && prevEp !== subResult.endpoint) {
-          await api.unsubscribePublicSpacePush(token, prevEp).catch(() => {});
+          await api.unsubscribePublicSpacePush(spaceTarget, prevEp).catch(() => {});
         }
         return { outcome: 'ENABLED' as const, replaced: subResult.replacedStaleSubscription };
       });
@@ -996,7 +1239,7 @@ export const CustomerRelationshipSpaceView: React.FC<CustomerRelationshipSpaceVi
       setThisDeviceSubscribed(verifiedActive);
       setPushSyncFailed(!verifiedActive);
       setActivationState(verifiedActive ? 'ACTIVE' : 'ERROR');
-      setPushInviteDismissedForSession(token, false);
+      setPushInviteDismissedForSession(spaceScopeKey, false);
       setInviteDismissed(false);
       setPushMessageTone(verifiedActive ? 'success' : 'warning');
       setPushMessage(
@@ -1026,15 +1269,16 @@ export const CustomerRelationshipSpaceView: React.FC<CustomerRelationshipSpaceVi
   };
 
   const handleDisableBrowserPush = async () => {
+    if (!spaceTarget) return;
     setPushWorking(true);
     setPushMessage(null);
     try {
       const { isLatest } = await pushCoordinatorRef.current.run(async () => {
         if (useFcmMode || currentFcmTokenRef.current) {
           await deactivateFcmOnCurrentBrowser({
-            spaceToken: token,
+            spaceToken: spaceScopeKey,
             currentToken: currentFcmTokenRef.current,
-            revokeTokenWithBackend: fcmTok => api.revokePublicSpaceFcmToken(token, fcmTok),
+            revokeTokenWithBackend: fcmTok => api.revokePublicSpaceFcmToken(spaceTarget, fcmTok),
           });
           currentFcmTokenRef.current = null;
           fcmRestoredSessionKeyRef.current = null;
@@ -1046,7 +1290,7 @@ export const CustomerRelationshipSpaceView: React.FC<CustomerRelationshipSpaceVi
           await sub.unsubscribe().catch(() => {});
         }
         if (endpoint || !useFcmMode) {
-          await api.unsubscribePublicSpacePush(token, endpoint).catch(() => {});
+          await api.unsubscribePublicSpacePush(spaceTarget, endpoint).catch(() => {});
         }
         sessionSyncedEndpointRef.current = null;
         previousEndpointHintRef.current = null;
@@ -1070,10 +1314,11 @@ export const CustomerRelationshipSpaceView: React.FC<CustomerRelationshipSpaceVi
   };
 
   const handleToggleCategory = async (key: string, nextVal: boolean) => {
+    if (!spaceTarget) return;
     setSavingPrefs(true);
     try {
       const nextCats = { ...(prefs?.categoryPreferences || {}), [key]: nextVal };
-      const res = await api.updatePublicSpaceNotificationPrefs(token, { categoryPreferences: nextCats });
+      const res = await api.updatePublicSpaceNotificationPrefs(spaceTarget, { categoryPreferences: nextCats });
       if (res.preferences) setPrefs(res.preferences);
     } finally {
       setSavingPrefs(false);
@@ -1082,11 +1327,11 @@ export const CustomerRelationshipSpaceView: React.FC<CustomerRelationshipSpaceVi
 
   const handleSubmitCustomerRequest = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!reqMessage.trim()) return;
+    if (!spaceTarget || !reqMessage.trim()) return;
     setReqSubmitting(true);
     setReqFeedback(null);
     try {
-      const res = await api.submitPublicSpaceRequest(token, {
+      const res = await api.submitPublicSpaceRequest(spaceTarget, {
         subject: reqSubject.trim() || undefined,
         message: reqMessage.trim(),
       });
@@ -1101,19 +1346,108 @@ export const CustomerRelationshipSpaceView: React.FC<CustomerRelationshipSpaceVi
   };
 
   const handleMarkUpdateViewed = async (updateId: string) => {
+    if (!spaceTarget) return;
     try {
-      await api.markPublicSpaceUpdateViewed(token, updateId);
+      const res = await api.markPublicSpaceUpdateViewed(spaceTarget, updateId);
       setDashboard((prev: any) =>
         prev
           ? {
               ...prev,
               updates: (prev.updates || []).map((u: any) =>
-                u.id === updateId ? { ...u, viewedAt: u.viewedAt || new Date().toISOString() } : u
+                u.id === updateId
+                  ? {
+                      ...u,
+                      openedAt: res.openedAt || u.openedAt || new Date().toISOString(),
+                      viewedAt: res.viewedAt || u.viewedAt || new Date().toISOString(),
+                    }
+                  : u
               ),
             }
           : prev
       );
     } catch {}
+  };
+
+  const handleAcknowledgeUpdate = async (updateId: string) => {
+    if (!spaceTarget) return;
+    try {
+      const res = await api.markPublicSpaceUpdateAcknowledge(spaceTarget, updateId);
+      setDashboard((prev: any) =>
+        prev
+          ? {
+              ...prev,
+              updates: (prev.updates || []).map((u: any) =>
+                u.id === updateId
+                  ? {
+                      ...u,
+                      openedAt: res.openedAt || u.openedAt || new Date().toISOString(),
+                      viewedAt: res.viewedAt || u.viewedAt || new Date().toISOString(),
+                      acknowledgedAt: res.acknowledgedAt || u.acknowledgedAt || new Date().toISOString(),
+                    }
+                  : u
+              ),
+            }
+          : prev
+      );
+    } catch {}
+  };
+
+  const handleInstallApp = async () => {
+    if (!deferredInstallPrompt || installBusy) return;
+    setInstallBusy(true);
+    setInstallFeedback(null);
+    try {
+      await deferredInstallPrompt.prompt();
+      const choice = await deferredInstallPrompt.userChoice;
+      if (choice?.outcome === 'accepted') {
+        setInstallFeedback('Installing to your home screen…');
+        setDeferredInstallPrompt(null);
+      } else {
+        setInstallDismissed(true);
+      }
+    } catch {
+      setInstallFeedback('Use your browser menu → Install App / Add to Home Screen.');
+    } finally {
+      setInstallBusy(false);
+    }
+  };
+
+  const handleSignOutThisDevice = async () => {
+    if (signingOutDevice) return;
+    setSigningOutDevice(true);
+    try {
+      const currentSub = await getCurrentBrowserPushSubscription().catch(() => null);
+      const endpoint = currentSub?.endpoint;
+      if (currentSub) {
+        await currentSub.unsubscribe().catch(() => {});
+      }
+      if (sessionOrgSlug) {
+        await api
+          .logoutSpaceSession(sessionOrgSlug, {
+            ...(currentFcmTokenRef.current ? { fcmToken: currentFcmTokenRef.current } : {}),
+            ...(endpoint ? { pushEndpoint: endpoint } : {}),
+          })
+          .catch(() => {});
+      } else if (fallbackToken) {
+        if (currentFcmTokenRef.current) {
+          await api.revokePublicSpaceFcmToken(fallbackToken, currentFcmTokenRef.current).catch(() => {});
+        }
+        if (endpoint) {
+          await api.unsubscribePublicSpacePush(fallbackToken, endpoint).catch(() => {});
+        }
+      }
+      currentFcmTokenRef.current = null;
+      sessionSyncedEndpointRef.current = null;
+      writePreviousEndpointHint(null);
+      setRecoveryBranding(dashboard?.organization || overview?.organization || null);
+      setOverview(null);
+      setDashboard(null);
+      setFallbackToken(null);
+      setSessionSignedOut(true);
+      setError('You have signed out of this device. Other devices remain active.');
+    } finally {
+      setSigningOutDevice(false);
+    }
   };
 
   if (loading) {
@@ -1125,17 +1459,73 @@ export const CustomerRelationshipSpaceView: React.FC<CustomerRelationshipSpaceVi
   }
 
   if (error || !overview || !dashboard) {
+    const rb = recoveryBranding;
+    const rbColor = rb?.primaryColor || '#d4af37';
+    const rbBg = rb?.backgroundColor || '#070b14';
     return (
-      <div style={{ minHeight: '100vh', display: 'flex', alignItems: 'center', justifyContent: 'center', padding: '1.5rem', background: '#070b14' }}>
-        <div className="card" style={{ maxWidth: 460, width: '100%', padding: '1.75rem', textAlign: 'center' }}>
-          <Lock size={30} color="#f87171" style={{ marginBottom: '0.75rem' }} />
-          <h2 style={{ margin: '0 0 0.5rem', fontSize: '1.2rem', color: '#fff' }}>Personal Space Unavailable</h2>
-          <p style={{ margin: '0 0 1.25rem', fontSize: '0.9rem', color: '#94a3b8', lineHeight: 1.55 }}>
-            {error || 'This personal link may have been refreshed or revoked. Please contact the company for your latest link.'}
+      <div style={{ minHeight: '100vh', display: 'flex', alignItems: 'center', justifyContent: 'center', padding: '1.5rem', background: rbBg }}>
+        <div
+          className="card"
+          style={{
+            maxWidth: 480,
+            width: '100%',
+            padding: '1.85rem',
+            textAlign: 'center',
+            borderTop: `4px solid ${rbColor}`,
+            display: 'flex',
+            flexDirection: 'column',
+            alignItems: 'center',
+            gap: '0.75rem',
+          }}
+        >
+          {rb?.logoUrl ? (
+            <img
+              src={rb.logoUrl}
+              alt={rb.displayName || 'Company'}
+              style={{ height: 52, width: 'auto', maxWidth: 160, objectFit: 'contain', borderRadius: 8 }}
+            />
+          ) : (
+            <Lock size={30} color={rbColor} />
+          )}
+          {rb?.displayName && (
+            <div style={{ fontSize: '0.78rem', fontWeight: 800, letterSpacing: '0.12em', textTransform: 'uppercase', color: rbColor }}>
+              {rb.displayName}
+            </div>
+          )}
+          <h2 style={{ margin: 0, fontSize: '1.22rem', color: '#fff' }}>
+            {sessionSignedOut
+              ? 'Signed Out of This Device'
+              : rb?.displayName
+                ? `Reopen Your ${rb.displayName} Space`
+                : 'Personal Space Unavailable'}
+          </h2>
+          <p style={{ margin: 0, fontSize: '0.88rem', color: '#94a3b8', lineHeight: 1.55 }}>
+            {error || 'This personal link may have been refreshed or revoked. Please open the latest link shared with you by the company.'}
           </p>
-          <button type="button" className="btn btn-secondary btn-sm" onClick={onReturnHome}>
-            Return Home
-          </button>
+          <div style={{ display: 'flex', gap: '0.5rem', flexWrap: 'wrap', justifyContent: 'center', marginTop: '0.35rem' }}>
+            {rb?.slug && (
+              <button
+                type="button"
+                className="btn btn-primary btn-sm"
+                onClick={() => onOpenPortal(rb.slug)}
+              >
+                Open {rb.shortName || rb.displayName} Portal
+              </button>
+            )}
+            {rb?.supportPhone && (
+              <a href={`tel:${rb.supportPhone}`} className="btn btn-secondary btn-sm" style={{ textDecoration: 'none' }}>
+                <Phone size={13} /> Call Support
+              </a>
+            )}
+            {rb?.supportEmail && (
+              <a href={`mailto:${rb.supportEmail}`} className="btn btn-secondary btn-sm" style={{ textDecoration: 'none' }}>
+                <Mail size={13} /> Email Support
+              </a>
+            )}
+            <button type="button" className="btn btn-secondary btn-sm" onClick={onReturnHome}>
+              Return Home
+            </button>
+          </div>
         </div>
       </div>
     );
@@ -1143,11 +1533,15 @@ export const CustomerRelationshipSpaceView: React.FC<CustomerRelationshipSpaceVi
 
   const org = dashboard.organization || overview.organization;
   const brandColor = org.primaryColor || '#d4af37';
+  const brandBg = org.backgroundColor || '#070b14';
+  const brandAccent = org.accentColor || '#38bdf8';
   const customerFirstName = String(dashboard.profile?.displayName || overview.greetingName || 'Valued Customer').trim().split(/\s+/)[0];
   const updates: any[] = Array.isArray(dashboard.updates) ? dashboard.updates : [];
+  const activityTimeline: any[] = Array.isArray(dashboard.activityTimeline) ? dashboard.activityTimeline : [];
   const projects: any[] = Array.isArray(dashboard.relevantItems) ? dashboard.relevantItems : [];
   const bookings: any[] = Array.isArray(dashboard.purchasesAndBookings) ? dashboard.purchasesAndBookings : [];
   const documents: any[] = Array.isArray(dashboard.authorizedDocuments) ? dashboard.authorizedDocuments : [];
+  const unreadUpdateCount = updates.filter(u => u.isPublishedUpdate && !u.viewedAt && !u.acknowledgedAt).length;
   const latestUpdate = updates[0] || null;
   const vapidReady = Boolean(vapidPublicKey && vapidPublicKey.trim().length >= 80 && (pushDiagnostics ? pushDiagnostics.vapidReady : true));
   const pushTransportReady = useFcmMode || vapidReady;
@@ -1191,12 +1585,39 @@ export const CustomerRelationshipSpaceView: React.FC<CustomerRelationshipSpaceVi
       className="relationship-space"
       style={{
         minHeight: '100vh',
-        background: 'radial-gradient(circle at top right, rgba(212,175,55,0.10), transparent 45%), #070b14',
-        padding: '1.25rem 1rem 3rem',
+        background: `radial-gradient(circle at top right, ${brandColor}1c, transparent 45%), ${brandBg}`,
+        padding: '1.25rem 1rem 5.5rem',
         '--brand': brandColor,
+        '--brand-accent': brandAccent,
       } as React.CSSProperties}
     >
       <div style={{ maxWidth: 960, margin: '0 auto', display: 'flex', flexDirection: 'column', gap: '1.15rem' }}>
+        {/* Offline / Reconnecting Status Banner */}
+        {!isOnline && (
+          <div
+            role="status"
+            aria-live="polite"
+            style={{
+              padding: '0.68rem 1rem',
+              borderRadius: 12,
+              background: 'rgba(245,158,11,0.14)',
+              border: '1px solid rgba(251,191,36,0.38)',
+              color: '#fef3c7',
+              fontSize: '0.82rem',
+              display: 'flex',
+              alignItems: 'center',
+              justifyContent: 'space-between',
+              gap: '0.6rem',
+              flexWrap: 'wrap',
+            }}
+          >
+            <span style={{ display: 'inline-flex', alignItems: 'center', gap: '0.45rem' }}>
+              <WifiOff size={14} color="#fbbf24" />
+              You&apos;re offline. Showing your loaded updates — reconnecting automatically…
+            </span>
+          </div>
+        )}
+
         {/* Premium Branded Welcome Hero */}
         <header
           className="card relationship-hero"
@@ -1249,6 +1670,37 @@ export const CustomerRelationshipSpaceView: React.FC<CustomerRelationshipSpaceVi
             </div>
 
             <div style={{ display: 'flex', gap: '0.5rem', flexWrap: 'wrap', alignItems: 'center' }}>
+              <span
+                title={isOnline ? (wsConnected ? 'Live connection active' : 'Connected') : 'Offline'}
+                style={{
+                  display: 'inline-flex',
+                  alignItems: 'center',
+                  gap: '0.3rem',
+                  fontSize: '0.7rem',
+                  padding: '0.18rem 0.5rem',
+                  borderRadius: 999,
+                  background: !isOnline
+                    ? 'rgba(245,158,11,0.14)'
+                    : wsConnected
+                      ? 'rgba(16,185,129,0.14)'
+                      : 'rgba(148,163,184,0.14)',
+                  color: !isOnline ? '#fde68a' : wsConnected ? '#6ee7b7' : '#cbd5e1',
+                  border: '1px solid rgba(148,163,184,0.22)',
+                }}
+              >
+                {isOnline ? <Wifi size={11} /> : <WifiOff size={11} />}
+                {!isOnline ? 'Offline' : wsConnected ? 'Live' : 'Connected'}
+              </span>
+              {deferredInstallPrompt && !isStandalone && !installDismissed && org.customerAppEnabled !== false && (
+                <button
+                  type="button"
+                  className="btn btn-primary btn-sm"
+                  disabled={installBusy}
+                  onClick={() => void handleInstallApp()}
+                >
+                  <Smartphone size={13} /> Install {org.shortName || org.displayName} App
+                </button>
+              )}
               <button
                 type="button"
                 className={activeSection === 'notifications' ? 'btn btn-primary btn-sm' : 'btn btn-secondary btn-sm'}
@@ -1693,13 +2145,14 @@ export const CustomerRelationshipSpaceView: React.FC<CustomerRelationshipSpaceVi
           style={{ display: 'flex', gap: '0.45rem', flexWrap: 'wrap' }}
         >
           {[
-            { id: 'updates', label: `My Updates (${updates.length})`, icon: Sparkles },
+            { id: 'updates', label: unreadUpdateCount > 0 ? `My Updates (${updates.length} · ${unreadUpdateCount} new)` : `My Updates (${updates.length})`, icon: Sparkles },
+            { id: 'activity', label: `Activity (${activityTimeline.length})`, icon: Activity },
             { id: 'projects', label: `My Projects (${projects.length})`, icon: Building2 },
             { id: 'bookings', label: `My Bookings & Purchases (${bookings.length})`, icon: Calendar },
             { id: 'documents', label: `My Documents (${documents.length})`, icon: FileText },
             { id: 'contact', label: 'Contact the Company', icon: MessageSquare },
             { id: 'notifications', label: unreadCount > 0 ? `Notifications (${unreadCount})` : 'Notifications', icon: Bell },
-            { id: 'settings', label: 'Personal Space Settings', icon: Settings },
+            { id: 'settings', label: 'Settings', icon: Settings },
           ].map(item => {
             const Icon = item.icon;
             const isActive = activeSection === item.id;
@@ -1725,65 +2178,133 @@ export const CustomerRelationshipSpaceView: React.FC<CustomerRelationshipSpaceVi
                 You do not have any new updates right now. When {org.displayName} shares a project or booking update for you, it will appear here.
               </p>
             ) : (
-              updates.map(upd => (
-                <article
-                  key={upd.id}
-                  style={{
-                    padding: '1rem 1.1rem',
-                    borderRadius: 12,
-                    background: 'rgba(15,23,42,0.85)',
-                    border: '1px solid rgba(148,163,184,0.18)',
-                    display: 'flex',
-                    flexDirection: 'column',
-                    gap: '0.45rem',
-                  }}
-                >
-                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '0.4rem' }}>
-                    <span style={{ fontSize: '0.72rem', fontWeight: 700, padding: '0.16rem 0.55rem', borderRadius: 999, background: `${brandColor}22`, color: brandColor }}>
-                      {formatCategoryLabel(upd.category)}
-                    </span>
-                    <span style={{ fontSize: '0.76rem', color: '#94a3b8' }}>
-                      {upd.occurredAt ? new Date(upd.occurredAt).toLocaleDateString() : ''}
-                    </span>
-                  </div>
-                  <h3 style={{ margin: 0, fontSize: '1rem', color: '#fff' }}>{upd.title}</h3>
-                  <p style={{ margin: 0, fontSize: '0.88rem', color: '#cbd5e1', lineHeight: 1.6, whiteSpace: 'pre-wrap' }}>{upd.summary}</p>
-                  {upd.imageUrl && (
-                    <img
-                      src={upd.imageUrl}
-                      alt={upd.title}
-                      style={{ maxHeight: 240, width: '100%', objectFit: 'cover', borderRadius: 10, marginTop: '0.35rem' }}
-                    />
-                  )}
-                  <div style={{ display: 'flex', gap: '0.6rem', flexWrap: 'wrap', alignItems: 'center', marginTop: '0.25rem' }}>
-                    {upd.attachmentUrl && (
-                      <a
-                        href={upd.attachmentUrl}
-                        target="_blank"
-                        rel="noopener noreferrer"
-                        className="btn btn-secondary btn-sm"
-                        style={{ textDecoration: 'none' }}
-                      >
-                        <Download size={13} /> {upd.attachmentName || 'View Document'}
-                      </a>
-                    )}
-                    {upd.isPublishedUpdate && !upd.viewedAt && (
-                      <button
-                        type="button"
-                        className="btn btn-secondary btn-sm"
-                        onClick={() => void handleMarkUpdateViewed(upd.id)}
-                      >
-                        <CheckCircle2 size={13} /> Acknowledge Update
-                      </button>
-                    )}
-                    {upd.viewedAt && (
-                      <span style={{ fontSize: '0.74rem', color: '#34d399', display: 'inline-flex', alignItems: 'center', gap: '0.25rem' }}>
-                        <CheckCircle2 size={12} /> Viewed
+              updates.map(upd => {
+                const isHighlighted = focusedUpdateId === upd.id;
+                return (
+                  <article
+                    key={upd.id}
+                    id={`space-update-${upd.id}`}
+                    style={{
+                      padding: '1rem 1.1rem',
+                      borderRadius: 12,
+                      background: isHighlighted ? `${brandColor}14` : 'rgba(15,23,42,0.85)',
+                      border: isHighlighted ? `2px solid ${brandColor}` : '1px solid rgba(148,163,184,0.18)',
+                      display: 'flex',
+                      flexDirection: 'column',
+                      gap: '0.45rem',
+                    }}
+                  >
+                    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '0.4rem' }}>
+                      <div style={{ display: 'flex', alignItems: 'center', gap: '0.4rem', flexWrap: 'wrap' }}>
+                        <span style={{ fontSize: '0.72rem', fontWeight: 700, padding: '0.16rem 0.55rem', borderRadius: 999, background: `${brandColor}22`, color: brandColor }}>
+                          {formatCategoryLabel(upd.category)}
+                        </span>
+                        {upd.isPublishedUpdate && !upd.openedAt && !upd.viewedAt && !upd.acknowledgedAt && (
+                          <span style={{ fontSize: '0.67rem', fontWeight: 700, padding: '0.12rem 0.45rem', borderRadius: 999, background: 'rgba(56,189,248,0.18)', color: '#7dd3fc' }}>
+                            New
+                          </span>
+                        )}
+                      </div>
+                      <span style={{ fontSize: '0.76rem', color: '#94a3b8' }}>
+                        {upd.occurredAt ? new Date(upd.occurredAt).toLocaleDateString() : ''}
                       </span>
+                    </div>
+                    <h3 style={{ margin: 0, fontSize: '1rem', color: '#fff' }}>{upd.title}</h3>
+                    <p style={{ margin: 0, fontSize: '0.88rem', color: '#cbd5e1', lineHeight: 1.6, whiteSpace: 'pre-wrap' }}>{upd.summary}</p>
+                    {upd.imageUrl && (
+                      <img
+                        src={upd.imageUrl}
+                        alt={upd.title}
+                        style={{ maxHeight: 240, width: '100%', objectFit: 'cover', borderRadius: 10, marginTop: '0.35rem' }}
+                      />
                     )}
+                    <div style={{ display: 'flex', gap: '0.6rem', flexWrap: 'wrap', alignItems: 'center', marginTop: '0.25rem' }}>
+                      {upd.attachmentUrl && (
+                        <a
+                          href={upd.attachmentUrl}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="btn btn-secondary btn-sm"
+                          style={{ textDecoration: 'none' }}
+                        >
+                          <Download size={13} /> {upd.attachmentName || 'View Document'}
+                        </a>
+                      )}
+                      {upd.isPublishedUpdate && !upd.viewedAt && (
+                        <button
+                          type="button"
+                          className="btn btn-secondary btn-sm"
+                          onClick={() => void handleMarkUpdateViewed(upd.id)}
+                        >
+                          <CheckCircle2 size={13} /> Mark Viewed
+                        </button>
+                      )}
+                      {upd.isPublishedUpdate && !upd.acknowledgedAt && (
+                        <button
+                          type="button"
+                          className="btn btn-primary btn-sm"
+                          onClick={() => void handleAcknowledgeUpdate(upd.id)}
+                        >
+                          <CheckCheck size={13} /> Acknowledge Update
+                        </button>
+                      )}
+                      {upd.acknowledgedAt ? (
+                        <span style={{ fontSize: '0.74rem', color: '#34d399', display: 'inline-flex', alignItems: 'center', gap: '0.25rem', fontWeight: 600 }}>
+                          <CheckCheck size={13} /> Acknowledged
+                        </span>
+                      ) : upd.viewedAt ? (
+                        <span style={{ fontSize: '0.74rem', color: '#7dd3fc', display: 'inline-flex', alignItems: 'center', gap: '0.25rem' }}>
+                          <CheckCircle2 size={12} /> Viewed
+                        </span>
+                      ) : upd.openedAt ? (
+                        <span style={{ fontSize: '0.74rem', color: '#94a3b8', display: 'inline-flex', alignItems: 'center', gap: '0.25rem' }}>
+                          Opened
+                        </span>
+                      ) : null}
+                    </div>
+                  </article>
+                );
+              })
+            )}
+          </section>
+        )}
+
+        {/* SECTION: Customer Activity Timeline */}
+        {activeSection === 'activity' && (
+          <section className="card" style={{ padding: '1.35rem', borderRadius: 14, display: 'flex', flexDirection: 'column', gap: '0.85rem' }}>
+            <h2 style={{ margin: 0, fontSize: '1.08rem', color: '#fff' }}>Activity Timeline</h2>
+            {activityTimeline.length === 0 ? (
+              <p style={{ margin: 0, fontSize: '0.88rem', color: '#94a3b8' }}>
+                Your recent activity with {org.displayName} — updates, acknowledgements, shared documents, and requests — will appear here.
+              </p>
+            ) : (
+              <div style={{ display: 'flex', flexDirection: 'column', gap: '0.6rem' }}>
+                {activityTimeline.map(act => (
+                  <div
+                    key={act.id}
+                    style={{
+                      padding: '0.8rem 1rem',
+                      borderRadius: 10,
+                      background: 'rgba(15,23,42,0.85)',
+                      border: '1px solid rgba(148,163,184,0.16)',
+                      borderLeft: `3px solid ${brandColor}`,
+                      display: 'flex',
+                      justifyContent: 'space-between',
+                      alignItems: 'center',
+                      gap: '0.6rem',
+                      flexWrap: 'wrap',
+                    }}
+                  >
+                    <div style={{ display: 'flex', flexDirection: 'column', gap: 2 }}>
+                      <strong style={{ color: '#f8fafc', fontSize: '0.88rem' }}>{act.title}</strong>
+                      <span style={{ fontSize: '0.72rem', color: '#94a3b8' }}>{String(act.activityType || '').replace(/_/g, ' ')}</span>
+                    </div>
+                    <span style={{ fontSize: '0.74rem', color: '#94a3b8' }}>
+                      {act.occurredAt ? new Date(act.occurredAt).toLocaleString() : ''}
+                    </span>
                   </div>
-                </article>
-              ))
+                ))}
+              </div>
             )}
           </section>
         )}
@@ -2348,14 +2869,52 @@ export const CustomerRelationshipSpaceView: React.FC<CustomerRelationshipSpaceVi
                 </span>
               ) : null}
             </div>
-            <div style={{ padding: '0.85rem', borderRadius: 10, background: 'rgba(15,23,42,0.85)', fontSize: '0.82rem', color: '#cbd5e1', lineHeight: 1.55 }}>
-              <strong style={{ color: '#fff', display: 'block', marginBottom: 4 }}>Browser &amp; OS Notification Sound</strong>
-              Notifications use your device&apos;s default browser/OS notification sound (never silently muted by the app). If alerts arrive silently on Android Chrome, Windows Chrome, or Microsoft Edge, check:
-              <ul style={{ margin: '0.35rem 0 0 1.1rem', padding: 0 }}>
-                <li>Site notification permission is set to <strong>Allow</strong> (not muted).</li>
-                <li>Windows <strong>Focus Assist / Do Not Disturb</strong> is off and Chrome/Edge is allowed in Windows Notifications settings.</li>
-                <li>On Android Chrome, the site&apos;s notification channel sound and importance are enabled (not set to Silent).</li>
-              </ul>
+            {/* Install App Card inside Settings */}
+            {org.customerAppEnabled !== false && (
+              <div style={{ padding: '0.9rem 1rem', borderRadius: 12, background: 'rgba(15,23,42,0.85)', border: `1px solid ${brandColor}33`, display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '0.65rem' }}>
+                <div style={{ flex: '1 1 220px' }}>
+                  <strong style={{ color: '#fff', fontSize: '0.9rem', display: 'inline-flex', alignItems: 'center', gap: '0.4rem' }}>
+                    <Smartphone size={14} color={brandColor} />
+                    {isStandalone ? `${org.displayName} App Installed` : `Install ${org.shortName || org.displayName} App`}
+                  </strong>
+                  <div style={{ fontSize: '0.79rem', color: '#94a3b8', marginTop: 2 }}>
+                    {isStandalone
+                      ? 'You are viewing your personal space in standalone app mode.'
+                      : deferredInstallPrompt
+                        ? `Add ${org.displayName} to your home screen for one-tap access without searching browser history.`
+                        : iosPushGuidance.isIos
+                          ? 'On iPhone/iPad Safari, tap Share → Add to Home Screen to install.'
+                          : 'Use your browser menu → Install App or Add to Home Screen when supported by your browser.'}
+                  </div>
+                  {installFeedback && <div style={{ fontSize: '0.76rem', color: '#6ee7b7', marginTop: 4 }}>{installFeedback}</div>}
+                </div>
+                {deferredInstallPrompt && !isStandalone && (
+                  <button type="button" className="btn btn-primary btn-sm" disabled={installBusy} onClick={() => void handleInstallApp()}>
+                    <Smartphone size={13} /> {installBusy ? 'Opening…' : `Install ${org.shortName || org.displayName}`}
+                  </button>
+                )}
+              </div>
+            )}
+
+            {/* Shared-Device Security: Sign Out of This Device Only */}
+            <div style={{ padding: '0.9rem 1rem', borderRadius: 12, background: 'rgba(239,68,68,0.06)', border: '1px solid rgba(239,68,68,0.26)', display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '0.65rem' }}>
+              <div style={{ flex: '1 1 220px' }}>
+                <strong style={{ color: '#fecaca', fontSize: '0.88rem', display: 'inline-flex', alignItems: 'center', gap: '0.4rem' }}>
+                  <LogOut size={14} /> Shared-Device Privacy
+                </strong>
+                <div style={{ fontSize: '0.78rem', color: '#94a3b8', marginTop: 2 }}>
+                  Sign out of this browser only (revokes this device&apos;s session and local push registration without affecting your other devices).
+                </div>
+              </div>
+              <button
+                type="button"
+                className="btn btn-secondary btn-sm"
+                disabled={signingOutDevice}
+                onClick={() => void handleSignOutThisDevice()}
+                style={{ color: '#fca5a5', borderColor: 'rgba(239,68,68,0.35)' }}
+              >
+                <LogOut size={13} /> {signingOutDevice ? 'Signing out…' : 'Sign Out of This Device'}
+              </button>
             </div>
           </section>
         )}
@@ -2367,6 +2926,82 @@ export const CustomerRelationshipSpaceView: React.FC<CustomerRelationshipSpaceVi
           <span>{org.attribution || 'Powered by VIYAAN AI'}</span>
         </footer>
       </div>
+
+      {/* Mobile-First Thumb-Friendly Bottom Navigation Bar */}
+      <nav
+        aria-label="Mobile quick navigation"
+        style={{
+          position: 'fixed',
+          bottom: 0,
+          left: 0,
+          right: 0,
+          zIndex: 40,
+          background: 'rgba(7,11,20,0.94)',
+          backdropFilter: 'blur(12px)',
+          borderTop: `1px solid ${brandColor}33`,
+          display: 'grid',
+          gridTemplateColumns: 'repeat(5, 1fr)',
+          padding: '0.4rem 0.25rem env(safe-area-inset-bottom, 0.4rem)',
+        }}
+      >
+        {[
+          { id: 'updates' as SpaceSection, label: 'Updates', icon: Sparkles, badge: unreadUpdateCount },
+          { id: 'activity' as SpaceSection, label: 'Activity', icon: Activity, badge: 0 },
+          { id: 'documents' as SpaceSection, label: 'Docs', icon: FileText, badge: 0 },
+          { id: 'contact' as SpaceSection, label: 'Contact', icon: MessageSquare, badge: 0 },
+          { id: 'settings' as SpaceSection, label: 'More', icon: Settings, badge: unreadCount },
+        ].map(navItem => {
+          const Icon = navItem.icon;
+          const active = activeSection === navItem.id || (navItem.id === 'settings' && (activeSection === 'notifications' || activeSection === 'projects' || activeSection === 'bookings'));
+          return (
+            <button
+              key={navItem.id}
+              type="button"
+              onClick={() => setActiveSection(navItem.id)}
+              style={{
+                background: 'transparent',
+                border: 'none',
+                color: active ? brandColor : '#94a3b8',
+                display: 'flex',
+                flexDirection: 'column',
+                alignItems: 'center',
+                justifyContent: 'center',
+                gap: '0.18rem',
+                fontSize: '0.68rem',
+                fontWeight: active ? 700 : 500,
+                padding: '0.25rem 0',
+                cursor: 'pointer',
+                position: 'relative',
+              }}
+            >
+              <Icon size={17} />
+              <span>{navItem.label}</span>
+              {navItem.badge > 0 && (
+                <span
+                  style={{
+                    position: 'absolute',
+                    top: 1,
+                    right: '22%',
+                    minWidth: 15,
+                    height: 15,
+                    padding: '0 4px',
+                    borderRadius: 999,
+                    background: '#ef4444',
+                    color: '#fff',
+                    fontSize: '0.62rem',
+                    fontWeight: 700,
+                    display: 'inline-flex',
+                    alignItems: 'center',
+                    justifyContent: 'center',
+                  }}
+                >
+                  {navItem.badge > 99 ? '99+' : navItem.badge}
+                </span>
+              )}
+            </button>
+          );
+        })}
+      </nav>
     </div>
   );
 };

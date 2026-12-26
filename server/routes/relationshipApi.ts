@@ -12,6 +12,7 @@ import { universalCommEngine } from '../services/communications/universalCommEng
 import { getRuntimeVapidKeys, webPushService } from '../services/communications/webPushService.ts';
 import { fcmPushService, getFcmRuntimeStatus } from '../services/communications/fcmPushService.ts';
 import { issueWsTicket } from '../services/connect/realtimeGateway.ts';
+import { updateRecallService } from '../services/connect/updateRecallService.ts';
 import { notificationIntelligenceService } from '../services/notifications/notificationIntelligenceService.ts';
 import {
   buildRelationshipShareMetadata,
@@ -778,53 +779,61 @@ publicRelationshipRouter.post(
 );
 
 publicRelationshipRouter.post(
+  '/:token/updates/:updateId/opened',
+  rateLimit('relationship-update-open', 60, 60_000),
+  async (req: Request, res: Response) => {
+    try {
+      const ident = await resolveBearerOrVerifiedCustomerIdentity(String(req.params.token || ''), String(req.headers.authorization || ''));
+      const updateId = String(req.params.updateId || '').trim();
+      const result = await updateRecallService.recordUpdateEngagement({
+        organizationId: ident.organizationId,
+        customerId: ident.customerId,
+        updateId,
+        action: 'OPENED',
+      });
+      res.json({ success: true, ...result });
+    } catch (err) {
+      handleRelationshipError(res, err, 'Unable to record update open.');
+    }
+  }
+);
+
+publicRelationshipRouter.post(
   '/:token/updates/:updateId/viewed',
   rateLimit('relationship-update-view', 60, 60_000),
   async (req: Request, res: Response) => {
     try {
       const ident = await resolveBearerOrVerifiedCustomerIdentity(String(req.params.token || ''), String(req.headers.authorization || ''));
       const updateId = String(req.params.updateId || '').trim();
-      const now = new Date().toISOString();
-      let recorded = false;
-      if (isPostgresEnabled()) {
-        recorded = await withPostgresTransaction(
-          { tenantContext: { organizationId: ident.organizationId, source: 'system' } },
-          async db => {
-            const upd = await db.query(
-              `UPDATE business_update_deliveries
-               SET viewed_at = COALESCE(viewed_at, $1::timestamptz), updated_at = $1::timestamptz
-               WHERE organization_id = $2::uuid AND update_id = $3 AND customer_id = $4 AND channel = 'PERSONAL_SPACE'`,
-              [now, ident.organizationId, updateId, ident.customerId]
-            );
-            return (upd.rowCount || 0) > 0;
-          }
-        );
-      } else {
-        const info = getDb()
-          .prepare(
-            `UPDATE business_update_deliveries
-             SET viewed_at = COALESCE(viewed_at, ?), updated_at = ?
-             WHERE organization_id = ? AND update_id = ? AND customer_id = ? AND channel = 'PERSONAL_SPACE'`
-          )
-          .run(now, now, ident.organizationId, updateId, ident.customerId);
-        recorded = info.changes > 0;
-      }
-      if (recorded) {
-        await recordCustomerActivity({
-          organizationId: ident.organizationId,
-          customerId: ident.customerId,
-          activityType: 'UPDATE_VIEWED',
-          title: 'Customer viewed a published update',
-          details: { updateId },
-          source: 'RELATIONSHIP_SPACE',
-          dedupeKey: `upd_view:${updateId}:${ident.customerId}`,
-          performedBy: 'customer',
-          occurredAt: now,
-        });
-      }
-      res.json({ success: true, recorded });
+      const result = await updateRecallService.recordUpdateEngagement({
+        organizationId: ident.organizationId,
+        customerId: ident.customerId,
+        updateId,
+        action: 'VIEWED',
+      });
+      res.json({ success: true, ...result });
     } catch (err) {
       handleRelationshipError(res, err, 'Unable to record update view.');
+    }
+  }
+);
+
+publicRelationshipRouter.post(
+  '/:token/updates/:updateId/acknowledge',
+  rateLimit('relationship-update-ack', 60, 60_000),
+  async (req: Request, res: Response) => {
+    try {
+      const ident = await resolveBearerOrVerifiedCustomerIdentity(String(req.params.token || ''), String(req.headers.authorization || ''));
+      const updateId = String(req.params.updateId || '').trim();
+      const result = await updateRecallService.recordUpdateEngagement({
+        organizationId: ident.organizationId,
+        customerId: ident.customerId,
+        updateId,
+        action: 'ACKNOWLEDGED',
+      });
+      res.json({ success: true, ...result });
+    } catch (err) {
+      handleRelationshipError(res, err, 'Unable to record update acknowledgement.');
     }
   }
 );

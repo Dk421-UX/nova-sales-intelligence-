@@ -8,6 +8,10 @@ import { verifyPortalJwt } from '../connect/portalAuthService.ts';
 import { DEFAULT_CATEGORY_PREFS } from '../communications/universalCommEngine.ts';
 import { getRuntimeVapidKeys } from '../communications/webPushService.ts';
 import { notificationIntelligenceService } from '../notifications/notificationIntelligenceService.ts';
+import {
+  ResolvedTenantBranding,
+  resolveTenantBrandingByOrgId,
+} from '../branding/tenantBrandingService.ts';
 import { TenantDomainError } from '../tenant/types.ts';
 import { realEstateRelationshipAdapter } from './realEstateRelationshipAdapter.ts';
 import {
@@ -80,7 +84,71 @@ function isSafePublicUrl(url: unknown): url is string {
   return trimmed.startsWith('/') || /^https?:\/\//i.test(trimmed);
 }
 
-async function buildBearerDashboard(input: {
+const CUSTOMER_SAFE_TIMELINE_TYPES = new Set([
+  'UPDATE_PUBLISHED',
+  'UPDATE_OPENED',
+  'UPDATE_VIEWED',
+  'UPDATE_ACKNOWLEDGED',
+  'CUSTOMER_REQUEST',
+  'SPACE_VISITED',
+  'NOTIFICATIONS_ENABLED',
+  'PURCHASE_RECORDED',
+  'DOCUMENT_SHARED',
+  'BOOKING_CONFIRMED',
+]);
+
+function toRelationshipOrganizationDto(
+  branding: ResolvedTenantBranding | null,
+  fallbackSlug: string,
+  fallbackName: string
+): PublicRelationshipSpaceOverviewDto['organization'] {
+  if (!branding) {
+    return {
+      slug: fallbackSlug,
+      displayName: fallbackName,
+      shortName: fallbackName.slice(0, 16),
+      logoUrl: null,
+      icon192Url: '/viyaan-ai-logo.png',
+      icon512Url: '/viyaan-ai-logo.png',
+      notificationIconUrl: '/viyaan-ai-logo.png',
+      tagline: null,
+      primaryColor: '#d4af37',
+      secondaryColor: '#1e293b',
+      accentColor: '#38bdf8',
+      backgroundColor: '#070b14',
+      themeColor: '#0a0d12',
+      supportEmail: null,
+      supportPhone: null,
+      websiteUrl: null,
+      customerAppEnabled: true,
+      assetVersion: null,
+      attribution: 'Powered by VIYAAN AI',
+    };
+  }
+  return {
+    slug: branding.slug,
+    displayName: branding.displayName,
+    shortName: branding.shortName,
+    logoUrl: branding.logoUrl,
+    icon192Url: branding.icon192Url,
+    icon512Url: branding.icon512Url,
+    notificationIconUrl: branding.notificationIconUrl,
+    tagline: branding.tagline,
+    primaryColor: branding.primaryColor,
+    secondaryColor: branding.secondaryColor,
+    accentColor: branding.accentColor,
+    backgroundColor: branding.backgroundColor,
+    themeColor: branding.themeColor,
+    supportEmail: branding.supportEmail,
+    supportPhone: branding.supportPhone,
+    websiteUrl: branding.websiteUrl,
+    customerAppEnabled: branding.customerAppEnabled,
+    assetVersion: branding.assetVersion,
+    attribution: branding.attribution,
+  };
+}
+
+export async function buildBearerDashboard(input: {
   organizationId: string;
   customerId: string;
   customerName: string;
@@ -97,6 +165,7 @@ async function buildBearerDashboard(input: {
 
   const publishedUpdates: NonNullable<PublicRelationshipSpaceOverviewDto['dashboard']>['updates'] = [];
   const publishedDocs: NonNullable<PublicRelationshipSpaceOverviewDto['dashboard']>['authorizedDocuments'] = [];
+  const activityTimeline: NonNullable<NonNullable<PublicRelationshipSpaceOverviewDto['dashboard']>['activityTimeline']> = [];
   let activePushDeviceCount = 0;
   let notificationPreferences = {
     webPushEnabled: false,
@@ -109,18 +178,38 @@ async function buildBearerDashboard(input: {
       { readOnly: true, tenantContext: { organizationId: input.organizationId, source: 'system' } },
       async db => {
         try {
-          const updRes = await db.query<any>(
-            `SELECT d.id AS delivery_id, d.update_id, d.rendered_title, d.rendered_body, d.viewed_at, d.created_at,
-                    u.category, u.image_url, u.attachment_url, u.attachment_name, u.published_at, u.expires_at
-             FROM business_update_deliveries d
-             JOIN business_updates u ON u.id = d.update_id AND u.organization_id = d.organization_id
-             WHERE d.organization_id = $1::uuid AND d.customer_id = $2 AND d.channel = 'PERSONAL_SPACE'
-               AND u.status IN ('PUBLISHED', 'ARCHIVED')
-             ORDER BY COALESCE(u.published_at, d.created_at) DESC LIMIT 40`,
-            [input.organizationId, input.customerId]
-          );
+          let updRows: any[] = [];
+          try {
+            await db.query(`SAVEPOINT sp_relspace_upd_v2`);
+            const updRes = await db.query<any>(
+              `SELECT d.id AS delivery_id, d.update_id, d.rendered_title, d.rendered_body,
+                      d.opened_at, d.viewed_at, d.acknowledged_at, d.created_at,
+                      u.category, u.image_url, u.attachment_url, u.attachment_name, u.published_at, u.expires_at
+               FROM business_update_deliveries d
+               JOIN business_updates u ON u.id = d.update_id AND u.organization_id = d.organization_id
+               WHERE d.organization_id = $1::uuid AND d.customer_id = $2 AND d.channel = 'PERSONAL_SPACE'
+                 AND u.status IN ('PUBLISHED', 'ARCHIVED')
+               ORDER BY COALESCE(u.published_at, d.created_at) DESC LIMIT 40`,
+              [input.organizationId, input.customerId]
+            );
+            await db.query(`RELEASE SAVEPOINT sp_relspace_upd_v2`);
+            updRows = updRes.rows;
+          } catch {
+            try { await db.query(`ROLLBACK TO SAVEPOINT sp_relspace_upd_v2`); } catch {}
+            const updRes = await db.query<any>(
+              `SELECT d.id AS delivery_id, d.update_id, d.rendered_title, d.rendered_body, d.viewed_at, d.created_at,
+                      u.category, u.image_url, u.attachment_url, u.attachment_name, u.published_at, u.expires_at
+               FROM business_update_deliveries d
+               JOIN business_updates u ON u.id = d.update_id AND u.organization_id = d.organization_id
+               WHERE d.organization_id = $1::uuid AND d.customer_id = $2 AND d.channel = 'PERSONAL_SPACE'
+                 AND u.status IN ('PUBLISHED', 'ARCHIVED')
+               ORDER BY COALESCE(u.published_at, d.created_at) DESC LIMIT 40`,
+              [input.organizationId, input.customerId]
+            );
+            updRows = updRes.rows;
+          }
           const nowIso = new Date().toISOString();
-          for (const r of updRes.rows) {
+          for (const r of updRows) {
             if (r.expires_at && String(r.expires_at) < nowIso) continue;
             const safeImg = isSafePublicUrl(r.image_url) ? r.image_url : null;
             const safeAtt = isSafePublicUrl(r.attachment_url) ? r.attachment_url : null;
@@ -134,7 +223,9 @@ async function buildBearerDashboard(input: {
               attachmentUrl: safeAtt,
               attachmentName: r.attachment_name ? String(r.attachment_name) : null,
               isPublishedUpdate: true,
+              openedAt: r.opened_at ? String(r.opened_at) : null,
               viewedAt: r.viewed_at ? String(r.viewed_at) : null,
+              acknowledgedAt: r.acknowledged_at ? String(r.acknowledged_at) : null,
             });
             if (safeAtt) {
               publishedDocs.push({
@@ -148,6 +239,30 @@ async function buildBearerDashboard(input: {
             }
           }
         } catch {}
+
+        try {
+          await db.query(`SAVEPOINT sp_relspace_timeline`);
+          const actRes = await db.query<any>(
+            `SELECT id, activity_type, title, occurred_at
+             FROM customer_activities
+             WHERE organization_id = $1::uuid AND customer_id = $2
+             ORDER BY occurred_at DESC LIMIT 40`,
+            [input.organizationId, input.customerId]
+          );
+          await db.query(`RELEASE SAVEPOINT sp_relspace_timeline`);
+          for (const a of actRes.rows) {
+            const actType = String(a.activity_type || '').toUpperCase();
+            if (!CUSTOMER_SAFE_TIMELINE_TYPES.has(actType)) continue;
+            activityTimeline.push({
+              id: String(a.id),
+              activityType: actType,
+              title: String(a.title || actType),
+              occurredAt: String(a.occurred_at),
+            });
+          }
+        } catch {
+          try { await db.query(`ROLLBACK TO SAVEPOINT sp_relspace_timeline`); } catch {}
+        }
 
         try {
           const devRes = await db.query<any>(
@@ -192,17 +307,33 @@ async function buildBearerDashboard(input: {
   } else {
     const db = getDb();
     try {
-      const updRows = db
-        .prepare(
-          `SELECT d.id AS delivery_id, d.update_id, d.rendered_title, d.rendered_body, d.viewed_at, d.created_at,
-                  u.category, u.image_url, u.attachment_url, u.attachment_name, u.published_at, u.expires_at
-           FROM business_update_deliveries d
-           JOIN business_updates u ON u.id = d.update_id AND u.organization_id = d.organization_id
-           WHERE d.organization_id = ? AND d.customer_id = ? AND d.channel = 'PERSONAL_SPACE'
-             AND u.status IN ('PUBLISHED', 'ARCHIVED')
-           ORDER BY COALESCE(u.published_at, d.created_at) DESC LIMIT 40`
-        )
-        .all(input.organizationId, input.customerId) as any[];
+      let updRows: any[] = [];
+      try {
+        updRows = db
+          .prepare(
+            `SELECT d.id AS delivery_id, d.update_id, d.rendered_title, d.rendered_body,
+                    d.opened_at, d.viewed_at, d.acknowledged_at, d.created_at,
+                    u.category, u.image_url, u.attachment_url, u.attachment_name, u.published_at, u.expires_at
+             FROM business_update_deliveries d
+             JOIN business_updates u ON u.id = d.update_id AND u.organization_id = d.organization_id
+             WHERE d.organization_id = ? AND d.customer_id = ? AND d.channel = 'PERSONAL_SPACE'
+               AND u.status IN ('PUBLISHED', 'ARCHIVED')
+             ORDER BY COALESCE(u.published_at, d.created_at) DESC LIMIT 40`
+          )
+          .all(input.organizationId, input.customerId) as any[];
+      } catch {
+        updRows = db
+          .prepare(
+            `SELECT d.id AS delivery_id, d.update_id, d.rendered_title, d.rendered_body, d.viewed_at, d.created_at,
+                    u.category, u.image_url, u.attachment_url, u.attachment_name, u.published_at, u.expires_at
+             FROM business_update_deliveries d
+             JOIN business_updates u ON u.id = d.update_id AND u.organization_id = d.organization_id
+             WHERE d.organization_id = ? AND d.customer_id = ? AND d.channel = 'PERSONAL_SPACE'
+               AND u.status IN ('PUBLISHED', 'ARCHIVED')
+             ORDER BY COALESCE(u.published_at, d.created_at) DESC LIMIT 40`
+          )
+          .all(input.organizationId, input.customerId) as any[];
+      }
       const nowIso = new Date().toISOString();
       for (const r of updRows) {
         if (r.expires_at && String(r.expires_at) < nowIso) continue;
@@ -218,7 +349,9 @@ async function buildBearerDashboard(input: {
           attachmentUrl: safeAtt,
           attachmentName: r.attachment_name ? String(r.attachment_name) : null,
           isPublishedUpdate: true,
+          openedAt: r.opened_at ? String(r.opened_at) : null,
           viewedAt: r.viewed_at ? String(r.viewed_at) : null,
+          acknowledgedAt: r.acknowledged_at ? String(r.acknowledged_at) : null,
         });
         if (safeAtt) {
           publishedDocs.push({
@@ -230,6 +363,27 @@ async function buildBearerDashboard(input: {
             publishedAt: String(r.published_at || r.created_at),
           });
         }
+      }
+    } catch {}
+
+    try {
+      const actRows = db
+        .prepare(
+          `SELECT id, activity_type, title, occurred_at
+           FROM customer_activities
+           WHERE organization_id = ? AND customer_id = ?
+           ORDER BY occurred_at DESC LIMIT 40`
+        )
+        .all(input.organizationId, input.customerId) as any[];
+      for (const a of actRows) {
+        const actType = String(a.activity_type || '').toUpperCase();
+        if (!CUSTOMER_SAFE_TIMELINE_TYPES.has(actType)) continue;
+        activityTimeline.push({
+          id: String(a.id),
+          activityType: actType,
+          title: String(a.title || actType),
+          occurredAt: String(a.occurred_at),
+        });
       }
     } catch {}
 
@@ -280,6 +434,7 @@ async function buildBearerDashboard(input: {
     updates: mergedUpdates,
     authorizedDocuments: mergedDocs,
     communicationHistory: domain.communicationHistory,
+    activityTimeline,
     vapidPublicKey: getRuntimeVapidKeys().publicKey,
     activePushDeviceCount,
     notificationPreferences,
@@ -289,6 +444,43 @@ async function buildBearerDashboard(input: {
       supportPhone: input.organization.supportPhone,
       canStartConversation: true,
     },
+  };
+}
+
+export async function buildPublicSpaceOverviewForResolvedIdentity(input: {
+  organizationId: string;
+  orgSlug: string;
+  orgName: string;
+  customerId: string;
+  customerName: string;
+  customerCity?: string | null;
+  spaceStatus: RelationshipSpaceStatus;
+  requiresVerification: boolean;
+  purchaseCount: number;
+}): Promise<PublicRelationshipSpaceOverviewDto> {
+  const resolvedBranding = await resolveTenantBrandingByOrgId(input.organizationId);
+  const organization = toRelationshipOrganizationDto(resolvedBranding, input.orgSlug, input.orgName);
+  const dashboard = await buildBearerDashboard({
+    organizationId: input.organizationId,
+    customerId: input.customerId,
+    customerName: input.customerName,
+    city: input.customerCity ?? null,
+    status: input.spaceStatus,
+    organization,
+  });
+  return {
+    spaceStatus: input.spaceStatus,
+    organization,
+    greetingName: safeGreetingName(input.customerName),
+    requiresVerification: input.requiresVerification,
+    portalLoginPath: `/portal/${encodeURIComponent(organization.slug)}`,
+    summaryCounts: {
+      hasPurchasesOrBookings: input.purchaseCount > 0,
+      hasAuthorizedUpdates: dashboard.updates.length > 0 || input.purchaseCount > 0,
+      hasAuthorizedDocuments: dashboard.authorizedDocuments.length > 0 || input.purchaseCount > 0,
+    },
+    securityNotice: 'This personal link securely opens your customer space. Keep it private.',
+    dashboard,
   };
 }
 
@@ -762,6 +954,17 @@ export const relationshipSpaceService = {
           ]
         );
         await recordRelationshipAudit(ctx, space.id, 'RELATIONSHIP_TOKEN_ROTATED', { customerId, nextVersion, tokenPrefix }, db);
+        try {
+          await db.query(`SAVEPOINT sp_revoke_sessions_rot`);
+          await db.query(
+            `UPDATE relationship_space_device_sessions SET status = 'REVOKED', revoked_at = $3::timestamptz, revoke_reason = 'RELATIONSHIP_TOKEN_ROTATED', updated_at = $3::timestamptz
+             WHERE organization_id = $1::uuid AND relationship_space_id = $2 AND status = 'ACTIVE'`,
+            [ctx.organizationId, space.id, now]
+          );
+          await db.query(`RELEASE SAVEPOINT sp_revoke_sessions_rot`);
+        } catch {
+          try { await db.query(`ROLLBACK TO SAVEPOINT sp_revoke_sessions_rot`); } catch {}
+        }
         return {
           space: { ...space, status: 'ACTIVE' as const, activeTokenVersion: nextVersion, updatedAt: now },
           tokenMetadata: mapTokenRow(tRes.rows[0]),
@@ -813,6 +1016,8 @@ export const relationshipSpaceService = {
     })();
 
     await recordRelationshipAudit(ctx, sRow.id, 'RELATIONSHIP_TOKEN_ROTATED', { customerId, nextVersion, tokenPrefix });
+    const { revokeAllSpaceDeviceSessions } = await import('./spaceSessionService.ts');
+    await revokeAllSpaceDeviceSessions(ctx.organizationId, sRow.id, 'RELATIONSHIP_TOKEN_ROTATED').catch(() => {});
     const updatedSpace = db.prepare(`SELECT * FROM customer_relationship_spaces WHERE id = ?`).get(sRow.id);
     const tokRow = db.prepare(`SELECT * FROM relationship_space_tokens WHERE id = ?`).get(newTokId);
     return {
@@ -855,6 +1060,17 @@ export const relationshipSpaceService = {
           [`revt_${crypto.randomUUID().slice(0, 12)}`, ctx.organizationId, space.id, customerId, actor, JSON.stringify({ reason }), now]
         );
         await recordRelationshipAudit(ctx, space.id, 'RELATIONSHIP_TOKEN_REVOKED', { customerId, reason }, db);
+        try {
+          await db.query(`SAVEPOINT sp_revoke_sessions_rev`);
+          await db.query(
+            `UPDATE relationship_space_device_sessions SET status = 'REVOKED', revoked_at = $3::timestamptz, revoke_reason = 'RELATIONSHIP_TOKEN_REVOKED', updated_at = $3::timestamptz
+             WHERE organization_id = $1::uuid AND relationship_space_id = $2 AND status = 'ACTIVE'`,
+            [ctx.organizationId, space.id, now]
+          );
+          await db.query(`RELEASE SAVEPOINT sp_revoke_sessions_rev`);
+        } catch {
+          try { await db.query(`ROLLBACK TO SAVEPOINT sp_revoke_sessions_rev`); } catch {}
+        }
         return { ...space, status: 'REVOKED' as const, updatedAt: now };
       });
     }
@@ -894,6 +1110,8 @@ export const relationshipSpaceService = {
     })();
 
     await recordRelationshipAudit(ctx, sRow.id, 'RELATIONSHIP_TOKEN_REVOKED', { customerId, reason });
+    const { revokeAllSpaceDeviceSessions } = await import('./spaceSessionService.ts');
+    await revokeAllSpaceDeviceSessions(ctx.organizationId, sRow.id, 'RELATIONSHIP_TOKEN_REVOKED').catch(() => {});
     return mapSpaceRow(db.prepare(`SELECT * FROM customer_relationship_spaces WHERE id = ?`).get(sRow.id));
   },
 
@@ -1232,40 +1450,17 @@ export const relationshipSpaceService = {
       });
 
       const { row, purchaseCount } = resolved;
-      const organization = {
-        slug: String(row.org_slug),
-        displayName: String(row.org_name),
-        logoUrl: null,
-        tagline: null,
-        primaryColor: '#d4af37',
-        supportEmail: null,
-        supportPhone: null,
-        websiteUrl: null,
-        attribution: 'Powered by VIYAAN AI',
-      };
-      const customerDisplayName = String(row.customer_name || 'Customer');
-      const dashboard = await buildBearerDashboard({
+      return buildPublicSpaceOverviewForResolvedIdentity({
         organizationId: String(row.organization_id),
+        orgSlug: String(row.org_slug),
+        orgName: String(row.org_name),
         customerId: String(row.customer_id),
-        customerName: customerDisplayName,
-        city: row.customer_city ? String(row.customer_city) : null,
-        status: row.space_status,
-        organization,
-      });
-      return {
+        customerName: String(row.customer_name || 'Customer'),
+        customerCity: row.customer_city ? String(row.customer_city) : null,
         spaceStatus: row.space_status,
-        organization,
-        greetingName: safeGreetingName(customerDisplayName),
         requiresVerification: Boolean(row.requires_verification),
-        portalLoginPath: `/portal/${encodeURIComponent(String(row.org_slug))}`,
-        summaryCounts: {
-          hasPurchasesOrBookings: purchaseCount > 0,
-          hasAuthorizedUpdates: dashboard.updates.length > 0 || purchaseCount > 0,
-          hasAuthorizedDocuments: dashboard.authorizedDocuments.length > 0 || purchaseCount > 0,
-        },
-        securityNotice: 'This personal link securely opens your customer space. Keep it private.',
-        dashboard,
-      };
+        purchaseCount,
+      });
     }
 
     const db = getDb();
@@ -1314,45 +1509,21 @@ export const relationshipSpaceService = {
     const cust = db
       .prepare(`SELECT customer_name, city FROM customers WHERE organization_id = ? AND id = ?`)
       .get(row.organization_id, row.customer_id) as any;
-    const settings = db
-      .prepare(`SELECT * FROM saas_organization_settings WHERE organization_id = ?`)
-      .get(row.organization_id) as any;
     const pCnt = db
       .prepare(`SELECT COUNT(*) AS c FROM customer_purchases WHERE organization_id = ? AND customer_id = ?`)
       .get(row.organization_id, row.customer_id) as { c: number };
 
-    const brandingJson = parseJsonSafe<Record<string, any>>(settings?.branding, {});
-    const resolvedLogo = settings?.logo_url || brandingJson?.logoUrl || brandingJson?.logo_url || null;
-    const organization = {
-      slug: String(row.org_slug),
-      displayName: String(row.org_name),
-      logoUrl: isSafePublicUrl(resolvedLogo) ? String(resolvedLogo) : null,
-      tagline: settings?.tagline || settings?.brand_tagline || brandingJson?.tagline || null,
-      primaryColor: settings?.primary_color || brandingJson?.primaryColor || brandingJson?.primary_color || '#d4af37',
-      supportEmail: settings?.support_email || settings?.contact_email || brandingJson?.supportEmail || null,
-      supportPhone: settings?.support_phone || settings?.contact_phone || brandingJson?.supportPhone || null,
-      websiteUrl: settings?.website_url || brandingJson?.websiteUrl || null,
-      attribution: 'Powered by VIYAAN AI',
-    };
-    const dashboard = await buildBearerDashboard({
-      organizationId: String(row.organization_id), customerId: String(row.customer_id),
-      customerName: String(cust?.customer_name || 'Customer'), city: cust?.city || null,
-      status: row.space_status, organization,
-    });
-    return {
+    return buildPublicSpaceOverviewForResolvedIdentity({
+      organizationId: String(row.organization_id),
+      orgSlug: String(row.org_slug),
+      orgName: String(row.org_name),
+      customerId: String(row.customer_id),
+      customerName: String(cust?.customer_name || 'Customer'),
+      customerCity: cust?.city ? String(cust.city) : null,
       spaceStatus: row.space_status,
-      organization,
-      greetingName: safeGreetingName(cust?.customer_name),
       requiresVerification: Boolean(row.requires_verification),
-      portalLoginPath: `/portal/${encodeURIComponent(String(row.org_slug))}`,
-      summaryCounts: {
-        hasPurchasesOrBookings: Number(pCnt?.c || 0) > 0,
-        hasAuthorizedUpdates: dashboard.updates.length > 0 || Number(pCnt?.c || 0) > 0,
-        hasAuthorizedDocuments: dashboard.authorizedDocuments.length > 0 || Number(pCnt?.c || 0) > 0,
-      },
-      securityNotice: 'This personal link securely opens your customer space. Keep it private.',
-      dashboard,
-    };
+      purchaseCount: Number(pCnt?.c || 0),
+    });
   },
 
   /**
@@ -1648,6 +1819,17 @@ export const relationshipSpaceService = {
              WHERE organization_id = $3::uuid AND id = $4`,
             [nextVersion, now, ctx.organizationId, spaceRow.id]
           );
+          try {
+            await db.query(`SAVEPOINT sp_revoke_sessions_short_rot`);
+            await db.query(
+              `UPDATE relationship_space_device_sessions SET status = 'REVOKED', revoked_at = $3::timestamptz, revoke_reason = 'SHORT_LINK_ROTATED', updated_at = $3::timestamptz
+               WHERE organization_id = $1::uuid AND relationship_space_id = $2 AND status = 'ACTIVE'`,
+              [ctx.organizationId, spaceRow.id, now]
+            );
+            await db.query(`RELEASE SAVEPOINT sp_revoke_sessions_short_rot`);
+          } catch {
+            try { await db.query(`ROLLBACK TO SAVEPOINT sp_revoke_sessions_short_rot`); } catch {}
+          }
         }
 
         const existingTokRes = await db.query<any>(
@@ -1727,6 +1909,12 @@ export const relationshipSpaceService = {
       db.prepare(
         `UPDATE customer_relationship_spaces SET active_token_version = ?, status = 'ACTIVE', updated_at = ? WHERE organization_id = ? AND id = ?`
       ).run(nextVersion, now, ctx.organizationId, spaceRow.id);
+      try {
+        db.prepare(
+          `UPDATE relationship_space_device_sessions SET status = 'REVOKED', revoked_at = ?, revoke_reason = 'SHORT_LINK_ROTATED', updated_at = ?
+           WHERE organization_id = ? AND relationship_space_id = ? AND status = 'ACTIVE'`
+        ).run(now, now, ctx.organizationId, spaceRow.id);
+      } catch {}
     }
 
     const canonicalAlreadyIssued = db.prepare(

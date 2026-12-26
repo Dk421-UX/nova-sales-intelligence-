@@ -485,9 +485,22 @@ if (!process.env.VERCEL) {
       })
     );
     // Universal SPA fallback for GET requests that didn't match static files or API
-    app.use((req, res, next) => {
+    app.use(async (req, res, next) => {
       if (req.method === 'GET' && !req.path.startsWith('/api') && !req.path.startsWith('/uploads') && !req.path.startsWith('/layouts')) {
         res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
+        const tenantShellMatch = req.path.match(/^\/s\/([^/]+)(?:\/.*)?$/);
+        if (tenantShellMatch) {
+          try {
+            const { renderTenantAppShellHtml, resolvePublicTenantBrandingBySlug } = await import('./services/branding/tenantBrandingService.ts');
+            const { loadSpaIndexHtmlTemplate } = await import('./routes/spaceSessionApi.ts');
+            const branding = await resolvePublicTenantBrandingBySlug(decodeURIComponent(tenantShellMatch[1]));
+            if (branding) {
+              res.setHeader('Content-Type', 'text/html; charset=utf-8');
+              res.setHeader('Vary', 'Origin');
+              return res.status(200).send(renderTenantAppShellHtml(loadSpaIndexHtmlTemplate(), branding));
+            }
+          } catch {}
+        }
         return res.sendFile(indexHtmlPath);
       }
       next();

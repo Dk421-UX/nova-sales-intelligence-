@@ -8,6 +8,7 @@ import { z } from 'zod';
 import { authenticateToken, AuthRequest } from '../middleware/auth.ts';
 import { rateLimit, validateBody } from '../middleware/security.ts';
 import { businessUpdateService } from '../services/connect/businessUpdateService.ts';
+import { updateRecallService } from '../services/connect/updateRecallService.ts';
 import { MAX_NOTIFICATION_IMAGE_BYTES, putPublicNotificationImage } from '../services/storage/objectStorage.ts';
 import { TenantDomainError } from '../services/tenant/types.ts';
 import { withSaasTenant } from './saasApi.ts';
@@ -98,6 +99,24 @@ const audienceEnum = z.enum([
 const channelEnum = z.enum(['PERSONAL_SPACE', 'WEB_PUSH', 'WHATSAPP', 'EMAIL', 'SMS', 'TELEGRAM']);
 const routingModeEnum = z.enum(['EXPLICIT', 'AUTO_LOWEST_COST']);
 
+const recallChannelEnum = z.enum(['WEB_PUSH', 'EMAIL', 'WHATSAPP', 'SMS']);
+const recallPolicySchema = z.object({
+  enabled: z.boolean().default(false),
+  stopOn: z.enum(['OPENED', 'VIEWED', 'ACKNOWLEDGED']).optional(),
+  channels: z.array(recallChannelEnum).min(1).max(4).optional(),
+  steps: z
+    .array(
+      z.object({
+        delayHours: z.number().min(0.01).max(336),
+        channels: z.array(recallChannelEnum).min(1).max(4).optional(),
+      }).strict()
+    )
+    .max(3)
+    .optional(),
+  whatsappTemplateName: z.string().trim().max(120).nullable().optional(),
+  dltTemplateId: z.string().trim().max(80).nullable().optional(),
+}).strict();
+
 const createUpdateSchema = z.object({
   title: z.string().trim().min(1, 'Notification title is required.').max(200),
   message: z.string().trim().min(1, 'Notification message is required.').max(4000),
@@ -125,6 +144,7 @@ const createUpdateSchema = z.object({
   scheduledAt: z.string().trim().max(64).nullable().optional(),
   expiresAt: z.string().trim().max(64).nullable().optional(),
   idempotencyKey: z.string().trim().min(4).max(160).nullable().optional(),
+  recallPolicy: recallPolicySchema.nullable().optional(),
 }).strict();
 
 const previewSchema = z.object({
@@ -245,6 +265,15 @@ businessUpdateRouter.post('/', authenticateToken, withSaasTenant('projects:write
   }
 });
 
+businessUpdateRouter.get('/channel-readiness', authenticateToken, withSaasTenant('org:read'), async (req: AuthRequest, res: Response) => {
+  try {
+    const readiness = await updateRecallService.getTenantChannelReadiness(req.tenantContext!.organizationId);
+    res.json({ success: true, readiness });
+  } catch (err) {
+    handleUpdateError(req, res, err, 'Failed to check channel readiness.');
+  }
+});
+
 businessUpdateRouter.get('/:updateId', authenticateToken, withSaasTenant('org:read'), async (req: AuthRequest, res: Response) => {
   try {
     const detail = await businessUpdateService.getUpdateWithDeliveries(req.tenantContext!, String(req.params.updateId));
@@ -286,7 +315,9 @@ businessUpdateRouter.post('/test-send', authenticateToken, withSaasTenant('proje
 
 businessUpdateRouter.post('/:updateId/pause', authenticateToken, withSaasTenant('projects:write'), async (req: AuthRequest, res: Response) => {
   try {
-    const result = await businessUpdateService.pauseUpdate(req.tenantContext!, String(req.params.updateId));
+    const updateId = String(req.params.updateId);
+    const result = await businessUpdateService.pauseUpdate(req.tenantContext!, updateId);
+    await updateRecallService.cancelPendingRecallsForUpdate(req.tenantContext!.organizationId, updateId, 'UPDATE_PAUSED').catch(() => {});
     res.json({ success: true, ...result });
   } catch (err) {
     handleUpdateError(req, res, err, 'Failed to pause campaign.');
@@ -311,9 +342,20 @@ businessUpdateRouter.get('/:updateId/analytics', authenticateToken, withSaasTena
   }
 });
 
+businessUpdateRouter.get('/:updateId/engagement-funnel', authenticateToken, withSaasTenant('org:read'), async (req: AuthRequest, res: Response) => {
+  try {
+    const funnel = await updateRecallService.getUpdateEngagementFunnel(req.tenantContext!, String(req.params.updateId));
+    res.json({ success: true, funnel });
+  } catch (err) {
+    handleUpdateError(req, res, err, 'Failed to load update engagement funnel.');
+  }
+});
+
 businessUpdateRouter.post('/:updateId/cancel-pending', authenticateToken, withSaasTenant('projects:write'), async (req: AuthRequest, res: Response) => {
   try {
-    const result = await businessUpdateService.cancelPendingDeliveries(req.tenantContext!, String(req.params.updateId));
+    const updateId = String(req.params.updateId);
+    const result = await businessUpdateService.cancelPendingDeliveries(req.tenantContext!, updateId);
+    await updateRecallService.cancelPendingRecallsForUpdate(req.tenantContext!.organizationId, updateId, 'UPDATE_CANCELLED').catch(() => {});
     res.json({ success: true, ...result });
   } catch (err) {
     handleUpdateError(req, res, err, 'Failed to cancel pending update deliveries.');
@@ -322,7 +364,9 @@ businessUpdateRouter.post('/:updateId/cancel-pending', authenticateToken, withSa
 
 businessUpdateRouter.post('/:updateId/archive', authenticateToken, withSaasTenant('projects:write'), async (req: AuthRequest, res: Response) => {
   try {
-    const update = await businessUpdateService.archiveUpdate(req.tenantContext!, String(req.params.updateId));
+    const updateId = String(req.params.updateId);
+    const update = await businessUpdateService.archiveUpdate(req.tenantContext!, updateId);
+    await updateRecallService.cancelPendingRecallsForUpdate(req.tenantContext!.organizationId, updateId, 'UPDATE_ARCHIVED').catch(() => {});
     res.json({ success: true, update });
   } catch (err) {
     handleUpdateError(req, res, err, 'Failed to archive business update.');
