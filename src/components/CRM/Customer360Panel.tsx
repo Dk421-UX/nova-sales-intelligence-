@@ -1288,7 +1288,8 @@ export const Customer360Panel = React.memo<Customer360PanelProps>(props => {
                     </div>
                   </div>
                   <input
-                    type="url"
+                    type="text"
+                    inputMode="url"
                     disabled={updSending || updImageUploading}
                     value={updImageUrl}
                     onChange={e => setUpdImageUrl(e.target.value)}

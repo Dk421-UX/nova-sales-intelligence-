@@ -433,7 +433,8 @@ export const BusinessUpdatesPublisherPanel: React.FC<BusinessUpdatesPublisherPan
             </div>
           </div>
           <input
-            type="url"
+            type="text"
+            inputMode="url"
             value={imageUrl}
             disabled={working || imageUploading}
             onChange={e => setImageUrl(e.target.value)}

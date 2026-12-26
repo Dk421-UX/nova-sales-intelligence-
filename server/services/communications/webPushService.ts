@@ -81,14 +81,19 @@ export function sanitizePublicNotificationImageUrl(rawUrl?: string | null): stri
   if (!raw || /[\r\n\0]/.test(raw) || raw.length > 1000) {
     return null;
   }
+  const isAllowedPublicMediaPath = (pathname: string) =>
+    /^\/api\/public\/notification-media\/notif-[a-f0-9]{24}\.(?:png|jpg|webp)$/i.test(pathname);
+  const isBlockedPathname = (pathname: string) =>
+    !pathname ||
+    pathname === '/' ||
+    /\.(?:svg|svgz|html?|xhtml|js|mjs|cjs|xml|json)$/i.test(pathname) ||
+    /^\/uploads(?:\/|$)/i.test(pathname) ||
+    /^\/r(?:\/|$)/i.test(pathname) ||
+    (/^\/api(?:\/|$)/i.test(pathname) && !isAllowedPublicMediaPath(pathname));
+
   if (raw.startsWith('/')) {
-    const isAllowedPublicMediaPath = /^\/api\/public\/notification-media\/notif-[a-f0-9]{24}\.(?:png|jpg|webp)$/i.test(raw);
-    if (
-      raw.startsWith('//') ||
-      /^\/uploads(?:\/|$)/i.test(raw) ||
-      (/^\/api(?:\/|$)/i.test(raw) && !isAllowedPublicMediaPath) ||
-      raw.includes('..')
-    ) {
+    const pathOnly = raw.split(/[?#]/, 1)[0];
+    if (raw.startsWith('//') || raw.includes('..') || isBlockedPathname(pathOnly)) {
       return null;
     }
     return raw;
@@ -100,7 +105,7 @@ export function sanitizePublicNotificationImageUrl(rawUrl?: string | null): stri
       label: 'notification image URL',
     });
     const parsed = new URL(safeHttps);
-    if (parsed.protocol !== 'https:' || /^\/uploads(?:\/|$)/i.test(parsed.pathname)) {
+    if (parsed.protocol !== 'https:' || isBlockedPathname(parsed.pathname)) {
       return null;
     }
     return parsed.href;

@@ -129,6 +129,22 @@ export async function runProductionCorsAndStabilizationTests(assert: AssertFn): 
     'Production CORS parser flags wildcard, plain HTTP, and localhost entries as invalid without admitting them'
   );
 
+  // 2b. Whole-value wrapping quotes and semicolon/newline delimiters parse cleanly without weakening wildcard rejection
+  const quotedCsvParsed = parseConfiguredCorsOrigins(
+    '"https://nova-property-explorer.onrender.com,https://viyaan-ai-data-intelligence-platform.vercel.app;https://nova-sales-intelligence.vercel.app\n*"',
+    'https://viyaan-ai-data-intelligence-platform.vercel.app',
+    true
+  );
+  assert(
+    quotedCsvParsed.allowedOrigins.length === 3 &&
+      quotedCsvParsed.allowedOrigins.includes('https://nova-property-explorer.onrender.com') &&
+      quotedCsvParsed.allowedOrigins.includes('https://viyaan-ai-data-intelligence-platform.vercel.app') &&
+      quotedCsvParsed.allowedOrigins.includes('https://nova-sales-intelligence.vercel.app') &&
+      quotedCsvParsed.invalidEntries.length === 1 &&
+      quotedCsvParsed.invalidEntries[0].raw === '*',
+    'Production CORS parser strips outer env-value quotes and handles comma/semicolon/newline lists while still rejecting wildcards'
+  );
+
   // 3. Same-origin & cross-origin evaluation rules
   const prodOrigin = 'https://nova-property-explorer.onrender.com';
   assert(
@@ -257,6 +273,18 @@ export async function runProductionCorsAndStabilizationTests(assert: AssertFn): 
           h => DEFAULT_CORS_ALLOWED_HEADERS.includes(h)
         ),
       'Preflight OPTIONS from secondary configured origin returns 204 with exact ACAO, credentials enabled, and X-Idempotency-Key allowed alongside all existing headers'
+    );
+
+    // 4c-ii. Canonical origin reflection strips trailing slash rather than echoing raw Origin header
+    const trailingSlashOrigin = await rawHttpRequest(port, 'GET', '/api/ping', {
+      Host: 'nova-property-explorer.onrender.com',
+      Origin: 'https://portal.novalifespace.in/',
+    });
+    assert(
+      trailingSlashOrigin.status === 200 &&
+        trailingSlashOrigin.headers['access-control-allow-origin'] === 'https://portal.novalifespace.in' &&
+        trailingSlashOrigin.headers['access-control-allow-credentials'] === 'true',
+      'CORS middleware reflects canonical normalized origin without trailing slash'
     );
 
     // 4d. Disallowed external origin is strictly rejected with 403 and NO wildcard ACAO

@@ -131,8 +131,18 @@ export function parseConfiguredCorsOrigins(
   const allowedSet = new Set<string>();
   const invalidEntries: Array<{ raw: string; reason: string }> = [];
 
-  const tokens = String(rawCsv || '')
-    .split(',')
+  let cleanedCsv = String(rawCsv || '').trim();
+  // Strip accidental wrapping quotes around the entire dashboard env var value
+  // e.g. "https://a.example,https://b.example"
+  if (
+    (cleanedCsv.startsWith('"') && cleanedCsv.endsWith('"') && cleanedCsv.length >= 2) ||
+    (cleanedCsv.startsWith("'") && cleanedCsv.endsWith("'") && cleanedCsv.length >= 2)
+  ) {
+    cleanedCsv = cleanedCsv.slice(1, -1).trim();
+  }
+
+  const tokens = cleanedCsv
+    .split(/[,;\r\n]+/)
     .map(t => t.trim())
     .filter(Boolean);
 
@@ -304,18 +314,32 @@ export const DEFAULT_CORS_ALLOWED_HEADERS = [
 export function createCorsMiddleware(getOptions: () => EvaluateCorsOptions) {
   return cors((req, callback) => {
     const originHeader = typeof req.headers.origin === 'string' ? req.headers.origin : undefined;
-    const decision = evaluateCorsOrigin(originHeader, req, getOptions());
+    const opts = getOptions();
+    const decision = evaluateCorsOrigin(originHeader, req, opts);
 
     if (!decision.allowed) {
+      if (process.env.NODE_ENV !== 'test') {
+        const safeOrigin = String(originHeader || '').replace(/[\r\n\t]+/g, ' ').slice(0, 200);
+        const safeHost = String(req.headers?.host || '').replace(/[\r\n\t]+/g, ' ').slice(0, 120);
+        console.warn('[CORS Rejected]', {
+          method: req.method,
+          path: (req as any).path || String((req as any).url || '').split('?')[0] || '',
+          reason: decision.reason,
+          origin: safeOrigin || '(none)',
+          host: safeHost || '(none)',
+          allowlistCount: (opts.allowedOrigins || []).length,
+        });
+      }
       const error: any = new Error('Origin is not allowed by CORS policy.');
       error.status = 403;
+      error.code = 'CORS_ORIGIN_NOT_ALLOWED';
       return callback(error);
     }
 
     const corsOptions: CorsOptions = {
-      // When an allowed Origin is present, reflect that exact single validated Origin (never '*')
+      // When an allowed Origin is present, reflect that exact canonical validated Origin (never '*')
       // and allow credentials (HttpOnly refresh cookies). When no Origin header is present, omit ACAO.
-      origin: decision.normalizedOrigin ? true : false,
+      origin: decision.normalizedOrigin || false,
       credentials: Boolean(decision.normalizedOrigin),
       methods: DEFAULT_CORS_METHODS,
       allowedHeaders: DEFAULT_CORS_ALLOWED_HEADERS,

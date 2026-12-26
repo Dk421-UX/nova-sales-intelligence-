@@ -112,9 +112,21 @@ async function request<T = any>(
           }
         }
 
-        const errorMsg = typeof data?.error === 'string' 
+        const baseErrorMsg = typeof data?.error === 'string'
           ? data.error 
           : (data?.error?.message || data?.message || `${fallbackMessage} (HTTP ${res.status})`);
+        const validationDetails = Array.isArray(data?.error?.details)
+          ? data.error.details
+              .slice(0, 3)
+              .map((d: any) => {
+                const field = typeof d?.path === 'string' && d.path.trim() ? `${d.path.trim()}: ` : '';
+                const msg = typeof d?.message === 'string' ? d.message.trim() : '';
+                return msg ? `${field}${msg}` : '';
+              })
+              .filter(Boolean)
+              .join('; ')
+          : '';
+        const errorMsg = validationDetails ? `${baseErrorMsg} (${validationDetails})` : baseErrorMsg;
         const err: any = new Error(errorMsg);
         err.status = res.status;
         err.data = data;

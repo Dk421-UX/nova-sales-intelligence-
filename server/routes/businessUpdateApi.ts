@@ -99,10 +99,16 @@ const channelEnum = z.enum(['PERSONAL_SPACE', 'WEB_PUSH', 'WHATSAPP', 'EMAIL', '
 const routingModeEnum = z.enum(['EXPLICIT', 'AUTO_LOWEST_COST']);
 
 const createUpdateSchema = z.object({
-  title: z.string().trim().min(2).max(200),
-  message: z.string().trim().min(2).max(4000),
+  title: z.string().trim().min(1, 'Notification title is required.').max(200),
+  message: z.string().trim().min(1, 'Notification message is required.').max(4000),
   category: categoryEnum.optional(),
-  imageUrl: z.string().trim().max(1000).nullable().optional(),
+  imageUrl: z
+    .string()
+    .trim()
+    .max(1000)
+    .transform(v => (v === '' ? null : v))
+    .nullable()
+    .optional(),
   attachmentUrl: z.string().trim().max(500).nullable().optional(),
   attachmentName: z.string().trim().max(180).nullable().optional(),
   audienceRule: audienceEnum.optional(),
@@ -122,9 +128,16 @@ const createUpdateSchema = z.object({
 }).strict();
 
 const previewSchema = z.object({
-  title: z.string().trim().min(1).max(200),
-  message: z.string().trim().min(1).max(4000),
+  title: z.string().trim().min(1, 'Notification title is required.').max(200),
+  message: z.string().trim().min(1, 'Notification message is required.').max(4000),
   category: categoryEnum.optional(),
+  imageUrl: z
+    .string()
+    .trim()
+    .max(1000)
+    .transform(v => (v === '' ? null : v))
+    .nullable()
+    .optional(),
   audienceRule: audienceEnum,
   targetCustomerId: z.string().trim().max(160).nullable().optional(),
   targetCustomerIds: z.array(z.string().trim().min(1).max(160)).max(2000).optional(),
@@ -139,8 +152,8 @@ const previewSchema = z.object({
 const testSendSchema = z.object({
   channel: z.enum(['WEB_PUSH', 'WHATSAPP', 'EMAIL', 'SMS', 'TELEGRAM']),
   recipients: z.array(z.string().trim().min(3).max(320)).min(1).max(3),
-  title: z.string().trim().min(2).max(200),
-  message: z.string().trim().min(2).max(4000),
+  title: z.string().trim().min(1, 'Notification title is required.').max(200),
+  message: z.string().trim().min(1, 'Notification message is required.').max(4000),
   templateId: z.string().trim().max(160).nullable().optional(),
   destinationUrl: z.string().trim().max(500).nullable().optional(),
 }).strict();

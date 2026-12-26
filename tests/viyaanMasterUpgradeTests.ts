@@ -8370,6 +8370,432 @@ export async function runViyaanMasterUpgradeTests(assert: AssertFn) {
           !String(richBulkOutbox?.payload_json || '').includes(fcmOnlyRawTok),
         'FCM 66.12: Business updates reject unsafe imageUrl (400) and propagate validated rich banner image into bulk FCM outbox with zero raw URL token'
       );
+
+      // 66.13 & 66.14 Full HTTP Composer E2E: All 9 Validation, Image Upload, Tenant Auth & Multi-Device FCM Cases
+      const jwtMod = (await import('jsonwebtoken')).default;
+      const { config: appCfg } = await import('../server/config.ts');
+      const { businessUpdateRouter } = await import('../server/routes/businessUpdateApi.ts');
+      const { resetRateLimitsForTests } = await import('../server/middleware/security.ts');
+      resetRateLimitsForTests();
+
+      const e2eNow = new Date().toISOString();
+      const orgAId = crypto.randomUUID();
+      const orgBId = crypto.randomUUID();
+      const userAId = crypto.randomUUID();
+      const userBId = crypto.randomUUID();
+      const memAId = crypto.randomUUID();
+      const memBId = crypto.randomUUID();
+      const custAId = `cust_e2e_a_${crypto.randomUUID().slice(0, 8)}`;
+      const custBId = `cust_e2e_b_${crypto.randomUUID().slice(0, 8)}`;
+
+      db.prepare(`INSERT INTO saas_organizations (id, slug, display_name, status, created_at, updated_at) VALUES (?, ?, 'E2E Org A', 'ACTIVE', ?, ?)`).run(orgAId, `e2ea-${orgAId.slice(0, 6)}`, e2eNow, e2eNow);
+      db.prepare(`INSERT INTO saas_organizations (id, slug, display_name, status, created_at, updated_at) VALUES (?, ?, 'E2E Org B', 'ACTIVE', ?, ?)`).run(orgBId, `e2eb-${orgBId.slice(0, 6)}`, e2eNow, e2eNow);
+      db.prepare(`INSERT INTO saas_users (id, auth_subject, username, email, display_name, password_hash, email_verified, is_active, created_at, updated_at) VALUES (?, ?, ?, ?, 'Staff A', 'hash_a', 1, 1, ?, ?)`).run(userAId, userAId, `staffa_${userAId.slice(0, 6)}`, `staffa_${userAId.slice(0, 6)}@viyaan.test`, e2eNow, e2eNow);
+      db.prepare(`INSERT INTO saas_users (id, auth_subject, username, email, display_name, password_hash, email_verified, is_active, created_at, updated_at) VALUES (?, ?, ?, ?, 'Staff B', 'hash_b', 1, 1, ?, ?)`).run(userBId, userBId, `staffb_${userBId.slice(0, 6)}`, `staffb_${userBId.slice(0, 6)}@viyaan.test`, e2eNow, e2eNow);
+      db.prepare(`INSERT INTO saas_memberships (id, organization_id, user_id, status, role_keys, permissions, version, created_at, updated_at) VALUES (?, ?, ?, 'ACTIVE', '["OWNER"]', '["org:read","projects:write","customers:read","customers:write"]', 1, ?, ?)`).run(memAId, orgAId, userAId, e2eNow, e2eNow);
+      db.prepare(`INSERT INTO saas_memberships (id, organization_id, user_id, status, role_keys, permissions, version, created_at, updated_at) VALUES (?, ?, ?, 'ACTIVE', '["OWNER"]', '["org:read","projects:write","customers:read","customers:write"]', 1, ?, ?)`).run(memBId, orgBId, userBId, e2eNow, e2eNow);
+      db.prepare(`INSERT INTO customers (id, organization_id, customer_name, city, customer_status, created_at, updated_at) VALUES (?, ?, 'Arjun Target', 'Chennai', 'ACTIVE', ?, ?)`).run(custAId, orgAId, e2eNow, e2eNow);
+      db.prepare(`INSERT INTO customers (id, organization_id, customer_name, city, customer_status, created_at, updated_at) VALUES (?, ?, 'Bala Bystander', 'Chennai', 'ACTIVE', ?, ?)`).run(custBId, orgAId, e2eNow, e2eNow);
+
+      const e2eCtxA: TenantContext = {
+        organizationId: orgAId,
+        membershipId: memAId,
+        userId: userAId,
+        roleKeys: Object.freeze(['OWNER']),
+        permissions: Object.freeze(['org:read', 'projects:write', 'customers:read', 'customers:write'] as any),
+        membershipVersion: 1,
+        requestId: crypto.randomUUID(),
+        source: 'staff',
+      };
+      await relationshipSpaceService.issueShortShareLink(e2eCtxA, { customerId: custAId, rotateIfExists: true });
+      await relationshipSpaceService.issueShortShareLink(e2eCtxA, { customerId: custBId, rotateIfExists: true });
+
+      const dev1Tok = `dFCM_E2E_Dev1_${crypto.randomUUID()}_${'a'.repeat(64)}`;
+      const dev2Tok = `dFCM_E2E_Dev2_${crypto.randomUUID()}_${'b'.repeat(64)}`;
+      const custBTok = `dFCM_E2E_CustB_${crypto.randomUUID()}_${'c'.repeat(64)}`;
+      await fcmPushService.registerCustomerToken(e2eCtxA, { customerId: custAId, token: dev1Tok, deviceLabel: 'Chrome on Android', platform: 'ANDROID_CHROME' });
+      await fcmPushService.registerCustomerToken(e2eCtxA, { customerId: custAId, token: dev2Tok, deviceLabel: 'Edge on Windows', platform: 'DESKTOP_WEB' });
+      await fcmPushService.registerCustomerToken(e2eCtxA, { customerId: custBId, token: custBTok, deviceLabel: 'Chrome on Android', platform: 'ANDROID_CHROME' });
+      await universalCommEngine.upsertNotificationPreferences(e2eCtxA, custAId, { webPushEnabled: true, optedOutAll: false });
+      await universalCommEngine.upsertNotificationPreferences(e2eCtxA, custBId, { webPushEnabled: true, optedOutAll: false });
+
+      const staffAJwt = jwtMod.sign(
+        { id: userAId, username: 'staffa', email: 'staffa@viyaan.test', role: 'ADMIN', fullName: 'Staff A' },
+        appCfg.jwtSecret,
+        { algorithm: 'HS256', expiresIn: '15m' }
+      );
+      const staffBJwt = jwtMod.sign(
+        { id: userBId, username: 'staffb', email: 'staffb@viyaan.test', role: 'ADMIN', fullName: 'Staff B' },
+        appCfg.jwtSecret,
+        { algorithm: 'HS256', expiresIn: '15m' }
+      );
+
+      const e2eApp = express();
+      e2eApp.use(express.json({ limit: '1mb' }));
+      e2eApp.use('/api/crm/updates', businessUpdateRouter);
+      e2eApp.use('/api/public', publicRouter);
+      const e2eSrv = await new Promise<http.Server>(resolve => {
+        const s = e2eApp.listen(0, '127.0.0.1', () => resolve(s));
+      });
+      const e2eBase = `http://127.0.0.1:${(e2eSrv.address() as any).port}`;
+      const uploadedCleanupFiles: string[] = [];
+
+      const staffHeaders = (jwtTok: string, orgId: string) => ({
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${jwtTok}`,
+        'X-Organization-Id': orgId,
+      });
+
+      const dispatchOutboxForUpdate = async (updateId: string, opts?: { failSecondToken?: boolean }) => {
+        const rows = db
+          .prepare(`SELECT * FROM comm_outbox_messages WHERE organization_id = ? AND provider_name = 'firebase_fcm' AND payload_json LIKE ? ORDER BY created_at ASC, id ASC`)
+          .all(orgAId, `%${updateId}%`) as any[];
+        const sentMessages: any[] = [];
+        const results: any[] = [];
+        for (let idx = 0; idx < rows.length; idx++) {
+          const row = rows[idx];
+          const res = await universalCommEngine.dispatchClaimedMessage(
+            {
+              id: row.id,
+              organizationId: row.organization_id,
+              customerId: row.customer_id,
+              campaignId: row.campaign_id,
+              channel: 'WEB_PUSH',
+              providerName: row.provider_name,
+              messageCategory: row.message_category,
+              recipientAddress: row.recipient_address,
+              templateId: null,
+              subject: row.subject,
+              bodyText: row.body_text,
+              payload: JSON.parse(row.payload_json),
+              idempotencyKey: row.idempotency_key,
+              status: 'PROCESSING',
+              priority: 100,
+              attemptCount: 0,
+              maxAttempts: 5,
+              scheduledFor: row.scheduled_for,
+              nextRetryAt: null,
+              leaseOwner: 'e2e_worker',
+              leaseExpiresAt: null,
+              providerMessageId: null,
+              errorClass: null,
+              errorCode: null,
+              errorMessage: null,
+              sentAt: null,
+              deliveredAt: null,
+              deadLetteredAt: null,
+              createdBy: 'test',
+              createdAt: row.created_at,
+              updatedAt: row.updated_at,
+            },
+            {
+              messagingSendImpl: async msg => {
+                sentMessages.push(msg);
+                if (opts?.failSecondToken && idx === 1) {
+                  const err: any = new Error('Requested entity was not found.');
+                  err.code = 'messaging/registration-token-not-registered';
+                  throw err;
+                }
+                return `projects/viyaan-ai-fcm-prod/messages/e2e_${updateId}_${idx}`;
+              },
+            }
+          );
+          results.push(res);
+        }
+        return { rows, sentMessages, results };
+      };
+
+      try {
+        // Case 1: Text-only notification + Case 7: Correct customer targeting + Case 9: Multi-device delivery (2/2 devices)
+        const c1Create = await fetch(`${e2eBase}/api/crm/updates`, {
+          method: 'POST',
+          headers: staffHeaders(staffAJwt, orgAId),
+          body: JSON.stringify({
+            title: 'Site Visit Confirmed',
+            message: 'Your site visit is scheduled for 10:00 AM tomorrow.',
+            category: 'CUSTOMER_UPDATE',
+            audienceRule: 'INDIVIDUAL',
+            targetCustomerId: custAId,
+            channels: ['PERSONAL_SPACE', 'WEB_PUSH'],
+            idempotencyKey: `c360:${crypto.randomUUID()}`,
+          }),
+        });
+        const c1Body = await c1Create.json();
+        const c1Pub = await fetch(`${e2eBase}/api/crm/updates/${c1Body.update.id}/publish`, {
+          method: 'POST',
+          headers: staffHeaders(staffAJwt, orgAId),
+        });
+        const c1PubBody = await c1Pub.json();
+        const c1NotifsA = db.prepare(`SELECT id, title, body FROM viyaan_notifications WHERE organization_id = ? AND customer_id = ? AND group_key = ?`).all(orgAId, custAId, `bupd:${c1Body.update.id}`) as any[];
+        const c1NotifsB = db.prepare(`SELECT id FROM viyaan_notifications WHERE organization_id = ? AND customer_id = ? AND group_key = ?`).all(orgAId, custBId, `bupd:${c1Body.update.id}`) as any[];
+        const c1OutboxB = db.prepare(`SELECT id FROM comm_outbox_messages WHERE organization_id = ? AND customer_id = ? AND payload_json LIKE ?`).all(orgAId, custBId, `%${c1Body.update.id}%`) as any[];
+        const c1Dispatch = await dispatchOutboxForUpdate(c1Body.update.id);
+        const c1TokensDelivered = new Set(c1Dispatch.sentMessages.map((m: any) => m.token));
+
+        // Case 2: Exact production failing case — single bell emoji title "🔔" + "here is the first message" + Vercel public notification media URL + Preview endpoint with imageUrl: null
+        const bellEmoji = String.fromCodePoint(0x1f514);
+        const prodVercelMediaUrl = 'https://viyaan-ai-data-intelligence-platform.vercel.app/api/public/notification-media/notif-0123456789abcdef01234567.png';
+        const c2Create = await fetch(`${e2eBase}/api/crm/updates`, {
+          method: 'POST',
+          headers: staffHeaders(staffAJwt, orgAId),
+          body: JSON.stringify({
+            title: bellEmoji,
+            message: 'here is the first message',
+            category: 'CUSTOMER_UPDATE',
+            imageUrl: prodVercelMediaUrl,
+            audienceRule: 'INDIVIDUAL',
+            targetCustomerId: custAId,
+            channels: ['PERSONAL_SPACE', 'WEB_PUSH'],
+            idempotencyKey: `c360:${crypto.randomUUID()}`,
+          }),
+        });
+        const c2Body = await c2Create.json();
+        const c2Pub = await fetch(`${e2eBase}/api/crm/updates/${c2Body.update.id}/publish`, {
+          method: 'POST',
+          headers: staffHeaders(staffAJwt, orgAId),
+        });
+        const c2PubBody = await c2Pub.json();
+        const c2NotifsA = db.prepare(`SELECT id, title, body FROM viyaan_notifications WHERE organization_id = ? AND customer_id = ? AND group_key = ?`).all(orgAId, custAId, `bupd:${c2Body.update.id}`) as any[];
+        const c2Dispatch = await dispatchOutboxForUpdate(c2Body.update.id);
+
+        const c2Preview = await fetch(`${e2eBase}/api/crm/updates/preview`, {
+          method: 'POST',
+          headers: staffHeaders(staffAJwt, orgAId),
+          body: JSON.stringify({
+            title: bellEmoji,
+            message: 'here is the first message',
+            category: 'CUSTOMER_UPDATE',
+            imageUrl: null,
+            audienceRule: 'INDIVIDUAL',
+            targetCustomerId: custAId,
+            channels: ['PERSONAL_SPACE', 'WEB_PUSH'],
+          }),
+        });
+
+        // Case 3: Valid uploaded image via multipart POST /api/crm/updates/notification-image -> unauthenticated GET -> publish -> FCM delivery with image
+        const validPngForm = new FormData();
+        validPngForm.append('file', new Blob([badgePngBuf], { type: 'image/png' }), 'banner.png');
+        const c3Upload = await fetch(`${e2eBase}/api/crm/updates/notification-image`, {
+          method: 'POST',
+          headers: { Authorization: `Bearer ${staffAJwt}`, 'X-Organization-Id': orgAId },
+          body: validPngForm,
+        });
+        const c3UploadBody = await c3Upload.json();
+        const c3MediaPath = String(c3UploadBody.imageUrl || '').replace(/^https?:\/\/[^/]+/, '');
+        const c3Filename = c3MediaPath.split('/').pop() || '';
+        if (c3Filename) uploadedCleanupFiles.push(c3Filename);
+        const c3PublicGet = await fetch(`${e2eBase}${c3MediaPath}`);
+        const c3Create = await fetch(`${e2eBase}/api/crm/updates`, {
+          method: 'POST',
+          headers: staffHeaders(staffAJwt, orgAId),
+          body: JSON.stringify({
+            title: '🎉 New Launch Banner',
+            message: 'Explore our latest project brochure.',
+            category: 'PROJECT_UPDATE',
+            imageUrl: c3UploadBody.imageUrl,
+            audienceRule: 'INDIVIDUAL',
+            targetCustomerId: custAId,
+            channels: ['PERSONAL_SPACE', 'WEB_PUSH'],
+          }),
+        });
+        const c3Body = await c3Create.json();
+        const c3Pub = await fetch(`${e2eBase}/api/crm/updates/${c3Body.update.id}/publish`, {
+          method: 'POST',
+          headers: staffHeaders(staffAJwt, orgAId),
+        });
+        const c3Dispatch = await dispatchOutboxForUpdate(c3Body.update.id);
+
+        // Case 4: Notification with no image (empty string "" normalized cleanly to null) + partial multi-device failure isolation
+        const c4Create = await fetch(`${e2eBase}/api/crm/updates`, {
+          method: 'POST',
+          headers: staffHeaders(staffAJwt, orgAId),
+          body: JSON.stringify({
+            title: 'Payment Receipt',
+            message: 'Thank you for your payment.',
+            category: 'BOOKING_UPDATE',
+            imageUrl: '   ',
+            audienceRule: 'INDIVIDUAL',
+            targetCustomerId: custAId,
+            channels: ['PERSONAL_SPACE', 'WEB_PUSH'],
+          }),
+        });
+        const c4Body = await c4Create.json();
+        const c4Pub = await fetch(`${e2eBase}/api/crm/updates/${c4Body.update.id}/publish`, {
+          method: 'POST',
+          headers: staffHeaders(staffAJwt, orgAId),
+        });
+        const c4Dispatch = await dispatchOutboxForUpdate(c4Body.update.id, { failSecondToken: true });
+        const devStatusesAfterPartial = db
+          .prepare(`SELECT status FROM customer_fcm_tokens WHERE organization_id = ? AND customer_id = ? ORDER BY created_at ASC`)
+          .all(orgAId, custAId) as Array<{ status: string }>;
+
+        assert(
+          c1Create.status === 201 &&
+            c1Pub.status === 202 &&
+            c1PubBody.webPushQueued === 2 &&
+            c1NotifsA.length === 1 &&
+            c1NotifsB.length === 0 &&
+            c1OutboxB.length === 0 &&
+            c1Dispatch.rows.length === 2 &&
+            c1Dispatch.results.every((r: any) => r.finalStatus === 'SENT') &&
+            c1TokensDelivered.has(dev1Tok) &&
+            c1TokensDelivered.has(dev2Tok) &&
+            c1Dispatch.sentMessages[0].data.image === undefined &&
+            c2Create.status === 201 &&
+            c2Pub.status === 202 &&
+            c2PubBody.webPushQueued === 2 &&
+            c2NotifsA.length === 1 &&
+            c2NotifsA[0].title === bellEmoji &&
+            c2Dispatch.results.every((r: any) => r.finalStatus === 'SENT') &&
+            c2Dispatch.sentMessages[0].data.title === bellEmoji &&
+            c2Dispatch.sentMessages[0].data.body === 'here is the first message' &&
+            c2Dispatch.sentMessages[0].data.image === prodVercelMediaUrl &&
+            c2Preview.status === 200 &&
+            c3Upload.status === 201 &&
+            c3PublicGet.status === 200 &&
+            (c3PublicGet.headers.get('content-type') || '').includes('image/png') &&
+            c3Create.status === 201 &&
+            c3Pub.status === 202 &&
+            c3Dispatch.results.every((r: any) => r.finalStatus === 'SENT') &&
+            c3Dispatch.sentMessages[0].data.image === c3UploadBody.imageUrl &&
+            c4Create.status === 201 &&
+            c4Body.update.imageUrl === null &&
+            c4Pub.status === 202 &&
+            c4Dispatch.results.map((r: any) => r.finalStatus).join(',') === 'SENT,FAILED' &&
+            devStatusesAfterPartial.filter(s => s.status === 'ACTIVE').length === 1 &&
+            devStatusesAfterPartial.filter(s => s.status === 'INVALID').length === 1,
+          'FCM 66.13: End-to-end HTTP composer passes text-only, single-bell-emoji ("🔔"), uploaded PNG banner, empty imageUrl, single-customer targeting, and multi-device FCM delivery with partial-failure isolation'
+        );
+
+        // Case 5: Invalid image URLs (arbitrary Vercel /api/*, bare /, /r/*, /uploads/*, http://, .svg) + empty title VALIDATION_ERROR details
+        const invalidImageUrls = [
+          'https://viyaan-ai-data-intelligence-platform.vercel.app/api/health',
+          'https://viyaan-ai-data-intelligence-platform.vercel.app/api/crm/customers',
+          'https://viyaan-ai-data-intelligence-platform.vercel.app/',
+          'https://viyaan-ai-data-intelligence-platform.vercel.app/r/abc123token456789',
+          '/uploads/private-secret.png',
+          'http://cdn.viyaan.example/banner.png',
+          'https://cdn.viyaan.example/banner.svg',
+        ];
+        const invalidImgResults: Array<{ status: number; code: string | undefined }> = [];
+        for (const badUrl of invalidImageUrls) {
+          const r = await fetch(`${e2eBase}/api/crm/updates`, {
+            method: 'POST',
+            headers: staffHeaders(staffAJwt, orgAId),
+            body: JSON.stringify({
+              title: 'Invalid Image Check',
+              message: 'Must reject unsafe image URL.',
+              category: 'CUSTOMER_UPDATE',
+              imageUrl: badUrl,
+              audienceRule: 'INDIVIDUAL',
+              targetCustomerId: custAId,
+              channels: ['PERSONAL_SPACE', 'WEB_PUSH'],
+            }),
+          });
+          const b = await r.json();
+          invalidImgResults.push({ status: r.status, code: b.code || b.error?.code });
+        }
+
+        const blankTitleRes = await fetch(`${e2eBase}/api/crm/updates`, {
+          method: 'POST',
+          headers: staffHeaders(staffAJwt, orgAId),
+          body: JSON.stringify({
+            title: '   ',
+            message: 'Missing title should fail validation',
+            category: 'CUSTOMER_UPDATE',
+            audienceRule: 'INDIVIDUAL',
+            targetCustomerId: custAId,
+            channels: ['PERSONAL_SPACE', 'WEB_PUSH'],
+          }),
+        });
+        const blankTitleBody = await blankTitleRes.json();
+
+        // Case 6: Unsupported image format uploads (SVG, HTML, oversized > 1 MB)
+        const svgForm = new FormData();
+        svgForm.append('file', new Blob(['<svg xmlns="http://www.w3.org/2000/svg"><script>alert(1)</script></svg>'], { type: 'image/svg+xml' }), 'bad.svg');
+        const svgUploadRes = await fetch(`${e2eBase}/api/crm/updates/notification-image`, {
+          method: 'POST',
+          headers: { Authorization: `Bearer ${staffAJwt}`, 'X-Organization-Id': orgAId },
+          body: svgForm,
+        });
+        const htmlForm = new FormData();
+        htmlForm.append('file', new Blob(['<!doctype html><html><body>x</body></html>'], { type: 'text/html' }), 'bad.html');
+        const htmlUploadRes = await fetch(`${e2eBase}/api/crm/updates/notification-image`, {
+          method: 'POST',
+          headers: { Authorization: `Bearer ${staffAJwt}`, 'X-Organization-Id': orgAId },
+          body: htmlForm,
+        });
+        const hugeForm = new FormData();
+        hugeForm.append('file', new Blob([Buffer.concat([pngMagic, Buffer.alloc(1024 * 1024 + 128)])], { type: 'image/png' }), 'huge.png');
+        const hugeUploadRes = await fetch(`${e2eBase}/api/crm/updates/notification-image`, {
+          method: 'POST',
+          headers: { Authorization: `Bearer ${staffAJwt}`, 'X-Organization-Id': orgAId },
+          body: hugeForm,
+        });
+
+        // Case 8: Unauthorized customer targeting (cross-org customerId -> 404, cross-org header -> 403, no token -> 401)
+        const crossOrgCustRes = await fetch(`${e2eBase}/api/crm/updates`, {
+          method: 'POST',
+          headers: staffHeaders(staffBJwt, orgBId),
+          body: JSON.stringify({
+            title: 'Cross-Tenant Attempt',
+            message: 'Should be blocked.',
+            category: 'CUSTOMER_UPDATE',
+            audienceRule: 'INDIVIDUAL',
+            targetCustomerId: custAId,
+            channels: ['PERSONAL_SPACE', 'WEB_PUSH'],
+          }),
+        });
+        const crossOrgCustBody = await crossOrgCustRes.json();
+
+        const crossOrgHeaderRes = await fetch(`${e2eBase}/api/crm/updates`, {
+          method: 'POST',
+          headers: staffHeaders(staffBJwt, orgAId),
+          body: JSON.stringify({
+            title: 'Cross-Org Header Attempt',
+            message: 'Should be forbidden.',
+            category: 'CUSTOMER_UPDATE',
+            audienceRule: 'INDIVIDUAL',
+            targetCustomerId: custAId,
+            channels: ['PERSONAL_SPACE', 'WEB_PUSH'],
+          }),
+        });
+
+        const unauthRes = await fetch(`${e2eBase}/api/crm/updates`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', 'X-Organization-Id': orgAId },
+          body: JSON.stringify({
+            title: 'No Auth Attempt',
+            message: 'Should be 401.',
+            category: 'CUSTOMER_UPDATE',
+            audienceRule: 'INDIVIDUAL',
+            targetCustomerId: custAId,
+          }),
+        });
+
+        assert(
+          invalidImgResults.every(x => x.status === 400 && x.code === 'INVALID_NOTIFICATION_IMAGE_URL') &&
+            blankTitleRes.status === 400 &&
+            blankTitleBody?.error?.code === 'VALIDATION_ERROR' &&
+            blankTitleBody?.error?.details?.[0]?.path === 'title' &&
+            svgUploadRes.status === 400 &&
+            htmlUploadRes.status === 400 &&
+            hugeUploadRes.status === 413 &&
+            crossOrgCustRes.status === 404 &&
+            crossOrgCustBody?.code === 'CUSTOMER_NOT_FOUND' &&
+            crossOrgHeaderRes.status === 403 &&
+            unauthRes.status === 401,
+          'FCM 66.14: HTTP composer fails closed on unsafe/non-image API URLs, blank titles (with field details), SVG/HTML/oversized uploads, cross-tenant customer targeting, and unauthenticated requests'
+        );
+      } finally {
+        await new Promise<void>(resolve => e2eSrv.close(() => resolve()));
+        for (const fname of uploadedCleanupFiles) {
+          try {
+            const p = pathMod.resolve(process.cwd(), 'public_notification_media', fname);
+            if (fsMod.existsSync(p)) fsMod.unlinkSync(p);
+          } catch {}
+        }
+      }
     } finally {
       resetFcmAdminCacheForTests();
       if (prevSaJson === undefined) delete process.env.FIREBASE_SERVICE_ACCOUNT_JSON;

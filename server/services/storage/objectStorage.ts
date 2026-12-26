@@ -427,16 +427,25 @@ export async function putPublicNotificationImage(input: {
     const supabase = getSupabaseAdmin();
     if (supabase) {
       try {
-        await ensurePublicNotificationMediaBucket();
-        const { error } = await supabase.storage
+        let uploadRes = await supabase.storage
           .from(PUBLIC_NOTIFICATION_MEDIA_BUCKET)
           .upload(storageKey, input.buffer, {
             contentType: detected.mimeType,
             cacheControl: '86400',
             upsert: true,
           });
-        if (error) {
-          throw new Error(`Supabase public notification image upload failed: ${error.message}`);
+        if (uploadRes.error && /not found|does not exist/i.test(uploadRes.error.message || '')) {
+          await ensurePublicNotificationMediaBucket();
+          uploadRes = await supabase.storage
+            .from(PUBLIC_NOTIFICATION_MEDIA_BUCKET)
+            .upload(storageKey, input.buffer, {
+              contentType: detected.mimeType,
+              cacheControl: '86400',
+              upsert: true,
+            });
+        }
+        if (uploadRes.error) {
+          throw new Error(`Supabase public notification image upload failed: ${uploadRes.error.message}`);
         }
         const { data: pubData } = supabase.storage
           .from(PUBLIC_NOTIFICATION_MEDIA_BUCKET)
