@@ -838,6 +838,133 @@ publicRelationshipRouter.post(
   }
 );
 
+// Customer Private Documents & Personal QR routes on `/api/r/:token`
+publicRelationshipRouter.get(
+  '/:token/documents',
+  rateLimit('relationship-docs-list', 60, 60_000),
+  async (req: Request, res: Response) => {
+    try {
+      const ident = await resolveBearerOrVerifiedCustomerIdentity(String(req.params.token || ''), String(req.headers.authorization || ''));
+      const { customerDocumentService } = await import('../services/relationship/customerDocumentService.ts');
+      const documents = await customerDocumentService.listVisibleForCustomer(ident.organizationId, ident.customerId);
+      res.setHeader('Cache-Control', 'no-store, private');
+      res.json({ success: true, documents });
+    } catch (err) {
+      handleRelationshipError(res, err, 'Unable to load shared documents.');
+    }
+  }
+);
+
+publicRelationshipRouter.get(
+  '/:token/documents/:documentId/download',
+  rateLimit('relationship-docs-dl', 60, 60_000),
+  async (req: Request, res: Response) => {
+    try {
+      const ident = await resolveBearerOrVerifiedCustomerIdentity(String(req.params.token || ''), String(req.headers.authorization || ''));
+      const { customerDocumentService } = await import('../services/relationship/customerDocumentService.ts');
+      const mode = String(req.query.mode || 'download') === 'view' ? 'view' : 'download';
+      const dl = await customerDocumentService.authorizeCustomerDownload({
+        organizationId: ident.organizationId,
+        customerId: ident.customerId,
+        documentId: String(req.params.documentId || '').trim(),
+        mode,
+      });
+      res.setHeader('Cache-Control', 'no-store, private');
+      res.setHeader('X-Content-Type-Options', 'nosniff');
+      if (req.query.format === 'json') {
+        return res.json({
+          success: true,
+          provider: dl.provider,
+          signedUrl: dl.signedUrl,
+          expiresInSeconds: dl.expiresInSeconds,
+          filename: dl.filename,
+          mimeType: dl.mimeType,
+          document: dl.document,
+        });
+      }
+      if (dl.signedUrl) {
+        return res.redirect(302, dl.signedUrl);
+      }
+      const disp = mode === 'view' ? 'inline' : 'attachment';
+      res.setHeader('Content-Type', dl.mimeType);
+      res.setHeader('Content-Disposition', `${disp}; filename="${dl.filename.replace(/["\\]/g, '_')}"`);
+      return res.status(200).send(dl.buffer);
+    } catch (err) {
+      handleRelationshipError(res, err, 'Unable to access document.');
+    }
+  }
+);
+
+publicRelationshipRouter.get(
+  '/:token/qr/meta',
+  rateLimit('relationship-qr-meta', 60, 60_000),
+  async (req: Request, res: Response) => {
+    try {
+      const ident = await resolveBearerOrVerifiedCustomerIdentity(String(req.params.token || ''), String(req.headers.authorization || ''));
+      const { customerQrService } = await import('../services/relationship/customerQrService.ts');
+      const qr = await customerQrService.getMetadataForCustomer(ident.organizationId, ident.customerId);
+      res.setHeader('Cache-Control', 'no-store, private');
+      res.json({ success: true, qr });
+    } catch (err) {
+      handleRelationshipError(res, err, 'Unable to load personal QR details.');
+    }
+  }
+);
+
+publicRelationshipRouter.get(
+  '/:token/qr/image.png',
+  rateLimit('relationship-qr-img', 40, 60_000),
+  async (req: Request, res: Response) => {
+    try {
+      const ident = await resolveBearerOrVerifiedCustomerIdentity(String(req.params.token || ''), String(req.headers.authorization || ''));
+      const { customerQrService } = await import('../services/relationship/customerQrService.ts');
+      const download = req.query.download === '1';
+      const artifact = await customerQrService.generateQrArtifactForCustomer({
+        organizationId: ident.organizationId,
+        customerId: ident.customerId,
+        variant: 'qr',
+        recordDownload: download,
+      });
+      res.setHeader('Content-Type', 'image/png');
+      res.setHeader('Cache-Control', 'no-store, private');
+      res.setHeader('X-Content-Type-Options', 'nosniff');
+      if (download) {
+        res.setHeader('Content-Disposition', `attachment; filename="${artifact.filename}"`);
+      }
+      res.status(200).send(artifact.pngBuffer);
+    } catch (err) {
+      handleRelationshipError(res, err, 'Unable to generate personal QR image.');
+    }
+  }
+);
+
+publicRelationshipRouter.get(
+  '/:token/qr/card.png',
+  rateLimit('relationship-qr-card', 40, 60_000),
+  async (req: Request, res: Response) => {
+    try {
+      const ident = await resolveBearerOrVerifiedCustomerIdentity(String(req.params.token || ''), String(req.headers.authorization || ''));
+      const { customerQrService } = await import('../services/relationship/customerQrService.ts');
+      const download = req.query.download === '1';
+      const artifact = await customerQrService.generateQrArtifactForCustomer({
+        organizationId: ident.organizationId,
+        customerId: ident.customerId,
+        variant: 'card',
+        recordDownload: download,
+      });
+      res.setHeader('Content-Type', 'image/png');
+      res.setHeader('Cache-Control', 'no-store, private');
+      res.setHeader('X-Content-Type-Options', 'nosniff');
+      if (download) {
+        res.setHeader('Content-Disposition', `attachment; filename="${artifact.filename}"`);
+      }
+      res.status(200).send(artifact.pngBuffer);
+    } catch (err) {
+      handleRelationshipError(res, err, 'Unable to generate personal QR card.');
+    }
+  }
+);
+
 // =========================================================================
 // Staff / CRM Relationship Space Management Routes (/api/crm/relationships/*)
 // =========================================================================

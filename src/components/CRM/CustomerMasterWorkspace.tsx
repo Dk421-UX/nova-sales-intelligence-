@@ -89,7 +89,7 @@ export const CustomerMasterWorkspace: React.FC<CustomerMasterWorkspaceProps> = (
   const [noticeMsg, setNoticeMsg] = useState<string | null>(null);
 
   const [selectedProfile, setSelectedProfile] = useState<any | null>(null);
-  const [profileTab, setProfileTab] = useState<'OVERVIEW' | 'PROJECTS' | 'FOLLOWUPS' | 'COMMUNICATIONS' | 'SPACE' | 'TIMELINE'>('OVERVIEW');
+  const [profileTab, setProfileTab] = useState<'OVERVIEW' | 'DOCUMENTS' | 'PROJECTS' | 'QR' | 'FOLLOWUPS' | 'COMMUNICATIONS' | 'SPACE' | 'TIMELINE'>('OVERVIEW');
   const [moreMenuOpen, setMoreMenuOpen] = useState(false);
   const [showAddContactForm, setShowAddContactForm] = useState(false);
   const [showEditPrefsForm, setShowEditPrefsForm] = useState(false);

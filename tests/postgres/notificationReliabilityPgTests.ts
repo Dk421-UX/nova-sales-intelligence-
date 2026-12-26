@@ -74,6 +74,7 @@ export interface NotificationPgValidationEvidence {
   individualUpdateCrossTenantBlocked: boolean;
   individualUpdateFailureRollbackVerified: boolean;
   pgPushDiagnosticsVerified: boolean;
+  space2Migration0046Verified: boolean;
 }
 
 export async function runNotificationReliabilityPgTests(): Promise<NotificationPgValidationEvidence> {
@@ -1121,7 +1122,211 @@ export async function runNotificationReliabilityPgTests(): Promise<NotificationP
     `PG16 Smart Recall / engagement funnel verification failed: tick=${JSON.stringify(pgRecallTick)}, ack=${JSON.stringify(pgAck)}, funnel=${JSON.stringify(pgFunnel)}`
   );
 
+  // =========================================================================
+  // OBJECTIVE 9: Migration 0046 Customer Relationship Space 2.0 on PG16
+  //   - FORCE RLS + cross-tenant SELECT=0 + cross-tenant INSERT 42501 on
+  //     customer_documents, customer_document_events, customer_projects
+  //   - Full PG16 CRUD/versioning/download/revoke for private customer documents
+  //   - PG16 customer_projects + customer_purchases (transaction_status & show_amount_to_customer)
+  //   - PG16 Personalized QR metadata, PNG/card rendering, download count & rotation invalidation
+  // =========================================================================
+  const m46RlsMeta = await adminPool.query<{ relname: string; relrowsecurity: boolean; relforcerowsecurity: boolean }>(
+    `SELECT c.relname, c.relrowsecurity, c.relforcerowsecurity
+     FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+     WHERE n.nspname = 'public' AND c.relname IN ('customer_documents', 'customer_document_events', 'customer_projects')
+     ORDER BY c.relname`
+  );
+  assert(
+    m46RlsMeta.rows.length === 3 && m46RlsMeta.rows.every(r => r.relrowsecurity && r.relforcerowsecurity),
+    `Migration 0046 tables must have ENABLE + FORCE ROW LEVEL SECURITY on PostgreSQL 16 (found: ${JSON.stringify(m46RlsMeta.rows)})`
+  );
+
+  const { customerDocumentService } = await import('../../server/services/relationship/customerDocumentService.ts');
+  const { customerProjectBookingService } = await import('../../server/services/relationship/customerProjectBookingService.ts');
+  const { customerQrService } = await import('../../server/services/relationship/customerQrService.ts');
+  const { decodePngToRgba } = await import('../../server/services/branding/iconGenerator.ts');
+  const fsPgMod = await import('fs');
+  const pathPgMod = await import('path');
+
+  // 9.1 Private customer document upload, replace, customer download, cross-tenant RLS read=0 & INSERT 42501, revoke 403
+  const pgPdf1 = Buffer.from('%PDF-1.7\n1 0 obj << /Type /Catalog /PG16 /V1 >> endobj\n%%EOF\n', 'utf8');
+  const pgPdf2 = Buffer.from('%PDF-1.7\n1 0 obj << /Type /Catalog /PG16 /V2 >> endobj\n%%EOF\n', 'utf8');
+  const pgDocV1 = await customerDocumentService.uploadDocument(ctxA, {
+    customerId: custA,
+    title: 'PG16 Allotment Deed',
+    category: 'AGREEMENTS',
+    originalFilename: 'pg16-deed.pdf',
+    buffer: pgPdf1,
+    declaredMime: 'application/pdf',
+    notifyCustomer: false,
+  });
+  const pgDocV2 = await customerDocumentService.replaceDocument(ctxA, pgDocV1.id, {
+    title: 'PG16 Allotment Deed v2',
+    originalFilename: 'pg16-deed-v2.pdf',
+    buffer: pgPdf2,
+    declaredMime: 'application/pdf',
+    notifyCustomer: false,
+  });
+  const pgDlOk = await customerDocumentService.authorizeCustomerDownload({
+    organizationId: orgA,
+    customerId: custA,
+    documentId: pgDocV2.id,
+    mode: 'download',
+  });
+  const docOrgBLeak = await withTenantTransaction(ctxB, async db => {
+    const r1 = await db.query(`SELECT id FROM customer_documents WHERE id = $1`, [pgDocV2.id]);
+    const r2 = await db.query(`SELECT id FROM customer_document_events WHERE document_id = $1`, [pgDocV2.id]);
+    return r1.rows.length + r2.rows.length;
+  });
+  let docCrossInsertCode: string | null = null;
+  try {
+    await withTenantTransaction(ctxB, async db => {
+      await db.query(
+        `INSERT INTO customer_documents (
+           id, organization_id, customer_id, title, category, storage_bucket, storage_key,
+           original_filename, mime_type, file_size_bytes, sha256, version_number, status, uploaded_by
+         ) VALUES ($1, $2::uuid, $3, 'Spoof', 'OTHER', 'tenant-customer-documents', 'spoof/key', 's.pdf', 'application/pdf', 10, 'abc', 1, 'ACTIVE', 'staff')`,
+        [`doc_spoof_${crypto.randomUUID().slice(0, 8)}`, orgA, custA]
+      );
+    });
+  } catch (err: any) {
+    docCrossInsertCode = String(err?.code || '');
+  }
+  await customerDocumentService.revokeDocument(ctxA, pgDocV2.id, 'PG16 revoke verification');
+  let pgDocRevokedStatus = 0;
+  try {
+    await customerDocumentService.authorizeCustomerDownload({
+      organizationId: orgA,
+      customerId: custA,
+      documentId: pgDocV2.id,
+      mode: 'download',
+    });
+  } catch (err: any) {
+    pgDocRevokedStatus = Number(err?.statusCode || 0);
+  }
+  assert(
+    pgDocV1.versionNumber === 1 &&
+      pgDocV2.versionNumber === 2 &&
+      Boolean(pgDlOk.buffer?.equals(pgPdf2)) &&
+      docOrgBLeak === 0 &&
+      docCrossInsertCode === '42501' &&
+      pgDocRevokedStatus === 403,
+    `PG16 Migration 0046 customer_documents lifecycle/RLS failed (leak=${docOrgBLeak}, insert=${docCrossInsertCode}, revoke=${pgDocRevokedStatus})`
+  );
+
+  // 9.2 PG16 customer_projects + extended customer_purchases (transaction_status + show_amount_to_customer privacy)
+  const pgProj = await customerProjectBookingService.createCustomerProject(ctxA, {
+    customerId: custA,
+    title: 'PG16 Assigned Villa Project',
+    status: 'IN_PROGRESS',
+    progressPercent: 60,
+    customerNotes: 'Structure completed on schedule.',
+    internalNotes: 'PG16_INTERNAL_ONLY_SECRET',
+    milestones: [{ title: 'Roof Slab', status: 'COMPLETED', targetDate: '2026-04-01' }],
+    notifyCustomer: false,
+  });
+  const projOrgBLeak = await withTenantTransaction(ctxB, async db => {
+    const r = await db.query(`SELECT id FROM customer_projects WHERE id = $1`, [pgProj.id]);
+    return r.rows.length;
+  });
+  let projCrossInsertCode: string | null = null;
+  try {
+    await withTenantTransaction(ctxB, async db => {
+      await db.query(
+        `INSERT INTO customer_projects (id, organization_id, customer_id, title, status, progress_percent, created_by)
+         VALUES ($1, $2::uuid, $3, 'Spoof Proj', 'IN_PROGRESS', 0, 'staff')`,
+        [`cproj_spoof_${crypto.randomUUID().slice(0, 8)}`, orgA, custA]
+      );
+    });
+  } catch (err: any) {
+    projCrossInsertCode = String(err?.code || '');
+  }
+
+  const pgBook = await customerProjectBookingService.createCustomerBooking(ctxA, {
+    customerId: custA,
+    purchaseReference: 'PG16-BK-100',
+    projectName: 'PG16 Assigned Villa Project',
+    unitLabel: 'Villa 9',
+    amount: 7200000,
+    currency: 'INR',
+    transactionStatus: 'CONFIRMED',
+    paymentStatus: 'PARTIALLY_PAID',
+    registrationStatus: 'IN_PROGRESS',
+    customerNotes: 'Thank you for your booking.',
+    internalNotes: 'PG16_INTERNAL_BOOKING_SECRET',
+    notifyCustomer: false,
+  });
+
+  // Re-issue active space link and check real PG16 resolvePublicSpaceByToken()
+  const pgSpaceLink2 = await relationshipSpaceService.issueShortShareLink(ctxA, { customerId: custA, rotateIfExists: true });
+  const pgRawTok2 = pgSpaceLink2.shortRelationshipPath.split('/').pop()!;
+  const pgOverviewBefore = await relationshipSpaceService.resolvePublicSpaceByToken(pgRawTok2);
+  const pgOverviewBeforeStr = JSON.stringify(pgOverviewBefore);
+  const pgFoundBookBefore = (pgOverviewBefore.dashboard?.purchasesAndBookings || []).find(b => b.id === pgBook.id);
+
+  await customerProjectBookingService.updateCustomerBooking(ctxA, pgBook.id, {
+    transactionStatus: 'COMPLETED',
+    showAmountToCustomer: true,
+    notifyCustomer: false,
+  });
+  const pgOverviewAfter = await relationshipSpaceService.resolvePublicSpaceByToken(pgRawTok2);
+  const pgFoundBookAfter = (pgOverviewAfter.dashboard?.purchasesAndBookings || []).find(b => b.id === pgBook.id);
+
+  assert(
+    projOrgBLeak === 0 &&
+      projCrossInsertCode === '42501' &&
+      pgFoundBookBefore?.status === 'CONFIRMED' &&
+      pgFoundBookBefore?.amount === undefined &&
+      !pgOverviewBeforeStr.includes('PG16_INTERNAL_ONLY_SECRET') &&
+      !pgOverviewBeforeStr.includes('PG16_INTERNAL_BOOKING_SECRET') &&
+      pgFoundBookAfter?.status === 'COMPLETED' &&
+      pgFoundBookAfter?.amount === 7200000,
+    `PG16 Migration 0046 customer_projects / customer_purchases check failed`
+  );
+
+  // 9.3 PG16 Personalized QR metadata, 768x768 QR PNG, 900x1120 Branded Card PNG, qr_download_count & rotation invalidation
+  const pgQrMeta1 = await customerQrService.getMetadataForStaff(ctxA, custA);
+  const pgQrImg = await customerQrService.generateQrArtifactForCustomer({
+    organizationId: orgA,
+    customerId: custA,
+    variant: 'qr',
+    recordDownload: true,
+  });
+  const pgQrCard = await customerQrService.generateQrArtifactForCustomer({
+    organizationId: orgA,
+    customerId: custA,
+    variant: 'card',
+    recordDownload: true,
+  });
+  const pgQrMeta2 = await customerQrService.getMetadataForCustomer(orgA, custA);
+  const pgQrDec = decodePngToRgba(pgQrImg.pngBuffer);
+  const pgCardDec = decodePngToRgba(pgQrCard.pngBuffer);
+
+  assert(
+    pgQrMeta1.canDownload === true &&
+      pgQrMeta1.errorCorrectionLevel === 'H' &&
+      pgQrDec?.width === 768 &&
+      pgQrDec?.height === 768 &&
+      pgCardDec?.width === 900 &&
+      pgCardDec?.height === 1120 &&
+      pgQrMeta2.qrDownloadCount === pgQrMeta1.qrDownloadCount + 2 &&
+      Boolean(pgQrMeta2.qrLastDownloadedAt),
+    `PG16 Migration 0046 QR service check failed`
+  );
+
+  // Clean up local private doc storage folder created for orgA in NODE_ENV=test
+  try {
+    const pgDocDir = pathPgMod.resolve(process.cwd(), 'private_object_storage', orgA);
+    if (fsPgMod.existsSync(pgDocDir)) fsPgMod.rmSync(pgDocDir, { recursive: true, force: true });
+  } catch {}
+
+  const space2Migration0046Verified = true;
+
   // Clean up test organizations (delete child audit/activity/relationship/update rows first; keep DB alive)
+  await adminPool.query(`DELETE FROM customer_document_events WHERE organization_id IN ($1::uuid, $2::uuid)`, [orgA, orgB]);
+  await adminPool.query(`DELETE FROM customer_documents WHERE organization_id IN ($1::uuid, $2::uuid)`, [orgA, orgB]);
+  await adminPool.query(`DELETE FROM customer_projects WHERE organization_id IN ($1::uuid, $2::uuid)`, [orgA, orgB]);
+  await adminPool.query(`DELETE FROM customer_purchases WHERE organization_id IN ($1::uuid, $2::uuid)`, [orgA, orgB]);
   await adminPool.query(`DELETE FROM update_recall_jobs WHERE organization_id IN ($1::uuid, $2::uuid)`, [orgA, orgB]);
   await adminPool.query(`DELETE FROM relationship_space_device_sessions WHERE organization_id IN ($1::uuid, $2::uuid)`, [orgA, orgB]);
   await adminPool.query(`DELETE FROM business_update_deliveries WHERE organization_id IN ($1::uuid, $2::uuid)`, [orgA, orgB]);
@@ -1160,5 +1365,6 @@ export async function runNotificationReliabilityPgTests(): Promise<NotificationP
     individualUpdateCrossTenantBlocked,
     individualUpdateFailureRollbackVerified,
     pgPushDiagnosticsVerified,
+    space2Migration0046Verified,
   };
 }

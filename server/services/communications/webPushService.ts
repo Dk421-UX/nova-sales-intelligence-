@@ -1852,6 +1852,27 @@ export const webPushService = {
       displayRequestSucceededCount: number;
       clickedCount: number;
     };
+    activeTransport: 'FCM' | 'VAPID' | 'BOTH' | 'NONE';
+    honestDeliveryStage:
+      | 'DEVICE_NOT_REGISTERED'
+      | 'TOKEN_ACTIVE'
+      | 'QUEUED'
+      | 'PROCESSING'
+      | 'PROVIDER_ACCEPTED'
+      | 'DELIVERY_UNCONFIRMED'
+      | 'DISPLAY_REQUESTED'
+      | 'CLICKED'
+      | 'FAILED'
+      | 'SUPPRESSED';
+    worker: {
+      workerStatus: 'WORKER_RUNNING' | 'WORKER_DEGRADED' | 'WORKER_NOT_RUNNING';
+      activeWorkers: number;
+      staleWorkers: number;
+      inProcessRunning: boolean;
+      lastHeartbeatAt: string | null;
+      queueDepth: { pending: number; processing: number; retryWait: number; failedDeadLetter: number };
+      diagnosticMessage: string | null;
+    };
   }> {
     assertStaffContext(ctx);
     const vapid = getRuntimeVapidKeys();
@@ -2291,6 +2312,75 @@ export const webPushService = {
       };
     }
 
+    let worker = {
+      workerStatus: 'WORKER_NOT_RUNNING' as 'WORKER_RUNNING' | 'WORKER_DEGRADED' | 'WORKER_NOT_RUNNING',
+      activeWorkers: 0,
+      staleWorkers: 0,
+      inProcessRunning: false,
+      lastHeartbeatAt: null as string | null,
+      queueDepth: { pending: 0, processing: 0, retryWait: 0, failedDeadLetter: 0 },
+      diagnosticMessage: null as string | null,
+    };
+    try {
+      const { getWorkerHealthMetricsAsync } = await import('../../workers/commWorker.ts');
+      const wh = await getWorkerHealthMetricsAsync(ctx);
+      worker = {
+        workerStatus: wh.workerStatus,
+        activeWorkers: wh.activeWorkers,
+        staleWorkers: wh.staleWorkers,
+        inProcessRunning: wh.inProcessRunning,
+        lastHeartbeatAt: wh.lastHeartbeatAt,
+        queueDepth: wh.queueDepth,
+        diagnosticMessage: wh.diagnosticMessage,
+      };
+    } catch {}
+
+    const activeTransport: 'FCM' | 'VAPID' | 'BOTH' | 'NONE' =
+      activeFcmDeviceCount > 0 && activeDeviceCount > 0
+        ? 'BOTH'
+        : activeFcmDeviceCount > 0
+          ? 'FCM'
+          : activeDeviceCount > 0
+            ? 'VAPID'
+            : 'NONE';
+
+    // Truthful 12-state server delivery stage (browser adds Permission Required / Permission Denied)
+    const latestMsgStatus = pushMsgs[0] ? String(pushMsgs[0].status || '').toUpperCase() : null;
+    const latestSwEvents = pushMsgs[0] ? swEventsByMessageId.get(pushMsgs[0].id) : undefined;
+    let honestDeliveryStage:
+      | 'DEVICE_NOT_REGISTERED'
+      | 'TOKEN_ACTIVE'
+      | 'QUEUED'
+      | 'PROCESSING'
+      | 'PROVIDER_ACCEPTED'
+      | 'DELIVERY_UNCONFIRMED'
+      | 'DISPLAY_REQUESTED'
+      | 'CLICKED'
+      | 'FAILED'
+      | 'SUPPRESSED';
+
+    if (activeFcmDeviceCount + activeDeviceCount === 0 && pushMsgs.length === 0) {
+      honestDeliveryStage = 'DEVICE_NOT_REGISTERED';
+    } else if (latestSwEvents?.has('NOTIFICATION_CLICKED')) {
+      honestDeliveryStage = 'CLICKED';
+    } else if (latestSwEvents?.has('NOTIFICATION_DISPLAY_REQUEST_SUCCEEDED')) {
+      honestDeliveryStage = 'DISPLAY_REQUESTED';
+    } else if (latestMsgStatus === 'SENT' || latestMsgStatus === 'DELIVERED') {
+      honestDeliveryStage = latestSwEvents?.has('SERVICE_WORKER_RECEIVED')
+        ? 'PROVIDER_ACCEPTED'
+        : 'DELIVERY_UNCONFIRMED';
+    } else if (latestMsgStatus === 'PROCESSING') {
+      honestDeliveryStage = 'PROCESSING';
+    } else if (latestMsgStatus === 'PENDING' || latestMsgStatus === 'RETRY_WAIT') {
+      honestDeliveryStage = 'QUEUED';
+    } else if (latestMsgStatus === 'SUPPRESSED') {
+      honestDeliveryStage = 'SUPPRESSED';
+    } else if (latestMsgStatus === 'FAILED') {
+      honestDeliveryStage = 'FAILED';
+    } else {
+      honestDeliveryStage = activeFcmDeviceCount + activeDeviceCount > 0 ? 'TOKEN_ACTIVE' : 'DEVICE_NOT_REGISTERED';
+    }
+
     return {
       vapidConfigured: vapid.configuredViaEnv,
       vapidReady,
@@ -2326,6 +2416,9 @@ export const webPushService = {
         displayRequestSucceededCount,
         clickedCount,
       },
+      activeTransport,
+      honestDeliveryStage,
+      worker,
     };
   },
 

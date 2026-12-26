@@ -88,7 +88,35 @@ export interface PublicRelationshipSpaceOverviewDto {
     'organization' | 'profile' | 'relevantItems' | 'updates' | 'authorizedDocuments' | 'communicationHistory' | 'supportOptions'
   > & {
     relationshipStatus: RelationshipSpaceStatus;
-    purchasesAndBookings: Array<Omit<RelationshipPurchaseDto, 'amount'>>;
+    purchasesAndBookings: Array<
+      Omit<RelationshipPurchaseDto, 'amount'> & {
+        amount?: number | null;
+      }
+    >;
+    privateDocuments?: Array<{
+      id: string;
+      title: string;
+      description: string | null;
+      category: string;
+      originalFilename: string;
+      mimeType: string;
+      fileSizeBytes: number;
+      versionNumber: number;
+      status: 'ACTIVE' | 'REPLACED' | 'REVOKED' | 'EXPIRED';
+      effectiveStatus: 'ACTIVE' | 'REPLACED' | 'REVOKED' | 'EXPIRED';
+      isNew: boolean;
+      isUpdated: boolean;
+      canDownload: boolean;
+      expiresAt: string | null;
+      revokedAt: string | null;
+      projectId: string | null;
+      bookingId: string | null;
+      firstViewedAt: string | null;
+      lastDownloadedAt: string | null;
+      downloadCount: number;
+      uploadedAt: string;
+      updatedAt: string;
+    }>;
     activityTimeline?: Array<{
       id: string;
       activityType: string;
@@ -114,22 +142,57 @@ export interface PublicRelationshipSpaceOverviewDto {
 export interface RelationshipPurchaseDto {
   id: string;
   referenceLabel: string;
+  purchaseReference?: string | null;
+  projectId?: string | null;
   projectOrGroupName: string;
   itemLabel: string | null;
   category: string | null;
   status: string;
   purchaseDate: string | null;
   amount: number | null;
+  currency?: string;
+  paymentStatus?: string | null;
+  paymentMilestones?: Array<{
+    id: string;
+    label: string;
+    dueDate: string | null;
+    status: 'PENDING' | 'PAID' | 'OVERDUE' | 'WAIVED';
+    amount?: number | null;
+  }>;
+  registrationStatus?: string | null;
+  showAmountToCustomer?: boolean;
+  customerNotes?: string | null;
 }
 
 export interface RelationshipCatalogDetailDto {
   id: string;
+  catalogProjectId?: string | null;
   title: string;
   groupName: string;
+  description?: string | null;
   location: string | null;
   city: string | null;
   category: string | null;
   status: string;
+  progressPercent?: number;
+  startDate?: string | null;
+  expectedCompletionDate?: string | null;
+  milestones?: Array<{
+    id: string;
+    title: string;
+    status: 'PENDING' | 'IN_PROGRESS' | 'COMPLETED';
+    targetDate: string | null;
+    completedAt: string | null;
+    note: string | null;
+  }>;
+  customerNotes?: string | null;
+  media?: Array<{
+    id: string;
+    title: string;
+    url: string;
+    kind: 'IMAGE' | 'DOCUMENT';
+  }>;
+  updatedAt?: string | null;
   attributes: Record<string, string | number | null>;
 }
 

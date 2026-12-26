@@ -46,9 +46,11 @@ import {
   isWebPushSupported,
   reconcileBrowserPushSubscription,
   resolveSmartNotificationPromptView,
+  resolveTwelveStatePushStatus,
   setPushInviteDismissedForSession,
   syncRotatedPushSubscription,
 } from '../../utils/webPushClient.ts';
+import { CustomerPersonalQrCard } from './CustomerPersonalQrCard.tsx';
 import {
   activateFcmOnCurrentBrowser,
   createForegroundNotificationDeduper,
@@ -252,6 +254,10 @@ export const CustomerRelationshipSpaceView: React.FC<CustomerRelationshipSpaceVi
   const [markingNotifId, setMarkingNotifId] = useState<string | null>(null);
   const [markingAllRead, setMarkingAllRead] = useState<boolean>(false);
   const [wsConnected, setWsConnected] = useState<boolean>(false);
+  const [selectedProjectId, setSelectedProjectId] = useState<string | null>(null);
+  const [docCategoryFilter, setDocCategoryFilter] = useState<string>('ALL');
+  const [docBusyId, setDocBusyId] = useState<string | null>(null);
+  const [docNotice, setDocNotice] = useState<string | null>(null);
   // localStorage remembers only the previous endpoint for best-effort cleanup after closed-tab rotation;
   // it NEVER suppresses authoritative once-per-page-load backend synchronization.
   const storageMarkerKey = `viyaan_push_ep_${spaceScopeKey}`;
@@ -1541,6 +1547,15 @@ export const CustomerRelationshipSpaceView: React.FC<CustomerRelationshipSpaceVi
   const projects: any[] = Array.isArray(dashboard.relevantItems) ? dashboard.relevantItems : [];
   const bookings: any[] = Array.isArray(dashboard.purchasesAndBookings) ? dashboard.purchasesAndBookings : [];
   const documents: any[] = Array.isArray(dashboard.authorizedDocuments) ? dashboard.authorizedDocuments : [];
+  const privateDocuments: any[] = Array.isArray(dashboard.privateDocuments) ? dashboard.privateDocuments : [];
+  const totalDocumentsCount = privateDocuments.length + documents.length;
+  const docCategoriesPresent = Array.from(
+    new Set(privateDocuments.map(d => String(d.category || 'OTHER').toUpperCase()))
+  );
+  const filteredPrivateDocs =
+    docCategoryFilter === 'ALL'
+      ? privateDocuments
+      : privateDocuments.filter(d => String(d.category || 'OTHER').toUpperCase() === docCategoryFilter);
   const unreadUpdateCount = updates.filter(u => u.isPublishedUpdate && !u.viewedAt && !u.acknowledgedAt).length;
   const latestUpdate = updates[0] || null;
   const vapidReady = Boolean(vapidPublicKey && vapidPublicKey.trim().length >= 80 && (pushDiagnostics ? pushDiagnostics.vapidReady : true));
@@ -1559,6 +1574,40 @@ export const CustomerRelationshipSpaceView: React.FC<CustomerRelationshipSpaceVi
   const pushActive = useFcmMode
     ? activationState === 'ACTIVE' && thisDeviceSubscribed && !prefs?.optedOutAll
     : pushDiag.setupStatus === 'SUBSCRIPTION_ACTIVE';
+  const twelveStateDiag = resolveTwelveStatePushStatus({
+    permission: browserPermission,
+    thisDeviceSubscribed: pushActive,
+    server: pushDiagnostics,
+  });
+  const handleCustomerPrivateDocumentAction = async (doc: any, mode: 'view' | 'download') => {
+    if (!spaceTarget || !doc?.id) return;
+    setDocBusyId(doc.id);
+    setDocNotice(null);
+    try {
+      const res = await api.downloadPublicSpaceDocument(spaceTarget, doc.id, mode);
+      if (res.signedUrl) {
+        window.open(res.signedUrl, '_blank', 'noopener,noreferrer');
+      } else if (res.blob) {
+        const objUrl = URL.createObjectURL(res.blob);
+        if (mode === 'view' && (String(res.mimeType || '').includes('pdf') || String(res.mimeType || '').startsWith('image/'))) {
+          window.open(objUrl, '_blank', 'noopener,noreferrer');
+        } else {
+          const a = document.createElement('a');
+          a.href = objUrl;
+          a.download = res.filename || doc.originalFilename || 'document';
+          document.body.appendChild(a);
+          a.click();
+          a.remove();
+        }
+        setTimeout(() => URL.revokeObjectURL(objUrl), 60_000);
+      }
+      setDocNotice(mode === 'view' ? `Opened "${doc.title}".` : `Downloaded "${doc.title}".`);
+    } catch (err: any) {
+      setDocNotice(err?.message || 'Unable to access this document right now.');
+    } finally {
+      setDocBusyId(null);
+    }
+  };
   const promptView = resolveSmartNotificationPromptView({
     diagnostics: pushDiag,
     browserSupported,
@@ -2145,11 +2194,11 @@ export const CustomerRelationshipSpaceView: React.FC<CustomerRelationshipSpaceVi
           style={{ display: 'flex', gap: '0.45rem', flexWrap: 'wrap' }}
         >
           {[
-            { id: 'updates', label: unreadUpdateCount > 0 ? `My Updates (${updates.length} · ${unreadUpdateCount} new)` : `My Updates (${updates.length})`, icon: Sparkles },
-            { id: 'activity', label: `Activity (${activityTimeline.length})`, icon: Activity },
-            { id: 'projects', label: `My Projects (${projects.length})`, icon: Building2 },
-            { id: 'bookings', label: `My Bookings & Purchases (${bookings.length})`, icon: Calendar },
-            { id: 'documents', label: `My Documents (${documents.length})`, icon: FileText },
+            { id: 'updates', label: unreadUpdateCount > 0 ? `My Updates (${unreadUpdateCount} new)` : updates.length > 0 ? `My Updates (${updates.length})` : 'My Updates', icon: Sparkles },
+            { id: 'activity', label: activityTimeline.length > 0 ? `Activity (${activityTimeline.length})` : 'Activity', icon: Activity },
+            { id: 'projects', label: projects.length > 0 ? `My Projects (${projects.length})` : 'My Projects', icon: Building2 },
+            { id: 'bookings', label: bookings.length > 0 ? `My Bookings & Purchases (${bookings.length})` : 'My Bookings & Purchases', icon: Calendar },
+            { id: 'documents', label: totalDocumentsCount > 0 ? `My Documents (${totalDocumentsCount})` : 'My Documents', icon: FileText },
             { id: 'contact', label: 'Contact the Company', icon: MessageSquare },
             { id: 'notifications', label: unreadCount > 0 ? `Notifications (${unreadCount})` : 'Notifications', icon: Bell },
             { id: 'settings', label: 'Settings', icon: Settings },
@@ -2171,8 +2220,17 @@ export const CustomerRelationshipSpaceView: React.FC<CustomerRelationshipSpaceVi
 
         {/* SECTION: My Updates */}
         {activeSection === 'updates' && (
-          <section className="card" style={{ padding: '1.35rem', borderRadius: 14, display: 'flex', flexDirection: 'column', gap: '0.85rem' }}>
-            <h2 style={{ margin: 0, fontSize: '1.08rem', color: '#fff' }}>My Updates</h2>
+          <div style={{ display: 'flex', flexDirection: 'column', gap: '0.9rem' }}>
+            {spaceTarget && (
+              <CustomerPersonalQrCard
+                spaceTarget={spaceTarget}
+                brandColor={brandColor}
+                compact
+                onOpenSettingsQr={() => setActiveSection('settings')}
+              />
+            )}
+            <section className="card" style={{ padding: '1.35rem', borderRadius: 14, display: 'flex', flexDirection: 'column', gap: '0.85rem' }}>
+              <h2 style={{ margin: 0, fontSize: '1.08rem', color: '#fff' }}>My Updates</h2>
             {updates.length === 0 ? (
               <p style={{ margin: 0, fontSize: '0.88rem', color: '#94a3b8' }}>
                 You do not have any new updates right now. When {org.displayName} shares a project or booking update for you, it will appear here.
@@ -2267,6 +2325,7 @@ export const CustomerRelationshipSpaceView: React.FC<CustomerRelationshipSpaceVi
               })
             )}
           </section>
+          </div>
         )}
 
         {/* SECTION: Customer Activity Timeline */}
@@ -2311,14 +2370,115 @@ export const CustomerRelationshipSpaceView: React.FC<CustomerRelationshipSpaceVi
 
         {/* SECTION: My Projects */}
         {activeSection === 'projects' && (
-          <section className="card" style={{ padding: '1.35rem', borderRadius: 14, display: 'flex', flexDirection: 'column', gap: '0.85rem' }}>
-            <h2 style={{ margin: 0, fontSize: '1.08rem', color: '#fff' }}>My Projects</h2>
+          <section className="card" style={{ padding: '1.35rem', borderRadius: 14, display: 'flex', flexDirection: 'column', gap: '0.95rem' }}>
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '0.5rem' }}>
+              <h2 style={{ margin: 0, fontSize: '1.08rem', color: '#fff' }}>My Projects</h2>
+              {selectedProjectId && (
+                <button type="button" className="btn btn-secondary btn-sm" onClick={() => setSelectedProjectId(null)}>
+                  ← Back to All Projects
+                </button>
+              )}
+            </div>
             {projects.length === 0 ? (
               <p style={{ margin: 0, fontSize: '0.88rem', color: '#94a3b8' }}>
-                No projects have been linked to your personal space yet.
+                No projects have been shared with you yet.
               </p>
+            ) : selectedProjectId ? (
+              (() => {
+                const pr = projects.find(p => p.id === selectedProjectId) || projects[0];
+                const linkedDocs = privateDocuments.filter(
+                  d => d.projectId && (d.projectId === pr.id || d.projectId === pr.catalogProjectId)
+                );
+                return (
+                  <div style={{ display: 'flex', flexDirection: 'column', gap: '0.9rem', padding: '1.1rem', borderRadius: 12, background: 'rgba(15,23,42,0.88)', border: `1px solid ${brandColor}44` }}>
+                    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', flexWrap: 'wrap', gap: '0.6rem' }}>
+                      <div>
+                        <h3 style={{ margin: 0, fontSize: '1.12rem', color: '#fff' }}>{pr.title}</h3>
+                        <div style={{ fontSize: '0.82rem', color: '#94a3b8', marginTop: 4 }}>
+                          {[pr.location, pr.city].filter(Boolean).join(', ') || org.displayName}
+                          {pr.category ? ` · ${pr.category}` : ''}
+                        </div>
+                      </div>
+                      <span style={{ fontSize: '0.75rem', fontWeight: 700, padding: '0.2rem 0.65rem', borderRadius: 999, background: 'rgba(52,211,153,0.16)', color: '#34d399' }}>
+                        {String(pr.status || 'IN_PROGRESS').replace(/_/g, ' ')}
+                      </span>
+                    </div>
+
+                    {typeof pr.progressPercent === 'number' && (
+                      <div style={{ display: 'flex', flexDirection: 'column', gap: 5 }}>
+                        <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: '0.78rem', color: '#cbd5e1' }}>
+                          <span>Project Progress</span>
+                          <strong>{pr.progressPercent}%</strong>
+                        </div>
+                        <div style={{ height: 8, borderRadius: 999, background: 'rgba(148,163,184,0.2)', overflow: 'hidden' }}>
+                          <div style={{ width: `${Math.max(0, Math.min(100, pr.progressPercent))}%`, height: '100%', background: brandColor, borderRadius: 999 }} />
+                        </div>
+                      </div>
+                    )}
+
+                    {(pr.startDate || pr.expectedCompletionDate) && (
+                      <div style={{ display: 'flex', gap: '1.1rem', flexWrap: 'wrap', fontSize: '0.8rem', color: '#cbd5e1' }}>
+                        {pr.startDate && <span>Start Date: <strong>{pr.startDate}</strong></span>}
+                        {pr.expectedCompletionDate && <span>Expected Completion: <strong>{pr.expectedCompletionDate}</strong></span>}
+                      </div>
+                    )}
+
+                    {pr.description && <p style={{ margin: 0, fontSize: '0.86rem', color: '#e2e8f0', lineHeight: 1.55 }}>{pr.description}</p>}
+                    {pr.customerNotes && (
+                      <div style={{ padding: '0.75rem 0.9rem', borderRadius: 10, background: `${brandColor}14`, border: `1px solid ${brandColor}33`, fontSize: '0.83rem', color: '#e2e8f0' }}>
+                        <strong style={{ display: 'block', color: brandColor, marginBottom: 4 }}>Latest Progress Note</strong>
+                        {pr.customerNotes}
+                      </div>
+                    )}
+
+                    {Array.isArray(pr.milestones) && pr.milestones.length > 0 && (
+                      <div style={{ display: 'flex', flexDirection: 'column', gap: '0.45rem' }}>
+                        <strong style={{ fontSize: '0.86rem', color: '#fff' }}>Milestones</strong>
+                        {pr.milestones.map((m: any) => (
+                          <div key={m.id} style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', padding: '0.55rem 0.75rem', borderRadius: 8, background: 'rgba(2,6,23,0.55)', border: '1px solid rgba(148,163,184,0.16)', fontSize: '0.82rem' }}>
+                            <div>
+                              <span style={{ color: '#fff', fontWeight: 600 }}>{m.title}</span>
+                              {m.targetDate && <span style={{ marginLeft: 8, color: '#94a3b8', fontSize: '0.74rem' }}>Target: {m.targetDate}</span>}
+                            </div>
+                            <span style={{ fontSize: '0.72rem', fontWeight: 700, padding: '0.12rem 0.5rem', borderRadius: 999, background: m.status === 'COMPLETED' ? 'rgba(16,185,129,0.18)' : 'rgba(56,189,248,0.16)', color: m.status === 'COMPLETED' ? '#6ee7b7' : '#7dd3fc' }}>
+                              {String(m.status).replace(/_/g, ' ')}
+                            </span>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+
+                    {Array.isArray(pr.media) && pr.media.length > 0 && (
+                      <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(180px, 1fr))', gap: '0.65rem' }}>
+                        {pr.media.map((med: any) => (
+                          <a key={med.id} href={med.url} target="_blank" rel="noopener noreferrer" style={{ textDecoration: 'none', borderRadius: 10, overflow: 'hidden', border: '1px solid rgba(148,163,184,0.2)', background: '#020617' }}>
+                            {med.kind === 'IMAGE' && <img src={med.url} alt={med.title} style={{ width: '100%', height: 130, objectFit: 'cover', display: 'block' }} />}
+                            <div style={{ padding: '0.45rem 0.65rem', fontSize: '0.76rem', color: '#e2e8f0' }}>{med.title}</div>
+                          </a>
+                        ))}
+                      </div>
+                    )}
+
+                    {linkedDocs.length > 0 && (
+                      <div style={{ display: 'flex', flexDirection: 'column', gap: '0.45rem' }}>
+                        <strong style={{ fontSize: '0.86rem', color: '#fff' }}>Project Documents</strong>
+                        {linkedDocs.map(doc => (
+                          <div key={doc.id} style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8, padding: '0.55rem 0.75rem', borderRadius: 8, background: 'rgba(2,6,23,0.55)' }}>
+                            <span style={{ fontSize: '0.82rem', color: '#e2e8f0' }}>{doc.title}</span>
+                            {doc.canDownload && (
+                              <button type="button" className="btn btn-secondary btn-sm" onClick={() => void handleCustomerPrivateDocumentAction(doc, 'download')}>
+                                <Download size={12} /> Download
+                              </button>
+                            )}
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                );
+              })()
             ) : (
-              <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(240px, 1fr))', gap: '0.85rem' }}>
+              <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(260px, 1fr))', gap: '0.85rem' }}>
                 {projects.map(pr => (
                   <div
                     key={pr.id}
@@ -2329,23 +2489,40 @@ export const CustomerRelationshipSpaceView: React.FC<CustomerRelationshipSpaceVi
                       border: '1px solid rgba(148,163,184,0.18)',
                       display: 'flex',
                       flexDirection: 'column',
-                      gap: '0.35rem',
+                      gap: '0.45rem',
                     }}
                   >
-                    <strong style={{ color: '#fff', fontSize: '1rem' }}>{pr.title}</strong>
-                    <div style={{ fontSize: '0.82rem', color: '#94a3b8' }}>
-                      {[pr.location, pr.city].filter(Boolean).join(', ') || 'Location details available on request'}
-                    </div>
-                    <div style={{ display: 'flex', gap: '0.45rem', flexWrap: 'wrap', marginTop: '0.25rem' }}>
-                      {pr.category && (
-                        <span style={{ fontSize: '0.72rem', padding: '0.15rem 0.5rem', borderRadius: 999, background: `${brandColor}22`, color: brandColor }}>
-                          {pr.category}
-                        </span>
-                      )}
-                      <span style={{ fontSize: '0.72rem', padding: '0.15rem 0.5rem', borderRadius: 999, background: 'rgba(52,211,153,0.14)', color: '#34d399' }}>
-                        {pr.status || 'Active'}
+                    <div style={{ display: 'flex', justifyContent: 'space-between', gap: 8, alignItems: 'flex-start' }}>
+                      <strong style={{ color: '#fff', fontSize: '1rem' }}>{pr.title}</strong>
+                      <span style={{ fontSize: '0.72rem', fontWeight: 700, padding: '0.15rem 0.5rem', borderRadius: 999, background: 'rgba(52,211,153,0.14)', color: '#34d399', whiteSpace: 'nowrap' }}>
+                        {String(pr.status || 'Active').replace(/_/g, ' ')}
                       </span>
                     </div>
+                    <div style={{ fontSize: '0.8rem', color: '#94a3b8' }}>
+                      {[pr.location, pr.city].filter(Boolean).join(', ') || org.displayName}
+                    </div>
+                    {pr.description && (
+                      <p style={{ margin: 0, fontSize: '0.81rem', color: '#cbd5e1', lineHeight: 1.45 }}>
+                        {String(pr.description).slice(0, 140)}
+                        {String(pr.description).length > 140 ? '…' : ''}
+                      </p>
+                    )}
+                    {typeof pr.progressPercent === 'number' && (
+                      <div style={{ display: 'flex', flexDirection: 'column', gap: 3 }}>
+                        <div style={{ fontSize: '0.73rem', color: '#94a3b8' }}>Progress: {pr.progressPercent}%</div>
+                        <div style={{ height: 6, borderRadius: 999, background: 'rgba(148,163,184,0.2)', overflow: 'hidden' }}>
+                          <div style={{ width: `${Math.max(0, Math.min(100, pr.progressPercent))}%`, height: '100%', background: brandColor }} />
+                        </div>
+                      </div>
+                    )}
+                    <button
+                      type="button"
+                      className="btn btn-secondary btn-sm"
+                      style={{ alignSelf: 'flex-start', marginTop: 4 }}
+                      onClick={() => setSelectedProjectId(pr.id)}
+                    >
+                      View Project Details
+                    </button>
                   </div>
                 ))}
               </div>
@@ -2359,36 +2536,68 @@ export const CustomerRelationshipSpaceView: React.FC<CustomerRelationshipSpaceVi
             <h2 style={{ margin: 0, fontSize: '1.08rem', color: '#fff' }}>My Bookings &amp; Purchases</h2>
             {bookings.length === 0 ? (
               <p style={{ margin: 0, fontSize: '0.88rem', color: '#94a3b8' }}>
-                You don&apos;t have any purchase or booking information here yet.
+                No bookings or purchases are available yet.
               </p>
             ) : (
               bookings.map(pb => (
                 <div
                   key={pb.id}
                   style={{
-                    padding: '1rem 1.1rem',
+                    padding: '1.05rem 1.15rem',
                     borderRadius: 12,
                     background: 'rgba(15,23,42,0.85)',
                     border: '1px solid rgba(148,163,184,0.18)',
                     display: 'flex',
-                    justifyContent: 'space-between',
-                    alignItems: 'center',
-                    flexWrap: 'wrap',
-                    gap: '0.6rem',
+                    flexDirection: 'column',
+                    gap: '0.5rem',
                   }}
                 >
-                  <div>
-                    <strong style={{ color: '#fff', fontSize: '0.96rem' }}>
-                      {pb.projectOrGroupName} {pb.referenceLabel ? `· ${pb.referenceLabel}` : ''}
-                    </strong>
-                    <div style={{ fontSize: '0.82rem', color: '#94a3b8', marginTop: 3 }}>
-                      {pb.purchaseDate ? `Recorded on ${pb.purchaseDate}` : 'Date to be confirmed'}
-                      {pb.category ? ` · ${pb.category}` : ''}
+                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', flexWrap: 'wrap', gap: '0.6rem' }}>
+                    <div>
+                      <strong style={{ color: '#fff', fontSize: '0.98rem' }}>
+                        {pb.projectOrGroupName} {pb.referenceLabel ? `· ${pb.referenceLabel}` : ''}
+                      </strong>
+                      <div style={{ fontSize: '0.8rem', color: '#94a3b8', marginTop: 3 }}>
+                        {pb.purchaseReference ? `Ref: ${pb.purchaseReference} · ` : ''}
+                        {pb.purchaseDate ? `Date: ${pb.purchaseDate}` : 'Date to be confirmed'}
+                        {pb.category ? ` · ${pb.category}` : ''}
+                        {pb.registrationStatus ? ` · Registration: ${pb.registrationStatus}` : ''}
+                      </div>
+                    </div>
+                    <div style={{ display: 'flex', gap: '0.4rem', flexWrap: 'wrap' }}>
+                      <span style={{ fontSize: '0.73rem', fontWeight: 700, padding: '0.18rem 0.6rem', borderRadius: 999, background: 'rgba(52,211,153,0.16)', color: '#34d399' }}>
+                        {String(pb.status || 'RECORDED').replace(/_/g, ' ')}
+                      </span>
+                      {pb.paymentStatus && (
+                        <span style={{ fontSize: '0.73rem', fontWeight: 700, padding: '0.18rem 0.6rem', borderRadius: 999, background: `${brandColor}22`, color: brandColor }}>
+                          Payment: {String(pb.paymentStatus).replace(/_/g, ' ')}
+                        </span>
+                      )}
                     </div>
                   </div>
-                  <span style={{ fontSize: '0.74rem', fontWeight: 700, padding: '0.2rem 0.65rem', borderRadius: 999, background: 'rgba(52,211,153,0.14)', color: '#34d399' }}>
-                    {pb.status}
-                  </span>
+                  {pb.showAmountToCustomer === true && pb.amount !== null && pb.amount !== undefined && (
+                    <div style={{ fontSize: '0.84rem', color: '#e2e8f0' }}>
+                      Authorized Amount: <strong>{pb.currency || 'INR'} {Number(pb.amount).toLocaleString()}</strong>
+                    </div>
+                  )}
+                  {pb.customerNotes && (
+                    <div style={{ fontSize: '0.82rem', color: '#cbd5e1', lineHeight: 1.5, padding: '0.55rem 0.75rem', borderRadius: 8, background: 'rgba(2,6,23,0.5)' }}>
+                      {pb.customerNotes}
+                    </div>
+                  )}
+                  {Array.isArray(pb.paymentMilestones) && pb.paymentMilestones.length > 0 && (
+                    <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
+                      <div style={{ fontSize: '0.76rem', fontWeight: 700, color: '#94a3b8' }}>Payment Milestones</div>
+                      {pb.paymentMilestones.map((pm: any) => (
+                        <div key={pm.id} style={{ display: 'flex', justifyContent: 'space-between', fontSize: '0.78rem', color: '#cbd5e1' }}>
+                          <span>{pm.label}{pm.dueDate ? ` (Due ${pm.dueDate})` : ''}</span>
+                          <span style={{ color: pm.status === 'PAID' ? '#6ee7b7' : '#fde68a', fontWeight: 600 }}>
+                            {pm.status}{pb.showAmountToCustomer && pm.amount != null ? ` · ${pb.currency || 'INR'} ${Number(pm.amount).toLocaleString()}` : ''}
+                          </span>
+                        </div>
+                      ))}
+                    </div>
+                  )}
                 </div>
               ))
             )}
@@ -2397,46 +2606,151 @@ export const CustomerRelationshipSpaceView: React.FC<CustomerRelationshipSpaceVi
 
         {/* SECTION: My Documents */}
         {activeSection === 'documents' && (
-          <section className="card" style={{ padding: '1.35rem', borderRadius: 14, display: 'flex', flexDirection: 'column', gap: '0.85rem' }}>
-            <h2 style={{ margin: 0, fontSize: '1.08rem', color: '#fff' }}>My Documents</h2>
-            {documents.length === 0 ? (
+          <section className="card" style={{ padding: '1.35rem', borderRadius: 14, display: 'flex', flexDirection: 'column', gap: '0.9rem' }}>
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '0.5rem' }}>
+              <h2 style={{ margin: 0, fontSize: '1.08rem', color: '#fff' }}>My Documents</h2>
+              <span style={{ fontSize: '0.74rem', color: '#94a3b8' }}>Private documents shared by {org.displayName}</span>
+            </div>
+
+            {docNotice && (
+              <div role="status" style={{ padding: '0.55rem 0.8rem', borderRadius: 10, background: 'rgba(56,189,248,0.12)', border: '1px solid rgba(56,189,248,0.32)', color: '#bae6fd', fontSize: '0.8rem' }}>
+                {docNotice}
+              </div>
+            )}
+
+            {docCategoriesPresent.length > 1 && (
+              <div style={{ display: 'flex', gap: '0.4rem', flexWrap: 'wrap' }}>
+                {['ALL', ...docCategoriesPresent].map(cat => (
+                  <button
+                    key={cat}
+                    type="button"
+                    className={docCategoryFilter === cat ? 'btn btn-primary btn-sm' : 'btn btn-secondary btn-sm'}
+                    onClick={() => setDocCategoryFilter(cat)}
+                  >
+                    {cat === 'ALL' ? 'All Categories' : cat.replace(/_/g, ' ')}
+                  </button>
+                ))}
+              </div>
+            )}
+
+            {totalDocumentsCount === 0 ? (
               <p style={{ margin: 0, fontSize: '0.88rem', color: '#94a3b8' }}>
-                No documents have been shared with your personal space yet.
+                Your company has not shared any documents yet.
               </p>
             ) : (
-              documents.map(doc => (
-                <div
-                  key={doc.id}
-                  style={{
-                    padding: '0.95rem 1.1rem',
-                    borderRadius: 12,
-                    background: 'rgba(15,23,42,0.85)',
-                    border: '1px solid rgba(148,163,184,0.18)',
-                    display: 'flex',
-                    justifyContent: 'space-between',
-                    alignItems: 'center',
-                    flexWrap: 'wrap',
-                    gap: '0.6rem',
-                  }}
-                >
-                  <div>
-                    <strong style={{ color: '#fff', fontSize: '0.94rem' }}>{doc.title}</strong>
-                    <div style={{ fontSize: '0.8rem', color: '#94a3b8', marginTop: 2 }}>
-                      {doc.projectOrGroupName || org.displayName}
-                      {doc.publishedAt ? ` · Shared ${new Date(doc.publishedAt).toLocaleDateString()}` : ''}
+              <div style={{ display: 'flex', flexDirection: 'column', gap: '0.7rem' }}>
+                {filteredPrivateDocs.map(doc => (
+                  <div
+                    key={doc.id}
+                    style={{
+                      padding: '0.95rem 1.1rem',
+                      borderRadius: 12,
+                      background: 'rgba(15,23,42,0.88)',
+                      border: doc.isNew ? `1px solid ${brandColor}66` : '1px solid rgba(148,163,184,0.18)',
+                      display: 'flex',
+                      justifyContent: 'space-between',
+                      alignItems: 'center',
+                      flexWrap: 'wrap',
+                      gap: '0.7rem',
+                    }}
+                  >
+                    <div style={{ flex: 1, minWidth: 220 }}>
+                      <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                        <strong style={{ color: '#fff', fontSize: '0.95rem' }}>{doc.title}</strong>
+                        <span style={{ fontSize: '0.68rem', padding: '0.1rem 0.45rem', borderRadius: 999, background: 'rgba(56,189,248,0.14)', color: '#7dd3fc' }}>
+                          {String(doc.category || 'OTHER').replace(/_/g, ' ')}
+                        </span>
+                        {doc.isNew && (
+                          <span style={{ fontSize: '0.68rem', fontWeight: 700, padding: '0.1rem 0.45rem', borderRadius: 999, background: `${brandColor}28`, color: brandColor }}>
+                            NEW
+                          </span>
+                        )}
+                        {doc.isUpdated && (
+                          <span style={{ fontSize: '0.68rem', fontWeight: 700, padding: '0.1rem 0.45rem', borderRadius: 999, background: 'rgba(16,185,129,0.16)', color: '#6ee7b7' }}>
+                            UPDATED v{doc.versionNumber}
+                          </span>
+                        )}
+                        {doc.effectiveStatus === 'EXPIRED' && (
+                          <span style={{ fontSize: '0.68rem', fontWeight: 700, padding: '0.1rem 0.45rem', borderRadius: 999, background: 'rgba(245,158,11,0.18)', color: '#fde68a' }}>
+                            EXPIRED
+                          </span>
+                        )}
+                        {doc.effectiveStatus === 'REVOKED' && (
+                          <span style={{ fontSize: '0.68rem', fontWeight: 700, padding: '0.1rem 0.45rem', borderRadius: 999, background: 'rgba(239,68,68,0.18)', color: '#fca5a5' }}>
+                            REVOKED
+                          </span>
+                        )}
+                      </div>
+                      {doc.description && <div style={{ fontSize: '0.8rem', color: '#cbd5e1', marginTop: 4 }}>{doc.description}</div>}
+                      <div style={{ fontSize: '0.75rem', color: '#94a3b8', marginTop: 4 }}>
+                        {doc.originalFilename} · {Math.max(1, Math.round((doc.fileSizeBytes || 0) / 1024))} KB
+                        {doc.uploadedAt ? ` · Shared ${new Date(doc.uploadedAt).toLocaleDateString()}` : ''}
+                        {doc.expiresAt ? ` · Expires ${new Date(doc.expiresAt).toLocaleDateString()}` : ''}
+                      </div>
+                    </div>
+                    <div style={{ display: 'flex', gap: '0.45rem', flexWrap: 'wrap' }}>
+                      {doc.canDownload ? (
+                        <>
+                          <button
+                            type="button"
+                            className="btn btn-secondary btn-sm"
+                            disabled={docBusyId === doc.id}
+                            onClick={() => void handleCustomerPrivateDocumentAction(doc, 'view')}
+                          >
+                            Open
+                          </button>
+                          <button
+                            type="button"
+                            className="btn btn-primary btn-sm"
+                            disabled={docBusyId === doc.id}
+                            onClick={() => void handleCustomerPrivateDocumentAction(doc, 'download')}
+                          >
+                            <Download size={13} /> {docBusyId === doc.id ? 'Preparing…' : 'Download'}
+                          </button>
+                        </>
+                      ) : (
+                        <span style={{ fontSize: '0.76rem', color: '#94a3b8' }}>
+                          {doc.effectiveStatus === 'REVOKED' ? 'Access removed by company' : 'Document expired'}
+                        </span>
+                      )}
                     </div>
                   </div>
-                  <a
-                    href={doc.url}
-                    target="_blank"
-                    rel="noopener noreferrer"
-                    className="btn btn-secondary btn-sm"
-                    style={{ textDecoration: 'none' }}
+                ))}
+
+                {documents.map(doc => (
+                  <div
+                    key={doc.id}
+                    style={{
+                      padding: '0.95rem 1.1rem',
+                      borderRadius: 12,
+                      background: 'rgba(15,23,42,0.85)',
+                      border: '1px solid rgba(148,163,184,0.18)',
+                      display: 'flex',
+                      justifyContent: 'space-between',
+                      alignItems: 'center',
+                      flexWrap: 'wrap',
+                      gap: '0.6rem',
+                    }}
                   >
-                    <Download size={13} /> Open Document
-                  </a>
-                </div>
-              ))
+                    <div>
+                      <strong style={{ color: '#fff', fontSize: '0.94rem' }}>{doc.title}</strong>
+                      <div style={{ fontSize: '0.8rem', color: '#94a3b8', marginTop: 2 }}>
+                        {doc.projectOrGroupName || org.displayName}
+                        {doc.publishedAt ? ` · Shared ${new Date(doc.publishedAt).toLocaleDateString()}` : ''}
+                      </div>
+                    </div>
+                    <a
+                      href={doc.url}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="btn btn-secondary btn-sm"
+                      style={{ textDecoration: 'none' }}
+                    >
+                      <Download size={13} /> Open Document
+                    </a>
+                  </div>
+                ))}
+              </div>
             )}
           </section>
         )}
@@ -2709,10 +3023,15 @@ export const CustomerRelationshipSpaceView: React.FC<CustomerRelationshipSpaceVi
 
         {/* SECTION: Personal Space Settings */}
         {activeSection === 'settings' && (
-          <section className="card" style={{ padding: '1.35rem', borderRadius: 14, display: 'flex', flexDirection: 'column', gap: '0.9rem' }}>
+          <section className="card" style={{ padding: '1.35rem', borderRadius: 14, display: 'flex', flexDirection: 'column', gap: '1rem' }}>
             <h2 style={{ margin: 0, fontSize: '1.08rem', color: '#fff' }}>Personal Space Settings</h2>
 
-            {/* Always-accessible Device Notification Control (even after "Maybe Later" dismissal) */}
+            {/* My Personal QR Code */}
+            {spaceTarget && (
+              <CustomerPersonalQrCard spaceTarget={spaceTarget} brandColor={brandColor} />
+            )}
+
+            {/* Always-accessible Device Notification Control + 12-State Honest Diagnostics */}
             <div
               style={{
                 padding: '0.95rem 1.05rem',
@@ -2721,7 +3040,7 @@ export const CustomerRelationshipSpaceView: React.FC<CustomerRelationshipSpaceVi
                 border: pushActive ? '1px solid rgba(52,211,153,0.3)' : '1px solid rgba(56,189,248,0.24)',
                 display: 'flex',
                 flexDirection: 'column',
-                gap: '0.6rem',
+                gap: '0.65rem',
               }}
             >
               <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '0.6rem' }}>
@@ -2731,19 +3050,32 @@ export const CustomerRelationshipSpaceView: React.FC<CustomerRelationshipSpaceVi
                     Browser Notifications ({currentDeviceLabel})
                   </strong>
                   <div style={{ fontSize: '0.79rem', color: '#94a3b8', marginTop: 2 }}>
-                    {pushDiag.summary}
+                    {twelveStateDiag.detail}
+                  </div>
+                  <div style={{ fontSize: '0.73rem', color: '#64748b', marginTop: 2 }}>
+                    Your in-app notification inbox is available even when browser notifications are disabled.
                   </div>
                 </div>
                 <div style={{ display: 'flex', gap: '0.45rem', flexWrap: 'wrap' }}>
                   {pushActive ? (
-                    <button
-                      type="button"
-                      className="btn btn-secondary btn-sm"
-                      disabled={pushWorking}
-                      onClick={() => void handleDisableBrowserPush()}
-                    >
-                      <BellOff size={13} aria-hidden="true" /> {pushWorking ? 'Updating…' : 'Disable on This Device'}
-                    </button>
+                    <>
+                      <button
+                        type="button"
+                        className="btn btn-secondary btn-sm"
+                        disabled={pushWorking}
+                        onClick={() => void handleEnableBrowserPush()}
+                      >
+                        <RefreshCw size={13} aria-hidden="true" /> Re-register This Device
+                      </button>
+                      <button
+                        type="button"
+                        className="btn btn-secondary btn-sm"
+                        disabled={pushWorking}
+                        onClick={() => void handleDisableBrowserPush()}
+                      >
+                        <BellOff size={13} aria-hidden="true" /> {pushWorking ? 'Updating…' : 'Disable on This Device'}
+                      </button>
+                    </>
                   ) : browserPermission === 'denied' ? (
                     <button
                       type="button"
@@ -2760,13 +3092,50 @@ export const CustomerRelationshipSpaceView: React.FC<CustomerRelationshipSpaceVi
                       onClick={() => void handleEnableBrowserPush()}
                     >
                       <Bell size={13} aria-hidden="true" />{' '}
-                      {pushWorking ? enableButtonBusyLabel : pushSyncFailed ? 'Retry Enable' : 'Enable Notifications'}
+                      {pushWorking
+                        ? enableButtonBusyLabel
+                        : browserPermission === 'granted'
+                          ? 'Re-register This Device'
+                          : pushSyncFailed
+                            ? 'Retry Enable'
+                            : 'Enable Notifications'}
                     </button>
                   )}
                 </div>
               </div>
 
               <div style={{ display: 'flex', gap: '0.4rem', flexWrap: 'wrap', alignItems: 'center' }}>
+                <span
+                  style={{
+                    fontSize: '0.7rem',
+                    fontWeight: 700,
+                    padding: '0.14rem 0.55rem',
+                    borderRadius: 999,
+                    background:
+                      twelveStateDiag.tone === 'success'
+                        ? 'rgba(16,185,129,0.16)'
+                        : twelveStateDiag.tone === 'error'
+                          ? 'rgba(239,68,68,0.16)'
+                          : twelveStateDiag.tone === 'warning'
+                            ? 'rgba(245,158,11,0.16)'
+                            : 'rgba(56,189,248,0.14)',
+                    color:
+                      twelveStateDiag.tone === 'success'
+                        ? '#6ee7b7'
+                        : twelveStateDiag.tone === 'error'
+                          ? '#fca5a5'
+                          : twelveStateDiag.tone === 'warning'
+                            ? '#fde68a'
+                            : '#7dd3fc',
+                    border: '1px solid rgba(148,163,184,0.28)',
+                  }}
+                >
+                  {twelveStateDiag.status}
+                </span>
+                <span style={{ fontSize: '0.68rem', color: '#94a3b8' }}>
+                  Transport: <strong style={{ color: '#cbd5e1' }}>{useFcmMode ? 'FCM' : 'VAPID'}</strong>
+                  {pushDiagnostics?.worker ? ` · Worker: ${pushDiagnostics.worker.workerStatus.replace(/_/g, ' ')}` : ''}
+                </span>
                 <span
                   style={{
                     fontSize: '0.67rem',

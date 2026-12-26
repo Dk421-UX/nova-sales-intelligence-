@@ -9440,4 +9440,610 @@ export async function runViyaanMasterUpgradeTests(assert: AssertFn) {
       } catch {}
     }
   }
+
+  // =========================================================================
+  // TEST GROUP 68: Customer Relationship Space 2.0
+  //   (Storage/Logo Durability, Private Customer Documents, My Projects &
+  //    Bookings/Purchases, Personalized QR Code System, Worker & 12-State Push)
+  // =========================================================================
+  console.log('\n--- TEST GROUP 68: Customer Relationship Space 2.0 (Documents, Projects, Bookings, QR, Worker & 12-State Push) ---');
+  {
+    const fsMod = await import('fs');
+    const pathMod = await import('path');
+    const jwtMod = (await import('jsonwebtoken')).default;
+    const { config: appCfg } = await import('../server/config.ts');
+    const { resetRateLimitsForTests } = await import('../server/middleware/security.ts');
+    const { saasRouter } = await import('../server/routes/saasApi.ts');
+    const { publicRouter } = await import('../server/routes/publicApi.ts');
+    const { publicRelationshipRouter } = await import('../server/routes/relationshipApi.ts');
+    const { customerRouter } = await import('../server/routes/customerApi.ts');
+    const { businessUpdateRouter } = await import('../server/routes/businessUpdateApi.ts');
+    const { notificationRouter } = await import('../server/routes/notificationApi.ts');
+    const { diagnoseSupabaseConfiguration } = await import('../server/db/supabaseClient.ts');
+    const { detectValidCustomerDocumentType } = await import('../server/services/storage/objectStorage.ts');
+    const { decodePngToRgba, encodeRgbaToPng } = await import('../server/services/branding/iconGenerator.ts');
+    const { clearTenantBrandLogo } = await import('../server/services/branding/tenantBrandingService.ts');
+    const { relationshipSpaceService } = await import('../server/services/relationship/relationshipSpaceService.ts');
+    const { customerDocumentService } = await import('../server/services/relationship/customerDocumentService.ts');
+    const { customerQrService } = await import('../server/services/relationship/customerQrService.ts');
+    const { summarizeWorkerHealth, runBoundedOnDemandDrainNow } = await import('../server/workers/commWorker.ts');
+    const { universalCommEngine } = await import('../server/services/communications/universalCommEngine.ts');
+    const { resolveTwelveStatePushStatus } = await import('../src/utils/webPushClient.ts');
+    resetRateLimitsForTests();
+
+    const now68 = new Date().toISOString();
+    const orgA = crypto.randomUUID();
+    const orgB = crypto.randomUUID();
+    const slugA = `space2-a-${orgA.slice(0, 6)}`;
+    const slugB = `space2-b-${orgB.slice(0, 6)}`;
+    const userA = crypto.randomUUID();
+    const userB = crypto.randomUUID();
+    const memA = crypto.randomUUID();
+    const memB = crypto.randomUUID();
+    const custA1 = `cust_s20_a1_${crypto.randomUUID().slice(0, 8)}`;
+    const custA2 = `cust_s20_a2_${crypto.randomUUID().slice(0, 8)}`;
+    const custB = `cust_s20_b_${crypto.randomUUID().slice(0, 8)}`;
+
+    db.prepare(`INSERT INTO saas_organizations (id, slug, display_name, status, created_at, updated_at) VALUES (?, ?, 'Nova Space2 Corp', 'ACTIVE', ?, ?)`).run(orgA, slugA, now68, now68);
+    db.prepare(`INSERT INTO saas_organizations (id, slug, display_name, status, created_at, updated_at) VALUES (?, ?, 'Other Tenant Corp', 'ACTIVE', ?, ?)`).run(orgB, slugB, now68, now68);
+    db.prepare(`INSERT INTO saas_organization_settings (organization_id, branding, public_catalog_enabled, locale, timezone, business_email, contact_phone, created_at, updated_at) VALUES (?, '{"brandName":"Nova Space2 Corp","primaryColor":"#d4af37","backgroundColor":"#090d16"}', 1, 'en-IN', 'Asia/Kolkata', 'support@nova-s2.test', '+919840033333', ?, ?)`).run(orgA, now68, now68);
+    db.prepare(`INSERT INTO saas_organization_settings (organization_id, branding, public_catalog_enabled, locale, timezone, business_email, contact_phone, created_at, updated_at) VALUES (?, '{"brandName":"Other Tenant Corp","primaryColor":"#10b981"}', 1, 'en-IN', 'Asia/Kolkata', 'support@other-s2.test', '+919840044444', ?, ?)`).run(orgB, now68, now68);
+    db.prepare(`INSERT INTO saas_users (id, auth_subject, username, email, display_name, password_hash, email_verified, is_active, created_at, updated_at) VALUES (?, ?, ?, ?, 'Admin A', 'hA', 1, 1, ?, ?)`).run(userA, userA, `s2a_${userA.slice(0, 6)}`, `s2a_${userA.slice(0, 6)}@s20.test`, now68, now68);
+    db.prepare(`INSERT INTO saas_users (id, auth_subject, username, email, display_name, password_hash, email_verified, is_active, created_at, updated_at) VALUES (?, ?, ?, ?, 'Admin B', 'hB', 1, 1, ?, ?)`).run(userB, userB, `s2b_${userB.slice(0, 6)}`, `s2b_${userB.slice(0, 6)}@s20.test`, now68, now68);
+    const fullPerms = '["org:read","org:manage","projects:read","projects:write","properties:read","properties:write","customers:read","customers:write","campaigns:manage"]';
+    db.prepare(`INSERT INTO saas_memberships (id, organization_id, user_id, status, role_keys, permissions, version, created_at, updated_at) VALUES (?, ?, ?, 'ACTIVE', '["OWNER"]', ?, 1, ?, ?)`).run(memA, orgA, userA, fullPerms, now68, now68);
+    db.prepare(`INSERT INTO saas_memberships (id, organization_id, user_id, status, role_keys, permissions, version, created_at, updated_at) VALUES (?, ?, ?, 'ACTIVE', '["OWNER"]', ?, 1, ?, ?)`).run(memB, orgB, userB, fullPerms, now68, now68);
+    db.prepare(`INSERT INTO customers (id, organization_id, customer_name, city, customer_status, created_at, updated_at) VALUES (?, ?, 'Ananya Sharma', 'Chennai', 'ACTIVE', ?, ?)`).run(custA1, orgA, now68, now68);
+    db.prepare(`INSERT INTO customers (id, organization_id, customer_name, city, customer_status, created_at, updated_at) VALUES (?, ?, 'Rohan Verma', 'Chennai', 'ACTIVE', ?, ?)`).run(custA2, orgA, now68, now68);
+    db.prepare(`INSERT INTO customers (id, organization_id, customer_name, city, customer_status, created_at, updated_at) VALUES (?, ?, 'Priya Nair', 'Kochi', 'ACTIVE', ?, ?)`).run(custB, orgB, now68, now68);
+
+    const ctxA: TenantContext = {
+      organizationId: orgA,
+      membershipId: memA,
+      userId: userA,
+      roleKeys: Object.freeze(['OWNER']),
+      permissions: Object.freeze(['org:read', 'org:manage', 'projects:read', 'projects:write', 'properties:read', 'properties:write', 'customers:read', 'customers:write', 'campaigns:manage'] as any),
+      membershipVersion: 1,
+      requestId: crypto.randomUUID(),
+      source: 'staff',
+    };
+    const ctxB: TenantContext = {
+      organizationId: orgB,
+      membershipId: memB,
+      userId: userB,
+      roleKeys: Object.freeze(['OWNER']),
+      permissions: Object.freeze(['org:read', 'org:manage', 'projects:read', 'projects:write', 'properties:read', 'properties:write', 'customers:read', 'customers:write', 'campaigns:manage'] as any),
+      membershipVersion: 1,
+      requestId: crypto.randomUUID(),
+      source: 'staff',
+    };
+
+    const jwtA = jwtMod.sign({ sub: userA, id: userA, username: `s2a_${userA.slice(0, 6)}`, role: 'ADMIN', authMode: 'saas', orgId: orgA, membershipVersion: 1 }, appCfg.jwtSecret, { expiresIn: '1h' });
+    const jwtB = jwtMod.sign({ sub: userB, id: userB, username: `s2b_${userB.slice(0, 6)}`, role: 'ADMIN', authMode: 'saas', orgId: orgB, membershipVersion: 1 }, appCfg.jwtSecret, { expiresIn: '1h' });
+
+    const t68App = express();
+    t68App.use(express.json({ limit: '5mb' }));
+    t68App.use('/api/saas', saasRouter);
+    t68App.use('/api/public', publicRouter);
+    t68App.use('/api/r', publicRelationshipRouter);
+    t68App.use('/api/crm/customers', customerRouter);
+    t68App.use('/api/crm/updates', businessUpdateRouter);
+    t68App.use('/api/v1/notifications', notificationRouter);
+    const t68Srv = await new Promise<http.Server>(resolve => {
+      const s = t68App.listen(0, '127.0.0.1', () => resolve(s));
+    });
+    const t68Base = `http://127.0.0.1:${(t68Srv.address() as any).port}`;
+
+    // Build a valid 32x32 PNG for logo & document tests
+    const tinyPng = encodeRgbaToPng({
+      width: 32,
+      height: 32,
+      data: new Uint8Array(32 * 32 * 4).map((_, i) => (i % 4 === 0 ? 212 : i % 4 === 1 ? 175 : i % 4 === 2 ? 55 : 255)),
+    });
+    const validPdfV1 = Buffer.from('%PDF-1.7\n1 0 obj\n<< /Type /Catalog >>\nendobj\n%%EOF\n', 'utf8');
+    const validPdfV2 = Buffer.from('%PDF-1.7\n1 0 obj\n<< /Type /Catalog /Version /2 >>\nendobj\n%%EOF\n', 'utf8');
+    const validDocx = Buffer.concat([Buffer.from([0x50, 0x4b, 0x03, 0x04]), Buffer.from('fake-docx-ooxml-body', 'utf8')]);
+
+    try {
+      // 68.1 Supabase config diagnostics + durable logo upload/read without local ephemeral disk logo
+      const prevSupaUrl = process.env.SUPABASE_URL;
+      const prevSupaSvc = process.env.SUPABASE_SERVICE_ROLE_KEY;
+      const prevSupaSec = process.env.SUPABASE_SECRET_KEY;
+      const prevAllowRemoteSupa = process.env.ALLOW_REMOTE_DEV_SUPABASE;
+      let diagQuoted: any;
+      let diagDbHost: any;
+      try {
+        process.env.ALLOW_REMOTE_DEV_SUPABASE = 'true';
+        process.env.SUPABASE_URL = ' "https://proj-test-123.supabase.co/" ';
+        process.env.SUPABASE_SERVICE_ROLE_KEY = ' "sb_secret_never_leak_99999" ';
+        process.env.SUPABASE_SECRET_KEY = '';
+        diagQuoted = diagnoseSupabaseConfiguration();
+
+        process.env.SUPABASE_URL = 'https://db.proj-test-123.supabase.co';
+        diagDbHost = diagnoseSupabaseConfiguration();
+      } finally {
+        if (prevAllowRemoteSupa === undefined) delete process.env.ALLOW_REMOTE_DEV_SUPABASE;
+        else process.env.ALLOW_REMOTE_DEV_SUPABASE = prevAllowRemoteSupa;
+        if (prevSupaUrl === undefined) delete process.env.SUPABASE_URL;
+        else process.env.SUPABASE_URL = prevSupaUrl;
+        if (prevSupaSvc === undefined) delete process.env.SUPABASE_SERVICE_ROLE_KEY;
+        else process.env.SUPABASE_SERVICE_ROLE_KEY = prevSupaSvc;
+        if (prevSupaSec === undefined) delete process.env.SUPABASE_SECRET_KEY;
+        else process.env.SUPABASE_SECRET_KEY = prevSupaSec;
+      }
+
+      const logoForm = new FormData();
+      logoForm.append('logo', new Blob([new Uint8Array(tinyPng)], { type: 'image/png' }), 'brand.png');
+      const logoPost = await fetch(`${t68Base}/api/saas/workspaces/${orgA}/logo`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${jwtA}`, 'X-Organization-Id': orgA },
+        body: logoForm,
+      });
+      const logoGet = await fetch(`${t68Base}/api/saas/workspaces/${orgA}/logo`, {
+        headers: { Authorization: `Bearer ${jwtA}`, 'X-Organization-Id': orgA },
+      });
+      const logoGetBytes = Buffer.from(await logoGet.arrayBuffer());
+      const logoCrossTenant = await fetch(`${t68Base}/api/saas/workspaces/${orgA}/logo`, {
+        headers: { Authorization: `Bearer ${jwtB}`, 'X-Organization-Id': orgB },
+      });
+
+      assert(
+        diagQuoted.configured === true &&
+          diagQuoted.validUrl === true &&
+          diagQuoted.hasSurroundingQuotes === true &&
+          diagQuoted.hostname === 'proj-test-123.supabase.co' &&
+          diagQuoted.diagnosticCode === 'OK' &&
+          !JSON.stringify(diagQuoted).includes('sb_secret_never_leak_99999') &&
+          diagDbHost.diagnosticCode === 'UNEXPECTED_DATABASE_HOST' &&
+          logoPost.status === 201 &&
+          logoGet.status === 200 &&
+          logoGetBytes.length > 100 &&
+          decodePngToRgba(logoGetBytes)?.width === 32 &&
+          logoCrossTenant.status === 403,
+        'Group 68.1: Supabase config diagnostics strips quotes, flags db.* host misuse without leaking secrets, and durable logo endpoint serves/isolates company logo'
+      );
+
+      // Issue spaces & session cookie for custA1, custA2, custB
+      const spA1 = await relationshipSpaceService.issueShortShareLink(ctxA, { customerId: custA1, rotateIfExists: true });
+      const rawTokA1 = spA1.shortRelationshipPath.split('/').pop()!;
+      const spA2 = await relationshipSpaceService.issueShortShareLink(ctxA, { customerId: custA2, rotateIfExists: true });
+      const rawTokA2 = spA2.shortRelationshipPath.split('/').pop()!;
+      const spB = await relationshipSpaceService.issueShortShareLink(ctxB, { customerId: custB, rotateIfExists: true });
+      const rawTokB = spB.shortRelationshipPath.split('/').pop()!;
+
+      const sessExchA1 = await fetch(`${t68Base}/api/public/space-session/exchange`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ token: rawTokA1, deviceLabel: 'Space2 Android Chrome' }),
+      });
+      const sessCookieA1 = (sessExchA1.headers.get('set-cookie') || '').split(';')[0];
+
+      // 68.2 Private Customer Document Management (Upload, Magic-Byte Validation, Fail-Closed Prod, Versioning, Download via /r & /space-session, Cross-Customer/Tenant 404, Expiry 410, Revoke 403)
+      const svgReject = detectValidCustomerDocumentType(Buffer.from('<svg xmlns="http://www.w3.org/2000/svg"><script>alert(1)</script></svg>'), 'evil.svg', 'image/svg+xml');
+      const htmlReject = detectValidCustomerDocumentType(Buffer.from('<!DOCTYPE html><html><body>xss</body></html>'), 'evil.html', 'text/html');
+      const exeReject = detectValidCustomerDocumentType(Buffer.from('MZ\x90\x00\x03\x00\x00\x00'), 'bad.exe', 'application/octet-stream');
+      const docxOk = detectValidCustomerDocumentType(validDocx, 'agreement.docx', 'application/vnd.openxmlformats-officedocument.wordprocessingml.document');
+
+      // HTTP reject SVG upload
+      const badDocForm = new FormData();
+      badDocForm.append('file', new Blob(['<svg></svg>'], { type: 'image/svg+xml' }), 'bad.svg');
+      badDocForm.append('title', 'Malicious SVG');
+      badDocForm.append('category', 'OTHER');
+      const badDocRes = await fetch(`${t68Base}/api/crm/customers/${custA1}/documents`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${jwtA}`, 'X-Organization-Id': orgA },
+        body: badDocForm,
+      });
+
+      // Upload valid PDF v1
+      const docFormV1 = new FormData();
+      docFormV1.append('file', new Blob([new Uint8Array(validPdfV1)], { type: 'application/pdf' }), 'allotment-letter.pdf');
+      docFormV1.append('title', 'Allotment Agreement');
+      docFormV1.append('category', 'AGREEMENTS');
+      docFormV1.append('description', 'Signed Phase 1 allotment letter');
+      const docV1Res = await fetch(`${t68Base}/api/crm/customers/${custA1}/documents`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${jwtA}`, 'X-Organization-Id': orgA },
+        body: docFormV1,
+      });
+      const docV1Body = await docV1Res.json();
+      const docV1Id = docV1Body.document?.id;
+
+      // Production fail-closed storage check: without Supabase credentials in production, replace MUST fail with 503 & preserve v1!
+      const prevNodeEnv68 = process.env.NODE_ENV;
+      const prevDocDriver = process.env.CUSTOMER_DOCS_STORAGE_DRIVER;
+      let prodDocFailClosed = false;
+      try {
+        process.env.NODE_ENV = 'production';
+        delete process.env.CUSTOMER_DOCS_STORAGE_DRIVER;
+        process.env.SUPABASE_URL = '';
+        process.env.SUPABASE_SERVICE_ROLE_KEY = '';
+        process.env.SUPABASE_SECRET_KEY = '';
+        try {
+          await customerDocumentService.replaceDocument(ctxA, docV1Id, {
+            title: 'Should Fail Closed',
+            originalFilename: 'test.pdf',
+            buffer: validPdfV2,
+            declaredMime: 'application/pdf',
+            notifyCustomer: false,
+          });
+        } catch (err: any) {
+          prodDocFailClosed =
+            Number(err?.statusCode) === 503 ||
+            /Durable private document storage/i.test(String(err?.message || ''));
+        }
+      } finally {
+        if (prevNodeEnv68 === undefined) delete process.env.NODE_ENV;
+        else process.env.NODE_ENV = prevNodeEnv68;
+        if (prevDocDriver === undefined) delete process.env.CUSTOMER_DOCS_STORAGE_DRIVER;
+        else process.env.CUSTOMER_DOCS_STORAGE_DRIVER = prevDocDriver;
+        if (prevSupaUrl === undefined) delete process.env.SUPABASE_URL;
+        else process.env.SUPABASE_URL = prevSupaUrl;
+        if (prevSupaSvc === undefined) delete process.env.SUPABASE_SERVICE_ROLE_KEY;
+        else process.env.SUPABASE_SERVICE_ROLE_KEY = prevSupaSvc;
+        if (prevSupaSec === undefined) delete process.env.SUPABASE_SECRET_KEY;
+        else process.env.SUPABASE_SECRET_KEY = prevSupaSec;
+      }
+      // Verify v1 remained untouched (ACTIVE) after the failed production replace!
+      const docsAfterFailedReplace = await customerDocumentService.listForStaff(ctxA, custA1);
+      const v1StillActive = docsAfterFailedReplace.find(d => d.id === docV1Id)?.status === 'ACTIVE';
+
+      // Replace v1 -> v2
+      const docFormV2 = new FormData();
+      docFormV2.append('file', new Blob([new Uint8Array(validPdfV2)], { type: 'application/pdf' }), 'allotment-letter-v2.pdf');
+      docFormV2.append('title', 'Allotment Agreement (Revised)');
+      const docV2Res = await fetch(`${t68Base}/api/crm/customers/${custA1}/documents/${docV1Id}/replace`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${jwtA}`, 'X-Organization-Id': orgA },
+        body: docFormV2,
+      });
+      const docV2Body = await docV2Res.json();
+      const docV2Id = docV2Body.document?.id;
+
+      // Upload an already-expired document to verify 410 expiry block
+      const expDoc = await customerDocumentService.uploadDocument(ctxA, {
+        customerId: custA1,
+        title: 'Expired Quote',
+        category: 'INVOICES',
+        expiresAt: new Date(Date.now() - 86_400_000).toISOString(),
+        originalFilename: 'quote.pdf',
+        buffer: validPdfV1,
+        declaredMime: 'application/pdf',
+        notifyCustomer: false,
+      });
+
+      // Download v2 via /api/r/:token AND via /api/public/space-session/:orgSlug
+      const dlTokenRes = await fetch(`${t68Base}/api/r/${rawTokA1}/documents/${docV2Id}/download`);
+      const dlTokenBytes = Buffer.from(await dlTokenRes.arrayBuffer());
+      const dlSessRes = await fetch(`${t68Base}/api/public/space-session/${slugA}/documents/${docV2Id}/download?mode=view`, {
+        headers: { Cookie: sessCookieA1 },
+      });
+      const dlSessBytes = Buffer.from(await dlSessRes.arrayBuffer());
+
+      // Security checks: same-org different customer (custA2) -> 404, cross-org customer (custB) -> 404, cross-org staff -> 404, replaced v1 -> 410, expired -> 410
+      const dlWrongCustSameOrg = await fetch(`${t68Base}/api/r/${rawTokA2}/documents/${docV2Id}/download`);
+      const dlWrongOrgCust = await fetch(`${t68Base}/api/r/${rawTokB}/documents/${docV2Id}/download`);
+      const staffWrongOrgDocs = await fetch(`${t68Base}/api/crm/customers/${custA1}/documents`, {
+        headers: { Authorization: `Bearer ${jwtB}`, 'X-Organization-Id': orgB },
+      });
+      const dlReplacedV1 = await fetch(`${t68Base}/api/r/${rawTokA1}/documents/${docV1Id}/download`);
+      const dlExpired = await fetch(`${t68Base}/api/r/${rawTokA1}/documents/${expDoc.id}/download`);
+
+      // Staff revokes v2 -> customer download immediately fails 403; audit events capture full trail
+      const revokeRes = await fetch(`${t68Base}/api/crm/customers/${custA1}/documents/${docV2Id}/revoke`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${jwtA}`, 'X-Organization-Id': orgA },
+        body: JSON.stringify({ reason: 'Superseded by revised registration deed' }),
+      });
+      const dlRevokedV2 = await fetch(`${t68Base}/api/r/${rawTokA1}/documents/${docV2Id}/download`);
+      const eventsRes = await fetch(`${t68Base}/api/crm/customers/${custA1}/documents/${docV2Id}/events`, {
+        headers: { Authorization: `Bearer ${jwtA}`, 'X-Organization-Id': orgA },
+      });
+      const eventsBody = await eventsRes.json();
+      const evtTypes = new Set((eventsBody.events || []).map((e: any) => e.eventType));
+
+      assert(
+        svgReject === null &&
+          htmlReject === null &&
+          exeReject === null &&
+          docxOk?.ext === '.docx' &&
+          badDocRes.status === 400 &&
+          docV1Res.status === 201 &&
+          docV1Body.document.versionNumber === 1 &&
+          prodDocFailClosed &&
+          v1StillActive &&
+          docV2Res.status === 201 &&
+          docV2Body.document.versionNumber === 2 &&
+          dlTokenRes.status === 200 &&
+          (dlTokenRes.headers.get('cache-control') || '').includes('no-store') &&
+          dlTokenBytes.equals(validPdfV2) &&
+          dlSessRes.status === 200 &&
+          dlSessBytes.equals(validPdfV2) &&
+          dlWrongCustSameOrg.status === 404 &&
+          dlWrongOrgCust.status === 404 &&
+          staffWrongOrgDocs.status === 404 &&
+          dlReplacedV1.status === 410 &&
+          dlExpired.status === 410 &&
+          revokeRes.status === 200 &&
+          dlRevokedV2.status === 403 &&
+          evtTypes.has('UPLOADED') &&
+          evtTypes.has('DOWNLOADED') &&
+          evtTypes.has('VIEWED') &&
+          evtTypes.has('REVOKED'),
+        'Group 68.2: Private customer documents enforce magic-byte validation, production fail-closed storage, versioning, signed/stream downloads on /r and /space-session, cross-customer/cross-tenant 404s, expiry 410, revoke 403, and audit events'
+      );
+
+      // 68.3 My Projects & My Bookings/Purchases (Assigned projects, internal vs customer notes, transaction_status fix, showAmountToCustomer default false)
+      const projCreateRes = await fetch(`${t68Base}/api/crm/customers/${custA1}/projects`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${jwtA}`, 'X-Organization-Id': orgA },
+        body: JSON.stringify({
+          title: 'Skyline Residency — Phase 2',
+          description: 'Gated residential community with clubhouse.',
+          location: 'OMR Corridor',
+          city: 'Chennai',
+          category: 'Residential Plots',
+          status: 'IN_PROGRESS',
+          progressPercent: 45,
+          customerNotes: 'Road laying completes next week.',
+          internalNotes: 'CONFIDENTIAL_INTERNAL_MARGIN_NOTE',
+          milestones: [
+            { title: 'DTCP Approval', status: 'COMPLETED', targetDate: '2026-01-15' },
+            { title: 'Internal Roads & Drainage', status: 'IN_PROGRESS', targetDate: '2026-05-01' },
+          ],
+          media: [{ title: 'Site View', url: 'https://cdn.nova-s2.test/media/site1.jpg', kind: 'IMAGE' }],
+        }),
+      });
+      const projCreateBody = await projCreateRes.json();
+      const projId = projCreateBody.project?.id;
+
+      const projUpdateRes = await fetch(`${t68Base}/api/crm/customers/${custA1}/projects/${projId}`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${jwtA}`, 'X-Organization-Id': orgA },
+        body: JSON.stringify({ progressPercent: 80, status: 'IN_PROGRESS' }),
+      });
+
+      const bookCreateRes = await fetch(`${t68Base}/api/crm/customers/${custA1}/bookings`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${jwtA}`, 'X-Organization-Id': orgA },
+        body: JSON.stringify({
+          purchaseReference: 'BK-2026-0091',
+          projectName: 'Skyline Residency — Phase 2',
+          unitLabel: 'Plot 42A',
+          purchaseDate: '2026-03-12',
+          amount: 4500000,
+          currency: 'INR',
+          transactionStatus: 'CONFIRMED',
+          paymentStatus: 'PARTIALLY_PAID',
+          registrationStatus: 'PENDING',
+          customerNotes: 'Welcome to Skyline Residency!',
+          internalNotes: 'SECRET_AGENT_COMMISSION_2PCT',
+          paymentMilestones: [
+            { label: 'Token Advance', status: 'PAID', dueDate: '2026-03-12', amount: 500000 },
+            { label: 'Registration Tranche', status: 'PENDING', dueDate: '2026-06-01', amount: 4000000 },
+          ],
+        }),
+      });
+      const bookCreateBody = await bookCreateRes.json();
+      const bookId = bookCreateBody.booking?.id;
+
+      // Read customer space overview while showAmountToCustomer is default false
+      const overviewBeforeRes = await fetch(`${t68Base}/api/r/${rawTokA1}`);
+      const overviewBeforeJson = await overviewBeforeRes.text();
+      const overviewBefore = JSON.parse(overviewBeforeJson).overview;
+      const custProj0 = (overviewBefore.dashboard?.relevantItems || []).find((p: any) => p.id === projId);
+      const custBookBefore = (overviewBefore.dashboard?.purchasesAndBookings || []).find((b: any) => b.id === bookId);
+
+      // Update booking to COMPLETED + explicitly enable showAmountToCustomer: true
+      const bookUpdateRes = await fetch(`${t68Base}/api/crm/customers/${custA1}/bookings/${bookId}`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${jwtA}`, 'X-Organization-Id': orgA },
+        body: JSON.stringify({ transactionStatus: 'COMPLETED', showAmountToCustomer: true }),
+      });
+      const overviewAfterRes = await fetch(`${t68Base}/api/r/${rawTokA1}`);
+      const overviewAfter = (await overviewAfterRes.json()).overview;
+      const custBookAfter = (overviewAfter.dashboard?.purchasesAndBookings || []).find((b: any) => b.id === bookId);
+
+      // Cross-tenant project & booking isolation
+      const crossTenantProjs = await fetch(`${t68Base}/api/crm/customers/${custA1}/projects`, {
+        headers: { Authorization: `Bearer ${jwtB}`, 'X-Organization-Id': orgB },
+      });
+      const crossTenantBooks = await fetch(`${t68Base}/api/crm/customers/${custA1}/bookings`, {
+        headers: { Authorization: `Bearer ${jwtB}`, 'X-Organization-Id': orgB },
+      });
+
+      assert(
+        projCreateRes.status === 201 &&
+          projUpdateRes.status === 200 &&
+          bookCreateRes.status === 201 &&
+          bookUpdateRes.status === 200 &&
+          custProj0?.progressPercent === 80 &&
+          custProj0?.milestones?.length === 2 &&
+          custProj0?.customerNotes === 'Road laying completes next week.' &&
+          custBookBefore?.status === 'CONFIRMED' &&
+          custBookBefore?.amount === undefined &&
+          custBookBefore?.showAmountToCustomer === false &&
+          custBookBefore?.paymentStatus === 'PARTIALLY_PAID' &&
+          custBookBefore?.customerNotes === 'Welcome to Skyline Residency!' &&
+          !overviewBeforeJson.includes('CONFIDENTIAL_INTERNAL_MARGIN_NOTE') &&
+          !overviewBeforeJson.includes('SECRET_AGENT_COMMISSION_2PCT') &&
+          custBookAfter?.status === 'COMPLETED' &&
+          custBookAfter?.amount === 4500000 &&
+          custBookAfter?.showAmountToCustomer === true &&
+          crossTenantProjs.status === 404 &&
+          crossTenantBooks.status === 404,
+        'Group 68.3: Customer Projects and Bookings render accurate transaction_status, hide internal notes & default amounts, reveal amounts only when opted in, and isolate tenants'
+      );
+
+      // 68.4 Personalized Customer QR Code System (EC-H PNG, 900x1120 Branded Card, Deterministic Stability, Download Counter, Rotation/Revocation Invalidation)
+      const qrMetaTokenRes = await fetch(`${t68Base}/api/r/${rawTokA1}/qr/meta`);
+      const qrMetaTokenText = await qrMetaTokenRes.text();
+      const qrMetaToken = JSON.parse(qrMetaTokenText).qr;
+      const qrMetaSessRes = await fetch(`${t68Base}/api/public/space-session/${slugA}/qr/meta`, {
+        headers: { Cookie: sessCookieA1 },
+      });
+      const qrImg1Res = await fetch(`${t68Base}/api/r/${rawTokA1}/qr/image.png?download=1`);
+      const qrImg1Buf = Buffer.from(await qrImg1Res.arrayBuffer());
+      const qrImg2Res = await fetch(`${t68Base}/api/r/${rawTokA1}/qr/image.png`);
+      const qrImg2Buf = Buffer.from(await qrImg2Res.arrayBuffer());
+      const qrCardRes = await fetch(`${t68Base}/api/public/space-session/${slugA}/qr/card.png?download=1`, {
+        headers: { Cookie: sessCookieA1 },
+      });
+      const qrCardBuf = Buffer.from(await qrCardRes.arrayBuffer());
+      const qrMetaAfterDl = (await (await fetch(`${t68Base}/api/r/${rawTokA1}/qr/meta`)).json()).qr;
+
+      const qrCrossTenantStaff = await fetch(`${t68Base}/api/crm/customers/${custA1}/qr/meta`, {
+        headers: { Authorization: `Bearer ${jwtB}`, 'X-Organization-Id': orgB },
+      });
+
+      const decodedQr = decodePngToRgba(qrImg1Buf);
+      const decodedCard = decodePngToRgba(qrCardBuf);
+
+      // Rotate token -> old rawTokA1 QR endpoint returns 404, new token bumps tokenVersion & changes PNG bytes
+      await relationshipSpaceService.rotateToken(ctxA, custA1, 'QR rotation test');
+      const qrOldAfterRotate = await fetch(`${t68Base}/api/r/${rawTokA1}/qr/image.png`);
+      const spA1v2 = await relationshipSpaceService.issueShortShareLink(ctxA, { customerId: custA1, rotateIfExists: false });
+      const rawTokA1v2 = spA1v2.shortRelationshipPath.split('/').pop()!;
+      const qrNewAfterRotateRes = await fetch(`${t68Base}/api/r/${rawTokA1v2}/qr/image.png`);
+      const qrNewAfterRotateBuf = Buffer.from(await qrNewAfterRotateRes.arrayBuffer());
+      const qrMetaV2 = (await (await fetch(`${t68Base}/api/r/${rawTokA1v2}/qr/meta`)).json()).qr;
+
+      // Revoke space -> QR generation fails closed with 403
+      await relationshipSpaceService.revokeToken(ctxA, custA1, 'QR revoke test');
+      let qrRevokedStatus = 0;
+      try {
+        await customerQrService.generateQrArtifactForCustomer({ organizationId: orgA, customerId: custA1, variant: 'qr' });
+      } catch (err: any) {
+        qrRevokedStatus = Number(err?.statusCode || 0);
+      }
+
+      assert(
+        qrMetaTokenRes.status === 200 &&
+          qrMetaSessRes.status === 200 &&
+          qrMetaToken.errorCorrectionLevel === 'H' &&
+          qrMetaToken.canDownload === true &&
+          !qrMetaTokenText.includes(rawTokA1) &&
+          qrImg1Res.status === 200 &&
+          decodedQr?.width === 768 &&
+          decodedQr?.height === 768 &&
+          qrImg1Buf.equals(qrImg2Buf) &&
+          qrCardRes.status === 200 &&
+          decodedCard?.width === 900 &&
+          decodedCard?.height === 1120 &&
+          qrMetaAfterDl.qrDownloadCount === 2 &&
+          qrMetaAfterDl.tokenVersion === qrMetaToken.tokenVersion &&
+          qrCrossTenantStaff.status === 404 &&
+          qrOldAfterRotate.status === 404 &&
+          qrNewAfterRotateRes.status === 200 &&
+          !qrNewAfterRotateBuf.equals(qrImg1Buf) &&
+          qrMetaV2.tokenVersion > qrMetaToken.tokenVersion &&
+          qrRevokedStatus === 403,
+        'Group 68.4: Personalized QR renders deterministic 768x768 EC-H PNG and 900x1120 branded card PNG with zero raw tokens in metadata, tracks download count, isolates tenants, and invalidates on rotate/revoke'
+      );
+
+      // 68.5 Worker Health Readiness, On-Demand Drain, SW /s/ Matching, 12-State Honest Delivery & UPDATE_PUBLISHED Timeline
+      const freshHb = summarizeWorkerHealth(
+        [{ status: 'RUNNING', lastHeartbeatAt: new Date(Date.now() - 10_000).toISOString() }],
+        { pending: 0, processing: 0, retryWait: 0, failedDeadLetter: 0 }
+      );
+      const staleHb = summarizeWorkerHealth(
+        [{ status: 'RUNNING', lastHeartbeatAt: new Date(Date.now() - 300_000).toISOString() }],
+        { pending: 3, processing: 0, retryWait: 0, failedDeadLetter: 0 }
+      );
+      const zeroHb = summarizeWorkerHealth([], { pending: 5, processing: 0, retryWait: 0, failedDeadLetter: 0 });
+
+      const drainTick = await runBoundedOnDemandDrainNow({ batchSize: 5 });
+
+      const swSource68 = fsMod.readFileSync(pathMod.resolve(process.cwd(), 'public', 'sw.js'), 'utf8');
+      const swSupportsSlugRoute = swSource68.includes("'/s/'") || swSource68.includes('"/s/"');
+
+      // Exercise all 12 honest push delivery states!
+      const twelveStates = [
+        resolveTwelveStatePushStatus({ permission: 'default', thisDeviceSubscribed: false }).status,
+        resolveTwelveStatePushStatus({ permission: 'denied', thisDeviceSubscribed: false }).status,
+        resolveTwelveStatePushStatus({ permission: 'granted', thisDeviceSubscribed: false }).status,
+        resolveTwelveStatePushStatus({ permission: 'granted', thisDeviceSubscribed: true, server: { honestDeliveryStage: 'TOKEN_ACTIVE' } as any }).status,
+        resolveTwelveStatePushStatus({ permission: 'granted', thisDeviceSubscribed: true, server: { honestDeliveryStage: 'QUEUED' } as any }).status,
+        resolveTwelveStatePushStatus({ permission: 'granted', thisDeviceSubscribed: true, server: { honestDeliveryStage: 'PROCESSING' } as any }).status,
+        resolveTwelveStatePushStatus({ permission: 'granted', thisDeviceSubscribed: true, server: { honestDeliveryStage: 'PROVIDER_ACCEPTED' } as any }).status,
+        resolveTwelveStatePushStatus({ permission: 'granted', thisDeviceSubscribed: true, server: { honestDeliveryStage: 'DELIVERY_UNCONFIRMED' } as any }).status,
+        resolveTwelveStatePushStatus({ permission: 'granted', thisDeviceSubscribed: true, server: { honestDeliveryStage: 'DISPLAY_REQUESTED' } as any }).status,
+        resolveTwelveStatePushStatus({ permission: 'granted', thisDeviceSubscribed: true, server: { honestDeliveryStage: 'CLICKED' } as any }).status,
+        resolveTwelveStatePushStatus({ permission: 'granted', thisDeviceSubscribed: true, server: { honestDeliveryStage: 'FAILED' } as any }).status,
+        resolveTwelveStatePushStatus({ permission: 'granted', thisDeviceSubscribed: true, server: { honestDeliveryStage: 'SUPPRESSED' } as any }).status,
+      ];
+      const expectedTwelve = [
+        'Permission Required',
+        'Permission Denied',
+        'Device Not Registered',
+        'Token Active',
+        'Queued',
+        'Processing',
+        'Provider Accepted',
+        'Delivery Unconfirmed',
+        'Display Requested',
+        'Clicked',
+        'Failed',
+        'Suppressed',
+      ];
+
+      // Publish an update and verify UPDATE_PUBLISHED is recorded in customer Activity Timeline + diagnostics API includes worker & honestDeliveryStage
+      const spA1v3 = await relationshipSpaceService.issueShortShareLink(ctxA, { customerId: custA1, rotateIfExists: true });
+      const rawTokA1v3 = spA1v3.shortRelationshipPath.split('/').pop()!;
+      const updRes = await fetch(`${t68Base}/api/crm/updates`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${jwtA}`, 'X-Organization-Id': orgA },
+        body: JSON.stringify({
+          title: 'Phase 2 Handover Schedule',
+          message: 'Handover slots are now open.',
+          category: 'PROJECT_UPDATE',
+          audienceRule: 'INDIVIDUAL',
+          targetCustomerId: custA1,
+          channels: ['PERSONAL_SPACE'],
+        }),
+      });
+      const updId68 = (await updRes.json()).update.id;
+      await fetch(`${t68Base}/api/crm/updates/${updId68}/publish`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${jwtA}`, 'X-Organization-Id': orgA },
+      });
+
+      const staffDiagRes = await fetch(`${t68Base}/api/v1/notifications/customers/${custA1}/diagnostics`, {
+        headers: { Authorization: `Bearer ${jwtA}`, 'X-Organization-Id': orgA },
+      });
+      const staffDiag = (await staffDiagRes.json()).diagnostics;
+      const finalOverview = await relationshipSpaceService.resolvePublicSpaceByToken(rawTokA1v3);
+      const finalTimelineTypes = new Set((finalOverview.dashboard?.activityTimeline || []).map(a => a.activityType));
+
+      assert(
+        freshHb.workerStatus === 'WORKER_RUNNING' &&
+          staleHb.workerStatus === 'WORKER_DEGRADED' &&
+          zeroHb.workerStatus === 'WORKER_NOT_RUNNING' &&
+          typeof drainTick.claimed === 'number' &&
+          swSupportsSlugRoute &&
+          JSON.stringify(twelveStates) === JSON.stringify(expectedTwelve) &&
+          staffDiagRes.status === 200 &&
+          Boolean(staffDiag?.worker?.workerStatus) &&
+          Boolean(staffDiag?.activeTransport) &&
+          Boolean(staffDiag?.honestDeliveryStage) &&
+          finalTimelineTypes.has('UPDATE_PUBLISHED') &&
+          finalTimelineTypes.has('DOCUMENT_UPLOADED') &&
+          finalTimelineTypes.has('PROJECT_CREATED') &&
+          finalTimelineTypes.has('BOOKING_STATUS_CHANGED'),
+        'Group 68.5: Worker health classifier, bounded on-demand drain, /sw.js /s/ matching, all 12 honest push states, staff diagnostics API, and Space 2.0 Activity Timeline events all pass'
+      );
+      void universalCommEngine;
+    } finally {
+      await new Promise<void>(resolve => t68Srv.close(() => resolve()));
+      await clearTenantBrandLogo(orgA).catch(() => {});
+      for (const dir of [
+        pathMod.resolve(process.cwd(), 'public_tenant_branding', orgA),
+        pathMod.resolve(process.cwd(), 'private_object_storage', orgA),
+      ]) {
+        try {
+          if (fsMod.existsSync(dir)) fsMod.rmSync(dir, { recursive: true, force: true });
+        } catch {}
+      }
+    }
+  }
 }

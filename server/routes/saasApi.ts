@@ -566,28 +566,27 @@ saasRouter.post(
         return res.status(400).json({ error: 'Logo image file is required.', code: 'LOGO_REQUIRED' });
       }
       // 1. Store durable public brand logo + 192x192 / 512x512 / maskable 512x512 PNG icons
-      //    (fails explicitly in production if durable object storage is unavailable; never silently falls back).
+      //    in Supabase Storage (`public-tenant-branding` in production; fails closed if unavailable).
       const publicBrandAssets = await uploadAndPersistTenantBrandLogo({
         organizationId: orgId,
         buffer: req.file.buffer,
       });
 
-      // 2. Preserve existing private workspace logo key for staff preview compatibility
+      // 2. Persist the durable brand storage key (no ephemeral local-disk logo copy in production).
       const previousKey = await getWorkspaceLogoKey(orgId);
-      const stored = await putTenantLogoObject({ organizationId: orgId, buffer: req.file.buffer });
-      await setWorkspaceLogoKey(orgId, stored.storageKey);
-      if (previousKey && previousKey !== stored.storageKey) {
-        try {
-          await deleteTenantLogoObject(orgId, previousKey);
-        } catch {
-          // Best-effort cleanup of replaced logo
+      const durableLogoKey = publicBrandAssets.logoStorageKey || null;
+      await setWorkspaceLogoKey(orgId, durableLogoKey);
+      if (previousKey && previousKey !== durableLogoKey && previousKey.startsWith(`org/`)) {
+        // Best-effort cleanup of any legacy local-private logo key
+        if (previousKey.includes('/logos/')) {
+          await deleteTenantLogoObject(orgId, previousKey).catch(() => {});
         }
       }
       res.status(201).json({
         success: true,
         hasLogo: true,
-        mimeType: stored.mimeType,
-        sizeBytes: stored.sizeBytes,
+        mimeType: publicBrandAssets.logoMimeType || 'image/png',
+        sizeBytes: req.file.buffer.length,
         publicBrandAssets,
       });
     } catch (err: any) {
@@ -615,7 +614,13 @@ saasRouter.get(
       if (!key) {
         return res.status(404).json({ error: 'No custom logo configured for this company.' });
       }
-      const obj = await getTenantLogoObject(orgId, key);
+      const { getPublicTenantBrandAssetBytes } = await import('../services/storage/objectStorage.ts');
+      const obj = key.includes('/brand/')
+        ? await getPublicTenantBrandAssetBytes(orgId, key)
+        : await getTenantLogoObject(orgId, key);
+      if (!obj) {
+        return res.status(404).json({ error: 'Company logo not found.' });
+      }
       res.setHeader('Content-Type', obj.mimeType);
       res.setHeader('Cache-Control', 'private, max-age=300');
       res.send(obj.buffer);
@@ -633,11 +638,11 @@ saasRouter.delete(
     try {
       const orgId = req.tenantContext!.organizationId;
       const key = await getWorkspaceLogoKey(orgId);
-      if (key) {
+      if (key && key.includes('/logos/')) {
         try {
           await deleteTenantLogoObject(orgId, key);
         } catch {
-          // Best-effort delete
+          // Best-effort legacy cleanup
         }
       }
       await clearTenantBrandLogo(orgId).catch(() => {});

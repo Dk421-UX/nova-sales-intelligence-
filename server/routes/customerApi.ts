@@ -1,11 +1,21 @@
 import { Response, Router } from 'express';
+import multer from 'multer';
 import { z } from 'zod';
 import { authenticateToken, AuthRequest } from '../middleware/auth.ts';
 import { validateBody } from '../middleware/security.ts';
 import { customerRepository } from '../repositories/customerRepository.ts';
 import { parsePurchaseDate } from '../services/customer/purchaseAndCohortEngine.ts';
+import { customerDocumentService } from '../services/relationship/customerDocumentService.ts';
+import { customerProjectBookingService } from '../services/relationship/customerProjectBookingService.ts';
+import { customerQrService } from '../services/relationship/customerQrService.ts';
+import { MAX_CUSTOMER_DOCUMENT_BYTES } from '../services/storage/objectStorage.ts';
 import { TenantDomainError } from '../services/tenant/types.ts';
 import { withSaasTenant } from './saasApi.ts';
+
+const customerDocUpload = multer({
+  storage: multer.memoryStorage(),
+  limits: { fileSize: MAX_CUSTOMER_DOCUMENT_BYTES, files: 10 },
+});
 
 function handleCustomerError(res: Response, err: unknown, fallback = 'Customer request failed.') {
   if (err instanceof TenantDomainError) {
@@ -370,3 +380,312 @@ customerRouter.put('/:customerId/preferences', authenticateToken, withSaasTenant
     handleCustomerError(res, err, 'Failed to save customer preferences.');
   }
 });
+
+// =========================================================================
+// CUSTOMER DOCUMENTS (PRIVATE, TENANT + CUSTOMER SCOPED)
+// =========================================================================
+customerRouter.get(
+  '/:customerId/documents',
+  authenticateToken,
+  withSaasTenant('properties:read'),
+  async (req: AuthRequest, res: Response) => {
+    try {
+      const documents = await customerDocumentService.listForStaff(req.tenantContext!, String(req.params.customerId));
+      res.json({ success: true, documents });
+    } catch (err) {
+      handleCustomerError(res, err, 'Failed to load customer documents.');
+    }
+  }
+);
+
+customerRouter.post(
+  '/:customerId/documents',
+  authenticateToken,
+  withSaasTenant('properties:write'),
+  customerDocUpload.single('file'),
+  async (req: AuthRequest, res: Response) => {
+    try {
+      if (!req.file?.buffer) {
+        return res.status(400).json({ error: 'Document file is required.', code: 'FILE_REQUIRED' });
+      }
+      const doc = await customerDocumentService.uploadDocument(req.tenantContext!, {
+        customerId: String(req.params.customerId),
+        title: String(req.body?.title || req.file.originalname || '').trim(),
+        description: req.body?.description ? String(req.body.description) : null,
+        category: req.body?.category ? String(req.body.category) : 'OTHER',
+        expiresAt: req.body?.expiresAt ? String(req.body.expiresAt) : null,
+        projectId: req.body?.projectId ? String(req.body.projectId) : null,
+        bookingId: req.body?.bookingId ? String(req.body.bookingId) : null,
+        originalFilename: req.file.originalname || 'document.pdf',
+        buffer: req.file.buffer,
+        declaredMime: req.file.mimetype || null,
+        notifyCustomer: req.body?.notifyCustomer !== 'false' && req.body?.notifyCustomer !== false,
+      });
+      res.status(201).json({ success: true, document: doc });
+    } catch (err) {
+      handleCustomerError(res, err, 'Failed to upload customer document.');
+    }
+  }
+);
+
+customerRouter.post(
+  '/:customerId/documents/:documentId/replace',
+  authenticateToken,
+  withSaasTenant('properties:write'),
+  customerDocUpload.single('file'),
+  async (req: AuthRequest, res: Response) => {
+    try {
+      if (!req.file?.buffer) {
+        return res.status(400).json({ error: 'Replacement document file is required.', code: 'FILE_REQUIRED' });
+      }
+      const doc = await customerDocumentService.replaceDocument(req.tenantContext!, String(req.params.documentId), {
+        title: req.body?.title ? String(req.body.title) : undefined,
+        description: req.body?.description !== undefined ? String(req.body.description) : undefined,
+        category: req.body?.category ? String(req.body.category) : undefined,
+        expiresAt: req.body?.expiresAt !== undefined ? (req.body.expiresAt ? String(req.body.expiresAt) : null) : undefined,
+        originalFilename: req.file.originalname || 'document.pdf',
+        buffer: req.file.buffer,
+        declaredMime: req.file.mimetype || null,
+        notifyCustomer: req.body?.notifyCustomer !== 'false' && req.body?.notifyCustomer !== false,
+      });
+      res.status(201).json({ success: true, document: doc });
+    } catch (err) {
+      handleCustomerError(res, err, 'Failed to replace customer document.');
+    }
+  }
+);
+
+customerRouter.post(
+  '/:customerId/documents/:documentId/revoke',
+  authenticateToken,
+  withSaasTenant('properties:write'),
+  async (req: AuthRequest, res: Response) => {
+    try {
+      const reason = req.body?.reason ? String(req.body.reason) : null;
+      const document = await customerDocumentService.revokeDocument(
+        req.tenantContext!,
+        String(req.params.documentId),
+        reason
+      );
+      res.json({ success: true, document });
+    } catch (err) {
+      handleCustomerError(res, err, 'Failed to revoke document access.');
+    }
+  }
+);
+
+customerRouter.get(
+  '/:customerId/documents/:documentId/events',
+  authenticateToken,
+  withSaasTenant('properties:read'),
+  async (req: AuthRequest, res: Response) => {
+    try {
+      const events = await customerDocumentService.listDocumentEvents(req.tenantContext!, String(req.params.documentId));
+      res.json({ success: true, events });
+    } catch (err) {
+      handleCustomerError(res, err, 'Failed to load document access history.');
+    }
+  }
+);
+
+customerRouter.get(
+  '/:customerId/documents/:documentId/download',
+  authenticateToken,
+  withSaasTenant('properties:read'),
+  async (req: AuthRequest, res: Response) => {
+    try {
+      const dl = await customerDocumentService.authorizeStaffDownload(req.tenantContext!, String(req.params.documentId));
+      res.setHeader('Cache-Control', 'no-store, private');
+      if (req.query.format === 'json' && dl.signedUrl) {
+        return res.json({ success: true, signedUrl: dl.signedUrl, expiresInSeconds: dl.expiresInSeconds, filename: dl.filename });
+      }
+      if (dl.signedUrl) {
+        return res.redirect(302, dl.signedUrl);
+      }
+      res.setHeader('Content-Type', dl.mimeType);
+      res.setHeader('Content-Disposition', `attachment; filename="${dl.filename.replace(/["\\]/g, '_')}"`);
+      res.setHeader('X-Content-Type-Options', 'nosniff');
+      return res.status(200).send(dl.buffer);
+    } catch (err) {
+      handleCustomerError(res, err, 'Failed to download customer document.');
+    }
+  }
+);
+
+// =========================================================================
+// CUSTOMER PROJECTS (MY PROJECTS MANAGEMENT)
+// =========================================================================
+customerRouter.get(
+  '/:customerId/projects',
+  authenticateToken,
+  withSaasTenant('properties:read'),
+  async (req: AuthRequest, res: Response) => {
+    try {
+      const projects = await customerProjectBookingService.listCustomerProjectsForStaff(
+        req.tenantContext!,
+        String(req.params.customerId)
+      );
+      res.json({ success: true, projects });
+    } catch (err) {
+      handleCustomerError(res, err, 'Failed to load customer projects.');
+    }
+  }
+);
+
+customerRouter.post(
+  '/:customerId/projects',
+  authenticateToken,
+  withSaasTenant('properties:write'),
+  async (req: AuthRequest, res: Response) => {
+    try {
+      const project = await customerProjectBookingService.createCustomerProject(req.tenantContext!, {
+        ...req.body,
+        customerId: String(req.params.customerId),
+      });
+      res.status(201).json({ success: true, project });
+    } catch (err) {
+      handleCustomerError(res, err, 'Failed to create customer project.');
+    }
+  }
+);
+
+customerRouter.patch(
+  '/:customerId/projects/:projectId',
+  authenticateToken,
+  withSaasTenant('properties:write'),
+  async (req: AuthRequest, res: Response) => {
+    try {
+      const project = await customerProjectBookingService.updateCustomerProject(
+        req.tenantContext!,
+        String(req.params.projectId),
+        req.body || {}
+      );
+      res.json({ success: true, project });
+    } catch (err) {
+      handleCustomerError(res, err, 'Failed to update customer project.');
+    }
+  }
+);
+
+// =========================================================================
+// CUSTOMER BOOKINGS & PURCHASES (EXTENDING EXISTING `customer_purchases`)
+// =========================================================================
+customerRouter.get(
+  '/:customerId/bookings',
+  authenticateToken,
+  withSaasTenant('properties:read'),
+  async (req: AuthRequest, res: Response) => {
+    try {
+      const bookings = await customerProjectBookingService.listBookingsForStaff(
+        req.tenantContext!,
+        String(req.params.customerId)
+      );
+      res.json({ success: true, bookings });
+    } catch (err) {
+      handleCustomerError(res, err, 'Failed to load customer bookings.');
+    }
+  }
+);
+
+customerRouter.post(
+  '/:customerId/bookings',
+  authenticateToken,
+  withSaasTenant('properties:write'),
+  async (req: AuthRequest, res: Response) => {
+    try {
+      const booking = await customerProjectBookingService.createCustomerBooking(req.tenantContext!, {
+        ...req.body,
+        customerId: String(req.params.customerId),
+      });
+      res.status(201).json({ success: true, booking });
+    } catch (err) {
+      handleCustomerError(res, err, 'Failed to create customer booking.');
+    }
+  }
+);
+
+customerRouter.patch(
+  '/:customerId/bookings/:bookingId',
+  authenticateToken,
+  withSaasTenant('properties:write'),
+  async (req: AuthRequest, res: Response) => {
+    try {
+      const booking = await customerProjectBookingService.updateCustomerBooking(
+        req.tenantContext!,
+        String(req.params.bookingId),
+        req.body || {}
+      );
+      res.json({ success: true, booking });
+    } catch (err) {
+      handleCustomerError(res, err, 'Failed to update customer booking.');
+    }
+  }
+);
+
+// =========================================================================
+// PERSONALIZED CUSTOMER QR CODE MANAGEMENT (STAFF)
+// =========================================================================
+customerRouter.get(
+  '/:customerId/qr/meta',
+  authenticateToken,
+  withSaasTenant('properties:read'),
+  async (req: AuthRequest, res: Response) => {
+    try {
+      const qr = await customerQrService.getMetadataForStaff(req.tenantContext!, String(req.params.customerId));
+      res.setHeader('Cache-Control', 'no-store, private');
+      res.json({ success: true, qr });
+    } catch (err) {
+      handleCustomerError(res, err, 'Failed to load customer QR metadata.');
+    }
+  }
+);
+
+customerRouter.get(
+  '/:customerId/qr/image.png',
+  authenticateToken,
+  withSaasTenant('properties:read'),
+  async (req: AuthRequest, res: Response) => {
+    try {
+      const artifact = await customerQrService.generateQrArtifactForStaff(
+        req.tenantContext!,
+        String(req.params.customerId),
+        'qr',
+        req.query.download === '1'
+      );
+      res.setHeader('Content-Type', 'image/png');
+      res.setHeader('Cache-Control', 'no-store, private');
+      res.setHeader('X-Content-Type-Options', 'nosniff');
+      if (req.query.download === '1') {
+        res.setHeader('Content-Disposition', `attachment; filename="${artifact.filename}"`);
+      }
+      res.status(200).send(artifact.pngBuffer);
+    } catch (err) {
+      handleCustomerError(res, err, 'Failed to generate customer QR image.');
+    }
+  }
+);
+
+customerRouter.get(
+  '/:customerId/qr/card.png',
+  authenticateToken,
+  withSaasTenant('properties:read'),
+  async (req: AuthRequest, res: Response) => {
+    try {
+      const artifact = await customerQrService.generateQrArtifactForStaff(
+        req.tenantContext!,
+        String(req.params.customerId),
+        'card',
+        req.query.download === '1'
+      );
+      res.setHeader('Content-Type', 'image/png');
+      res.setHeader('Cache-Control', 'no-store, private');
+      res.setHeader('X-Content-Type-Options', 'nosniff');
+      if (req.query.download === '1') {
+        res.setHeader('Content-Disposition', `attachment; filename="${artifact.filename}"`);
+      }
+      res.status(200).send(artifact.pngBuffer);
+    } catch (err) {
+      handleCustomerError(res, err, 'Failed to generate branded customer QR card.');
+    }
+  }
+);

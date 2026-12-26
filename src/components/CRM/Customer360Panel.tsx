@@ -38,6 +38,8 @@ import {
   X,
 } from 'lucide-react';
 import { Project } from '../../types/models.ts';
+import { api } from '../../services/api.ts';
+import { CustomerSpace2ManagerPanel, WorkerAndPushPipelineBadge } from './CustomerSpace2ManagerPanel.tsx';
 import {
   buildWhatsAppClickToChatUrl,
   hasRelationshipUrlInMessage,
@@ -137,8 +139,8 @@ export interface Customer360PanelProps {
   projects: Project[];
   propertiesEnabled: boolean;
   noticeMsg: string | null;
-  profileTab: 'OVERVIEW' | 'PROJECTS' | 'FOLLOWUPS' | 'COMMUNICATIONS' | 'SPACE' | 'TIMELINE';
-  setProfileTab: (tab: 'OVERVIEW' | 'PROJECTS' | 'FOLLOWUPS' | 'COMMUNICATIONS' | 'SPACE' | 'TIMELINE') => void;
+  profileTab: 'OVERVIEW' | 'DOCUMENTS' | 'PROJECTS' | 'QR' | 'FOLLOWUPS' | 'COMMUNICATIONS' | 'SPACE' | 'TIMELINE';
+  setProfileTab: (tab: 'OVERVIEW' | 'DOCUMENTS' | 'PROJECTS' | 'QR' | 'FOLLOWUPS' | 'COMMUNICATIONS' | 'SPACE' | 'TIMELINE') => void;
   moreMenuOpen: boolean;
   setMoreMenuOpen: React.Dispatch<React.SetStateAction<boolean>>;
   personalSpace: {
@@ -440,6 +442,24 @@ export const Customer360Panel = React.memo<Customer360PanelProps>(props => {
   const [timelineFilter, setTimelineFilter] = useState<TimelineFilterKey>('ALL');
   const [timelineLimit, setTimelineLimit] = useState<number>(15);
   const [updPreviewOpen, setUpdPreviewOpen] = useState<boolean>(false);
+  const [pushDiagnostics, setPushDiagnostics] = useState<any | null>(null);
+
+  useEffect(() => {
+    setPushDiagnostics(null);
+    if (profileTab !== 'SPACE' || !customer?.id) return;
+    let cancelled = false;
+    api
+      .getCustomerNotificationDiagnostics(customer.id)
+      .then(res => {
+        if (!cancelled) setPushDiagnostics(res?.diagnostics || null);
+      })
+      .catch(() => {
+        if (!cancelled) setPushDiagnostics(null);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [profileTab, customer?.id]);
 
   // Portal-based collision-aware More Actions dropdown (prevents clipping on all viewports)
   const moreBtnRef = useRef<HTMLButtonElement | null>(null);
@@ -1032,7 +1052,9 @@ export const Customer360Panel = React.memo<Customer360PanelProps>(props => {
       <div className="c360-tabs" role="tablist" aria-label="Customer 360 sections">
         {[
           { id: 'OVERVIEW' as const, label: 'Overview' },
-          { id: 'PROJECTS' as const, label: `Projects & Purchases (${selectedProfile.purchases?.length || 0})` },
+          { id: 'DOCUMENTS' as const, label: 'Documents' },
+          { id: 'PROJECTS' as const, label: `Projects & Bookings (${selectedProfile.purchases?.length || 0})` },
+          { id: 'QR' as const, label: 'Personal QR' },
           { id: 'FOLLOWUPS' as const, label: `Follow-ups (${openFollowupsCount})` },
           { id: 'COMMUNICATIONS' as const, label: `Communications (${commHistory.length})` },
           { id: 'SPACE' as const, label: 'Relationship Space' },
@@ -1888,9 +1910,47 @@ export const Customer360Panel = React.memo<Customer360PanelProps>(props => {
           </>
         )}
 
-        {/* ==================== TAB 2: PROJECTS & PURCHASES ==================== */}
+        {/* ==================== TAB: DOCUMENTS ==================== */}
+        {profileTab === 'DOCUMENTS' && (
+          <CustomerSpace2ManagerPanel
+            customerId={customer.id}
+            customerName={customer.customer_name || 'Customer'}
+            mode="DOCUMENTS"
+            catalogProjects={projects}
+          />
+        )}
+
+        {/* ==================== TAB: PERSONAL QR ==================== */}
+        {profileTab === 'QR' && (
+          <CustomerSpace2ManagerPanel
+            customerId={customer.id}
+            customerName={customer.customer_name || 'Customer'}
+            mode="QR"
+            catalogProjects={projects}
+            onRotateSpaceToken={async () => {
+              await props.onLoadPersonalSpace(customer.id, true);
+            }}
+            onRevokeSpaceToken={async () => {
+              await props.onRevokePersonalSpace();
+            }}
+          />
+        )}
+
+        {/* ==================== TAB 2: PROJECTS & BOOKINGS ==================== */}
         {profileTab === 'PROJECTS' && (
           <>
+            <CustomerSpace2ManagerPanel
+              customerId={customer.id}
+              customerName={customer.customer_name || 'Customer'}
+              mode="PROJECTS"
+              catalogProjects={projects}
+            />
+            <CustomerSpace2ManagerPanel
+              customerId={customer.id}
+              customerName={customer.customer_name || 'Customer'}
+              mode="BOOKINGS"
+              catalogProjects={projects}
+            />
             <section className="c360-section" aria-label="Projects and Purchases">
               <div className="c360-section-head">
                 <h5 className="c360-section-title"><ShoppingBag size={14} color="#38bdf8" /> Projects &amp; Purchases ({selectedProfile.purchases?.length || 0})</h5>
@@ -2153,6 +2213,9 @@ export const Customer360Panel = React.memo<Customer360PanelProps>(props => {
             ) : (
               <div style={{ fontSize: '0.78rem', color: '#94a3b8' }}>Preparing permanent personal space link…</div>
             )}
+
+            {/* Live Communication Worker & 12-State Push Delivery Diagnostics */}
+            <WorkerAndPushPipelineBadge diagnostics={pushDiagnostics} />
 
             {/* Sharing History */}
             <div style={{ marginTop: '0.4rem', paddingTop: '0.65rem', borderTop: '1px solid var(--border-subtle)' }}>

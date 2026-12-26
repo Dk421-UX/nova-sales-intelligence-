@@ -2361,6 +2361,51 @@ export const businessUpdateService = {
         } catch {}
       }
 
+      // Record customer-safe UPDATE_PUBLISHED event in Activity Timeline
+      try {
+        const actId = `act_${crypto.randomUUID().slice(0, 12)}`;
+        const pubAt = persistedUpdate.publishedAt || now;
+        if (isPostgresEnabled()) {
+          await withPostgresTransaction(
+            { tenantContext: { organizationId: ctx.organizationId, source: 'system' } },
+            async db => {
+              await db.query(
+                `INSERT INTO customer_activities (
+                   id, organization_id, customer_id, activity_type, title, details, source, dedupe_key, performed_by, occurred_at, created_at
+                 ) VALUES ($1, $2::uuid, $3, 'UPDATE_PUBLISHED', $4, $5::jsonb, 'RELATIONSHIP_SPACE', $6, NULL, $7::timestamptz, $7::timestamptz)
+                 ON CONFLICT (organization_id, dedupe_key) DO NOTHING`,
+                [
+                  actId,
+                  ctx.organizationId,
+                  customerRecord.id,
+                  `New update published: ${persistedUpdate.title}`,
+                  JSON.stringify({ updateId: persistedUpdate.id, category: persistedUpdate.category }),
+                  `upd_pub:${persistedUpdate.id}:${customerRecord.id}`,
+                  pubAt,
+                ]
+              );
+            }
+          );
+        } else {
+          getDb()
+            .prepare(
+              `INSERT OR IGNORE INTO customer_activities (
+                 id, organization_id, customer_id, activity_type, title, details, source, dedupe_key, performed_by, occurred_at, created_at
+               ) VALUES (?, ?, ?, 'UPDATE_PUBLISHED', ?, ?, 'RELATIONSHIP_SPACE', ?, 'system', ?, ?)`
+            )
+            .run(
+              actId,
+              ctx.organizationId,
+              customerRecord.id,
+              `New update published: ${persistedUpdate.title}`,
+              JSON.stringify({ updateId: persistedUpdate.id, category: persistedUpdate.category }),
+              `upd_pub:${persistedUpdate.id}:${customerRecord.id}`,
+              pubAt,
+              pubAt
+            );
+        }
+      } catch {}
+
       console.info('[BusinessUpdate] Individual update published', {
         correlationId,
         organizationId: ctx.organizationId,

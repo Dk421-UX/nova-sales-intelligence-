@@ -4312,4 +4312,258 @@ export const api = {
     const blob = await res.blob();
     return { blob, filename };
   },
+
+  // --- Customer Relationship Space 2.0: Staff Documents, Projects, Bookings, QR ---
+  async listCustomerDocuments(customerId: string) {
+    return request<{ success: boolean; documents: any[] }>(
+      `/customers/${encodeURIComponent(customerId)}/documents`,
+      { headers: getCrmHeaders() },
+      'Failed to load customer documents.'
+    );
+  },
+  async uploadCustomerDocument(
+    customerId: string,
+    payload: {
+      file: File;
+      title: string;
+      description?: string;
+      category?: string;
+      expiresAt?: string;
+      projectId?: string;
+      bookingId?: string;
+      notifyCustomer?: boolean;
+    }
+  ) {
+    const fd = new FormData();
+    fd.append('file', payload.file);
+    fd.append('title', payload.title);
+    if (payload.description) fd.append('description', payload.description);
+    if (payload.category) fd.append('category', payload.category);
+    if (payload.expiresAt) fd.append('expiresAt', payload.expiresAt);
+    if (payload.projectId) fd.append('projectId', payload.projectId);
+    if (payload.bookingId) fd.append('bookingId', payload.bookingId);
+    fd.append('notifyCustomer', String(payload.notifyCustomer !== false));
+    return request<{ success: boolean; document: any }>(
+      `/customers/${encodeURIComponent(customerId)}/documents`,
+      { method: 'POST', headers: getCrmHeaders(), body: fd },
+      'Failed to upload customer document.'
+    );
+  },
+  async replaceCustomerDocument(
+    customerId: string,
+    documentId: string,
+    payload: {
+      file: File;
+      title?: string;
+      description?: string;
+      category?: string;
+      expiresAt?: string | null;
+      notifyCustomer?: boolean;
+    }
+  ) {
+    const fd = new FormData();
+    fd.append('file', payload.file);
+    if (payload.title) fd.append('title', payload.title);
+    if (payload.description !== undefined) fd.append('description', payload.description);
+    if (payload.category) fd.append('category', payload.category);
+    if (payload.expiresAt !== undefined) fd.append('expiresAt', payload.expiresAt || '');
+    fd.append('notifyCustomer', String(payload.notifyCustomer !== false));
+    return request<{ success: boolean; document: any }>(
+      `/customers/${encodeURIComponent(customerId)}/documents/${encodeURIComponent(documentId)}/replace`,
+      { method: 'POST', headers: getCrmHeaders(), body: fd },
+      'Failed to replace customer document.'
+    );
+  },
+  async revokeCustomerDocument(customerId: string, documentId: string, reason?: string) {
+    return request<{ success: boolean; document: any }>(
+      `/customers/${encodeURIComponent(customerId)}/documents/${encodeURIComponent(documentId)}/revoke`,
+      {
+        method: 'POST',
+        headers: getCrmHeaders({ 'Content-Type': 'application/json' }),
+        body: JSON.stringify(reason ? { reason } : {}),
+      },
+      'Failed to revoke document access.'
+    );
+  },
+  async listCustomerDocumentEvents(customerId: string, documentId: string) {
+    return request<{ success: boolean; events: any[] }>(
+      `/customers/${encodeURIComponent(customerId)}/documents/${encodeURIComponent(documentId)}/events`,
+      { headers: getCrmHeaders() },
+      'Failed to load document access history.'
+    );
+  },
+  async downloadStaffCustomerDocument(customerId: string, documentId: string): Promise<{ blob?: Blob; signedUrl?: string; filename: string }> {
+    const res = await fetch(
+      `${API_BASE}/customers/${encodeURIComponent(customerId)}/documents/${encodeURIComponent(documentId)}/download?format=json`,
+      { headers: getCrmHeaders(), credentials: 'include' }
+    );
+    if (!res.ok) {
+      let msg = 'Failed to download customer document.';
+      try { const j = await res.json(); if (j?.error) msg = j.error; } catch {}
+      throw new Error(msg);
+    }
+    const ct = res.headers.get('content-type') || '';
+    if (ct.includes('application/json')) {
+      const j = await res.json();
+      if (j?.signedUrl) return { signedUrl: j.signedUrl, filename: j.filename || 'document' };
+    }
+    const cd = res.headers.get('content-disposition') || '';
+    const match = cd.match(/filename="([^"]+)"/i);
+    const blob = await res.blob();
+    return { blob, filename: match?.[1] || 'document' };
+  },
+
+  async listCustomerProjects(customerId: string) {
+    return request<{ success: boolean; projects: any[] }>(
+      `/customers/${encodeURIComponent(customerId)}/projects`,
+      { headers: getCrmHeaders() },
+      'Failed to load customer projects.'
+    );
+  },
+  async createCustomerProject(customerId: string, payload: any) {
+    return request<{ success: boolean; project: any }>(
+      `/customers/${encodeURIComponent(customerId)}/projects`,
+      { method: 'POST', headers: getCrmHeaders({ 'Content-Type': 'application/json' }), body: JSON.stringify(payload) },
+      'Failed to create customer project.'
+    );
+  },
+  async updateCustomerProject(customerId: string, projectId: string, payload: any) {
+    return request<{ success: boolean; project: any }>(
+      `/customers/${encodeURIComponent(customerId)}/projects/${encodeURIComponent(projectId)}`,
+      { method: 'PATCH', headers: getCrmHeaders({ 'Content-Type': 'application/json' }), body: JSON.stringify(payload) },
+      'Failed to update customer project.'
+    );
+  },
+
+  async listCustomerBookings(customerId: string) {
+    return request<{ success: boolean; bookings: any[] }>(
+      `/customers/${encodeURIComponent(customerId)}/bookings`,
+      { headers: getCrmHeaders() },
+      'Failed to load customer bookings.'
+    );
+  },
+  async createCustomerBooking(customerId: string, payload: any) {
+    return request<{ success: boolean; booking: any }>(
+      `/customers/${encodeURIComponent(customerId)}/bookings`,
+      { method: 'POST', headers: getCrmHeaders({ 'Content-Type': 'application/json' }), body: JSON.stringify(payload) },
+      'Failed to create booking record.'
+    );
+  },
+  async updateCustomerBooking(customerId: string, bookingId: string, payload: any) {
+    return request<{ success: boolean; booking: any }>(
+      `/customers/${encodeURIComponent(customerId)}/bookings/${encodeURIComponent(bookingId)}`,
+      { method: 'PATCH', headers: getCrmHeaders({ 'Content-Type': 'application/json' }), body: JSON.stringify(payload) },
+      'Failed to update booking record.'
+    );
+  },
+
+  async getStaffCustomerQrMeta(customerId: string) {
+    return request<{ success: boolean; qr: any }>(
+      `/customers/${encodeURIComponent(customerId)}/qr/meta`,
+      { headers: getCrmHeaders() },
+      'Failed to load customer QR metadata.'
+    );
+  },
+  async fetchStaffCustomerQrBlob(customerId: string, variant: 'qr' | 'card', download = false): Promise<{ blob: Blob; filename: string }> {
+    const endpoint = variant === 'card' ? 'card.png' : 'image.png';
+    const res = await fetch(
+      `${API_BASE}/customers/${encodeURIComponent(customerId)}/qr/${endpoint}${download ? '?download=1' : ''}`,
+      { headers: getCrmHeaders(), credentials: 'include' }
+    );
+    if (!res.ok) {
+      let msg = 'Failed to generate customer QR image.';
+      try { const j = await res.json(); if (j?.error) msg = j.error; } catch {}
+      throw new Error(msg);
+    }
+    const cd = res.headers.get('content-disposition') || '';
+    const match = cd.match(/filename="([^"]+)"/i);
+    return { blob: await res.blob(), filename: match?.[1] || `customer-${variant}.png` };
+  },
+
+  // --- Customer Relationship Space 2.0: Customer-Facing Private Documents & Personal QR ---
+  async listPublicSpaceDocuments(target: string | { sessionOrgSlug: string }) {
+    const isSess = typeof target === 'object';
+    const path = isSess
+      ? `/public/space-session/${encodeURIComponent(target.sessionOrgSlug)}/documents`
+      : `/r/${encodeURIComponent(target)}/documents`;
+    return request<{ success: boolean; documents: any[] }>(
+      path,
+      isSess ? { credentials: 'include' as const } : {},
+      'Unable to load your documents.'
+    );
+  },
+  async downloadPublicSpaceDocument(
+    target: string | { sessionOrgSlug: string },
+    documentId: string,
+    mode: 'view' | 'download' = 'download'
+  ): Promise<{ signedUrl?: string; blob?: Blob; filename: string; mimeType?: string }> {
+    const isSess = typeof target === 'object';
+    const basePath = isSess
+      ? `/public/space-session/${encodeURIComponent(target.sessionOrgSlug)}/documents/${encodeURIComponent(documentId)}/download`
+      : `/r/${encodeURIComponent(target)}/documents/${encodeURIComponent(documentId)}/download`;
+    const res = await fetch(`${API_BASE}${basePath}?mode=${mode}&format=json`, {
+      credentials: isSess ? 'include' : 'same-origin',
+    });
+    if (!res.ok) {
+      let msg = 'Unable to open this document right now.';
+      try { const j = await res.json(); if (j?.error) msg = j.error; } catch {}
+      throw new Error(msg);
+    }
+    const ct = res.headers.get('content-type') || '';
+    if (ct.includes('application/json')) {
+      const j = await res.json();
+      if (j?.signedUrl) {
+        return { signedUrl: j.signedUrl, filename: j.filename || 'document', mimeType: j.mimeType };
+      }
+      // Local-private mode: fetch binary stream directly
+      const streamRes = await fetch(`${API_BASE}${basePath}?mode=${mode}`, {
+        credentials: isSess ? 'include' : 'same-origin',
+      });
+      if (!streamRes.ok) throw new Error('Unable to download document.');
+      return { blob: await streamRes.blob(), filename: j.filename || 'document', mimeType: j.mimeType };
+    }
+    const cd = res.headers.get('content-disposition') || '';
+    const match = cd.match(/filename="([^"]+)"/i);
+    return { blob: await res.blob(), filename: match?.[1] || 'document', mimeType: ct };
+  },
+  async getPublicSpaceQrMeta(target: string | { sessionOrgSlug: string }) {
+    const isSess = typeof target === 'object';
+    const path = isSess
+      ? `/public/space-session/${encodeURIComponent(target.sessionOrgSlug)}/qr/meta`
+      : `/r/${encodeURIComponent(target)}/qr/meta`;
+    return request<{ success: boolean; qr: any }>(
+      path,
+      isSess ? { credentials: 'include' as const } : {},
+      'Unable to load your personal QR code.'
+    );
+  },
+  async fetchPublicSpaceQrBlob(
+    target: string | { sessionOrgSlug: string },
+    variant: 'qr' | 'card',
+    download = false
+  ): Promise<{ blob: Blob; filename: string }> {
+    const isSess = typeof target === 'object';
+    const endpoint = variant === 'card' ? 'card.png' : 'image.png';
+    const basePath = isSess
+      ? `/public/space-session/${encodeURIComponent(target.sessionOrgSlug)}/qr/${endpoint}`
+      : `/r/${encodeURIComponent(target)}/qr/${endpoint}`;
+    const res = await fetch(`${API_BASE}${basePath}${download ? '?download=1' : ''}`, {
+      credentials: isSess ? 'include' : 'same-origin',
+    });
+    if (!res.ok) {
+      let msg = 'Unable to load your personal QR code image.';
+      try { const j = await res.json(); if (j?.error) msg = j.error; } catch {}
+      throw new Error(msg);
+    }
+    const cd = res.headers.get('content-disposition') || '';
+    const match = cd.match(/filename="([^"]+)"/i);
+    return { blob: await res.blob(), filename: match?.[1] || `personal-${variant}.png` };
+  },
+  async getCustomerNotificationDiagnostics(customerId: string) {
+    return request<{ success: boolean; diagnostics: any }>(
+      `/v1/notifications/customers/${encodeURIComponent(customerId)}/diagnostics`,
+      { headers: { ...getAuthHeader() } },
+      'Unable to load customer notification delivery diagnostics.'
+    );
+  },
 };

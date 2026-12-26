@@ -3104,4 +3104,119 @@ export function runMigrations(db: DatabaseType = getDb()) {
     applyM48();
     console.log('[Migration] Applied: 048_branded_pwa_and_smart_recall');
   }
+
+  // Migration 049: Customer Relationship Space 2.0
+  // Private Customer Documents + Events, Customer Projects, Additive Booking/Purchase Fields, Safe QR Metadata
+  const m49Exists = db.prepare('SELECT 1 FROM schema_migrations WHERE version = 49').get();
+  if (!m49Exists) {
+    const safeAlter49 = (sql: string) => {
+      try {
+        db.exec(sql);
+      } catch {
+        // Column may already exist
+      }
+    };
+    const applyM49 = db.transaction(() => {
+      db.exec(`
+        CREATE TABLE IF NOT EXISTS customer_documents (
+          id TEXT PRIMARY KEY,
+          organization_id TEXT NOT NULL,
+          customer_id TEXT NOT NULL,
+          project_id TEXT,
+          booking_id TEXT,
+          title TEXT NOT NULL,
+          description TEXT,
+          category TEXT NOT NULL DEFAULT 'OTHER',
+          original_filename TEXT NOT NULL,
+          storage_bucket TEXT NOT NULL DEFAULT 'tenant-customer-documents',
+          storage_key TEXT NOT NULL,
+          mime_type TEXT NOT NULL,
+          file_size_bytes INTEGER NOT NULL,
+          sha256 TEXT NOT NULL,
+          version_number INTEGER NOT NULL DEFAULT 1,
+          replaced_by_document_id TEXT,
+          status TEXT NOT NULL DEFAULT 'ACTIVE',
+          expires_at TEXT,
+          uploaded_by TEXT NOT NULL,
+          revoked_by TEXT,
+          revoked_at TEXT,
+          revoke_reason TEXT,
+          first_viewed_at TEXT,
+          last_downloaded_at TEXT,
+          download_count INTEGER NOT NULL DEFAULT 0,
+          created_at TEXT NOT NULL,
+          updated_at TEXT NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS customer_document_events (
+          id TEXT PRIMARY KEY,
+          organization_id TEXT NOT NULL,
+          document_id TEXT NOT NULL,
+          customer_id TEXT NOT NULL,
+          event_type TEXT NOT NULL,
+          actor_type TEXT NOT NULL,
+          actor_id TEXT,
+          metadata_json TEXT NOT NULL DEFAULT '{}',
+          created_at TEXT NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS customer_projects (
+          id TEXT PRIMARY KEY,
+          organization_id TEXT NOT NULL,
+          customer_id TEXT NOT NULL,
+          catalog_project_id TEXT,
+          title TEXT NOT NULL,
+          description TEXT,
+          location TEXT,
+          city TEXT,
+          category TEXT,
+          status TEXT NOT NULL DEFAULT 'IN_PROGRESS',
+          progress_percent INTEGER NOT NULL DEFAULT 0,
+          start_date TEXT,
+          expected_completion_date TEXT,
+          milestones_json TEXT NOT NULL DEFAULT '[]',
+          customer_notes TEXT,
+          internal_notes TEXT,
+          media_json TEXT NOT NULL DEFAULT '[]',
+          archived_at TEXT,
+          created_by TEXT NOT NULL,
+          updated_by TEXT,
+          created_at TEXT NOT NULL,
+          updated_at TEXT NOT NULL
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_sq_cust_docs_org_cust_status
+          ON customer_documents (organization_id, customer_id, status, created_at DESC);
+
+        CREATE INDEX IF NOT EXISTS idx_sq_cust_docs_org_proj
+          ON customer_documents (organization_id, project_id);
+
+        CREATE INDEX IF NOT EXISTS idx_sq_cust_docs_org_booking
+          ON customer_documents (organization_id, booking_id);
+
+        CREATE INDEX IF NOT EXISTS idx_sq_cust_doc_events_org_doc
+          ON customer_document_events (organization_id, document_id, created_at DESC);
+
+        CREATE INDEX IF NOT EXISTS idx_sq_cust_projects_org_cust_status
+          ON customer_projects (organization_id, customer_id, archived_at, updated_at DESC);
+      `);
+      safeAlter49(`ALTER TABLE customer_purchases ADD COLUMN customer_notes TEXT;`);
+      safeAlter49(`ALTER TABLE customer_purchases ADD COLUMN payment_status TEXT;`);
+      safeAlter49(`ALTER TABLE customer_purchases ADD COLUMN payment_milestones_json TEXT NOT NULL DEFAULT '[]';`);
+      safeAlter49(`ALTER TABLE customer_purchases ADD COLUMN registration_status TEXT;`);
+      safeAlter49(`ALTER TABLE customer_purchases ADD COLUMN show_amount_to_customer INTEGER NOT NULL DEFAULT 0;`);
+      safeAlter49(`ALTER TABLE customer_purchases ADD COLUMN metadata_json TEXT NOT NULL DEFAULT '{}';`);
+      safeAlter49(`ALTER TABLE customer_purchases ADD COLUMN archived_at TEXT;`);
+      safeAlter49(`ALTER TABLE customer_relationship_spaces ADD COLUMN qr_download_count INTEGER NOT NULL DEFAULT 0;`);
+      safeAlter49(`ALTER TABLE customer_relationship_spaces ADD COLUMN qr_last_downloaded_at TEXT;`);
+
+      db.prepare('INSERT INTO schema_migrations (version, name, applied_at) VALUES (?, ?, ?)').run(
+        49,
+        '049_customer_relationship_space_2_0',
+        new Date().toISOString()
+      );
+    });
+    applyM49();
+    console.log('[Migration] Applied: 049_customer_relationship_space_2_0');
+  }
 }

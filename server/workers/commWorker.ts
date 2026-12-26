@@ -386,6 +386,10 @@ export class DurableCommunicationWorker {
   start() {
     if (this.running) return;
     this.running = true;
+    // Immediately record startup heartbeat so health diagnostics reflect actual execution without waiting for poll delay
+    void this.recordHeartbeat('RUNNING').catch(err => {
+      console.error(`[CommWorker ${this.workerId}] Initial heartbeat error:`, err?.message || err);
+    });
     const loop = async () => {
       if (!this.running) return;
       try {
@@ -416,6 +420,12 @@ export class DurableCommunicationWorker {
 }
 
 let activeInProcessWorker: DurableCommunicationWorker | null = null;
+let onDemandDrainInFlight = false;
+let lastOnDemandDrainAtMs = 0;
+const ON_DEMAND_DRAIN_MIN_INTERVAL_MS = 1500;
+const WORKER_HEARTBEAT_STALE_MS = 120_000;
+
+export type WorkerOperationalStatus = 'WORKER_RUNNING' | 'WORKER_DEGRADED' | 'WORKER_NOT_RUNNING';
 
 export function registerInProcessCommWorker(worker: DurableCommunicationWorker | null): void {
   activeInProcessWorker = worker;
@@ -425,8 +435,136 @@ export function isInProcessCommWorkerRunning(): boolean {
   return Boolean(activeInProcessWorker?.isRunning());
 }
 
+/**
+ * Bounded, lease-backed, idempotent on-demand outbox drain used ONLY when no in-process
+ * worker loop is running (`activeInProcessWorker === null`).
+ * - Never blocks the caller's HTTP request (`setImmediate`).
+ * - Enforces a singleton lock + minimum interval so concurrent requests cannot spawn unbounded loops.
+ * - Uses existing `DurableCommunicationWorker.runOnce()` with `FOR UPDATE SKIP LOCKED` / leases
+ *   so multiple instances or an external worker can never duplicate delivery.
+ */
+export async function runBoundedOnDemandDrainNow(opts?: { batchSize?: number }): Promise<{
+  executed: boolean;
+  recovered: number;
+  claimed: number;
+  sent: number;
+  retried: number;
+  failed: number;
+}> {
+  if (onDemandDrainInFlight) {
+    return { executed: false, recovered: 0, claimed: 0, sent: 0, retried: 0, failed: 0 };
+  }
+  onDemandDrainInFlight = true;
+  lastOnDemandDrainAtMs = Date.now();
+  const ephemeralWorker = new DurableCommunicationWorker({
+    workerId: `ondemand-drain-${crypto.randomUUID().slice(0, 8)}`,
+    batchSize: Math.min(10, Math.max(1, opts?.batchSize ?? 10)),
+    concurrency: 4,
+    leaseDurationMs: 30_000,
+  });
+  try {
+    const res = await ephemeralWorker.runOnce();
+    return {
+      executed: true,
+      recovered: res.recovered,
+      claimed: res.claimed,
+      sent: res.sent,
+      retried: res.retried,
+      failed: res.failed,
+    };
+  } finally {
+    onDemandDrainInFlight = false;
+  }
+}
+
 export function triggerInProcessCommWorkerDrain(): void {
-  activeInProcessWorker?.triggerImmediateDrain();
+  if (activeInProcessWorker?.isRunning()) {
+    activeInProcessWorker.triggerImmediateDrain();
+    return;
+  }
+  // Safe production safeguard: if the persistent in-process worker is disabled (`ENABLE_IN_PROCESS_COMM_WORKER=false`)
+  // and on-demand fallback is not explicitly disabled, schedule ONE bounded non-blocking lease-safe drain cycle
+  // so transactional notifications/pushes are never stranded indefinitely.
+  if (
+    process.env.NODE_ENV !== 'test' &&
+    process.env.COMM_DISABLE_ONDEMAND_FALLBACK !== 'true' &&
+    !onDemandDrainInFlight &&
+    Date.now() - lastOnDemandDrainAtMs >= ON_DEMAND_DRAIN_MIN_INTERVAL_MS
+  ) {
+    setImmediate(() => {
+      void runBoundedOnDemandDrainNow({ batchSize: 10 }).catch(err => {
+        console.error('[CommWorker] Bounded on-demand drain error:', err?.message || err);
+      });
+    });
+  }
+}
+
+export function summarizeWorkerHealth(
+  workers: Array<{ status: string; lastHeartbeatAt: string; activeJobs?: number }>,
+  queueDepth: { pending: number; processing: number; retryWait: number; failedDeadLetter: number },
+  nowMs = Date.now()
+): {
+  workerStatus: WorkerOperationalStatus;
+  activeWorkers: number;
+  staleWorkers: number;
+  inProcessRunning: boolean;
+  lastHeartbeatAt: string | null;
+  onDemandFallbackAvailable: boolean;
+  diagnosticMessage: string | null;
+} {
+  const inProcessRunning = isInProcessCommWorkerRunning();
+  let activeWorkers = 0;
+  let staleWorkers = 0;
+  let latestTs = 0;
+  let lastHeartbeatAt: string | null = null;
+
+  for (const w of workers) {
+    const ts = Date.parse(String(w.lastHeartbeatAt || ''));
+    if (Number.isFinite(ts) && ts > latestTs) {
+      latestTs = ts;
+      lastHeartbeatAt = new Date(ts).toISOString();
+    }
+    if (String(w.status || '').toUpperCase() === 'RUNNING') {
+      if (Number.isFinite(ts) && nowMs - ts <= WORKER_HEARTBEAT_STALE_MS) {
+        activeWorkers++;
+      } else {
+        staleWorkers++;
+      }
+    }
+  }
+
+  const onDemandFallbackAvailable = process.env.COMM_DISABLE_ONDEMAND_FALLBACK !== 'true';
+  let workerStatus: WorkerOperationalStatus;
+  let diagnosticMessage: string | null = null;
+
+  if (activeWorkers > 0) {
+    workerStatus = queueDepth.failedDeadLetter > 0 && queueDepth.pending > 25 ? 'WORKER_DEGRADED' : 'WORKER_RUNNING';
+    if (workerStatus === 'WORKER_DEGRADED') {
+      diagnosticMessage = `Worker active (${activeWorkers}) but ${queueDepth.pending} pending and ${queueDepth.failedDeadLetter} failed dead-letter jobs require attention.`;
+    }
+  } else if (inProcessRunning) {
+    workerStatus = 'WORKER_DEGRADED';
+    diagnosticMessage =
+      'In-process communication worker started, but no fresh database heartbeat (<120s) has been recorded yet.';
+  } else if (staleWorkers > 0) {
+    workerStatus = 'WORKER_DEGRADED';
+    diagnosticMessage =
+      `Found ${staleWorkers} stale worker heartbeat(s) older than 2 minutes with 0 active workers. Ensure ENABLE_IN_PROCESS_COMM_WORKER=true on Render or run a dedicated npm run worker:comm service.`;
+  } else {
+    workerStatus = 'WORKER_NOT_RUNNING';
+    diagnosticMessage =
+      'No persistent communication worker is running (activeWorkers=0). Set ENABLE_IN_PROCESS_COMM_WORKER=true in Render Environment Variables or deploy a dedicated worker running npm run worker:comm.';
+  }
+
+  return {
+    workerStatus,
+    activeWorkers,
+    staleWorkers,
+    inProcessRunning,
+    lastHeartbeatAt,
+    onDemandFallbackAvailable,
+    diagnosticMessage,
+  };
 }
 
 export function getWorkerHealthMetrics() {
@@ -434,7 +572,7 @@ export function getWorkerHealthMetrics() {
   const workers = db
     .prepare(`SELECT * FROM comm_worker_heartbeats ORDER BY last_heartbeat_at DESC LIMIT 20`)
     .all() as any[];
-  const queueDepth = db
+  const queueDepthRow = db
     .prepare(
       `SELECT
          SUM(CASE WHEN status = 'PENDING' THEN 1 ELSE 0 END) AS pending,
@@ -445,24 +583,29 @@ export function getWorkerHealthMetrics() {
     )
     .get() as any;
 
+  const queueDepth = {
+    pending: Number(queueDepthRow?.pending || 0),
+    processing: Number(queueDepthRow?.processing || 0),
+    retryWait: Number(queueDepthRow?.retry_wait || 0),
+    failedDeadLetter: Number(queueDepthRow?.failed_dead_letter || 0),
+  };
+  const mappedWorkers = workers.map(w => ({
+    workerId: String(w.worker_id),
+    status: String(w.status),
+    activeJobs: Number(w.active_jobs || 0),
+    processedCount: Number(w.processed_count || 0),
+    failedCount: Number(w.failed_count || 0),
+    retryCount: Number(w.retry_count || 0),
+    avgLatencyMs: Number(w.avg_latency_ms || 0),
+    lastHeartbeatAt: String(w.last_heartbeat_at),
+    startedAt: String(w.started_at),
+  }));
+  const summary = summarizeWorkerHealth(mappedWorkers, queueDepth);
+
   return {
-    queueDepth: {
-      pending: Number(queueDepth?.pending || 0),
-      processing: Number(queueDepth?.processing || 0),
-      retryWait: Number(queueDepth?.retry_wait || 0),
-      failedDeadLetter: Number(queueDepth?.failed_dead_letter || 0),
-    },
-    workers: workers.map(w => ({
-      workerId: String(w.worker_id),
-      status: String(w.status),
-      activeJobs: Number(w.active_jobs || 0),
-      processedCount: Number(w.processed_count || 0),
-      failedCount: Number(w.failed_count || 0),
-      retryCount: Number(w.retry_count || 0),
-      avgLatencyMs: Number(w.avg_latency_ms || 0),
-      lastHeartbeatAt: String(w.last_heartbeat_at),
-      startedAt: String(w.started_at),
-    })),
+    ...summary,
+    queueDepth,
+    workers: mappedWorkers,
   };
 }
 
@@ -501,19 +644,23 @@ export async function getWorkerHealthMetricsAsync(ctx?: ScopeContext) {
     });
   }
 
+  const mappedWorkers = workers.map((w: any) => ({
+    workerId: String(w.worker_id),
+    status: String(w.status),
+    activeJobs: Number(w.active_jobs || 0),
+    processedCount: Number(w.processed_count || 0),
+    failedCount: Number(w.failed_count || 0),
+    retryCount: Number(w.retry_count || 0),
+    avgLatencyMs: Number(w.avg_latency_ms || 0),
+    lastHeartbeatAt: String(w.last_heartbeat_at),
+    startedAt: String(w.started_at),
+  }));
+  const summary = summarizeWorkerHealth(mappedWorkers, queueDepth);
+
   return {
+    ...summary,
     queueDepth,
-    workers: workers.map((w: any) => ({
-      workerId: String(w.worker_id),
-      status: String(w.status),
-      activeJobs: Number(w.active_jobs || 0),
-      processedCount: Number(w.processed_count || 0),
-      failedCount: Number(w.failed_count || 0),
-      retryCount: Number(w.retry_count || 0),
-      avgLatencyMs: Number(w.avg_latency_ms || 0),
-      lastHeartbeatAt: String(w.last_heartbeat_at),
-      startedAt: String(w.started_at),
-    })),
+    workers: mappedWorkers,
   };
 }
 

@@ -94,6 +94,7 @@ export const BusinessUpdatesPublisherPanel: React.FC<BusinessUpdatesPublisherPan
     sms: { ready: boolean; detail: string };
   } | null>(null);
   const [selectedFunnel, setSelectedFunnel] = useState<any | null>(null);
+  const [workerHealth, setWorkerHealth] = useState<any | null>(null);
 
   // Preview, confirmation, and analytics state
   const [preview, setPreview] = useState<any | null>(null);
@@ -129,6 +130,10 @@ export const BusinessUpdatesPublisherPanel: React.FC<BusinessUpdatesPublisherPan
       .getBusinessUpdateChannelReadiness()
       .then(res => setChannelReadiness(res.readiness || null))
       .catch(() => setChannelReadiness(null));
+    api
+      .v1GetWorkerHealth()
+      .then(res => setWorkerHealth(res.workerHealth || null))
+      .catch(() => setWorkerHealth(null));
   }, [organizationId]);
 
   const buildPayload = (statusOverride?: 'DRAFT' | 'SCHEDULED') => {
@@ -352,6 +357,56 @@ export const BusinessUpdatesPublisherPanel: React.FC<BusinessUpdatesPublisherPan
             <RefreshCw size={13} /> Refresh
           </button>
         </div>
+
+        {/* Truthful Background Communication Worker Health Status */}
+        {workerHealth && (
+          <div
+            style={{
+              padding: '0.55rem 0.8rem',
+              borderRadius: 10,
+              fontSize: '0.76rem',
+              background:
+                workerHealth.workerStatus === 'WORKER_RUNNING'
+                  ? 'rgba(16,185,129,0.1)'
+                  : workerHealth.workerStatus === 'WORKER_DEGRADED'
+                    ? 'rgba(245,158,11,0.12)'
+                    : 'rgba(239,68,68,0.12)',
+              border:
+                workerHealth.workerStatus === 'WORKER_RUNNING'
+                  ? '1px solid rgba(16,185,129,0.32)'
+                  : workerHealth.workerStatus === 'WORKER_DEGRADED'
+                    ? '1px solid rgba(245,158,11,0.38)'
+                    : '1px solid rgba(239,68,68,0.38)',
+              color:
+                workerHealth.workerStatus === 'WORKER_RUNNING'
+                  ? '#6ee7b7'
+                  : workerHealth.workerStatus === 'WORKER_DEGRADED'
+                    ? '#fde68a'
+                    : '#fca5a5',
+              display: 'flex',
+              justifyContent: 'space-between',
+              alignItems: 'center',
+              flexWrap: 'wrap',
+              gap: '0.45rem',
+            }}
+          >
+            <div>
+              <strong>
+                {workerHealth.workerStatus === 'WORKER_RUNNING'
+                  ? 'Worker Running'
+                  : workerHealth.workerStatus === 'WORKER_DEGRADED'
+                    ? 'Worker Degraded'
+                    : 'Worker Not Running'}
+              </strong>{' '}
+              ({workerHealth.activeWorkers ?? 0} active) · Queue: {workerHealth.queueDepth?.pending ?? 0} pending ·{' '}
+              {workerHealth.queueDepth?.processing ?? 0} processing · {workerHealth.queueDepth?.retryWait ?? 0} retry scheduled ·{' '}
+              {workerHealth.queueDepth?.failedDeadLetter ?? 0} failed
+            </div>
+            {workerHealth.diagnosticMessage && (
+              <div style={{ fontSize: '0.72rem', opacity: 0.92 }}>{workerHealth.diagnosticMessage}</div>
+            )}
+          </div>
+        )}
 
         {error && (
           <div role="alert" style={{ padding: '0.6rem 0.8rem', borderRadius: 8, background: 'rgba(239,68,68,0.12)', border: '1px solid rgba(239,68,68,0.32)', color: '#fca5a5', fontSize: '0.82rem', display: 'flex', flexDirection: 'column', gap: '0.35rem' }}>

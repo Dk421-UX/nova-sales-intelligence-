@@ -89,9 +89,17 @@ const CUSTOMER_SAFE_TIMELINE_TYPES = new Set([
   'UPDATE_OPENED',
   'UPDATE_VIEWED',
   'UPDATE_ACKNOWLEDGED',
+  'DOCUMENT_UPLOADED',
+  'DOCUMENT_REPLACED',
+  'DOCUMENT_ACCESSED',
+  'PROJECT_CREATED',
+  'PROJECT_STATUS_CHANGED',
+  'BOOKING_CREATED',
+  'BOOKING_STATUS_CHANGED',
   'CUSTOMER_REQUEST',
   'SPACE_VISITED',
   'NOTIFICATIONS_ENABLED',
+  'PUSH_SUBSCRIBED',
   'PURCHASE_RECORDED',
   'DOCUMENT_SHARED',
   'BOOKING_CONFIRMED',
@@ -419,6 +427,11 @@ export async function buildBearerDashboard(input: {
     } catch {}
   }
 
+  const { customerDocumentService } = await import('./customerDocumentService.ts');
+  const privateDocuments = await customerDocumentService
+    .listVisibleForCustomer(input.organizationId, input.customerId)
+    .catch(() => []);
+
   const mergedUpdates = [...publishedUpdates, ...domain.updates];
   const mergedDocs = [
     ...publishedDocs,
@@ -429,10 +442,18 @@ export async function buildBearerDashboard(input: {
     relationshipStatus: input.status,
     organization: input.organization,
     profile: { displayName: input.customerName || 'Customer', city: input.city || null, preferredChannel: null, memberSince: null },
-    purchasesAndBookings: domain.purchasesAndBookings.map(({ amount: _amount, ...record }) => record),
+    // Financial privacy default: expose `amount` ONLY when authorized staff set `showAmountToCustomer = true`.
+    purchasesAndBookings: domain.purchasesAndBookings.map(record => {
+      if (record.showAmountToCustomer === true) {
+        return record;
+      }
+      const { amount: _hiddenAmount, ...safeRecord } = record;
+      return safeRecord;
+    }),
     relevantItems: domain.relevantItems,
     updates: mergedUpdates,
     authorizedDocuments: mergedDocs,
+    privateDocuments,
     communicationHistory: domain.communicationHistory,
     activityTimeline,
     vapidPublicKey: getRuntimeVapidKeys().publicKey,
@@ -475,9 +496,12 @@ export async function buildPublicSpaceOverviewForResolvedIdentity(input: {
     requiresVerification: input.requiresVerification,
     portalLoginPath: `/portal/${encodeURIComponent(organization.slug)}`,
     summaryCounts: {
-      hasPurchasesOrBookings: input.purchaseCount > 0,
+      hasPurchasesOrBookings: input.purchaseCount > 0 || dashboard.purchasesAndBookings.length > 0,
       hasAuthorizedUpdates: dashboard.updates.length > 0 || input.purchaseCount > 0,
-      hasAuthorizedDocuments: dashboard.authorizedDocuments.length > 0 || input.purchaseCount > 0,
+      hasAuthorizedDocuments:
+        dashboard.authorizedDocuments.length > 0 ||
+        (dashboard.privateDocuments?.length || 0) > 0 ||
+        input.purchaseCount > 0,
     },
     securityNotice: 'This personal link securely opens your customer space. Keep it private.',
     dashboard,

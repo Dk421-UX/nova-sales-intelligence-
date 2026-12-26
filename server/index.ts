@@ -529,11 +529,19 @@ if (process.env.NODE_ENV !== 'test' && !process.env.VERCEL) {
   attachConnectWebSocketServer(httpServer);
 
   let inProcessCommWorker: DurableCommunicationWorker | null = null;
-  if (process.env.ENABLE_IN_PROCESS_COMM_WORKER !== 'false') {
+  const rawWorkerFlag = String(process.env.ENABLE_IN_PROCESS_COMM_WORKER || '').trim().toLowerCase();
+  const disableInProcessWorker = rawWorkerFlag === 'false' || rawWorkerFlag === '0' || rawWorkerFlag === 'no';
+  if (!disableInProcessWorker) {
     inProcessCommWorker = new DurableCommunicationWorker();
     registerInProcessCommWorker(inProcessCommWorker);
     inProcessCommWorker.start();
-    console.log(`[Server] In-process durable communication worker started (${inProcessCommWorker.workerId}).`);
+    console.log(
+      `[Server] In-process durable communication worker started (${inProcessCommWorker.workerId}, ENABLE_IN_PROCESS_COMM_WORKER=${rawWorkerFlag || 'default:true'}).`
+    );
+  } else {
+    console.warn(
+      `[Server] In-process durable communication worker DISABLED (ENABLE_IN_PROCESS_COMM_WORKER=${rawWorkerFlag}). Ensure a dedicated external worker (npm run worker:comm) is running; bounded on-demand push drain remains active unless COMM_DISABLE_ONDEMAND_FALLBACK=true.`
+    );
   }
 
   let shuttingDown = false;

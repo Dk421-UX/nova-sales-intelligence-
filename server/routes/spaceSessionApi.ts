@@ -835,4 +835,136 @@ for (const [suffix, action] of [
   );
 }
 
+// Session-Authenticated Customer Private Documents & Personal QR routes (`/api/public/space-session/:orgSlug/*`)
+tenantPwaPublicRouter.get(
+  '/space-session/:orgSlug/documents',
+  rateLimit('space_session_docs_list', 60, 60_000),
+  async (req: Request, res: Response) => {
+    try {
+      const session = await requireActiveSession(req, res, false);
+      if (!session) return;
+      const { customerDocumentService } = await import('../services/relationship/customerDocumentService.ts');
+      const documents = await customerDocumentService.listVisibleForCustomer(session.organizationId, session.customerId);
+      res.setHeader('Cache-Control', 'no-store, private');
+      return res.json({ success: true, documents });
+    } catch (err) {
+      return handleSessionError(res, err, 'Unable to load shared documents.');
+    }
+  }
+);
+
+tenantPwaPublicRouter.get(
+  '/space-session/:orgSlug/documents/:documentId/download',
+  rateLimit('space_session_docs_dl', 60, 60_000),
+  async (req: Request, res: Response) => {
+    try {
+      const session = await requireActiveSession(req, res, false);
+      if (!session) return;
+      const { customerDocumentService } = await import('../services/relationship/customerDocumentService.ts');
+      const mode = String(req.query.mode || 'download') === 'view' ? 'view' : 'download';
+      const dl = await customerDocumentService.authorizeCustomerDownload({
+        organizationId: session.organizationId,
+        customerId: session.customerId,
+        documentId: String(req.params.documentId || '').trim(),
+        mode,
+      });
+      res.setHeader('Cache-Control', 'no-store, private');
+      res.setHeader('X-Content-Type-Options', 'nosniff');
+      if (req.query.format === 'json') {
+        return res.json({
+          success: true,
+          provider: dl.provider,
+          signedUrl: dl.signedUrl,
+          expiresInSeconds: dl.expiresInSeconds,
+          filename: dl.filename,
+          mimeType: dl.mimeType,
+          document: dl.document,
+        });
+      }
+      if (dl.signedUrl) {
+        return res.redirect(302, dl.signedUrl);
+      }
+      const disp = mode === 'view' ? 'inline' : 'attachment';
+      res.setHeader('Content-Type', dl.mimeType);
+      res.setHeader('Content-Disposition', `${disp}; filename="${dl.filename.replace(/["\\]/g, '_')}"`);
+      return res.status(200).send(dl.buffer);
+    } catch (err) {
+      return handleSessionError(res, err, 'Unable to access document.');
+    }
+  }
+);
+
+tenantPwaPublicRouter.get(
+  '/space-session/:orgSlug/qr/meta',
+  rateLimit('space_session_qr_meta', 60, 60_000),
+  async (req: Request, res: Response) => {
+    try {
+      const session = await requireActiveSession(req, res, false);
+      if (!session) return;
+      const { customerQrService } = await import('../services/relationship/customerQrService.ts');
+      const qr = await customerQrService.getMetadataForCustomer(session.organizationId, session.customerId);
+      res.setHeader('Cache-Control', 'no-store, private');
+      return res.json({ success: true, qr });
+    } catch (err) {
+      return handleSessionError(res, err, 'Unable to load personal QR details.');
+    }
+  }
+);
+
+tenantPwaPublicRouter.get(
+  '/space-session/:orgSlug/qr/image.png',
+  rateLimit('space_session_qr_img', 40, 60_000),
+  async (req: Request, res: Response) => {
+    try {
+      const session = await requireActiveSession(req, res, false);
+      if (!session) return;
+      const { customerQrService } = await import('../services/relationship/customerQrService.ts');
+      const download = req.query.download === '1';
+      const artifact = await customerQrService.generateQrArtifactForCustomer({
+        organizationId: session.organizationId,
+        customerId: session.customerId,
+        variant: 'qr',
+        recordDownload: download,
+      });
+      res.setHeader('Content-Type', 'image/png');
+      res.setHeader('Cache-Control', 'no-store, private');
+      res.setHeader('X-Content-Type-Options', 'nosniff');
+      if (download) {
+        res.setHeader('Content-Disposition', `attachment; filename="${artifact.filename}"`);
+      }
+      return res.status(200).send(artifact.pngBuffer);
+    } catch (err) {
+      return handleSessionError(res, err, 'Unable to generate personal QR image.');
+    }
+  }
+);
+
+tenantPwaPublicRouter.get(
+  '/space-session/:orgSlug/qr/card.png',
+  rateLimit('space_session_qr_card', 40, 60_000),
+  async (req: Request, res: Response) => {
+    try {
+      const session = await requireActiveSession(req, res, false);
+      if (!session) return;
+      const { customerQrService } = await import('../services/relationship/customerQrService.ts');
+      const download = req.query.download === '1';
+      const artifact = await customerQrService.generateQrArtifactForCustomer({
+        organizationId: session.organizationId,
+        customerId: session.customerId,
+        variant: 'card',
+        recordDownload: download,
+      });
+      res.setHeader('Content-Type', 'image/png');
+      res.setHeader('Cache-Control', 'no-store, private');
+      res.setHeader('X-Content-Type-Options', 'nosniff');
+      if (download) {
+        res.setHeader('Content-Disposition', `attachment; filename="${artifact.filename}"`);
+      }
+      return res.status(200).send(artifact.pngBuffer);
+    } catch (err) {
+      return handleSessionError(res, err, 'Unable to generate personal QR card.');
+    }
+  }
+);
+
 export { isValidUuid };

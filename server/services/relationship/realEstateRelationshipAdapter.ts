@@ -1,6 +1,7 @@
 import { getDb } from '../../db/database.ts';
 import { isPostgresEnabled } from '../../db/postgres/pool.ts';
 import { withPostgresTransaction } from '../../db/postgres/transaction.ts';
+import { customerProjectBookingService } from './customerProjectBookingService.ts';
 import {
   RelationshipCatalogDetailDto,
   RelationshipDocumentDto,
@@ -10,6 +11,53 @@ import {
   RelationshipSpaceDomainAdapter,
   RelationshipUpdateDto,
 } from './types.ts';
+
+function parsePaymentMilestonesSafe(raw: unknown, allowAmounts: boolean) {
+  let list: any[] = [];
+  if (Array.isArray(raw)) list = raw;
+  else if (typeof raw === 'string' && raw.trim()) {
+    try {
+      const parsed = JSON.parse(raw);
+      if (Array.isArray(parsed)) list = parsed;
+    } catch {}
+  }
+  return list.slice(0, 25).map((m: any, idx: number) => ({
+    id: String(m?.id || `pms_${idx + 1}`),
+    label: String(m?.label || m?.title || 'Milestone'),
+    dueDate: m?.dueDate ? String(m.dueDate) : null,
+    status: (['PAID', 'OVERDUE', 'WAIVED'].includes(String(m?.status || '').toUpperCase())
+      ? String(m.status).toUpperCase()
+      : 'PENDING') as 'PENDING' | 'PAID' | 'OVERDUE' | 'WAIVED',
+    amount: allowAmounts && m?.amount !== undefined && m?.amount !== null ? Number(m.amount) : null,
+  }));
+}
+
+function mapPurchaseRowToDto(r: any): RelationshipPurchaseDto {
+  const unitLabel = r.unit_number_raw || r.property_number_raw || r.unit_number || null;
+  const purchaseRef = r.purchase_reference ? String(r.purchase_reference) : null;
+  const showAmount = Boolean(r.show_amount_to_customer === true || r.show_amount_to_customer === 1);
+  // Fixed bug: canonical column is `transaction_status` (preserved fallback for legacy aliases)
+  const resolvedStatus = String(r.transaction_status || r.purchase_status || r.status || 'RECORDED');
+  return {
+    id: String(r.id),
+    referenceLabel: unitLabel ? `Unit ${unitLabel}` : purchaseRef || `Record ${String(r.id).slice(-6)}`,
+    purchaseReference: purchaseRef,
+    projectId: r.project_id ? String(r.project_id) : null,
+    projectOrGroupName: String(r.project_name_raw || r.project_name || 'Project'),
+    itemLabel: unitLabel ? String(unitLabel) : null,
+    category: r.property_type ? String(r.property_type) : null,
+    status: resolvedStatus,
+    purchaseDate: r.purchase_date ? String(r.purchase_date).slice(0, 10) : null,
+    amount: r.amount !== null && r.amount !== undefined ? Number(r.amount) : null,
+    currency: String(r.currency || 'INR'),
+    paymentStatus: r.payment_status ? String(r.payment_status) : null,
+    paymentMilestones: parsePaymentMilestonesSafe(r.payment_milestones_json, showAmount),
+    registrationStatus: r.registration_status ? String(r.registration_status) : null,
+    showAmountToCustomer: showAmount,
+    // STRICT PRIVACY: only `customer_notes` is customer-visible; existing `notes` remains internal-only!
+    customerNotes: r.customer_notes ? String(r.customer_notes) : null,
+  };
+}
 
 /**
  * Real-Estate implementation of RelationshipSpaceDomainAdapter.
@@ -43,19 +91,10 @@ export const realEstateRelationshipAdapter: RelationshipSpaceDomainAdapter = {
           [ctx.organizationId, ctx.customerId]
         );
         for (const r of pRes.rows) {
+          if (r.archived_at) continue;
           if (r.project_id) projectIds.add(String(r.project_id));
           if (r.property_id) propertyIds.add(String(r.property_id));
-          const unitLabel = r.unit_number_raw || r.property_number_raw || r.unit_number || null;
-          purchasesAndBookings.push({
-            id: String(r.id),
-            referenceLabel: unitLabel ? `Unit ${unitLabel}` : `Record ${String(r.id).slice(-6)}`,
-            projectOrGroupName: String(r.project_name_raw || r.project_name || 'Project'),
-            itemLabel: unitLabel ? String(unitLabel) : null,
-            category: r.property_type ? String(r.property_type) : null,
-            status: String(r.purchase_status || r.status || 'RECORDED'),
-            purchaseDate: r.purchase_date ? String(r.purchase_date) : null,
-            amount: r.amount !== null && r.amount !== undefined ? Number(r.amount) : null,
-          });
+          purchasesAndBookings.push(mapPurchaseRowToDto(r));
         }
 
         const bRes = await db.query<any>(
@@ -155,19 +194,10 @@ export const realEstateRelationshipAdapter: RelationshipSpaceDomainAdapter = {
         )
         .all(ctx.organizationId, ctx.customerId) as any[];
       for (const r of pRows) {
+        if (r.archived_at) continue;
         if (r.project_id) projectIds.add(String(r.project_id));
         if (r.property_id) propertyIds.add(String(r.property_id));
-        const unitLabel = r.unit_number_raw || r.property_number_raw || r.unit_number || null;
-        purchasesAndBookings.push({
-          id: String(r.id),
-          referenceLabel: unitLabel ? `Unit ${unitLabel}` : `Record ${String(r.id).slice(-6)}`,
-          projectOrGroupName: String(r.project_name_raw || r.project_name || 'Project'),
-          itemLabel: unitLabel ? String(unitLabel) : null,
-          category: r.property_type ? String(r.property_type) : null,
-          status: String(r.purchase_status || r.status || 'RECORDED'),
-          purchaseDate: r.purchase_date ? String(r.purchase_date) : null,
-          amount: r.amount !== null && r.amount !== undefined ? Number(r.amount) : null,
-        });
+        purchasesAndBookings.push(mapPurchaseRowToDto(r));
       }
 
       try {
@@ -271,6 +301,42 @@ export const realEstateRelationshipAdapter: RelationshipSpaceDomainAdapter = {
       } catch {
         // Connect tables optional
       }
+    }
+
+    // Merge customer-assigned projects (`customer_projects`) — enriching/replacing bare catalog cards when linked
+    try {
+      const assignedProjects = await customerProjectBookingService.listCustomerProjectsForCustomer(
+        ctx.organizationId,
+        ctx.customerId
+      );
+      const linkedCatalogIds = new Set<string>();
+      const assignedDtos: RelationshipCatalogDetailDto[] = assignedProjects.map(ap => {
+        if (ap.catalogProjectId) linkedCatalogIds.add(ap.catalogProjectId);
+        return {
+          id: ap.id,
+          catalogProjectId: ap.catalogProjectId,
+          title: ap.title,
+          groupName: ap.title,
+          description: ap.description,
+          location: ap.location,
+          city: ap.city,
+          category: ap.category,
+          status: ap.status,
+          progressPercent: ap.progressPercent,
+          startDate: ap.startDate,
+          expectedCompletionDate: ap.expectedCompletionDate,
+          milestones: ap.milestones,
+          customerNotes: ap.customerNotes,
+          media: ap.media,
+          updatedAt: ap.updatedAt,
+          attributes: {},
+        };
+      });
+      const remainingCatalog = relevantItems.filter(item => !linkedCatalogIds.has(item.id));
+      relevantItems.length = 0;
+      relevantItems.push(...assignedDtos, ...remainingCatalog);
+    } catch {
+      // Customer projects table optional during pre-0046 compatibility
     }
 
     // Build safe customer-facing milestone updates from purchases/bookings

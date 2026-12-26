@@ -264,6 +264,27 @@ export interface CustomerPushServerDiagnostics {
     notificationRead: boolean;
     displayVerifiedByOs: false;
   } | null;
+  activeTransport?: 'FCM' | 'VAPID' | 'BOTH' | 'NONE';
+  honestDeliveryStage?:
+    | 'DEVICE_NOT_REGISTERED'
+    | 'TOKEN_ACTIVE'
+    | 'QUEUED'
+    | 'PROCESSING'
+    | 'PROVIDER_ACCEPTED'
+    | 'DELIVERY_UNCONFIRMED'
+    | 'DISPLAY_REQUESTED'
+    | 'CLICKED'
+    | 'FAILED'
+    | 'SUPPRESSED';
+  worker?: {
+    workerStatus: 'WORKER_RUNNING' | 'WORKER_DEGRADED' | 'WORKER_NOT_RUNNING';
+    activeWorkers: number;
+    staleWorkers: number;
+    inProcessRunning: boolean;
+    lastHeartbeatAt: string | null;
+    queueDepth: { pending: number; processing: number; retryWait: number; failedDeadLetter: number };
+    diagnosticMessage: string | null;
+  };
   telemetry: {
     swReceivedCount: number;
     displayRequestSucceededCount: number;
@@ -1076,5 +1097,105 @@ export function playNotificationChime(): boolean {
     return true;
   } catch {
     return false;
+  }
+}
+
+export type TwelveStatePushStatus =
+  | 'Permission Required'
+  | 'Permission Denied'
+  | 'Device Not Registered'
+  | 'Token Active'
+  | 'Queued'
+  | 'Processing'
+  | 'Provider Accepted'
+  | 'Delivery Unconfirmed'
+  | 'Display Requested'
+  | 'Clicked'
+  | 'Failed'
+  | 'Suppressed';
+
+/**
+ * Resolves the exact 12-state truthful notification delivery status by combining local
+ * browser permission & registration state with backend outbox/provider/SW telemetry.
+ * Never claims Android OS display confirmation merely because a provider accepted HTTP 2xx.
+ */
+export function resolveTwelveStatePushStatus(input: {
+  permission: NotificationPermission | 'unsupported';
+  thisDeviceSubscribed: boolean;
+  server?: CustomerPushServerDiagnostics | null;
+}): {
+  status: TwelveStatePushStatus;
+  tone: 'success' | 'info' | 'warning' | 'error';
+  detail: string;
+} {
+  if (input.permission === 'denied') {
+    return {
+      status: 'Permission Denied',
+      tone: 'warning',
+      detail: 'Browser notifications are blocked in site settings. Your permanent in-app inbox still receives every update.',
+    };
+  }
+  if (input.permission === 'default') {
+    return {
+      status: 'Permission Required',
+      tone: 'info',
+      detail: 'Enable browser notifications when ready to receive updates on this device.',
+    };
+  }
+  if (input.permission === 'unsupported') {
+    return {
+      status: 'Device Not Registered',
+      tone: 'warning',
+      detail: 'This browser does not support background Web Push. Your in-app inbox remains active.',
+    };
+  }
+  if (!input.thisDeviceSubscribed) {
+    return {
+      status: 'Device Not Registered',
+      tone: 'warning',
+      detail: 'Permission is granted, but this browser does not have an active verified registration token yet. Click Re-register This Device.',
+    };
+  }
+
+  const stage = input.server?.honestDeliveryStage;
+  switch (stage) {
+    case 'CLICKED':
+      return { status: 'Clicked', tone: 'success', detail: 'Latest push notification was opened on a registered device.' };
+    case 'DISPLAY_REQUESTED':
+      return { status: 'Display Requested', tone: 'success', detail: 'Service worker requested OS notification display (actual OS rendering depends on device settings).' };
+    case 'PROVIDER_ACCEPTED':
+      return { status: 'Provider Accepted', tone: 'success', detail: 'Push service accepted delivery and service worker acknowledged receipt.' };
+    case 'DELIVERY_UNCONFIRMED':
+      return { status: 'Delivery Unconfirmed', tone: 'info', detail: 'Push provider accepted the message; OS display receipt has not been confirmed yet.' };
+    case 'PROCESSING':
+      return { status: 'Processing', tone: 'info', detail: 'Communication worker is currently dispatching this push notification.' };
+    case 'QUEUED':
+      return {
+        status: 'Queued',
+        tone: input.server?.worker?.workerStatus === 'WORKER_NOT_RUNNING' ? 'warning' : 'info',
+        detail:
+          input.server?.worker?.workerStatus === 'WORKER_NOT_RUNNING'
+            ? 'Notification is queued, but no persistent communication worker heartbeat is active.'
+            : 'Notification is queued for background delivery.',
+      };
+    case 'FAILED':
+      return {
+        status: 'Failed',
+        tone: 'error',
+        detail: input.server?.lastDeliveryError || 'Latest push delivery attempt failed; try Re-register This Device.',
+      };
+    case 'SUPPRESSED':
+      return {
+        status: 'Suppressed',
+        tone: 'warning',
+        detail: 'Push delivery was suppressed by customer preference, quiet hours, or consent policy.',
+      };
+    case 'TOKEN_ACTIVE':
+    default:
+      return {
+        status: 'Token Active',
+        tone: 'success',
+        detail: `This browser is registered (${input.server?.activeTransport || 'ACTIVE'}) and ready to receive notifications.`,
+      };
   }
 }

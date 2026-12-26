@@ -34,6 +34,7 @@ import { generateTenantIconDerivatives } from './iconGenerator.ts';
 export interface TenantPublicBrandAssets {
   logoUrl: string | null;
   logoStorageKey: string | null;
+  logoMimeType?: string | null;
   icon192Url: string | null;
   icon192StorageKey: string | null;
   icon512Url: string | null;
@@ -78,6 +79,8 @@ export interface ResolvedTenantBranding {
   maskable512Url: string;
   notificationIconUrl: string;
   badgeUrl: string;
+  logoStorageKey: string | null;
+  icon192StorageKey: string | null;
   assetVersion: string | null;
   storageProvider: 'supabase-public' | 'local-dev' | null;
   attribution: string;
@@ -389,6 +392,11 @@ function buildResolvedBranding(row: {
     maskable512Url,
     notificationIconUrl,
     badgeUrl,
+    logoStorageKey: typeof assets.logoStorageKey === 'string' && assets.logoStorageKey.trim() ? assets.logoStorageKey.trim() : null,
+    icon192StorageKey:
+      typeof assets.icon192StorageKey === 'string' && assets.icon192StorageKey.trim()
+        ? assets.icon192StorageKey.trim()
+        : null,
     assetVersion: typeof assets.assetVersion === 'string' ? assets.assetVersion : null,
     storageProvider:
       assets.storageProvider === 'supabase-public' || assets.storageProvider === 'local-dev'
@@ -628,6 +636,7 @@ export async function uploadAndPersistTenantBrandLogo(input: {
   const nextAssets: TenantPublicBrandAssets = {
     logoUrl: logoStored.publicUrl,
     logoStorageKey: logoStored.storageKey,
+    logoMimeType: logoStored.mimeType,
     icon192Url: icon192Stored.publicUrl,
     icon192StorageKey: icon192Stored.storageKey,
     icon512Url: icon512Stored.publicUrl,

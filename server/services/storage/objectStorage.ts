@@ -688,6 +688,44 @@ export function getLocalPublicTenantBrandAsset(
   return { buffer, mimeType: detected.mimeType };
 }
 
+/**
+ * Durably fetches a tenant's stored brand asset bytes (Supabase Storage `public-tenant-branding`
+ * in production, or local-dev brand asset store in dev/test). Strictly enforces tenant prefix ownership.
+ */
+export async function getPublicTenantBrandAssetBytes(
+  organizationId: string,
+  storageKey: string
+): Promise<{ buffer: Buffer; mimeType: 'image/png' | 'image/jpeg' | 'image/webp' } | null> {
+  const safeOrg = sanitizeSegment(organizationId);
+  const normalizedKey = String(storageKey || '').replace(/\\/g, '/').trim();
+  const prefix = `org/${safeOrg}/brand/`;
+  if (!normalizedKey.startsWith(prefix)) {
+    throw new Error('Cross-company brand asset access denied.');
+  }
+  const filename = normalizedKey.slice(prefix.length);
+  if (!SAFE_PUBLIC_BRAND_FILENAME_RE.test(filename)) {
+    return null;
+  }
+
+  const localAsset = getLocalPublicTenantBrandAsset(safeOrg, filename);
+  if (localAsset) return localAsset;
+
+  if (isSupabaseConfigured() && config.nodeEnv !== 'test' && process.env.BRANDING_STORAGE_DRIVER !== 'local') {
+    const supabase = getSupabaseAdmin();
+    if (supabase) {
+      const { data, error } = await supabase.storage.from(PUBLIC_TENANT_BRANDING_BUCKET).download(normalizedKey);
+      if (!error && data) {
+        const buffer = Buffer.from(await data.arrayBuffer());
+        const detected = detectValidLogoImageType(buffer);
+        if (detected) {
+          return { buffer, mimeType: detected.mimeType };
+        }
+      }
+    }
+  }
+  return null;
+}
+
 export async function deletePublicTenantBrandAsset(organizationId: string, storageKey: string): Promise<boolean> {
   const safeOrg = sanitizeSegment(organizationId);
   const normalizedKey = String(storageKey || '').replace(/\\/g, '/').trim();
@@ -710,6 +748,375 @@ export async function deletePublicTenantBrandAsset(organizationId: string, stora
       fs.unlinkSync(fullPath);
       deleted = true;
     }
+  }
+  return deleted;
+}
+
+// =========================================================================
+// PRIVATE TENANT + CUSTOMER-SCOPED DOCUMENT STORAGE (DURABLE OBJECT STORE)
+// =========================================================================
+export const PRIVATE_CUSTOMER_DOCUMENTS_BUCKET = 'tenant-customer-documents';
+export const MAX_CUSTOMER_DOCUMENT_BYTES = Math.max(
+  1 * 1024 * 1024,
+  Math.min(25 * 1024 * 1024, Number(process.env.MAX_CUSTOMER_DOCUMENT_BYTES || 10 * 1024 * 1024))
+);
+
+export type ValidatedCustomerDocType = {
+  ext: '.pdf' | '.docx' | '.xlsx' | '.png' | '.jpg' | '.webp';
+  mimeType:
+    | 'application/pdf'
+    | 'application/vnd.openxmlformats-officedocument.wordprocessingml.document'
+    | 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'
+    | 'image/png'
+    | 'image/jpeg'
+    | 'image/webp';
+};
+
+const FORBIDDEN_DOC_EXTENSIONS = new Set([
+  '.svg', '.svgz', '.html', '.htm', '.xhtml', '.xml', '.js', '.mjs', '.cjs',
+  '.ts', '.exe', '.bat', '.cmd', '.sh', '.ps1', '.dll', '.msi', '.php', '.jsp', '.asp',
+]);
+
+/**
+ * Strictly validates customer business documents by file signature (magic bytes), extension,
+ * and content sniffing. Supports PDF, DOCX, XLSX, PNG, JPEG, and WebP.
+ * Explicitly blocks SVG, HTML, scripts, and executables even if renamed with an allowed extension.
+ */
+export function detectValidCustomerDocumentType(
+  buffer: Buffer,
+  originalFilename: string,
+  declaredMime?: string | null
+): ValidatedCustomerDocType | null {
+  if (!buffer || buffer.length < 8) return null;
+  const ext = path.extname(String(originalFilename || '')).toLowerCase();
+  if (FORBIDDEN_DOC_EXTENSIONS.has(ext)) return null;
+
+  const mimeLower = String(declaredMime || '').trim().toLowerCase();
+  if (/svg|html|javascript|ecmascript|x-msdownload|x-executable|x-sh/.test(mimeLower)) {
+    return null;
+  }
+
+  // Block text-based HTML/SVG/script payloads regardless of extension
+  const headText = buffer.subarray(0, Math.min(512, buffer.length)).toString('utf8').trimStart().toLowerCase();
+  if (
+    headText.startsWith('<!doctype html') ||
+    headText.startsWith('<html') ||
+    headText.startsWith('<svg') ||
+    headText.startsWith('<?xml') && headText.includes('<svg') ||
+    headText.startsWith('<script') ||
+    headText.startsWith('#!')
+  ) {
+    return null;
+  }
+
+  // 1. PDF: %PDF-
+  if (
+    buffer[0] === 0x25 &&
+    buffer[1] === 0x50 &&
+    buffer[2] === 0x44 &&
+    buffer[3] === 0x46 &&
+    buffer[4] === 0x2d
+  ) {
+    if (ext && ext !== '.pdf') return null;
+    return { ext: '.pdf', mimeType: 'application/pdf' };
+  }
+
+  // 2. Raster images (PNG / JPEG / WebP)
+  const img = detectValidLogoImageType(buffer);
+  if (img) {
+    if (ext && ext !== img.ext && !(img.ext === '.jpg' && ext === '.jpeg')) return null;
+    return img;
+  }
+
+  // 3. OOXML Office containers (DOCX / XLSX): ZIP magic bytes PK\x03\x04 + expected extension
+  const isZip =
+    buffer[0] === 0x50 &&
+    buffer[1] === 0x4b &&
+    (buffer[2] === 0x03 || buffer[2] === 0x05) &&
+    (buffer[3] === 0x04 || buffer[3] === 0x06);
+  if (isZip) {
+    // Reject PE/ELF/script spoofed inside wrong extension; require explicit .docx or .xlsx
+    if (ext === '.docx' || mimeLower === 'application/vnd.openxmlformats-officedocument.wordprocessingml.document') {
+      if (ext && ext !== '.docx') return null;
+      return {
+        ext: '.docx',
+        mimeType: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+      };
+    }
+    if (ext === '.xlsx' || mimeLower === 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet') {
+      if (ext && ext !== '.xlsx') return null;
+      return {
+        ext: '.xlsx',
+        mimeType: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+      };
+    }
+  }
+
+  return null;
+}
+
+export function assertCustomerDocumentKeyBelongsToCustomer(
+  organizationId: string,
+  customerId: string,
+  storageKey: string
+): string {
+  const normalizedKey = String(storageKey || '').replace(/\\/g, '/').trim();
+  if (
+    !normalizedKey ||
+    normalizedKey.startsWith('/') ||
+    normalizedKey.includes('\0') ||
+    normalizedKey.split('/').some(seg => seg === '..' || seg === '.')
+  ) {
+    throw new Error('Invalid customer document storage key.');
+  }
+  const safeOrg = sanitizeSegment(organizationId);
+  const safeCust = sanitizeSegment(customerId);
+  const expectedPrefix = `org/${safeOrg}/customers/${safeCust}/documents/`;
+  if (!normalizedKey.startsWith(expectedPrefix)) {
+    throw new Error('Cross-customer or cross-tenant document storage access denied.');
+  }
+  return normalizedKey;
+}
+
+async function ensurePrivateCustomerDocumentsBucket(): Promise<boolean> {
+  if (!isSupabaseConfigured()) return false;
+  const supabase = getSupabaseAdmin();
+  if (!supabase) return false;
+  const { data: buckets, error } = await supabase.storage.listBuckets();
+  if (error) {
+    throw new Error(`Unable to inspect Supabase document storage buckets: ${error.message}`);
+  }
+  if (!(buckets || []).some(b => b.name === PRIVATE_CUSTOMER_DOCUMENTS_BUCKET)) {
+    const { error: createErr } = await supabase.storage.createBucket(PRIVATE_CUSTOMER_DOCUMENTS_BUCKET, {
+      public: false,
+      fileSizeLimit: MAX_CUSTOMER_DOCUMENT_BYTES,
+      allowedMimeTypes: [
+        'application/pdf',
+        'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+        'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+        'image/png',
+        'image/jpeg',
+        'image/webp',
+      ],
+    });
+    if (createErr && !createErr.message?.toLowerCase().includes('already exists')) {
+      throw new Error(`Unable to provision private customer documents bucket: ${createErr.message}`);
+    }
+  }
+  return true;
+}
+
+/**
+ * Persists a validated private customer document under `tenant-customer-documents` (`public: false`).
+ * STRICT PRODUCTION GUARANTEE: never falls back silently to ephemeral Render disk in production.
+ */
+export async function putPrivateCustomerDocument(input: {
+  organizationId: string;
+  customerId: string;
+  documentId: string;
+  originalFilename: string;
+  buffer: Buffer;
+  declaredMime?: string | null;
+}): Promise<StoredObjectDescriptor & { ext: ValidatedCustomerDocType['ext'] }> {
+  if (!input.buffer || input.buffer.length === 0) {
+    throw new Error('Uploaded document file is empty.');
+  }
+  if (input.buffer.length > MAX_CUSTOMER_DOCUMENT_BYTES) {
+    throw new Error(
+      `Document exceeds maximum allowed size of ${Math.round(MAX_CUSTOMER_DOCUMENT_BYTES / (1024 * 1024))} MB.`
+    );
+  }
+  const detected = detectValidCustomerDocumentType(input.buffer, input.originalFilename, input.declaredMime);
+  if (!detected) {
+    throw new Error(
+      'Unsupported or unsafe document format. Allowed formats: PDF, DOCX, XLSX, PNG, JPEG, and WebP (SVG, HTML, and executables are blocked).'
+    );
+  }
+
+  const safeOrg = sanitizeSegment(input.organizationId);
+  const safeCust = sanitizeSegment(input.customerId);
+  const safeDoc = sanitizeSegment(input.documentId);
+  const sha256 = crypto.createHash('sha256').update(input.buffer).digest('hex');
+  const storageKey = `org/${safeOrg}/customers/${safeCust}/documents/${safeDoc}-${sha256.slice(0, 16)}${detected.ext}`;
+  assertCustomerDocumentKeyBelongsToCustomer(input.organizationId, input.customerId, storageKey);
+
+  const explicitLocalDriver = process.env.CUSTOMER_DOCS_STORAGE_DRIVER === 'local';
+  const runtimeEnv = String(process.env.NODE_ENV || config.nodeEnv || 'development').toLowerCase();
+  const requireDurableStore = runtimeEnv === 'production' && !explicitLocalDriver;
+  const shouldUseSupabase = isSupabaseConfigured() && runtimeEnv !== 'test' && !explicitLocalDriver;
+
+  if (shouldUseSupabase) {
+    const supabase = getSupabaseAdmin();
+    if (!supabase) {
+      if (requireDurableStore) {
+        throw new Error('Durable private document storage client is unavailable in production.');
+      }
+    } else {
+      try {
+        let uploadRes = await supabase.storage
+          .from(PRIVATE_CUSTOMER_DOCUMENTS_BUCKET)
+          .upload(storageKey, input.buffer, {
+            contentType: detected.mimeType,
+            cacheControl: '0',
+            upsert: false,
+          });
+        if (uploadRes.error && /not found|does not exist/i.test(uploadRes.error.message || '')) {
+          await ensurePrivateCustomerDocumentsBucket();
+          uploadRes = await supabase.storage
+            .from(PRIVATE_CUSTOMER_DOCUMENTS_BUCKET)
+            .upload(storageKey, input.buffer, {
+              contentType: detected.mimeType,
+              cacheControl: '0',
+              upsert: false,
+            });
+        }
+        if (uploadRes.error) {
+          throw new Error(`Supabase private document upload failed: ${uploadRes.error.message}`);
+        }
+        return {
+          provider: 'supabase',
+          bucket: PRIVATE_CUSTOMER_DOCUMENTS_BUCKET,
+          storageKey,
+          sizeBytes: input.buffer.length,
+          sha256,
+          mimeType: detected.mimeType,
+          ext: detected.ext,
+        };
+      } catch (err: any) {
+        if (requireDurableStore) {
+          throw new Error(
+            `Durable private document storage unavailable (${err?.message || 'Supabase Storage error'}). Refusing ephemeral local disk storage in production.`
+          );
+        }
+        console.warn(
+          '[ObjectStorage] Supabase private document storage unavailable in non-production; using local-private store:',
+          err?.message || err
+        );
+      }
+    }
+  } else if (requireDurableStore) {
+    throw new Error(
+      'Durable private document storage (SUPABASE_URL + SUPABASE_SERVICE_ROLE_KEY) is required in production.'
+    );
+  }
+
+  const fullPath = resolveLocalPrivatePath(storageKey);
+  fs.mkdirSync(path.dirname(fullPath), { recursive: true });
+  fs.writeFileSync(fullPath, input.buffer, { mode: 0o600 });
+
+  return {
+    provider: 'local-private',
+    bucket: PRIVATE_CUSTOMER_DOCUMENTS_BUCKET,
+    storageKey,
+    sizeBytes: input.buffer.length,
+    sha256,
+    mimeType: detected.mimeType,
+    ext: detected.ext,
+  };
+}
+
+/**
+ * Generates a short-lived signed download URL from Supabase Storage (`tenant-customer-documents`)
+ * when backed by Supabase, or returns `{ provider: 'local-private', signedUrl: null }` so the
+ * backend streams bytes directly through the authorized route in dev/test.
+ */
+export async function createSignedCustomerDocumentDownloadUrl(input: {
+  organizationId: string;
+  customerId: string;
+  storageKey: string;
+  downloadFilename?: string;
+  ttlSeconds?: number;
+}): Promise<{ provider: 'supabase' | 'local-private'; signedUrl: string | null; expiresInSeconds: number }> {
+  const safeKey = assertCustomerDocumentKeyBelongsToCustomer(
+    input.organizationId,
+    input.customerId,
+    input.storageKey
+  );
+  const boundedTtl = Math.max(15, Math.min(180, Math.floor(input.ttlSeconds ?? 60)));
+  const explicitLocalDriver = process.env.CUSTOMER_DOCS_STORAGE_DRIVER === 'local';
+  const useSupabase = isSupabaseConfigured() && config.nodeEnv !== 'test' && !explicitLocalDriver;
+
+  if (useSupabase && !fs.existsSync(resolveLocalPrivatePath(safeKey))) {
+    const supabase = getSupabaseAdmin();
+    if (supabase) {
+      const { data, error } = await supabase.storage
+        .from(PRIVATE_CUSTOMER_DOCUMENTS_BUCKET)
+        .createSignedUrl(safeKey, boundedTtl, {
+          download: input.downloadFilename ? sanitizeSegment(input.downloadFilename, 'document') : true,
+        });
+      if (error || !data?.signedUrl) {
+        throw new Error(`Failed to create signed document download URL: ${error?.message || 'empty URL'}`);
+      }
+      return {
+        provider: 'supabase',
+        signedUrl: data.signedUrl,
+        expiresInSeconds: boundedTtl,
+      };
+    }
+  }
+
+  return {
+    provider: 'local-private',
+    signedUrl: null,
+    expiresInSeconds: boundedTtl,
+  };
+}
+
+export async function getPrivateCustomerDocumentBuffer(input: {
+  organizationId: string;
+  customerId: string;
+  storageKey: string;
+}): Promise<Buffer> {
+  const safeKey = assertCustomerDocumentKeyBelongsToCustomer(
+    input.organizationId,
+    input.customerId,
+    input.storageKey
+  );
+  const fullPath = resolveLocalPrivatePath(safeKey);
+  if (fs.existsSync(fullPath)) {
+    return fs.readFileSync(fullPath);
+  }
+  const explicitLocalDriver = process.env.CUSTOMER_DOCS_STORAGE_DRIVER === 'local';
+  if (isSupabaseConfigured() && config.nodeEnv !== 'test' && !explicitLocalDriver) {
+    const supabase = getSupabaseAdmin();
+    if (supabase) {
+      const { data, error } = await supabase.storage
+        .from(PRIVATE_CUSTOMER_DOCUMENTS_BUCKET)
+        .download(safeKey);
+      if (!error && data) {
+        return Buffer.from(await data.arrayBuffer());
+      }
+      if (error) {
+        throw new Error(`Failed to download private customer document: ${error.message}`);
+      }
+    }
+  }
+  throw new Error('Private customer document object not found.');
+}
+
+export async function deletePrivateCustomerDocument(input: {
+  organizationId: string;
+  customerId: string;
+  storageKey: string;
+}): Promise<boolean> {
+  const safeKey = assertCustomerDocumentKeyBelongsToCustomer(
+    input.organizationId,
+    input.customerId,
+    input.storageKey
+  );
+  let deleted = false;
+  const explicitLocalDriver = process.env.CUSTOMER_DOCS_STORAGE_DRIVER === 'local';
+  if (isSupabaseConfigured() && config.nodeEnv !== 'test' && !explicitLocalDriver) {
+    const supabase = getSupabaseAdmin();
+    if (supabase) {
+      const { error } = await supabase.storage.from(PRIVATE_CUSTOMER_DOCUMENTS_BUCKET).remove([safeKey]);
+      if (!error) deleted = true;
+    }
+  }
+  const fullPath = resolveLocalPrivatePath(safeKey);
+  if (fs.existsSync(fullPath)) {
+    fs.unlinkSync(fullPath);
+    deleted = true;
   }
   return deleted;
 }

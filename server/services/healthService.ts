@@ -1,9 +1,9 @@
 import { getDb } from '../db/database.ts';
 import { getPostgresHealth, isPostgresEnabled } from '../db/postgres/index.ts';
-import { getSupabase, getSupabaseAdmin, isSupabaseConfigured } from '../db/supabaseClient.ts';
-import { checkStorageHealth } from './storageService.ts';
+import { diagnoseSupabaseConfiguration, getSupabase, getSupabaseAdmin, isSupabaseConfigured } from '../db/supabaseClient.ts';
+import { checkStorageHealth, StorageHealthReport } from './storageService.ts';
 import { isMasterEncryptionKeyConfigured } from './communications/providers/credentialVault.ts';
-import { getWorkerHealthMetricsAsync, isInProcessCommWorkerRunning } from '../workers/commWorker.ts';
+import { getWorkerHealthMetricsAsync, isInProcessCommWorkerRunning, WorkerOperationalStatus } from '../workers/commWorker.ts';
 import { config } from '../config.ts';
 
 export interface HealthReport {
@@ -22,12 +22,7 @@ export interface HealthReport {
     ephemeralSaasSqliteRisk?: boolean;
     persistenceSummary?: string;
   };
-  storage: {
-    configured: boolean;
-    healthy: boolean;
-    bucket: string;
-    error?: string;
-  };
+  storage: StorageHealthReport;
   inventory: {
     projectCount: number;
     publishedPropertyCount: number;
@@ -43,7 +38,13 @@ export interface HealthReport {
   communications: {
     masterEncryptionKeyConfigured: boolean;
     executionWorkerMode: 'on_demand_tick' | 'in_process_durable' | 'external_durable_worker';
+    workerStatus: WorkerOperationalStatus;
     activeWorkers: number;
+    staleWorkers: number;
+    inProcessRunning: boolean;
+    lastHeartbeatAt: string | null;
+    onDemandFallbackAvailable: boolean;
+    diagnosticMessage: string | null;
   };
   officialWebsite: {
     url: string;
@@ -56,16 +57,19 @@ export async function getSystemHealth(): Promise<HealthReport> {
   if (isPostgresEnabled()) {
     const pgHealth = await getPostgresHealth({ bypassCache: true });
     const storageHealth = await checkStorageHealth();
+    const supaDiag = diagnoseSupabaseConfiguration();
     const workerMetrics = pgHealth.healthy ? await getWorkerHealthMetricsAsync().catch(() => null) : null;
-    const activeWorkers = (workerMetrics?.workers || []).filter(w => w.status === 'RUNNING').length;
+    const activeWorkers = workerMetrics?.activeWorkers ?? 0;
+    const staleWorkers = workerMetrics?.staleWorkers ?? 0;
+    const inProcessRunning = isInProcessCommWorkerRunning();
+    const workerStatus: WorkerOperationalStatus = workerMetrics?.workerStatus ?? (inProcessRunning ? 'WORKER_DEGRADED' : 'WORKER_NOT_RUNNING');
     const aiConfigured = Boolean(config.aiApiKey);
-    const inProcessWorker = isInProcessCommWorkerRunning() || process.env.ENABLE_IN_PROCESS_COMM_WORKER === 'true';
     return {
       // PostgreSQL is mandatory for the service; storage is an optional
       // readiness dependency but is required for uploads/reports. Keep the
       // service distinguishable from an outage while making degraded storage
       // visible to monitoring instead of reporting an unconditional healthy.
-      status: !pgHealth.healthy ? 'error' : storageHealth.healthy ? 'healthy' : 'degraded',
+      status: !pgHealth.healthy ? 'error' : storageHealth.healthy && workerStatus === 'WORKER_RUNNING' ? 'healthy' : 'degraded',
       timestamp: new Date().toISOString(),
       database: {
         provider: 'POSTGRESQL',
@@ -73,7 +77,7 @@ export async function getSystemHealth(): Promise<HealthReport> {
         diagnosticCode: pgHealth.diagnosticCode,
         error: pgHealth.healthy ? undefined : (config.nodeEnv === 'production' ? pgHealth.diagnosticCode || 'DATABASE_ERROR' : pgHealth.error),
         supabaseConfigured: isSupabaseConfigured(),
-        supabaseReachable: false,
+        supabaseReachable: storageHealth.healthy || supaDiag.diagnosticCode === 'OK' && !storageHealth.error,
         supabaseTablesReady: pgHealth.healthy,
         schemaHealthy: pgHealth.healthy,
         sqliteProductionFallback: false,
@@ -95,8 +99,19 @@ export async function getSystemHealth(): Promise<HealthReport> {
       },
       communications: {
         masterEncryptionKeyConfigured: isMasterEncryptionKeyConfigured(),
-        executionWorkerMode: inProcessWorker ? 'in_process_durable' : activeWorkers > 0 ? 'external_durable_worker' : 'on_demand_tick',
+        // Truthful execution mode: NEVER report 'in_process_durable' merely because an env var is set.
+        executionWorkerMode: inProcessRunning
+          ? 'in_process_durable'
+          : activeWorkers > 0
+            ? 'external_durable_worker'
+            : 'on_demand_tick',
+        workerStatus,
         activeWorkers,
+        staleWorkers,
+        inProcessRunning,
+        lastHeartbeatAt: workerMetrics?.lastHeartbeatAt ?? null,
+        onDemandFallbackAvailable: workerMetrics?.onDemandFallbackAvailable ?? process.env.COMM_DISABLE_ONDEMAND_FALLBACK !== 'true',
+        diagnosticMessage: workerMetrics?.diagnosticMessage ?? null,
       },
       officialWebsite: {
         url: config.officialWebsiteUrl,
@@ -159,8 +174,10 @@ export async function getSystemHealth(): Promise<HealthReport> {
   const aiConfigured = Boolean(config.aiApiKey);
 
   const workerMetrics = await getWorkerHealthMetricsAsync().catch(() => null);
-  const activeWorkers = (workerMetrics?.workers || []).filter(w => w.status === 'RUNNING').length;
-  const inProcessWorker = isInProcessCommWorkerRunning() || process.env.ENABLE_IN_PROCESS_COMM_WORKER === 'true';
+  const activeWorkers = workerMetrics?.activeWorkers ?? 0;
+  const staleWorkers = workerMetrics?.staleWorkers ?? 0;
+  const inProcessRunning = isInProcessCommWorkerRunning();
+  const workerStatus: WorkerOperationalStatus = workerMetrics?.workerStatus ?? (inProcessRunning ? 'WORKER_DEGRADED' : 'WORKER_NOT_RUNNING');
 
   return {
     status: isHealthy ? (publishedPropertyCount > 0 ? 'healthy' : 'degraded') : 'error',
@@ -194,8 +211,14 @@ export async function getSystemHealth(): Promise<HealthReport> {
     },
     communications: {
       masterEncryptionKeyConfigured: isMasterEncryptionKeyConfigured(),
-      executionWorkerMode: inProcessWorker ? 'in_process_durable' : activeWorkers > 0 ? 'external_durable_worker' : 'on_demand_tick',
+      executionWorkerMode: inProcessRunning ? 'in_process_durable' : activeWorkers > 0 ? 'external_durable_worker' : 'on_demand_tick',
+      workerStatus,
       activeWorkers,
+      staleWorkers,
+      inProcessRunning,
+      lastHeartbeatAt: workerMetrics?.lastHeartbeatAt ?? null,
+      onDemandFallbackAvailable: workerMetrics?.onDemandFallbackAvailable ?? process.env.COMM_DISABLE_ONDEMAND_FALLBACK !== 'true',
+      diagnosticMessage: workerMetrics?.diagnosticMessage ?? null,
     },
     officialWebsite: {
       url: config.officialWebsiteUrl,

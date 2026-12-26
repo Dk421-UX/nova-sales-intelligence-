@@ -349,8 +349,11 @@ self.addEventListener('push', event => {
       let matchesSpace = false;
       try {
         const parsedClient = new URL(client.url);
-        const isCustomerSpaceTab = parsedClient.pathname.startsWith('/r/');
-        const exactPathMatch = targetPathname.startsWith('/r/') && parsedClient.pathname === targetPathname;
+        const isCustomerSpaceTab =
+          parsedClient.pathname.startsWith('/r/') || parsedClient.pathname.startsWith('/s/');
+        const exactPathMatch =
+          (targetPathname.startsWith('/r/') || targetPathname.startsWith('/s/')) &&
+          parsedClient.pathname === targetPathname;
         if (
           parsedClient.origin === self.location.origin &&
           (exactPathMatch || (isCustomerPushLaunch && isCustomerSpaceTab)) &&
@@ -431,7 +434,12 @@ self.addEventListener('notificationclick', event => {
           if (!sameOriginClient && 'focus' in client) {
             sameOriginClient = client;
           }
-          if (parsedClient.pathname === targetPathname && 'focus' in client) {
+          if (
+            (parsedClient.pathname === targetPathname ||
+              (targetPathname === '/api/public/push-open' &&
+                (parsedClient.pathname.startsWith('/s/') || parsedClient.pathname.startsWith('/r/')))) &&
+            'focus' in client
+          ) {
             exactPathClient = client;
             break;
           }
