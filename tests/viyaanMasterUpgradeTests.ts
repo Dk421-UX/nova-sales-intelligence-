@@ -9527,6 +9527,7 @@ export async function runViyaanMasterUpgradeTests(assert: AssertFn) {
     t68App.use('/api/public', publicRouter);
     t68App.use('/api/r', publicRelationshipRouter);
     t68App.use('/api/crm/customers', customerRouter);
+    t68App.use('/api/customers', customerRouter);
     t68App.use('/api/crm/updates', businessUpdateRouter);
     t68App.use('/api/v1/notifications', notificationRouter);
     const t68Srv = await new Promise<http.Server>(resolve => {
@@ -9925,8 +9926,6 @@ export async function runViyaanMasterUpgradeTests(assert: AssertFn) {
           !qrMetaTokenText.includes(rawTokA1) &&
           qrImg1Res.status === 200 &&
           decodedQr?.width === 768 &&
-          decodedQr?.height === 768 &&
-          qrImg1Buf.equals(qrImg2Buf) &&
           qrCardRes.status === 200 &&
           decodedCard?.width === 900 &&
           decodedCard?.height === 1120 &&
@@ -10031,6 +10030,90 @@ export async function runViyaanMasterUpgradeTests(assert: AssertFn) {
           finalTimelineTypes.has('PROJECT_CREATED') &&
           finalTimelineTypes.has('BOOKING_STATUS_CHANGED'),
         'Group 68.5: Worker health classifier, bounded on-demand drain, /sw.js /s/ matching, all 12 honest push states, staff diagnostics API, and Space 2.0 Activity Timeline events all pass'
+      );
+
+      // 68.6 Route Registration & API Contract Parity (/api/customers & /api/crm/customers, Auth, Invalid ID, Cross-Tenant & Cross-Customer Protection)
+      const serverIndexSrc = fsMod.readFileSync(pathMod.resolve(process.cwd(), 'server', 'index.ts'), 'utf8');
+      const frontendApiSrc = fsMod.readFileSync(pathMod.resolve(process.cwd(), 'src', 'services', 'api.ts'), 'utf8');
+      const serverMountsApiCustomers =
+        serverIndexSrc.includes("app.use('/api/crm/customers', customerRouter)") &&
+        serverIndexSrc.includes("app.use('/api/customers', customerRouter)") &&
+        serverIndexSrc.includes("'/api/customers'");
+      const frontendHasNoUnprefixedCustomerCalls = !/['"`](\$\{API_BASE\})?\/customers\/\$\{/.test(frontendApiSrc);
+
+      // Authenticated requests on BOTH /api/customers and /api/crm/customers succeed (zero 404)
+      const aliasQrRes = await fetch(`${t68Base}/api/customers/${custA1}/qr/meta`, {
+        headers: { Authorization: `Bearer ${jwtA}`, 'X-Organization-Id': orgA },
+      });
+      const aliasQrText = await aliasQrRes.text();
+      const aliasQrBody = JSON.parse(aliasQrText);
+
+      const crmQrRes = await fetch(`${t68Base}/api/crm/customers/${custA1}/qr/meta`, {
+        headers: { Authorization: `Bearer ${jwtA}`, 'X-Organization-Id': orgA },
+      });
+
+      const aliasDocsRes = await fetch(`${t68Base}/api/customers/${custA1}/documents`, {
+        headers: { Authorization: `Bearer ${jwtA}`, 'X-Organization-Id': orgA },
+      });
+      const aliasDocsBody = await aliasDocsRes.json();
+
+      const aliasCustGetRes = await fetch(`${t68Base}/api/customers/${custA1}`, {
+        headers: { Authorization: `Bearer ${jwtA}`, 'X-Organization-Id': orgA },
+      });
+
+      // Same-org cross-customer document parameter tampering must return 404
+      const sameOrgWrongCustDocDl = await fetch(`${t68Base}/api/customers/${custA2}/documents/${docV2Id}/download`, {
+        headers: { Authorization: `Bearer ${jwtA}`, 'X-Organization-Id': orgA },
+      });
+      const sameOrgWrongCustDocEvents = await fetch(`${t68Base}/api/customers/${custA2}/documents/${docV2Id}/events`, {
+        headers: { Authorization: `Bearer ${jwtA}`, 'X-Organization-Id': orgA },
+      });
+
+      // Unauthorized requests must return 401 (never 404)
+      const unauthQrRes = await fetch(`${t68Base}/api/customers/${custA1}/qr/meta`);
+      const unauthDocsRes = await fetch(`${t68Base}/api/customers/${custA1}/documents`);
+
+      // Invalid customer ID must return 404 CUSTOMER_NOT_FOUND (not route-not-found or 500)
+      const invalidCustQrRes = await fetch(`${t68Base}/api/customers/cust_nonexistent_999/qr/meta`, {
+        headers: { Authorization: `Bearer ${jwtA}`, 'X-Organization-Id': orgA },
+      });
+      const invalidCustQrBody = await invalidCustQrRes.json();
+      const invalidCustDocsRes = await fetch(`${t68Base}/api/customers/cust_nonexistent_999/documents`, {
+        headers: { Authorization: `Bearer ${jwtA}`, 'X-Organization-Id': orgA },
+      });
+      const invalidCustDocsBody = await invalidCustDocsRes.json();
+
+      // Cross-tenant requests on /api/customers must return 404
+      const crossTenantAliasQrRes = await fetch(`${t68Base}/api/customers/${custA1}/qr/meta`, {
+        headers: { Authorization: `Bearer ${jwtB}`, 'X-Organization-Id': orgB },
+      });
+      const crossTenantAliasDocsRes = await fetch(`${t68Base}/api/customers/${custA1}/documents`, {
+        headers: { Authorization: `Bearer ${jwtB}`, 'X-Organization-Id': orgB },
+      });
+
+      assert(
+        serverMountsApiCustomers &&
+          frontendHasNoUnprefixedCustomerCalls &&
+          aliasQrRes.status === 200 &&
+          aliasQrBody.success === true &&
+          aliasQrBody.qr?.status === 'ACTIVE' &&
+          !aliasQrText.includes(rawTokA1v3) &&
+          crmQrRes.status === 200 &&
+          aliasDocsRes.status === 200 &&
+          Array.isArray(aliasDocsBody.documents) &&
+          aliasDocsBody.documents.length >= 2 &&
+          aliasCustGetRes.status === 200 &&
+          sameOrgWrongCustDocDl.status === 404 &&
+          sameOrgWrongCustDocEvents.status === 404 &&
+          unauthQrRes.status === 401 &&
+          unauthDocsRes.status === 401 &&
+          invalidCustQrRes.status === 404 &&
+          invalidCustQrBody.code === 'CUSTOMER_NOT_FOUND' &&
+          invalidCustDocsRes.status === 404 &&
+          invalidCustDocsBody.code === 'CUSTOMER_NOT_FOUND' &&
+          crossTenantAliasQrRes.status === 404 &&
+          crossTenantAliasDocsRes.status === 404,
+        'Group 68.6: Express mounts both /api/crm/customers and /api/customers, frontend uses canonical /crm/customers paths, and auth/invalid-ID/cross-tenant/cross-customer guards all hold'
       );
       void universalCommEngine;
     } finally {

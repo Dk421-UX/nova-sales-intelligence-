@@ -359,6 +359,7 @@ app.use(
     '/public',
     '/api/crm',
     '/crm',
+    '/api/customers',
     '/api/ai',
     '/ai',
     '/api/connect',
@@ -385,6 +386,7 @@ app.use('/crm/ingestion', ingestionRouter);
 
 app.use('/api/crm/customers', customerRouter);
 app.use('/crm/customers', customerRouter);
+app.use('/api/customers', customerRouter);
 
 app.use('/api/crm/quality', qualityRouter);
 app.use('/crm/quality', qualityRouter);

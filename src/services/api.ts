@@ -4316,7 +4316,7 @@ export const api = {
   // --- Customer Relationship Space 2.0: Staff Documents, Projects, Bookings, QR ---
   async listCustomerDocuments(customerId: string) {
     return request<{ success: boolean; documents: any[] }>(
-      `/customers/${encodeURIComponent(customerId)}/documents`,
+      `/crm/customers/${encodeURIComponent(customerId)}/documents`,
       { headers: getCrmHeaders() },
       'Failed to load customer documents.'
     );
@@ -4344,7 +4344,7 @@ export const api = {
     if (payload.bookingId) fd.append('bookingId', payload.bookingId);
     fd.append('notifyCustomer', String(payload.notifyCustomer !== false));
     return request<{ success: boolean; document: any }>(
-      `/customers/${encodeURIComponent(customerId)}/documents`,
+      `/crm/customers/${encodeURIComponent(customerId)}/documents`,
       { method: 'POST', headers: getCrmHeaders(), body: fd },
       'Failed to upload customer document.'
     );
@@ -4369,14 +4369,14 @@ export const api = {
     if (payload.expiresAt !== undefined) fd.append('expiresAt', payload.expiresAt || '');
     fd.append('notifyCustomer', String(payload.notifyCustomer !== false));
     return request<{ success: boolean; document: any }>(
-      `/customers/${encodeURIComponent(customerId)}/documents/${encodeURIComponent(documentId)}/replace`,
+      `/crm/customers/${encodeURIComponent(customerId)}/documents/${encodeURIComponent(documentId)}/replace`,
       { method: 'POST', headers: getCrmHeaders(), body: fd },
       'Failed to replace customer document.'
     );
   },
   async revokeCustomerDocument(customerId: string, documentId: string, reason?: string) {
     return request<{ success: boolean; document: any }>(
-      `/customers/${encodeURIComponent(customerId)}/documents/${encodeURIComponent(documentId)}/revoke`,
+      `/crm/customers/${encodeURIComponent(customerId)}/documents/${encodeURIComponent(documentId)}/revoke`,
       {
         method: 'POST',
         headers: getCrmHeaders({ 'Content-Type': 'application/json' }),
@@ -4387,14 +4387,14 @@ export const api = {
   },
   async listCustomerDocumentEvents(customerId: string, documentId: string) {
     return request<{ success: boolean; events: any[] }>(
-      `/customers/${encodeURIComponent(customerId)}/documents/${encodeURIComponent(documentId)}/events`,
+      `/crm/customers/${encodeURIComponent(customerId)}/documents/${encodeURIComponent(documentId)}/events`,
       { headers: getCrmHeaders() },
       'Failed to load document access history.'
     );
   },
   async downloadStaffCustomerDocument(customerId: string, documentId: string): Promise<{ blob?: Blob; signedUrl?: string; filename: string }> {
     const res = await fetch(
-      `${API_BASE}/customers/${encodeURIComponent(customerId)}/documents/${encodeURIComponent(documentId)}/download?format=json`,
+      `${API_BASE}/crm/customers/${encodeURIComponent(customerId)}/documents/${encodeURIComponent(documentId)}/download?format=json`,
       { headers: getCrmHeaders(), credentials: 'include' }
     );
     if (!res.ok) {
@@ -4415,21 +4415,21 @@ export const api = {
 
   async listCustomerProjects(customerId: string) {
     return request<{ success: boolean; projects: any[] }>(
-      `/customers/${encodeURIComponent(customerId)}/projects`,
+      `/crm/customers/${encodeURIComponent(customerId)}/projects`,
       { headers: getCrmHeaders() },
       'Failed to load customer projects.'
     );
   },
   async createCustomerProject(customerId: string, payload: any) {
     return request<{ success: boolean; project: any }>(
-      `/customers/${encodeURIComponent(customerId)}/projects`,
+      `/crm/customers/${encodeURIComponent(customerId)}/projects`,
       { method: 'POST', headers: getCrmHeaders({ 'Content-Type': 'application/json' }), body: JSON.stringify(payload) },
       'Failed to create customer project.'
     );
   },
   async updateCustomerProject(customerId: string, projectId: string, payload: any) {
     return request<{ success: boolean; project: any }>(
-      `/customers/${encodeURIComponent(customerId)}/projects/${encodeURIComponent(projectId)}`,
+      `/crm/customers/${encodeURIComponent(customerId)}/projects/${encodeURIComponent(projectId)}`,
       { method: 'PATCH', headers: getCrmHeaders({ 'Content-Type': 'application/json' }), body: JSON.stringify(payload) },
       'Failed to update customer project.'
     );
@@ -4437,21 +4437,21 @@ export const api = {
 
   async listCustomerBookings(customerId: string) {
     return request<{ success: boolean; bookings: any[] }>(
-      `/customers/${encodeURIComponent(customerId)}/bookings`,
+      `/crm/customers/${encodeURIComponent(customerId)}/bookings`,
       { headers: getCrmHeaders() },
       'Failed to load customer bookings.'
     );
   },
   async createCustomerBooking(customerId: string, payload: any) {
     return request<{ success: boolean; booking: any }>(
-      `/customers/${encodeURIComponent(customerId)}/bookings`,
+      `/crm/customers/${encodeURIComponent(customerId)}/bookings`,
       { method: 'POST', headers: getCrmHeaders({ 'Content-Type': 'application/json' }), body: JSON.stringify(payload) },
       'Failed to create booking record.'
     );
   },
   async updateCustomerBooking(customerId: string, bookingId: string, payload: any) {
     return request<{ success: boolean; booking: any }>(
-      `/customers/${encodeURIComponent(customerId)}/bookings/${encodeURIComponent(bookingId)}`,
+      `/crm/customers/${encodeURIComponent(customerId)}/bookings/${encodeURIComponent(bookingId)}`,
       { method: 'PATCH', headers: getCrmHeaders({ 'Content-Type': 'application/json' }), body: JSON.stringify(payload) },
       'Failed to update booking record.'
     );
@@ -4459,7 +4459,7 @@ export const api = {
 
   async getStaffCustomerQrMeta(customerId: string) {
     return request<{ success: boolean; qr: any }>(
-      `/customers/${encodeURIComponent(customerId)}/qr/meta`,
+      `/crm/customers/${encodeURIComponent(customerId)}/qr/meta`,
       { headers: getCrmHeaders() },
       'Failed to load customer QR metadata.'
     );
@@ -4467,7 +4467,7 @@ export const api = {
   async fetchStaffCustomerQrBlob(customerId: string, variant: 'qr' | 'card', download = false): Promise<{ blob: Blob; filename: string }> {
     const endpoint = variant === 'card' ? 'card.png' : 'image.png';
     const res = await fetch(
-      `${API_BASE}/customers/${encodeURIComponent(customerId)}/qr/${endpoint}${download ? '?download=1' : ''}`,
+      `${API_BASE}/crm/customers/${encodeURIComponent(customerId)}/qr/${endpoint}${download ? '?download=1' : ''}`,
       { headers: getCrmHeaders(), credentials: 'include' }
     );
     if (!res.ok) {
@@ -4562,7 +4562,7 @@ export const api = {
   async getCustomerNotificationDiagnostics(customerId: string) {
     return request<{ success: boolean; diagnostics: any }>(
       `/v1/notifications/customers/${encodeURIComponent(customerId)}/diagnostics`,
-      { headers: { ...getAuthHeader() } },
+      { headers: getCrmHeaders() },
       'Unable to load customer notification delivery diagnostics.'
     );
   },

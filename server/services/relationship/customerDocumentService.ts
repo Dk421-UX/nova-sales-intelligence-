@@ -532,6 +532,7 @@ export const customerDocumentService = {
     ctx: ScopeContext,
     existingDocumentId: string,
     input: {
+      expectedCustomerId?: string;
       title?: string;
       description?: string | null;
       category?: string | null;
@@ -544,7 +545,7 @@ export const customerDocumentService = {
   ): Promise<StaffCustomerDocumentDto> {
     assertStaffContext(ctx);
     const prev = await this.getStaffDocumentById(ctx, existingDocumentId);
-    if (!prev) {
+    if (!prev || (input.expectedCustomerId && prev.customerId !== input.expectedCustomerId)) {
       throw new TenantDomainError(404, 'DOCUMENT_NOT_FOUND', 'Document not found in this company workspace.');
     }
     if (prev.status === 'REVOKED') {
@@ -741,10 +742,15 @@ export const customerDocumentService = {
     return (await this.getStaffDocumentById(ctx, newDocId))!;
   },
 
-  async revokeDocument(ctx: ScopeContext, documentId: string, reason?: string | null): Promise<StaffCustomerDocumentDto> {
+  async revokeDocument(
+    ctx: ScopeContext,
+    documentId: string,
+    reason?: string | null,
+    expectedCustomerId?: string
+  ): Promise<StaffCustomerDocumentDto> {
     assertStaffContext(ctx);
     const existing = await this.getStaffDocumentById(ctx, documentId);
-    if (!existing) {
+    if (!existing || (expectedCustomerId && existing.customerId !== expectedCustomerId)) {
       throw new TenantDomainError(404, 'DOCUMENT_NOT_FOUND', 'Document not found in this company workspace.');
     }
     const actor = 'userId' in ctx && ctx.userId ? ctx.userId : 'staff';
@@ -803,8 +809,18 @@ export const customerDocumentService = {
     return row ? mapStaffRow(row) : null;
   },
 
-  async listDocumentEvents(ctx: ScopeContext, documentId: string): Promise<CustomerDocumentEventDto[]> {
+  async listDocumentEvents(
+    ctx: ScopeContext,
+    documentId: string,
+    expectedCustomerId?: string
+  ): Promise<CustomerDocumentEventDto[]> {
     assertStaffContext(ctx);
+    if (expectedCustomerId) {
+      const doc = await this.getStaffDocumentById(ctx, documentId);
+      if (!doc || doc.customerId !== expectedCustomerId) {
+        throw new TenantDomainError(404, 'DOCUMENT_NOT_FOUND', 'Document not found in this company workspace.');
+      }
+    }
     let rows: any[] = [];
     if (isPostgresEnabled()) {
       rows = await runScopedRead(ctx, async db => {
@@ -982,7 +998,11 @@ export const customerDocumentService = {
     };
   },
 
-  async authorizeStaffDownload(ctx: ScopeContext, documentId: string): Promise<{
+  async authorizeStaffDownload(
+    ctx: ScopeContext,
+    documentId: string,
+    expectedCustomerId?: string
+  ): Promise<{
     document: StaffCustomerDocumentDto;
     provider: 'supabase' | 'local-private';
     signedUrl: string | null;
@@ -1006,7 +1026,7 @@ export const customerDocumentService = {
         .prepare(`SELECT * FROM customer_documents WHERE organization_id = ? AND id = ? LIMIT 1`)
         .get(ctx.organizationId, documentId) as any;
     }
-    if (!row) {
+    if (!row || (expectedCustomerId && String(row.customer_id) !== expectedCustomerId)) {
       throw new TenantDomainError(404, 'DOCUMENT_NOT_FOUND', 'Document not found in this company workspace.');
     }
     const mapped = mapStaffRow(row);

@@ -439,6 +439,7 @@ customerRouter.post(
         return res.status(400).json({ error: 'Replacement document file is required.', code: 'FILE_REQUIRED' });
       }
       const doc = await customerDocumentService.replaceDocument(req.tenantContext!, String(req.params.documentId), {
+        expectedCustomerId: String(req.params.customerId),
         title: req.body?.title ? String(req.body.title) : undefined,
         description: req.body?.description !== undefined ? String(req.body.description) : undefined,
         category: req.body?.category ? String(req.body.category) : undefined,
@@ -465,7 +466,8 @@ customerRouter.post(
       const document = await customerDocumentService.revokeDocument(
         req.tenantContext!,
         String(req.params.documentId),
-        reason
+        reason,
+        String(req.params.customerId)
       );
       res.json({ success: true, document });
     } catch (err) {
@@ -480,7 +482,11 @@ customerRouter.get(
   withSaasTenant('properties:read'),
   async (req: AuthRequest, res: Response) => {
     try {
-      const events = await customerDocumentService.listDocumentEvents(req.tenantContext!, String(req.params.documentId));
+      const events = await customerDocumentService.listDocumentEvents(
+        req.tenantContext!,
+        String(req.params.documentId),
+        String(req.params.customerId)
+      );
       res.json({ success: true, events });
     } catch (err) {
       handleCustomerError(res, err, 'Failed to load document access history.');
@@ -494,7 +500,11 @@ customerRouter.get(
   withSaasTenant('properties:read'),
   async (req: AuthRequest, res: Response) => {
     try {
-      const dl = await customerDocumentService.authorizeStaffDownload(req.tenantContext!, String(req.params.documentId));
+      const dl = await customerDocumentService.authorizeStaffDownload(
+        req.tenantContext!,
+        String(req.params.documentId),
+        String(req.params.customerId)
+      );
       res.setHeader('Cache-Control', 'no-store, private');
       if (req.query.format === 'json' && dl.signedUrl) {
         return res.json({ success: true, signedUrl: dl.signedUrl, expiresInSeconds: dl.expiresInSeconds, filename: dl.filename });
