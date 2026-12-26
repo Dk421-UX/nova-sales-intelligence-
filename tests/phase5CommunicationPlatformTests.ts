@@ -16,6 +16,8 @@ import {
 } from '../server/services/communications/webPushService.ts';
 import { TenantContext } from '../server/services/tenant/types.ts';
 import { DurableCommunicationWorker, getWorkerHealthMetrics } from '../server/workers/commWorker.ts';
+import { setLocalContext } from '../server/db/postgres/transaction.ts';
+import { isValidUuid } from '../server/services/tenant/types.ts';
 
 type AssertFn = (condition: boolean, message: string) => void;
 
@@ -59,6 +61,29 @@ export async function runPhase5CommunicationPlatformTests(assert: AssertFn) {
 
   const ctxA = makeStaffCtx(orgA, ['org:read', 'org:manage', 'projects:read', 'projects:write', 'properties:read']);
   const ctxB = makeStaffCtx(orgB, ['org:read', 'org:manage', 'projects:read', 'projects:write', 'properties:read']);
+
+  // Tenant transaction boundary: request IDs are UUIDs, while human-readable
+  // message/correlation IDs must not be accepted as PostgreSQL request IDs.
+  const capturedContextValues: unknown[] = [];
+  await setLocalContext(
+    { query: async (_sql: string, values?: readonly unknown[]) => {
+      capturedContextValues.push(...(values || []));
+      return { rows: [], rowCount: 0 };
+    } },
+    { organizationId: orgA, source: 'system' }
+  );
+  const generatedRequestId = capturedContextValues[capturedContextValues.length - 1];
+  assert(isValidUuid(generatedRequestId), 'Missing worker request ID is safely generated as a UUID');
+  let invalidRequestRejected = false;
+  try {
+    await setLocalContext(
+      { query: async () => ({ rows: [], rowCount: 0 }) },
+      { organizationId: orgA, source: 'system', requestId: `dguard_cmsg_${crypto.randomUUID().slice(0, 12)}` }
+    );
+  } catch (err: any) {
+    invalidRequestRejected = /requestId must be a valid UUID/.test(String(err?.message || ''));
+  }
+  assert(invalidRequestRejected, 'Human-readable correlation IDs remain rejected at the transaction boundary');
 
   // 2. Unified Email Adapter (header injection block, mock send, HTTP relay validation)
   let headerInjectionBlocked = false;
@@ -156,6 +181,18 @@ export async function runPhase5CommunicationPlatformTests(assert: AssertFn) {
   assert(cycle1.claimed >= 1 && cycle1.sent >= 1, 'Durable background worker claims and dispatches outbox messages');
   const sentDetail = await universalCommEngine.getMessageWithEvents(ctxA, enq1.message.id);
   assert(sentDetail?.message.status === 'SENT' && sentDetail.message.deliveredAt === null, 'Worker transition sets SENT while leaving DELIVERED for webhook confirmation');
+
+  const enqPush = await universalCommEngine.enqueueMessage(ctxA, {
+    channel: 'WEB_PUSH',
+    messageCategory: 'STAFF_NOTIFICATION',
+    recipientAddress: `https://fcm.googleapis.com/fcm/send/worker-${crypto.randomUUID()}`,
+    subject: 'Worker UUID regression',
+    bodyText: 'Web Push provider dispatch regression test',
+    idempotencyKey: `worker-web-push-${crypto.randomUUID()}`,
+  });
+  const pushCycle = await worker.runOnce();
+  const pushDetail = await universalCommEngine.getMessageWithEvents(ctxA, enqPush.message.id);
+  assert(pushCycle.claimed >= 1 && pushDetail?.message.status === 'SENT', 'WEB_PUSH reaches provider dispatch and persists provider acceptance');
 
   // Delivery webhook transitions SENT -> DELIVERED with replay protection
   const wh1 = await universalCommEngine.applyDeliveryWebhook(orgA, {

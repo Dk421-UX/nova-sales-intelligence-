@@ -1411,7 +1411,10 @@ export const universalCommEngine = {
         userId: 'system_dispatch_guard',
         membershipId: 'system_dispatch_guard',
         membershipVersion: 1,
-        requestId: `dguard_${msg.id}`,
+        // Worker-generated transaction IDs are database-local UUIDs. Keep the
+        // outbox message ID as the correlation/idempotency identity; it is not
+        // valid tenant transaction context and must never be used as requestId.
+        requestId: crypto.randomUUID(),
         roleKeys: ['SYSTEM'],
         permissions: ['org:read'],
         source: 'system',
@@ -2339,7 +2342,10 @@ export const universalCommEngine = {
       userId: 'system_fallback',
       membershipId: 'system_fallback',
       membershipVersion: 1,
-      requestId: `fb_${failedPushMsg.id}`,
+      // Fallback evaluation runs outside the originating HTTP request. Give
+      // its tenant transaction a fresh UUID while retaining the message ID in
+      // the deterministic fallback key and logs.
+      requestId: crypto.randomUUID(),
       roleKeys: ['SYSTEM'],
       permissions: ['org:read', 'projects:write'],
       source: 'system',
