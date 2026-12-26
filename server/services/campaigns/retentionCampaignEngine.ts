@@ -444,15 +444,39 @@ export async function resolveRetentionAudiencePg(
       return r.rows;
     }
     case 'PUSH_SUBSCRIBED': {
-      const r = await db.query<AudienceCustomerRow>(
-        `SELECT DISTINCT c.id, c.customer_name, c.city
-         FROM customers c
-         JOIN customer_web_push_subscriptions s ON s.organization_id = c.organization_id AND s.customer_id = c.id
-         WHERE c.organization_id = $1::uuid AND ${activeClause} AND s.status = 'ACTIVE'
-         ORDER BY c.customer_name ASC LIMIT $2`,
-        [organizationId, limit]
-      );
-      return r.rows;
+      try {
+        await db.query(`SAVEPOINT sp_ret_push_sub_fcm`);
+        const r = await db.query<AudienceCustomerRow>(
+          `SELECT DISTINCT c.id, c.customer_name, c.city
+           FROM customers c
+           WHERE c.organization_id = $1::uuid AND ${activeClause}
+             AND (
+               EXISTS (
+                 SELECT 1 FROM customer_web_push_subscriptions s
+                 WHERE s.organization_id = c.organization_id AND s.customer_id = c.id AND s.status = 'ACTIVE'
+               )
+               OR EXISTS (
+                 SELECT 1 FROM customer_fcm_tokens f
+                 WHERE f.organization_id = c.organization_id AND f.customer_id = c.id AND f.status = 'ACTIVE'
+               )
+             )
+           ORDER BY c.customer_name ASC LIMIT $2`,
+          [organizationId, limit]
+        );
+        await db.query(`RELEASE SAVEPOINT sp_ret_push_sub_fcm`);
+        return r.rows;
+      } catch {
+        try { await db.query(`ROLLBACK TO SAVEPOINT sp_ret_push_sub_fcm`); } catch {}
+        const r = await db.query<AudienceCustomerRow>(
+          `SELECT DISTINCT c.id, c.customer_name, c.city
+           FROM customers c
+           JOIN customer_web_push_subscriptions s ON s.organization_id = c.organization_id AND s.customer_id = c.id
+           WHERE c.organization_id = $1::uuid AND ${activeClause} AND s.status = 'ACTIVE'
+           ORDER BY c.customer_name ASC LIMIT $2`,
+          [organizationId, limit]
+        );
+        return r.rows;
+      }
     }
     case 'PROJECT_INTEREST': {
       const pid = String(input.targetProjectId || '').trim();
@@ -706,15 +730,36 @@ export function resolveRetentionAudienceSqlite(
         .all(organizationId, nowIso, riskCutoff, limit) as AudienceCustomerRow[];
     }
     case 'PUSH_SUBSCRIBED':
-      return db
-        .prepare(
-          `SELECT DISTINCT c.id, c.customer_name, c.city
-           FROM customers c
-           JOIN customer_web_push_subscriptions s ON s.organization_id = c.organization_id AND s.customer_id = c.id
-           WHERE c.organization_id = ? AND ${activeClause} AND s.status = 'ACTIVE'
-           ORDER BY c.customer_name ASC LIMIT ?`
-        )
-        .all(organizationId, limit) as AudienceCustomerRow[];
+      try {
+        return db
+          .prepare(
+            `SELECT DISTINCT c.id, c.customer_name, c.city
+             FROM customers c
+             WHERE c.organization_id = ? AND ${activeClause}
+               AND (
+                 EXISTS (
+                   SELECT 1 FROM customer_web_push_subscriptions s
+                   WHERE s.organization_id = c.organization_id AND s.customer_id = c.id AND s.status = 'ACTIVE'
+                 )
+                 OR EXISTS (
+                   SELECT 1 FROM customer_fcm_tokens f
+                   WHERE f.organization_id = c.organization_id AND f.customer_id = c.id AND f.status = 'ACTIVE'
+                 )
+               )
+             ORDER BY c.customer_name ASC LIMIT ?`
+          )
+          .all(organizationId, limit) as AudienceCustomerRow[];
+      } catch {
+        return db
+          .prepare(
+            `SELECT DISTINCT c.id, c.customer_name, c.city
+             FROM customers c
+             JOIN customer_web_push_subscriptions s ON s.organization_id = c.organization_id AND s.customer_id = c.id
+             WHERE c.organization_id = ? AND ${activeClause} AND s.status = 'ACTIVE'
+             ORDER BY c.customer_name ASC LIMIT ?`
+          )
+          .all(organizationId, limit) as AudienceCustomerRow[];
+      }
     case 'PROJECT_INTEREST': {
       const pid = String(input.targetProjectId || '').trim();
       const proj = pid

@@ -3397,6 +3397,10 @@ export const api = {
       hasMore?: boolean;
       preferences: any;
       activeDeviceCount: number;
+      activeVapidDeviceCount?: number;
+      activeFcmDeviceCount?: number;
+      fcmReady?: boolean;
+      fcmDevices?: any[];
       vapidPublicKey: string;
       vapidReady?: boolean;
       pushDiagnostics?: any;
@@ -3439,6 +3443,36 @@ export const api = {
       `/r/${encodeURIComponent(token)}/notifications/push-subscribe`,
       { method: 'DELETE', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(endpoint ? { endpoint } : {}) },
       'Unable to disable browser notifications.'
+    );
+  },
+  async registerPublicSpaceFcmToken(
+    token: string,
+    payload: {
+      token: string;
+      deviceLabel?: string | null;
+      platform?: 'ANDROID_CHROME' | 'WINDOWS_CHROME' | 'EDGE' | 'IOS_PWA' | 'WEB';
+      previousToken?: string | null;
+      replacedVapidEndpoint?: string | null;
+    }
+  ) {
+    return request<{ success: boolean; device: any; replacedPrevious: boolean }>(
+      `/r/${encodeURIComponent(token)}/notifications/fcm-token`,
+      { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload) },
+      'Unable to register device for push notifications.'
+    );
+  },
+  async verifyPublicSpaceFcmTokenStatus(token: string, fcmToken: string) {
+    return request<{ success: boolean; registered: boolean; status: string; device: any | null }>(
+      `/r/${encodeURIComponent(token)}/notifications/fcm-token/status`,
+      { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ token: fcmToken }) },
+      'Unable to verify device notification status.'
+    );
+  },
+  async revokePublicSpaceFcmToken(token: string, fcmToken?: string) {
+    return request<{ success: boolean; revokedCount: number; remainingActiveDevices: number }>(
+      `/r/${encodeURIComponent(token)}/notifications/fcm-token`,
+      { method: 'DELETE', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(fcmToken ? { token: fcmToken } : {}) },
+      'Unable to disable device push notifications.'
     );
   },
   async updatePublicSpaceNotificationPrefs(token: string, payload: any) {

@@ -717,6 +717,228 @@ export async function runNotificationReliabilityPgTests(): Promise<NotificationP
     `PG16 Phase C Diagnostics check failed: A=${JSON.stringify(pgPushDiagA)}, B=${JSON.stringify(pgPushDiagB)}`
   );
 
+  // =========================================================================
+  // OBJECTIVE 7: Comprehensive Migration 0044 Customer FCM Verification on PG16
+  // =========================================================================
+  // 7.1 Verify table RLS (ENABLE + FORCE), indexes, and unique (organization_id, token_hash) constraint
+  const fcmRlsMeta = await adminPool.query<{ relrowsecurity: boolean; relforcerowsecurity: boolean }>(
+    `SELECT c.relrowsecurity, c.relforcerowsecurity
+     FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+     WHERE n.nspname = 'public' AND c.relname = 'customer_fcm_tokens'`
+  );
+  assert(
+    fcmRlsMeta.rows.length === 1 &&
+      fcmRlsMeta.rows[0].relrowsecurity === true &&
+      fcmRlsMeta.rows[0].relforcerowsecurity === true,
+    'customer_fcm_tokens must have ENABLE + FORCE ROW LEVEL SECURITY on PostgreSQL 16'
+  );
+
+  const fcmIdxRows = await adminPool.query<{ indexname: string }>(
+    `SELECT indexname FROM pg_indexes WHERE schemaname = 'public' AND tablename = 'customer_fcm_tokens'`
+  );
+  const fcmIdxNames = new Set(fcmIdxRows.rows.map(r => r.indexname));
+  assert(
+    fcmIdxNames.has('idx_cfcm_org_customer_status') && fcmIdxNames.has('idx_cfcm_org_space_status'),
+    `Missing required Migration 0044 indexes on customer_fcm_tokens: ${Array.from(fcmIdxNames).join(', ')}`
+  );
+
+  // 7.2 Registration, verification, cross-tenant RLS read=0, cross-tenant INSERT 42501, fail-closed no-GUC=0
+  const { fcmPushService, hashFcmToken } = await import('../../server/services/communications/fcmPushService.ts');
+  const pgFcmTok1 = `pg16_fcm_token_1_${crypto.randomUUID()}_${'f'.repeat(64)}`;
+  const pgFcmTok2 = `pg16_fcm_token_2_${crypto.randomUUID()}_${'r'.repeat(64)}`;
+  const pgFcmReg1 = await fcmPushService.registerCustomerToken(ctxA, {
+    customerId: custA,
+    token: pgFcmTok1,
+    deviceLabel: 'Chrome on Android (PG16)',
+    platform: 'ANDROID_CHROME',
+  });
+  const pgFcmVerifyA = await fcmPushService.verifyCustomerTokenStatus(ctxA, {
+    customerId: custA,
+    token: pgFcmTok1,
+  });
+  const pgFcmVerifyB = await fcmPushService.verifyCustomerTokenStatus(ctxB, {
+    customerId: custA,
+    token: pgFcmTok1,
+  });
+  const pgFcmDiagA = await webPushService.getCustomerPushDiagnostics(ctxA, custA);
+  const pgFcmDiagDump = JSON.stringify({ pgFcmReg1, pgFcmVerifyA, pgFcmDiagA });
+  assert(
+    Boolean(pgFcmReg1.device.id) &&
+      pgFcmVerifyA.registered === true &&
+      pgFcmVerifyB.registered === false &&
+      pgFcmDiagA.activeFcmDeviceCount === 1 &&
+      !pgFcmDiagDump.includes(pgFcmTok1),
+    `PG16 FCM token registration/diagnostics verification failed`
+  );
+
+  // Direct UNIQUE (organization_id, token_hash) constraint verification (SQLSTATE 23505)
+  let fcmUniqueViolationCode: string | null = null;
+  try {
+    await withTenantTransaction(ctxA, async db => {
+      await db.query(
+        `INSERT INTO customer_fcm_tokens (id, organization_id, customer_id, token, token_hash, platform, status)
+         VALUES ($1, $2::uuid, $3, $4, $5, 'ANDROID_CHROME', 'ACTIVE')`,
+        [`fcm_dup_${crypto.randomUUID().slice(0, 8)}`, orgA, custA, pgFcmTok1, hashFcmToken(pgFcmTok1)]
+      );
+    });
+  } catch (err: any) {
+    fcmUniqueViolationCode = String(err?.code || '');
+  }
+  assert(
+    fcmUniqueViolationCode === '23505',
+    `Expected SQLSTATE 23505 on duplicate (organization_id, token_hash), got ${fcmUniqueViolationCode}`
+  );
+
+  // Direct RLS isolation on customer_fcm_tokens under nova_app: Org B SELECT=0, Org B INSERT targeting Org A -> 42501, no-GUC SELECT=0
+  const fcmOrgBLeak = await withTenantTransaction(ctxB, async db => {
+    const r = await db.query(`SELECT id FROM customer_fcm_tokens WHERE id = $1`, [pgFcmReg1.device.id]);
+    return r.rows.length;
+  });
+  let fcmCrossInsertCode: string | null = null;
+  try {
+    await withTenantTransaction(ctxB, async db => {
+      await db.query(
+        `INSERT INTO customer_fcm_tokens (id, organization_id, customer_id, token, token_hash, platform, status)
+         VALUES ($1, $2::uuid, $3, $4, $5, 'ANDROID_CHROME', 'ACTIVE')`,
+        [`fcm_spoof_${crypto.randomUUID().slice(0, 8)}`, orgA, custA, 'spoof-tok-' + 'x'.repeat(64), hashFcmToken('spoof-tok-' + 'x'.repeat(64))]
+      );
+    });
+  } catch (err: any) {
+    fcmCrossInsertCode = String(err?.code || '');
+  }
+  const fcmNoGucClient = await appPool.connect();
+  let fcmNoGucRows = -1;
+  try {
+    await fcmNoGucClient.query('BEGIN');
+    const r = await fcmNoGucClient.query<{ c: string }>(`SELECT COUNT(*)::text AS c FROM customer_fcm_tokens`);
+    fcmNoGucRows = Number(r.rows[0]?.c || 0);
+    await fcmNoGucClient.query('ROLLBACK');
+  } finally {
+    fcmNoGucClient.release();
+  }
+  assert(
+    fcmOrgBLeak === 0 && fcmCrossInsertCode === '42501' && fcmNoGucRows === 0,
+    `PG16 customer_fcm_tokens RLS check failed: orgBLeak=${fcmOrgBLeak}, crossInsert=${fcmCrossInsertCode}, noGuc=${fcmNoGucRows}`
+  );
+
+  // 7.3 Token rotation (tok1 -> REPLACED, tok2 -> ACTIVE) + durable outbox integration (zero raw token)
+  const pgFcmRot = await fcmPushService.registerCustomerToken(ctxA, {
+    customerId: custA,
+    token: pgFcmTok2,
+    previousToken: pgFcmTok1,
+    deviceLabel: 'Chrome on Android (Rotated PG16)',
+    platform: 'ANDROID_CHROME',
+  });
+  const afterRotStatus = await withTenantTransaction(ctxA, async db => {
+    const r = await db.query<{ id: string; status: string }>(
+      `SELECT id, status FROM customer_fcm_tokens WHERE organization_id = $1::uuid AND customer_id = $2 ORDER BY created_at ASC`,
+      [orgA, custA]
+    );
+    return r.rows;
+  });
+  const oldRow = afterRotStatus.find(r => r.id === pgFcmReg1.device.id);
+  const newRow = afterRotStatus.find(r => r.id === pgFcmRot.device.id);
+  assert(
+    oldRow?.status === 'REPLACED' && newRow?.status === 'ACTIVE',
+    `PG16 FCM rotation failed: old=${oldRow?.status}, new=${newRow?.status}`
+  );
+
+  const pgFcmNotif = await notificationIntelligenceService.emitNotification(ctxA, {
+    audienceType: 'CUSTOMER',
+    customerId: custA,
+    eventType: 'PROJECT_UPDATE',
+    title: '🚀 PG16 FCM தமிழ் Alert',
+    body: 'Durable outbox integration check on PostgreSQL 16',
+    dedupeKey: `pg16-fcm-outbox-${crypto.randomUUID().slice(0, 8)}`,
+  });
+  const pgFcmOutboxRows = await withTenantTransaction(ctxA, async db => {
+    const r = await db.query<{ provider_name: string; recipient_address: string; payload_json: any }>(
+      `SELECT provider_name, recipient_address, payload_json
+       FROM comm_outbox_messages
+       WHERE organization_id = $1::uuid AND customer_id = $2 AND provider_name = 'firebase_fcm'`,
+      [orgA, custA]
+    );
+    return r.rows;
+  });
+  assert(
+    Boolean(pgFcmNotif.notification.id) &&
+      pgFcmOutboxRows.length >= 1 &&
+      pgFcmOutboxRows.some(r => r.recipient_address === `fcm:${pgFcmRot.device.id}`) &&
+      !JSON.stringify(pgFcmOutboxRows).includes(pgFcmTok2),
+    `PG16 FCM durable outbox integration failed or leaked raw token`
+  );
+
+  // 7.4 Least-privilege nova_worker grants (SELECT + UPDATE allowed, INSERT/DELETE denied)
+  const workerPrivs = await adminPool.query<{
+    can_select: boolean;
+    can_update: boolean;
+    can_insert: boolean;
+    can_delete: boolean;
+  }>(
+    `SELECT
+       has_table_privilege('nova_worker', 'public.customer_fcm_tokens', 'SELECT') AS can_select,
+       has_table_privilege('nova_worker', 'public.customer_fcm_tokens', 'UPDATE') AS can_update,
+       has_table_privilege('nova_worker', 'public.customer_fcm_tokens', 'INSERT') AS can_insert,
+       has_table_privilege('nova_worker', 'public.customer_fcm_tokens', 'DELETE') AS can_delete`
+  );
+  assert(
+    workerPrivs.rows[0]?.can_select === true &&
+      workerPrivs.rows[0]?.can_update === true &&
+      workerPrivs.rows[0]?.can_insert === false &&
+      workerPrivs.rows[0]?.can_delete === false,
+    `nova_worker privileges on customer_fcm_tokens are not least-privilege: ${JSON.stringify(workerPrivs.rows[0])}`
+  );
+
+  // 7.5 Transaction rollback safety on customer_fcm_tokens
+  const rollbackFcmId = `fcm_rb_${crypto.randomUUID().slice(0, 8)}`;
+  try {
+    await withTenantTransaction(ctxA, async db => {
+      await db.query(
+        `INSERT INTO customer_fcm_tokens (id, organization_id, customer_id, token, token_hash, platform, status)
+         VALUES ($1, $2::uuid, $3, $4, $5, 'ANDROID_CHROME', 'ACTIVE')`,
+        [rollbackFcmId, orgA, custA, 'rb-tok-' + 'z'.repeat(64), hashFcmToken('rb-tok-' + 'z'.repeat(64))]
+      );
+      throw new Error('PG16_INTENTIONAL_FCM_ROLLBACK');
+    });
+  } catch (err: any) {
+    if (!/PG16_INTENTIONAL_FCM_ROLLBACK/.test(String(err?.message || ''))) throw err;
+  }
+  const rbCheck = await withTenantTransaction(ctxA, async db => {
+    const r = await db.query<{ c: string }>(`SELECT COUNT(*)::text AS c FROM customer_fcm_tokens WHERE id = $1`, [rollbackFcmId]);
+    return Number(r.rows[0]?.c || 0);
+  });
+  assert(rbCheck === 0, `Rolled-back customer_fcm_tokens insert persisted ${rbCheck} row(s)`);
+
+  // 7.6 Customer token deactivation + customer hard-delete CASCADE cleanup
+  const revokedCount = await fcmPushService.revokeCustomerToken(ctxA, { customerId: custA, token: pgFcmTok2 });
+  const afterDeact = await fcmPushService.verifyCustomerTokenStatus(ctxA, { customerId: custA, token: pgFcmTok2 });
+  const activeAfterDeact = await fcmPushService.listActiveCustomerTokens(ctxA, custA);
+  assert(
+    revokedCount === 1 && afterDeact.registered === false && afterDeact.status === 'REVOKED' && activeAfterDeact.length === 0,
+    `PG16 FCM deactivation failed: revoked=${revokedCount}, status=${afterDeact.status}, active=${activeAfterDeact.length}`
+  );
+
+  const cascadeCustId = `cust_fcm_cascade_${crypto.randomUUID().slice(0, 8)}`;
+  await adminPool.query(
+    `INSERT INTO customers (id, organization_id, customer_name, customer_status) VALUES ($1, $2::uuid, 'PG16 Cascade Customer', 'ACTIVE')`,
+    [cascadeCustId, orgA]
+  );
+  await fcmPushService.registerCustomerToken(ctxA, {
+    customerId: cascadeCustId,
+    token: `pg16_fcm_cascade_${crypto.randomUUID()}_${'c'.repeat(64)}`,
+    deviceLabel: 'Chrome on Android',
+    platform: 'ANDROID_CHROME',
+  });
+  await adminPool.query(`DELETE FROM customers WHERE organization_id = $1::uuid AND id = $2`, [orgA, cascadeCustId]);
+  const afterHardDeleteCnt = await adminPool.query<{ c: string }>(
+    `SELECT COUNT(*)::text AS c FROM customer_fcm_tokens WHERE organization_id = $1::uuid AND customer_id = $2`,
+    [orgA, cascadeCustId]
+  );
+  assert(
+    Number(afterHardDeleteCnt.rows[0]?.c || -1) === 0,
+    `Customer hard-delete did not cascade-delete customer_fcm_tokens (remaining=${afterHardDeleteCnt.rows[0]?.c})`
+  );
+
   // Clean up test organizations (delete child audit/activity/relationship/update rows first; keep DB alive)
   await adminPool.query(`DELETE FROM business_update_deliveries WHERE organization_id IN ($1::uuid, $2::uuid)`, [orgA, orgB]);
   await adminPool.query(`DELETE FROM business_updates WHERE organization_id IN ($1::uuid, $2::uuid)`, [orgA, orgB]);

@@ -7209,4 +7209,836 @@ export async function runViyaanMasterUpgradeTests(assert: AssertFn) {
       else process.env.ENABLE_IN_PROCESS_COMM_WORKER = prevEnableWorker4;
     }
   }
+
+  // =========================================================================
+  // TEST GROUP 66: Firebase Cloud Messaging (FCM) Enterprise Customer Push System
+  // =========================================================================
+  console.log('\n--- TEST GROUP 66: Firebase Cloud Messaging (FCM) Enterprise Customer Push System ---');
+  {
+    const vm = await import('vm');
+    const {
+      activateFcmOnCurrentBrowser,
+      checkFirebaseMessagingBrowserSupport,
+      createForegroundNotificationDeduper,
+      detectFcmPlatform,
+      getOrInitFirebaseClientApp,
+      resolveFirebaseClientConfig,
+      restoreFcmActivationOnRefresh,
+    } = await import('../src/utils/firebaseMessagingClient.ts');
+    const {
+      buildFcmWebPushMessage,
+      classifyFcmSendError,
+      fcmPushService,
+      getFcmRuntimeStatus,
+      resetFcmAdminCacheForTests,
+    } = await import('../server/services/communications/fcmPushService.ts');
+    const { publicRelationshipRouter } = await import('../server/routes/relationshipApi.ts');
+    const { relationshipSpaceService } = await import('../server/services/relationship/relationshipSpaceService.ts');
+    const { universalCommEngine } = await import('../server/services/communications/universalCommEngine.ts');
+    const { issuePushTelemetryToken } = await import('../server/services/communications/webPushService.ts');
+    const { validateEnvironment } = await import('../server/utils/envValidator.ts');
+
+    // 66.1 Frontend config validation, browser support detection, platform mapping & singleton initialization
+    const missingCfg = resolveFirebaseClientConfig({ VITE_FIREBASE_API_KEY: 'abc' });
+    const fullCfgEnv = {
+      VITE_FIREBASE_API_KEY: 'AIzaSyTestPublicWebKey0123456789',
+      VITE_FIREBASE_AUTH_DOMAIN: 'viyaan-test.firebaseapp.com',
+      VITE_FIREBASE_PROJECT_ID: 'viyaan-test',
+      VITE_FIREBASE_STORAGE_BUCKET: 'viyaan-test.appspot.com',
+      VITE_FIREBASE_MESSAGING_SENDER_ID: '123456789012',
+      VITE_FIREBASE_APP_ID: '1:123456789012:web:abcdef123456',
+      VITE_FIREBASE_VAPID_KEY: generateVapidKeyPair().publicKeyBase64Url,
+    };
+    const validCfg = resolveFirebaseClientConfig(fullCfgEnv);
+    const app1 = getOrInitFirebaseClientApp(validCfg.config!);
+    const app2 = getOrInitFirebaseClientApp(validCfg.config!);
+    const unsupportedInsecure = await checkFirebaseMessagingBrowserSupport({
+      hasWebPushSupport: () => true,
+      isSecureContext: () => false,
+      sdkIsSupported: async () => true,
+    });
+    const unsupportedSdk = await checkFirebaseMessagingBrowserSupport({
+      hasWebPushSupport: () => true,
+      isSecureContext: () => true,
+      sdkIsSupported: async () => false,
+    });
+    const supportedOk = await checkFirebaseMessagingBrowserSupport({
+      hasWebPushSupport: () => true,
+      isSecureContext: () => true,
+      sdkIsSupported: async () => true,
+    });
+
+    assert(
+      missingCfg.isConfigured === false &&
+        missingCfg.missingKeys.length === 6 &&
+        validCfg.isConfigured === true &&
+        app1 === app2 &&
+        unsupportedInsecure === false &&
+        unsupportedSdk === false &&
+        supportedOk === true &&
+        detectFcmPlatform('Mozilla/5.0 (Linux; Android 14; Pixel 8) Chrome/131.0.0.0 Mobile Safari/537.36') === 'ANDROID_CHROME' &&
+        detectFcmPlatform('Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/131.0.0.0 Edg/131.0.0.0') === 'EDGE' &&
+        detectFcmPlatform('Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/131.0.0.0 Safari/537.36') === 'WINDOWS_CHROME',
+      'FCM 66.1: Frontend Firebase client validates config safely, initializes singleton app once, detects support, and classifies platforms accurately'
+    );
+
+    // 66.2 Frontend 8-state activation machine, VAPID conflict replacement, backend failure guard, refresh persistence & rotation
+    const memMap = new Map<string, string>();
+    const memStore = {
+      getItem: (k: string) => (memMap.has(k) ? memMap.get(k)! : null),
+      setItem: (k: string, v: string) => { memMap.set(k, v); },
+      removeItem: (k: string) => { memMap.delete(k); },
+    };
+    const oldVapidPair = generateVapidKeyPair();
+    const fcmVapidKey = validCfg.config!.vapidKey;
+    const fcmTok1 = `fcm_tok_android_1_${'a'.repeat(80)}`;
+    const fcmTok2 = `fcm_tok_android_2_${'b'.repeat(80)}`;
+    const stateTrace: string[] = [];
+    const unsubTracker = { called: false };
+    let backendRegisteredPayloads: any[] = [];
+
+    const actRes = await activateFcmOnCurrentBrowser({
+      spaceToken: 'cust_space_tok_fcm66_abcdef123456',
+      configOverride: validCfg.config!,
+      storage: memStore,
+      onStateChange: s => stateTrace.push(s),
+      checkSupport: async () => true,
+      getPermission: () => 'default',
+      requestPermission: async () => 'granted',
+      getServiceWorkerRegistration: async () => ({
+        pushManager: {
+          getSubscription: async () => ({
+            endpoint: 'https://fcm.googleapis.com/fcm/send/legacy-vapid-66',
+            options: { applicationServerKey: urlBase64ToUint8Array(oldVapidPair.publicKeyBase64Url).buffer },
+            unsubscribe: async () => { unsubTracker.called = true; return true; },
+          }),
+        },
+      }),
+      fetchFcmToken: async () => fcmTok1,
+      registerTokenWithBackend: async p => { backendRegisteredPayloads.push(p); },
+      detectLabel: () => 'Chrome on Android',
+      detectPlatform: () => 'ANDROID_CHROME',
+    });
+
+    // Denied permission must never call fetchFcmToken or backend
+    let deniedFetched = false;
+    const deniedRes = await activateFcmOnCurrentBrowser({
+      spaceToken: 'cust_space_tok_fcm66_abcdef123456',
+      configOverride: validCfg.config!,
+      storage: memStore,
+      checkSupport: async () => true,
+      getPermission: () => 'denied',
+      fetchFcmToken: async () => { deniedFetched = true; return fcmTok1; },
+      registerTokenWithBackend: async () => {},
+    });
+
+    // Backend persistence failure must yield ERROR (never falsely ACTIVE)
+    const errRes = await activateFcmOnCurrentBrowser({
+      spaceToken: 'cust_space_tok_fcm66_err1234567890',
+      configOverride: validCfg.config!,
+      storage: memStore,
+      checkSupport: async () => true,
+      getPermission: () => 'granted',
+      getServiceWorkerRegistration: async () => ({ pushManager: { getSubscription: async () => null } }),
+      fetchFcmToken: async () => fcmTok1,
+      registerTokenWithBackend: async () => { throw new Error('Network 503'); },
+    });
+
+    // Page refresh restoration: verifies backend status -> ACTIVE without duplicate POST
+    let refreshPostCount = 0;
+    const refreshActiveRes = await restoreFcmActivationOnRefresh({
+      spaceToken: 'cust_space_tok_fcm66_abcdef123456',
+      configOverride: validCfg.config!,
+      storage: memStore,
+      checkSupport: async () => true,
+      getPermission: () => 'granted',
+      getServiceWorkerRegistration: async () => ({
+        pushManager: {
+          getSubscription: async () => ({
+            endpoint: 'https://fcm.googleapis.com/fcm/send/fcm-active-66',
+            options: { applicationServerKey: urlBase64ToUint8Array(fcmVapidKey).buffer },
+          }),
+        },
+      }),
+      fetchFcmToken: async () => fcmTok1,
+      verifyTokenStatusWithBackend: async () => ({ registered: true, status: 'ACTIVE' }),
+      registerTokenWithBackend: async () => { refreshPostCount++; },
+    });
+
+    // Token rotation on refresh: passes previousToken to backend and updates ACTIVE
+    let rotatedPayload: any = null;
+    const refreshRotateRes = await restoreFcmActivationOnRefresh({
+      spaceToken: 'cust_space_tok_fcm66_abcdef123456',
+      configOverride: validCfg.config!,
+      storage: memStore,
+      checkSupport: async () => true,
+      getPermission: () => 'granted',
+      getServiceWorkerRegistration: async () => ({
+        pushManager: {
+          getSubscription: async () => ({
+            endpoint: 'https://fcm.googleapis.com/fcm/send/fcm-rotated-66',
+            options: { applicationServerKey: urlBase64ToUint8Array(fcmVapidKey).buffer },
+          }),
+        },
+      }),
+      fetchFcmToken: async () => fcmTok2,
+      registerTokenWithBackend: async p => { rotatedPayload = p; },
+    });
+
+    const fgDeduper = createForegroundNotificationDeduper(15_000);
+    assert(
+      actRes.state === 'ACTIVE' &&
+        stateTrace.join('>') === 'PERMISSION_REQUESTED>ACTIVATING>TOKEN_REGISTERING>ACTIVE' &&
+        unsubTracker.called === true &&
+        backendRegisteredPayloads[0]?.replacedVapidEndpoint === 'https://fcm.googleapis.com/fcm/send/legacy-vapid-66' &&
+        deniedRes.state === 'PERMISSION_DENIED' &&
+        deniedFetched === false &&
+        errRes.state === 'ERROR' &&
+        refreshActiveRes.state === 'ACTIVE' &&
+        refreshPostCount === 0 &&
+        refreshRotateRes.state === 'ACTIVE' &&
+        rotatedPayload?.token === fcmTok2 &&
+        rotatedPayload?.previousToken === fcmTok1 &&
+        fgDeduper.shouldAccept('ntf:dup-1', 1000) === true &&
+        fgDeduper.shouldAccept('ntf:dup-1', 2000) === false &&
+        fgDeduper.shouldAccept('ntf:dup-1', 20000) === true,
+      'FCM 66.2: 8-state activation machine replaces conflicting VAPID key cleanly, blocks false ACTIVE on backend failure, restores across refresh without duplicate POSTs, rotates tokens, and deduplicates foreground alerts'
+    );
+
+    // 66.3 Backend Firebase Admin credential validation, Unicode/Tamil/Emoji payload safety & error classification
+    const prevSaJson = process.env.FIREBASE_SERVICE_ACCOUNT_JSON;
+    const prevSaB64 = process.env.FIREBASE_SERVICE_ACCOUNT_BASE64;
+    const prevSaPath = process.env.FIREBASE_SERVICE_ACCOUNT_PATH;
+    const prevProj = process.env.FIREBASE_PROJECT_ID;
+    const prevEmail = process.env.FIREBASE_CLIENT_EMAIL;
+    const prevKey = process.env.FIREBASE_PRIVATE_KEY;
+
+    try {
+      delete process.env.FIREBASE_SERVICE_ACCOUNT_JSON;
+      delete process.env.FIREBASE_SERVICE_ACCOUNT_BASE64;
+      delete process.env.FIREBASE_SERVICE_ACCOUNT_PATH;
+      delete process.env.FIREBASE_PROJECT_ID;
+      delete process.env.FIREBASE_CLIENT_EMAIL;
+      delete process.env.FIREBASE_PRIVATE_KEY;
+      resetFcmAdminCacheForTests();
+
+      const unconfStatus = getFcmRuntimeStatus();
+      process.env.FIREBASE_SERVICE_ACCOUNT_JSON = '{not-valid-json';
+      const malformedStatus = getFcmRuntimeStatus();
+
+      const { privateKey: rsaPrivKey } = crypto.generateKeyPairSync('rsa', { modulusLength: 2048 });
+      const pemStr = String(rsaPrivKey.export({ type: 'pkcs8', format: 'pem' }));
+      const saObj = {
+        project_id: 'viyaan-ai-fcm-prod',
+        client_email: 'firebase-adminsdk@viyaan-ai-fcm-prod.iam.gserviceaccount.com',
+        private_key: pemStr,
+      };
+      delete process.env.FIREBASE_SERVICE_ACCOUNT_JSON;
+      process.env.FIREBASE_SERVICE_ACCOUNT_BASE64 = Buffer.from(JSON.stringify(saObj), 'utf8').toString('base64');
+      const readyStatus = getFcmRuntimeStatus();
+      const envWithFcm = validateEnvironment();
+
+      const fcmMsg = buildFcmWebPushMessage({
+        token: fcmTok1,
+        title: '🏡 வணக்கம்! Site Visit Confirmed 🎉',
+        body: 'உங்கள் தளப் பார்வை நாளை காலை 10:30 மணிக்கு ✅ ' + '🎉'.repeat(180),
+        url: '/r/cust_tok_tamil#updates',
+        icon: '/uploads/private-secret.png', // must be rejected -> fallback to public icon
+        tag: 'ntf:tamil-emoji-66',
+        notificationId: 'vntf_fcm_66',
+        requireInteraction: true,
+        timestamp: 1766700000000,
+      }) as any;
+      const badRedirectMsg = buildFcmWebPushMessage({
+        token: fcmTok1,
+        title: 'Redirect check',
+        body: 'Safe body',
+        url: 'https://evil.attacker.example/phish',
+      }) as any;
+
+      const errUnreg = classifyFcmSendError({ code: 'messaging/registration-token-not-registered', message: 'NotRegistered' });
+      const errQuota = classifyFcmSendError({ code: 'messaging/quota-exceeded', message: 'Quota exceeded', retryAfter: '45' });
+      const errArg = classifyFcmSendError({ code: 'messaging/invalid-argument', message: 'Bad payload' });
+
+      assert(
+        unconfStatus.configured === false &&
+          unconfStatus.productionReady === false &&
+          malformedStatus.configured === true &&
+          malformedStatus.productionReady === false &&
+          readyStatus.productionReady === true &&
+          readyStatus.projectId === 'viyaan-ai-fcm-prod' &&
+          !JSON.stringify(readyStatus).includes('BEGIN PRIVATE KEY') &&
+          envWithFcm.configuredItems.fcmProductionReady === true &&
+          fcmMsg.data.title.includes('வணக்கம்') &&
+          fcmMsg.data.title.includes('🎉') &&
+          fcmMsg.data.body.includes('உங்கள்') &&
+          !/[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/.test(fcmMsg.data.body) &&
+          Buffer.byteLength(JSON.stringify(fcmMsg.data), 'utf8') <= 3600 &&
+          fcmMsg.data.icon === '/viyaan-ai-logo.png' &&
+          fcmMsg.webpush?.headers?.Urgency === 'high' &&
+          badRedirectMsg.data.url === '/' &&
+          errUnreg.invalidToken === true &&
+          errUnreg.failureClass === 'NON_RETRYABLE' &&
+          errQuota.failureClass === 'RETRYABLE' &&
+          errQuota.retryAfterSeconds === 45 &&
+          errArg.failureClass === 'NON_RETRYABLE' &&
+          errArg.invalidToken === false,
+        'FCM 66.3: Backend Admin credentials validate securely without leaking keys, payloads preserve Tamil/emojis within UTF-8 limits & block open redirects, and FCM error codes classify cleanly'
+      );
+
+      // 66.4 & 66.5 HTTP registration security, cross-customer 409, tenant isolation, outbox fan-out, worker retries/cleanup & staff isolation
+      const db = getDb();
+      const fcmOrgA = crypto.randomUUID();
+      const fcmOrgB = crypto.randomUUID();
+      const fcmCustA1 = `cust_fcm_a1_${crypto.randomUUID().slice(0, 8)}`;
+      const fcmCustA2 = `cust_fcm_a2_${crypto.randomUUID().slice(0, 8)}`;
+      const fcmNow = new Date().toISOString();
+      const fcmCtxA: TenantContext = {
+        organizationId: fcmOrgA,
+        userId: crypto.randomUUID(),
+        membershipId: crypto.randomUUID(),
+        membershipVersion: 1,
+        requestId: `req_fcm_${crypto.randomUUID().slice(0, 8)}`,
+        roleKeys: ['ORG_OWNER'],
+        permissions: ['org:read', 'projects:write', 'customers:write', 'campaigns:manage'] as any,
+        source: 'staff',
+      };
+      const fcmCtxB: TenantContext = { ...fcmCtxA, organizationId: fcmOrgB };
+
+      db.prepare(`INSERT INTO saas_organizations (id, slug, display_name, status, created_at, updated_at) VALUES (?, ?, 'FCM Org A', 'ACTIVE', ?, ?)`).run(fcmOrgA, `fcma-${fcmOrgA.slice(0, 6)}`, fcmNow, fcmNow);
+      db.prepare(`INSERT INTO saas_organizations (id, slug, display_name, status, created_at, updated_at) VALUES (?, ?, 'FCM Org B', 'ACTIVE', ?, ?)`).run(fcmOrgB, `fcmb-${fcmOrgB.slice(0, 6)}`, fcmNow, fcmNow);
+      db.prepare(`INSERT INTO customers (id, organization_id, customer_name, city, customer_status, created_at, updated_at) VALUES (?, ?, 'Meera Android', 'Chennai', 'ACTIVE', ?, ?)`).run(fcmCustA1, fcmOrgA, fcmNow, fcmNow);
+      db.prepare(`INSERT INTO customers (id, organization_id, customer_name, city, customer_status, created_at, updated_at) VALUES (?, ?, 'Karthik Other', 'Chennai', 'ACTIVE', ?, ?)`).run(fcmCustA2, fcmOrgA, fcmNow, fcmNow);
+
+      const spaceA1 = await relationshipSpaceService.issueShortShareLink(fcmCtxA, { customerId: fcmCustA1, rotateIfExists: true });
+      const spaceA2 = await relationshipSpaceService.issueShortShareLink(fcmCtxA, { customerId: fcmCustA2, rotateIfExists: true });
+      const rawTokA1 = spaceA1.shortRelationshipPath.split('/').pop()!;
+      const rawTokA2 = spaceA2.shortRelationshipPath.split('/').pop()!;
+
+      const fcmApp = express();
+      fcmApp.use(express.json());
+      fcmApp.use('/api/r', publicRelationshipRouter);
+      const fcmSrv = await new Promise<http.Server>(resolve => {
+        const s = fcmApp.listen(0, '127.0.0.1', () => resolve(s));
+      });
+      const fcmBase = `http://127.0.0.1:${(fcmSrv.address() as any).port}`;
+
+      try {
+        const rawFcmTokA = `dFCM_Android_Active_${crypto.randomUUID()}_${'x'.repeat(64)}`;
+        const rawFcmTokB = `dFCM_Android_Stale_${crypto.randomUUID()}_${'y'.repeat(64)}`;
+        const rawFcmTokRot = `dFCM_Android_Rotated_${crypto.randomUUID()}_${'z'.repeat(64)}`;
+
+        // Register token A via HTTP -> 201, no-store, zero raw token/orgId leaked
+        const regResp1 = await fetch(`${fcmBase}/api/r/${encodeURIComponent(rawTokA1)}/notifications/fcm-token`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ token: rawFcmTokA, deviceLabel: 'Chrome on Android', platform: 'ANDROID_CHROME' }),
+        });
+        const regText1 = await regResp1.text();
+        const regJson1 = JSON.parse(regText1);
+
+        // Re-registering identical token deduplicates cleanly (count stays 1)
+        const regRespDup = await fetch(`${fcmBase}/api/r/${encodeURIComponent(rawTokA1)}/notifications/fcm-token`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ token: rawFcmTokA, deviceLabel: 'Chrome on Android', platform: 'ANDROID_CHROME' }),
+        });
+        const tokCountAfterDup = (
+          db.prepare(`SELECT COUNT(*) AS c FROM customer_fcm_tokens WHERE organization_id = ? AND customer_id = ?`).get(fcmOrgA, fcmCustA1) as any
+        ).c;
+
+        // Cross-customer hijack attempt -> HTTP 409
+        const hijackResp = await fetch(`${fcmBase}/api/r/${encodeURIComponent(rawTokA2)}/notifications/fcm-token`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ token: rawFcmTokA, deviceLabel: 'Attacker Device', platform: 'ANDROID_CHROME' }),
+        });
+
+        // Verify token status via HTTP -> registered: true, zero token echo
+        const statResp = await fetch(`${fcmBase}/api/r/${encodeURIComponent(rawTokA1)}/notifications/fcm-token/status`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ token: rawFcmTokA }),
+        });
+        const statText = await statResp.text();
+        const statJson = JSON.parse(statText);
+
+        // Register a 2nd Android device (B) then rotate token B -> token Rot
+        await fetch(`${fcmBase}/api/r/${encodeURIComponent(rawTokA1)}/notifications/fcm-token`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ token: rawFcmTokB, deviceLabel: 'Old Android Tablet', platform: 'ANDROID_CHROME' }),
+        });
+        const rotResp = await fetch(`${fcmBase}/api/r/${encodeURIComponent(rawTokA1)}/notifications/fcm-token`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ token: rawFcmTokRot, deviceLabel: 'New Android Tablet', platform: 'ANDROID_CHROME', previousToken: rawFcmTokB }),
+        });
+        const rotJson = await rotResp.json();
+
+        // GET /:token/notifications exposes fcmReady + activeFcmDeviceCount=2 without leaking raw tokens
+        const getNotifsResp = await fetch(`${fcmBase}/api/r/${encodeURIComponent(rawTokA1)}/notifications`);
+        const getNotifsText = await getNotifsResp.text();
+        const getNotifsJson = JSON.parse(getNotifsText);
+
+        assert(
+          regResp1.status === 201 &&
+            (regResp1.headers.get('cache-control') || '').toLowerCase().includes('no-store') &&
+            Boolean(regJson1.device?.id) &&
+            !regText1.includes(rawFcmTokA) &&
+            !regText1.includes(fcmOrgA) &&
+            regRespDup.status === 201 &&
+            Number(tokCountAfterDup) === 1 &&
+            hijackResp.status === 409 &&
+            statResp.status === 200 &&
+            statJson.registered === true &&
+            !statText.includes(rawFcmTokA) &&
+            rotResp.status === 201 &&
+            rotJson.replacedPrevious === true &&
+            getNotifsJson.fcmReady === true &&
+            getNotifsJson.activeFcmDeviceCount === 2 &&
+            !getNotifsText.includes(rawFcmTokA) &&
+            !getNotifsText.includes(rawFcmTokRot),
+          'FCM 66.4: Customer FCM HTTP endpoints enforce ownership (409), deduplicate, rotate tokens atomically, verify status, and leak zero raw tokens or org IDs'
+        );
+
+        // Also register 1 legacy VAPID Web Push subscription for fcmCustA1 to verify coexistence (2 FCM + 1 VAPID = 3 jobs, zero overlap!)
+        const vapidEcdh = crypto.createECDH('prime256v1');
+        vapidEcdh.generateKeys();
+        await webPushService.registerSubscription(fcmCtxA, {
+          customerId: fcmCustA1,
+          endpoint: 'https://wns2-pn1p.notify.windows.com/w/?token=fcm66-coexist-edge',
+          p256dh: vapidEcdh.getPublicKey().toString('base64url'),
+          authSecret: crypto.randomBytes(16).toString('base64url'),
+          deviceLabel: 'Edge on Windows (VAPID)',
+        });
+
+        const dedupeKey66 = `fcm-66-notif-${crypto.randomUUID().slice(0, 8)}`;
+        const emitted = await notificationIntelligenceService.emitNotification(fcmCtxA, {
+          audienceType: 'CUSTOMER',
+          customerId: fcmCustA1,
+          eventType: 'BOOKING_UPDATE',
+          title: '🎉 Booking Confirmed — வணக்கம்!',
+          body: 'Plot A-101 reservation is confirmed.',
+          deepLink: `${spaceA1.shortRelationshipPath}#bookings`,
+          dedupeKey: dedupeKey66,
+        });
+        const emittedDup = await notificationIntelligenceService.emitNotification(fcmCtxA, {
+          audienceType: 'CUSTOMER',
+          customerId: fcmCustA1,
+          eventType: 'BOOKING_UPDATE',
+          title: '🎉 Booking Confirmed — வணக்கம்!',
+          body: 'Plot A-101 reservation is confirmed.',
+          deepLink: `${spaceA1.shortRelationshipPath}#bookings`,
+          dedupeKey: dedupeKey66,
+        });
+
+        // Staff notification MUST NOT target customer_fcm_tokens!
+        const staffEmit = await notificationIntelligenceService.emitNotification(fcmCtxA, {
+          audienceType: 'STAFF',
+          eventType: 'SYSTEM_ALERT',
+          title: 'Staff Only Alert',
+          body: 'Internal operations check.',
+          dedupeKey: `fcm-66-staff-${crypto.randomUUID().slice(0, 8)}`,
+        });
+        const staffOutboxFcm = (
+          db.prepare(`SELECT COUNT(*) AS c FROM comm_outbox_messages WHERE organization_id = ? AND provider_name = 'firebase_fcm' AND payload_json LIKE ?`).get(fcmOrgA, `%"notificationId":"${staffEmit.notification.id}"%`) as any
+        ).c;
+
+        const outboxAll = db
+          .prepare(`SELECT * FROM comm_outbox_messages WHERE organization_id = ? AND customer_id = ? AND payload_json LIKE ? ORDER BY created_at ASC`)
+          .all(fcmOrgA, fcmCustA1, `%"notificationId":"${emitted.notification.id}"%`) as any[];
+        const outboxRawDump = JSON.stringify(outboxAll);
+        const fcmJobs = outboxAll.filter(r => r.provider_name === 'firebase_fcm');
+        const vapidJobs = outboxAll.filter(r => r.provider_name !== 'firebase_fcm');
+
+        const toFcmRec = (r: any) => ({
+          id: String(r.id),
+          organizationId: String(r.organization_id),
+          customerId: String(r.customer_id),
+          channel: 'WEB_PUSH' as const,
+          providerName: String(r.provider_name),
+          messageCategory: r.message_category as any,
+          recipientAddress: String(r.recipient_address),
+          templateId: null,
+          subject: r.subject ?? null,
+          bodyText: String(r.body_text),
+          payload: JSON.parse(String(r.payload_json || '{}')),
+          idempotencyKey: String(r.idempotency_key),
+          status: 'PROCESSING' as const,
+          attemptCount: Number(r.attempt_count || 0),
+          maxAttempts: Number(r.max_attempts || 5),
+          nextRetryAt: null,
+          leaseOwner: 'fcm-worker-66',
+          leaseExpiresAt: null,
+          providerMessageId: null,
+          errorClass: null,
+          errorCode: null,
+          errorMessage: null,
+          deadLetteredAt: null,
+          sentAt: null,
+          deliveredAt: null,
+          createdBy: 'system',
+          createdAt: String(r.created_at),
+          updatedAt: String(r.updated_at),
+        });
+
+        // Dispatch FCM Job 1: transient server-unavailable -> RETRY_WAIT, then retry -> SENT!
+        const fcmRetryRes = await universalCommEngine.dispatchClaimedMessage(toFcmRec(fcmJobs[0]), {
+          messagingSendImpl: async () => {
+            const e: any = new Error('FCM temporarily unavailable');
+            e.code = 'messaging/server-unavailable';
+            throw e;
+          },
+        });
+        let capturedFcmWireMsg: any = null;
+        const fcmOkRes = await universalCommEngine.dispatchClaimedMessage(
+          { ...toFcmRec(fcmJobs[0]), attemptCount: 1 },
+          {
+            messagingSendImpl: async msg => {
+              capturedFcmWireMsg = msg;
+              return 'projects/viyaan-ai-fcm-prod/messages/0:1766700001';
+            },
+          }
+        );
+
+        // Dispatch FCM Job 2: registration-token-not-registered -> FAILED + token marked INVALID!
+        const fcmUnregRes = await universalCommEngine.dispatchClaimedMessage(toFcmRec(fcmJobs[1]), {
+          messagingSendImpl: async () => {
+            const e: any = new Error('Requested entity was not found.');
+            e.code = 'messaging/registration-token-not-registered';
+            throw e;
+          },
+        });
+        const job2TokenId = String(fcmJobs[1].recipient_address).replace(/^fcm:/, '');
+        const token2RowAfter = db.prepare(`SELECT status, invalidated_at FROM customer_fcm_tokens WHERE id = ?`).get(job2TokenId) as any;
+
+        const custDiagA = await webPushService.getCustomerPushDiagnostics(fcmCtxA, fcmCustA1);
+        const notifDiagA = await webPushService.getNotificationDeliveryDiagnostics(fcmCtxA, emitted.notification.id);
+        const diagDump = JSON.stringify({ custDiagA, notifDiagA });
+        let crossTenantBlocked = false;
+        try {
+          await webPushService.getNotificationDeliveryDiagnostics(fcmCtxB, emitted.notification.id);
+        } catch (err: any) {
+          crossTenantBlocked = err?.statusCode === 404;
+        }
+
+        assert(
+          emitted.webPushQueued === true &&
+            emitted.queuedDeviceCount === 3 &&
+            emittedDup.deduplicated === true &&
+            Number(staffOutboxFcm) === 0 &&
+            fcmJobs.length === 2 &&
+            vapidJobs.length === 1 &&
+            !outboxRawDump.includes(rawFcmTokA) &&
+            !outboxRawDump.includes(rawFcmTokRot) &&
+            fcmRetryRes.finalStatus === 'RETRY_WAIT' &&
+            fcmOkRes.finalStatus === 'SENT' &&
+            fcmOkRes.providerMessageId === 'projects/viyaan-ai-fcm-prod/messages/0:1766700001' &&
+            capturedFcmWireMsg?.data?.viyaanProvider === 'FCM' &&
+            capturedFcmWireMsg?.data?.title.includes('வணக்கம்') &&
+            fcmUnregRes.finalStatus === 'FAILED' &&
+            token2RowAfter?.status === 'INVALID' &&
+            Boolean(token2RowAfter?.invalidated_at) &&
+            custDiagA.fcmReady === true &&
+            custDiagA.activeFcmDeviceCount === 1 &&
+            custDiagA.invalidFcmDeviceCount === 1 &&
+            notifDiagA.aggregatedStatus === 'DELIVERY_ACCEPTED' &&
+            notifDiagA.partialFailure === true &&
+            notifDiagA.devices.some(d => d.provider === 'FCM' && d.deliveryStatus === 'DELIVERY_ACCEPTED') &&
+            notifDiagA.devices.some(d => d.provider === 'FCM' && d.subscriptionStatus === 'INVALID') &&
+            notifDiagA.devices.some(d => d.provider === 'VAPID') &&
+            notifDiagA.lifecycle.displayVerifiedByOs === false &&
+            crossTenantBlocked &&
+            !diagDump.includes(rawFcmTokA) &&
+            !diagDump.includes(rawFcmTokRot),
+          'FCM 66.5: Outbox fans out FCM + VAPID independently with zero raw tokens in outbox, isolates staff alerts, retries transient errors, invalidates unregistered tokens, and exposes secret-free tenant-isolated diagnostics'
+        );
+      } finally {
+        await new Promise<void>(resolve => fcmSrv.close(() => resolve()));
+      }
+
+      // 66.6 Unified /sw.js Service Worker verification for FCM background, duplicate tag suppression, foreground dedupe, click navigation & open-redirect guard
+      const swPath66 = path.resolve(process.cwd(), 'public', 'sw.js');
+      const swSource66 = fs.readFileSync(swPath66, 'utf8');
+      const swListeners: Record<string, (ev: any) => void> = {};
+      const swShown: Array<{ title: string; options: any }> = [];
+      const swOpened: string[] = [];
+      const swPosted: any[] = [];
+      const swTelemetryCalls: any[] = [];
+      let swClients: any[] = [];
+
+      const swCtx66 = {
+        URL,
+        Promise,
+        Map,
+        Date,
+        Number,
+        Boolean,
+        String,
+        fetch: async (_url: string, init?: any) => {
+          swTelemetryCalls.push(JSON.parse(String(init?.body || '{}')));
+          return { ok: true, status: 202 };
+        },
+        self: {
+          location: { origin: 'https://viyaan-ai.vercel.app' },
+          addEventListener: (name: string, fn: (ev: any) => void) => { swListeners[name] = fn; },
+          skipWaiting: () => {},
+          clients: {
+            claim: async () => {},
+            matchAll: async () => swClients,
+            openWindow: async (url: string) => { swOpened.push(url); },
+          },
+          registration: {
+            showNotification: async (title: string, options: any) => { swShown.push({ title, options }); },
+          },
+        },
+      };
+      vm.runInNewContext(swSource66, swCtx66);
+
+      // 6a. Closed-tab FCM background push with Tamil + Emoji -> displays ONCE + sends telemetry
+      swClients = [];
+      let swWait: Promise<any> = Promise.resolve();
+      const swTok = issuePushTelemetryToken({ organizationId: fcmOrgA, messageId: 'cmsg_sw_fcm_66' });
+      swListeners['push']({
+        data: {
+          json: () => ({
+            from: '123456789012',
+            data: {
+              viyaanProvider: 'FCM',
+              title: '🔔 வணக்கம்! New Update 🎉',
+              body: 'Your booking details are ready.',
+              url: '/r/cust_tok_fcm66#updates',
+              tag: 'ntf:fcm-bg-66',
+              notificationId: 'vntf_sw_fcm_66',
+              timestamp: '1766700001000',
+              requireInteraction: 'true',
+              telemetryToken: swTok,
+            },
+          }),
+        },
+        waitUntil: (p: Promise<any>) => { swWait = p; },
+      });
+      await swWait;
+
+      // 6b. Duplicate push with identical tag while tab is CLOSED -> silently replaces same tag (renotify: false, silent: true) to comply with Chrome userVisibleOnly: true without re-alerting
+      swListeners['push']({
+        data: {
+          json: () => ({
+            from: '123456789012',
+            data: {
+              viyaanProvider: 'FCM',
+              title: '🔔 வணக்கம்! New Update 🎉',
+              body: 'Duplicate delivery check.',
+              url: '/r/cust_tok_fcm66#updates',
+              tag: 'ntf:fcm-bg-66',
+            },
+          }),
+        },
+        waitUntil: (p: Promise<any>) => { swWait = p; },
+      });
+      await swWait;
+
+      // 6c. Foreground FCM push while exact Relationship Space tab is focused -> posts to client, skips duplicate OS banner
+      swClients = [
+        {
+          url: 'https://viyaan-ai.vercel.app/r/cust_tok_fcm66',
+          visibilityState: 'visible',
+          focused: true,
+          postMessage: (m: any) => swPosted.push(m),
+        },
+      ];
+      swListeners['push']({
+        data: {
+          json: () => ({
+            from: '123456789012',
+            data: {
+              viyaanProvider: 'FCM',
+              title: 'Foreground Update',
+              body: 'Arrived while tab focused.',
+              url: '/r/cust_tok_fcm66#updates',
+              tag: 'ntf:fcm-fg-66',
+            },
+          }),
+        },
+        waitUntil: (p: Promise<any>) => { swWait = p; },
+      });
+      await swWait;
+
+      // 6c-dup. Duplicate tag while a visible client IS open -> fully suppressed without calling showNotification
+      swListeners['push']({
+        data: {
+          json: () => ({
+            from: '123456789012',
+            data: {
+              viyaanProvider: 'FCM',
+              title: 'Foreground Update',
+              body: 'Duplicate while visible.',
+              url: '/r/cust_tok_fcm66#updates',
+              tag: 'ntf:fcm-fg-66',
+            },
+          }),
+        },
+        waitUntil: (p: Promise<any>) => { swWait = p; },
+      });
+      await swWait;
+
+      // 6d. Click on background FCM notification when tab closed -> opens exact Relationship Space URL + sends NOTIFICATION_CLICKED
+      swClients = [];
+      swListeners['notificationclick']({
+        notification: { close: () => {}, data: { url: '/r/cust_tok_fcm66#updates', telemetryToken: swTok } },
+        waitUntil: (p: Promise<any>) => { swWait = p; },
+      });
+      await swWait;
+
+      // 6e. Open redirect attempt on notificationclick -> falls back to origin root '/'
+      swListeners['notificationclick']({
+        notification: { close: () => {}, data: { url: 'https://evil.phish.example/r/steal' } },
+        waitUntil: (p: Promise<any>) => { swWait = p; },
+      });
+      await swWait;
+
+      assert(
+        swShown.length === 2 &&
+          swShown[0].title === '🔔 வணக்கம்! New Update 🎉' &&
+          swShown[0].options.silent === false &&
+          swShown[0].options.renotify === true &&
+          swShown[0].options.tag === 'ntf:fcm-bg-66' &&
+          swShown[0].options.requireInteraction === true &&
+          swShown[1].options.tag === 'ntf:fcm-bg-66' &&
+          swShown[1].options.renotify === false &&
+          swShown[1].options.silent === true &&
+          swPosted.length === 1 &&
+          swPosted[0].type === 'VIYAAN_PUSH_RECEIVED' &&
+          swPosted[0].source === 'FCM' &&
+          swPosted[0].foregroundHandled === true &&
+          swOpened[0] === 'https://viyaan-ai.vercel.app/r/cust_tok_fcm66#updates' &&
+          swOpened[1] === 'https://viyaan-ai.vercel.app/' &&
+          swTelemetryCalls.some(t => t.event === 'SERVICE_WORKER_RECEIVED') &&
+          swTelemetryCalls.some(t => t.event === 'NOTIFICATION_DISPLAY_REQUEST_SUCCEEDED') &&
+          swTelemetryCalls.some(t => t.event === 'NOTIFICATION_CLICKED'),
+        'FCM 66.6: Unified /sw.js renders closed-tab Tamil/Emoji FCM alerts, handles duplicate tags safely under Chrome userVisibleOnly, suppresses foreground OS double-banners, opens exact Relationship Space on tap, blocks open redirects, and emits telemetry'
+      );
+
+      // 66.7 VAPID -> FCM migration rollback safety: if FCM backend registration fails after unsubscribing legacy VAPID locally,
+      // automatically restores a working legacy VAPID subscription and cleans up the dead old endpoint so customer is never stranded!
+      const rbRestoredPayloads: any[] = [];
+      const rbCleanedEndpoints: string[] = [];
+      let rbCurrentSub: any = {
+        endpoint: 'https://fcm.googleapis.com/fcm/send/legacy-before-rb-66',
+        options: { applicationServerKey: urlBase64ToUint8Array(oldVapidPair.publicKeyBase64Url).buffer },
+        unsubscribe: async () => { rbCurrentSub = null; return true; },
+        toJSON: () => ({
+          endpoint: 'https://fcm.googleapis.com/fcm/send/legacy-before-rb-66',
+          keys: { p256dh: 'p256_old', auth: 'auth_old' },
+        }),
+      };
+      const rbOutcome = await activateFcmOnCurrentBrowser({
+        spaceToken: 'cust_space_tok_rb_66_abcdef1234',
+        configOverride: validCfg.config!,
+        storage: memStore,
+        checkSupport: async () => true,
+        getPermission: () => 'granted',
+        getServiceWorkerRegistration: async () => ({
+          pushManager: {
+            getSubscription: async () => rbCurrentSub,
+            subscribe: async () => {
+              rbCurrentSub = {
+                endpoint: 'https://fcm.googleapis.com/fcm/send/legacy-restored-66',
+                options: { applicationServerKey: urlBase64ToUint8Array(oldVapidPair.publicKeyBase64Url).buffer },
+                toJSON: () => ({
+                  endpoint: 'https://fcm.googleapis.com/fcm/send/legacy-restored-66',
+                  keys: { p256dh: 'p256_restored_key_value_12345', auth: 'auth_restored_12' },
+                }),
+              };
+              return rbCurrentSub;
+            },
+          },
+        }) as any,
+        fetchFcmToken: async () => fcmTok1,
+        registerTokenWithBackend: async () => { throw new Error('Simulated 503 during FCM migration'); },
+        legacyVapidPublicKey: oldVapidPair.publicKeyBase64Url,
+        restoreLegacyVapidSubscription: async p => { rbRestoredPayloads.push(p); },
+        cleanupDeadVapidEndpoint: async ep => { rbCleanedEndpoints.push(ep); },
+        detectLabel: () => 'Chrome on Android',
+      });
+
+      assert(
+        rbOutcome.state === 'ERROR' &&
+          rbOutcome.rollbackRestored === true &&
+          rbRestoredPayloads.length === 1 &&
+          rbRestoredPayloads[0].endpoint === 'https://fcm.googleapis.com/fcm/send/legacy-restored-66' &&
+          rbCleanedEndpoints[0] === 'https://fcm.googleapis.com/fcm/send/legacy-before-rb-66',
+        'FCM 66.7: Failed VAPID->FCM migration automatically rolls back to a working legacy VAPID subscription and cleans up the unsubscribed endpoint'
+      );
+
+      // 66.8 Bulk Campaign PUSH_SUBSCRIBED audience, preview, outbox fan-out & Relationship Space overview for FCM-only customer
+      const { businessUpdateService } = await import('../server/services/connect/businessUpdateService.ts');
+      const fcmOnlyOrg = crypto.randomUUID();
+      const fcmOnlyCust = `cust_fcmonly_${crypto.randomUUID().slice(0, 8)}`;
+      const fcmOnlyCtx: TenantContext = { ...fcmCtxA, organizationId: fcmOnlyOrg };
+      db.prepare(`INSERT INTO saas_organizations (id, slug, display_name, status, created_at, updated_at) VALUES (?, ?, 'FCM Only Bulk Org', 'ACTIVE', ?, ?)`).run(fcmOnlyOrg, `fbulk-${fcmOnlyOrg.slice(0, 6)}`, fcmNow, fcmNow);
+      db.prepare(`INSERT INTO customers (id, organization_id, customer_name, city, customer_status, created_at, updated_at) VALUES (?, ?, 'Priya FCM Only', 'Chennai', 'ACTIVE', ?, ?)`).run(fcmOnlyCust, fcmOnlyOrg, fcmNow, fcmNow);
+      const fcmOnlySpace = await relationshipSpaceService.issueShortShareLink(fcmOnlyCtx, { customerId: fcmOnlyCust, rotateIfExists: true });
+      const fcmOnlyRawTok = fcmOnlySpace.shortRelationshipPath.split('/').pop()!;
+      const fcmOnlyDeviceTok = `dFCM_Only_Bulk_${crypto.randomUUID()}_${'k'.repeat(64)}`;
+      await fcmPushService.registerCustomerToken(fcmOnlyCtx, {
+        customerId: fcmOnlyCust,
+        token: fcmOnlyDeviceTok,
+        deviceLabel: 'Chrome on Android',
+        platform: 'ANDROID_CHROME',
+      });
+      await universalCommEngine.upsertNotificationPreferences(fcmOnlyCtx, fcmOnlyCust, {
+        webPushEnabled: true,
+        optedOutAll: false,
+      });
+
+      const bulkPreview = await businessUpdateService.previewAudienceAndContent(fcmOnlyCtx, {
+        title: '🚀 Bulk FCM Campaign',
+        message: 'Hello {{customer_name}}, new update available!',
+        category: 'ANNOUNCEMENT',
+        audienceRule: 'PUSH_SUBSCRIBED',
+        channels: ['PERSONAL_SPACE', 'WEB_PUSH'],
+      });
+      const bulkUpd = await businessUpdateService.createUpdate(fcmOnlyCtx, {
+        title: '🚀 Bulk FCM Campaign',
+        message: 'Hello {{customer_name}}, new update available!',
+        category: 'ANNOUNCEMENT',
+        audienceRule: 'PUSH_SUBSCRIBED',
+        channels: ['PERSONAL_SPACE', 'WEB_PUSH'],
+      });
+      const bulkPub = await businessUpdateService.publishUpdate(fcmOnlyCtx, bulkUpd.id);
+      const bulkFcmOutbox = db
+        .prepare(`SELECT provider_name, recipient_address, payload_json FROM comm_outbox_messages WHERE organization_id = ? AND customer_id = ? AND campaign_id = ?`)
+        .all(fcmOnlyOrg, fcmOnlyCust, bulkUpd.id) as any[];
+      const spaceOverview = await relationshipSpaceService.resolvePublicSpaceByToken(fcmOnlyRawTok);
+
+      assert(
+        bulkPreview.totalMatched === 1 &&
+          bulkPreview.pushEligibleCount === 1 &&
+          bulkPreview.excludedCount === 0 &&
+          bulkPub.webPushQueued === 1 &&
+          bulkFcmOutbox.length === 1 &&
+          bulkFcmOutbox[0].provider_name === 'firebase_fcm' &&
+          String(bulkFcmOutbox[0].recipient_address).startsWith('fcm:') &&
+          !JSON.stringify(bulkFcmOutbox).includes(fcmOnlyDeviceTok) &&
+          spaceOverview.dashboard?.activePushDeviceCount === 1,
+        'FCM 66.8: Bulk PUSH_SUBSCRIBED campaigns preview & enqueue firebase_fcm outbox jobs for FCM-only customers (zero raw tokens) and Relationship Space overview reports activePushDeviceCount=1'
+      );
+    } finally {
+      resetFcmAdminCacheForTests();
+      if (prevSaJson === undefined) delete process.env.FIREBASE_SERVICE_ACCOUNT_JSON;
+      else process.env.FIREBASE_SERVICE_ACCOUNT_JSON = prevSaJson;
+      if (prevSaB64 === undefined) delete process.env.FIREBASE_SERVICE_ACCOUNT_BASE64;
+      else process.env.FIREBASE_SERVICE_ACCOUNT_BASE64 = prevSaB64;
+      if (prevSaPath === undefined) delete process.env.FIREBASE_SERVICE_ACCOUNT_PATH;
+      else process.env.FIREBASE_SERVICE_ACCOUNT_PATH = prevSaPath;
+      if (prevProj === undefined) delete process.env.FIREBASE_PROJECT_ID;
+      else process.env.FIREBASE_PROJECT_ID = prevProj;
+      if (prevEmail === undefined) delete process.env.FIREBASE_CLIENT_EMAIL;
+      else process.env.FIREBASE_CLIENT_EMAIL = prevEmail;
+      if (prevKey === undefined) delete process.env.FIREBASE_PRIVATE_KEY;
+      else process.env.FIREBASE_PRIVATE_KEY = prevKey;
+    }
+  }
 }

@@ -1,10 +1,20 @@
-// VIYAAN AI + VIYAAN CONNECT — Standards-Based Web Push Service Worker (RFC 8291 / RFC 8292)
-// Handles encrypted push payloads, safe public icon/badge fallbacks, best-effort HMAC-signed
-// delivery telemetry, tag deduplication, deep-link routing, and subscription renewal.
+// VIYAAN AI + VIYAAN CONNECT — Unified Push Service Worker (Web Push VAPID + Firebase Cloud Messaging)
+// Single authoritative service worker at root scope `/` (zero competing service workers).
+// Handles:
+//   - Standard RFC 8291 VAPID Web Push payloads (customer & staff)
+//   - Firebase Cloud Messaging (FCM HTTP v1) WebPush payloads (`data`, `notification`, `fcmOptions.link`)
+//   - Foreground / background duplicate display prevention + tag deduplication window
+//   - UTF-8 / Tamil / Emoji titles & bodies, safe public icons (never /uploads/*), OS default sound (`silent: false`)
+//   - Same-origin validated notification click navigation & tab focus/reuse
+//   - Best-effort HMAC-signed delivery telemetry & subscription rotation forwarding
 
 const DEFAULT_PUSH_ICON = '/viyaan-ai-logo.png';
 const DEFAULT_PUSH_BADGE = '/push-badge.png';
 const TELEMETRY_ENDPOINT = '/api/public/push-telemetry';
+const DUPLICATE_TAG_WINDOW_MS = 15000;
+const MAX_RECENT_TAG_ENTRIES = 50;
+
+const recentPushTagTimestamps = new Map();
 
 function sanitizePublicIconUrl(rawUrl, fallbackUrl) {
   const candidate = typeof rawUrl === 'string' ? rawUrl.trim() : '';
@@ -60,6 +70,109 @@ function sanitizeSameOriginNavigationUrl(rawInput) {
   }
 }
 
+function parseBoolFlag(val) {
+  if (typeof val === 'boolean') return val;
+  if (typeof val === 'string') return val.trim().toLowerCase() === 'true';
+  return false;
+}
+
+function isDuplicateRecentTag(tag) {
+  if (!tag) return false;
+  const now = Date.now();
+  const prev = recentPushTagTimestamps.get(tag);
+  if (typeof prev === 'number' && now - prev < DUPLICATE_TAG_WINDOW_MS) {
+    return true;
+  }
+  recentPushTagTimestamps.set(tag, now);
+  if (recentPushTagTimestamps.size > MAX_RECENT_TAG_ENTRIES) {
+    const oldestKey = recentPushTagTimestamps.keys().next().value;
+    if (oldestKey !== undefined) recentPushTagTimestamps.delete(oldestKey);
+  }
+  return false;
+}
+
+/**
+ * Normalizes both legacy VIYAAN VAPID Web Push JSON payloads and Firebase Cloud Messaging
+ * (FCM HTTP v1) WebPush payloads (`data` / `notification` / `fcmOptions`) into one clean model.
+ */
+function parseIncomingPushPayload(event) {
+  const defaults = {
+    source: 'WEB_PUSH',
+    title: 'VIYAAN AI Notification',
+    body: 'You have a new update in your workspace.',
+    url: '/',
+    icon: DEFAULT_PUSH_ICON,
+    badge: DEFAULT_PUSH_BADGE,
+    tag: undefined,
+    notificationId: undefined,
+    category: 'systemAlert',
+    playSound: false,
+    requireInteraction: false,
+    timestamp: Date.now(),
+    telemetryToken: undefined,
+  };
+
+  if (!event || !event.data) return defaults;
+
+  try {
+    const parsed = event.data.json();
+    if (!parsed || typeof parsed !== 'object') return defaults;
+
+    const fcmData = parsed.data && typeof parsed.data === 'object' ? parsed.data : {};
+    const fcmNotif = parsed.notification && typeof parsed.notification === 'object' ? parsed.notification : {};
+    const fcmOptions = parsed.fcmOptions && typeof parsed.fcmOptions === 'object' ? parsed.fcmOptions : {};
+    const isFcm =
+      fcmData.viyaanProvider === 'FCM' ||
+      Boolean(parsed.from) ||
+      Boolean(parsed.fcmMessageId) ||
+      Boolean(parsed.fcmOptions) ||
+      (Boolean(parsed.data) && !parsed.title && !parsed.body);
+
+    const rawTitle = fcmData.title || fcmNotif.title || parsed.title;
+    const rawBody = fcmData.body || fcmNotif.body || parsed.body;
+    const rawUrl = fcmData.url || fcmOptions.link || fcmNotif.click_action || parsed.url;
+    const rawIcon = fcmData.icon || fcmNotif.icon || parsed.icon;
+    const rawBadge = fcmData.badge || fcmNotif.badge || parsed.badge;
+    const rawTag = fcmData.tag || fcmNotif.tag || parsed.tag;
+    const rawNotifId = fcmData.notificationId || parsed.notificationId;
+    const rawCategory = fcmData.category || parsed.category;
+    const rawPlaySound = fcmData.playSound !== undefined ? fcmData.playSound : parsed.playSound;
+    const rawRequireInteraction =
+      fcmData.requireInteraction !== undefined ? fcmData.requireInteraction : parsed.requireInteraction;
+    const rawTelemetry = fcmData.telemetryToken || parsed.telemetryToken;
+
+    const rawTs = fcmData.timestamp !== undefined ? Number(fcmData.timestamp) : parsed.timestamp;
+    const parsedTs =
+      typeof rawTs === 'number' && Number.isFinite(rawTs) && rawTs > 0
+        ? rawTs
+        : typeof parsed.sentAt === 'string' && !Number.isNaN(Date.parse(parsed.sentAt))
+          ? Date.parse(parsed.sentAt)
+          : Date.now();
+
+    return {
+      source: isFcm ? 'FCM' : 'WEB_PUSH',
+      title: typeof rawTitle === 'string' && rawTitle.trim() ? rawTitle.trim() : defaults.title,
+      body: typeof rawBody === 'string' && rawBody.trim() ? rawBody.trim() : defaults.body,
+      url: typeof rawUrl === 'string' && rawUrl.trim() ? rawUrl.trim() : defaults.url,
+      icon: sanitizePublicIconUrl(rawIcon, DEFAULT_PUSH_ICON),
+      badge: sanitizePublicIconUrl(rawBadge, DEFAULT_PUSH_BADGE),
+      tag: typeof rawTag === 'string' && rawTag.trim() ? rawTag.trim() : undefined,
+      notificationId: typeof rawNotifId === 'string' && rawNotifId.trim() ? rawNotifId.trim() : undefined,
+      category: typeof rawCategory === 'string' && rawCategory.trim() ? rawCategory.trim() : defaults.category,
+      playSound: parseBoolFlag(rawPlaySound),
+      requireInteraction: parseBoolFlag(rawRequireInteraction),
+      timestamp: parsedTs,
+      telemetryToken: typeof rawTelemetry === 'string' && rawTelemetry.trim() ? rawTelemetry.trim() : undefined,
+    };
+  } catch {
+    try {
+      const text = event.data.text();
+      if (text) defaults.body = text;
+    } catch {}
+    return defaults;
+  }
+}
+
 self.addEventListener('install', () => {
   self.skipWaiting();
 });
@@ -69,63 +182,30 @@ self.addEventListener('activate', event => {
 });
 
 self.addEventListener('push', event => {
-  let data = {
-    title: 'VIYAAN AI Notification',
-    body: 'You have a new update in your workspace.',
-    url: '/',
-    icon: DEFAULT_PUSH_ICON,
-    badge: DEFAULT_PUSH_BADGE,
-    tag: undefined,
-    category: 'systemAlert',
-    playSound: false,
-    requireInteraction: false,
-    timestamp: Date.now(),
-    telemetryToken: undefined,
-  };
+  const data = parseIncomingPushPayload(event);
+
+  const dedupeKey = data.tag || (data.notificationId ? 'notif:' + data.notificationId : '');
+  const isDuplicateTag = Boolean(dedupeKey && isDuplicateRecentTag(dedupeKey));
+
+  const safeNavUrl = sanitizeSameOriginNavigationUrl(data.url);
+  let targetPathname = '/';
   try {
-    if (event.data) {
-      const parsed = event.data.json();
-      const parsedTs =
-        typeof parsed.timestamp === 'number' && Number.isFinite(parsed.timestamp)
-          ? parsed.timestamp
-          : typeof parsed.sentAt === 'string' && !Number.isNaN(Date.parse(parsed.sentAt))
-            ? Date.parse(parsed.sentAt)
-            : Date.now();
-      data = {
-        title: typeof parsed.title === 'string' && parsed.title.trim() ? parsed.title.trim() : data.title,
-        body: typeof parsed.body === 'string' && parsed.body.trim() ? parsed.body.trim() : data.body,
-        url: typeof parsed.url === 'string' && parsed.url.trim() ? parsed.url.trim() : data.url,
-        icon: sanitizePublicIconUrl(parsed.icon, DEFAULT_PUSH_ICON),
-        badge: sanitizePublicIconUrl(parsed.badge, DEFAULT_PUSH_BADGE),
-        tag: typeof parsed.tag === 'string' && parsed.tag.trim() ? parsed.tag.trim() : undefined,
-        category: typeof parsed.category === 'string' ? parsed.category : 'systemAlert',
-        playSound: Boolean(parsed.playSound),
-        requireInteraction: Boolean(parsed.requireInteraction),
-        timestamp: parsedTs,
-        telemetryToken:
-          typeof parsed.telemetryToken === 'string' && parsed.telemetryToken.trim()
-            ? parsed.telemetryToken.trim()
-            : undefined,
-      };
-    }
-  } catch {
-    if (event.data) {
-      try {
-        const text = event.data.text();
-        if (text) data.body = text;
-      } catch {}
-    }
-  }
+    targetPathname = new URL(safeNavUrl).pathname;
+  } catch {}
 
   const notificationData = {
     url: data.url,
     category: data.category,
+    source: data.source,
   };
+  if (data.notificationId) {
+    notificationData.notificationId = data.notificationId;
+  }
   if (data.telemetryToken) {
     notificationData.telemetryToken = data.telemetryToken;
   }
 
-  // Explicitly set silent: false so Chrome/Edge/Android use the browser/OS default
+  // Explicitly set silent: false so Android Chrome / Windows Chrome / Edge use the OS default
   // notification sound wherever permitted by device & OS settings (never silently suppressed).
   const options = {
     body: data.body,
@@ -142,51 +222,98 @@ self.addEventListener('push', event => {
     options.tag = data.tag;
   }
 
-  const showWithFallback = () =>
-    self.registration
-      .showNotification(data.title, options)
-      .catch(() =>
-        self.registration.showNotification(data.title, {
-          body: data.body,
-          timestamp: data.timestamp,
-          silent: false,
-          data: notificationData,
-        })
-      )
-      .then(() => sendPushTelemetry(data.telemetryToken, 'NOTIFICATION_DISPLAY_REQUEST_SUCCEEDED'))
-      .catch(() => undefined);
+  const handlePushDelivery = async () => {
+    let clientList = [];
+    try {
+      clientList = await self.clients.matchAll({ type: 'window', includeUncontrolled: true });
+    } catch {
+      clientList = [];
+    }
 
-  const notifyClients = () =>
-    self.clients
-      .matchAll({ type: 'window', includeUncontrolled: true })
-      .then(clientList => {
-        for (const client of clientList) {
-          try {
-            client.postMessage({
-              type: 'VIYAAN_PUSH_RECEIVED',
-              payload: {
-                title: data.title,
-                body: data.body,
-                url: data.url,
-                icon: data.icon,
-                tag: data.tag,
-                category: data.category,
-                playSound: data.playSound,
-                timestamp: data.timestamp,
-              },
-            });
-          } catch {}
+    // Deduplicate identical logical push tags arriving within a short window while staying
+    // compliant with Chrome's `userVisibleOnly: true` requirement:
+    // - If any same-origin window client is visible, suppress completely (zero Chrome penalty).
+    // - If no window client is visible (closed/background tab), silently replace the existing
+    //   same-tag notification (`renotify: false, silent: true`) so Chrome never displays its
+    //   generic "This site has been updated in the background" fallback and never re-alerts.
+    if (isDuplicateTag) {
+      const hasAnyVisibleClient = clientList.some(c => c && c.visibilityState === 'visible');
+      if (!hasAnyVisibleClient && data.tag) {
+        await self.registration
+          .showNotification(data.title, {
+            ...options,
+            renotify: false,
+            silent: true,
+            vibrate: undefined,
+          })
+          .catch(() => undefined);
+      }
+      return;
+    }
+
+    const telemetryReceivedPromise = sendPushTelemetry(data.telemetryToken, 'SERVICE_WORKER_RECEIVED');
+
+    // Detect if the exact customer Relationship Space tab is actively visible & focused in foreground.
+    // For FCM foreground tabs, deliver via in-app foreground notification banner + refresh without
+    // spawning a duplicate OS notification banner (Chrome permits omitting showNotification when a
+    // same-origin window client has visibilityState === 'visible').
+    let hasFocusedMatchingRelationshipTab = false;
+    for (const client of clientList) {
+      let matchesSpace = false;
+      try {
+        const parsedClient = new URL(client.url);
+        if (
+          parsedClient.origin === self.location.origin &&
+          targetPathname.startsWith('/r/') &&
+          parsedClient.pathname === targetPathname &&
+          client.visibilityState === 'visible' &&
+          client.focused === true
+        ) {
+          matchesSpace = true;
+          hasFocusedMatchingRelationshipTab = true;
         }
-      })
-      .catch(() => undefined);
+      } catch {}
 
-  event.waitUntil(
-    Promise.all([
-      sendPushTelemetry(data.telemetryToken, 'SERVICE_WORKER_RECEIVED'),
-      showWithFallback(),
-      notifyClients(),
-    ])
-  );
+      try {
+        client.postMessage({
+          type: 'VIYAAN_PUSH_RECEIVED',
+          source: data.source,
+          foregroundHandled: data.source === 'FCM' && matchesSpace,
+          payload: {
+            title: data.title,
+            body: data.body,
+            url: data.url,
+            icon: data.icon,
+            tag: data.tag,
+            notificationId: data.notificationId,
+            category: data.category,
+            playSound: data.playSound,
+            timestamp: data.timestamp,
+          },
+        });
+      } catch {}
+    }
+
+    const shouldShowOsNotification = !(data.source === 'FCM' && hasFocusedMatchingRelationshipTab);
+    if (shouldShowOsNotification) {
+      await self.registration
+        .showNotification(data.title, options)
+        .catch(() =>
+          self.registration.showNotification(data.title, {
+            body: data.body,
+            timestamp: data.timestamp,
+            silent: false,
+            data: notificationData,
+          })
+        )
+        .then(() => sendPushTelemetry(data.telemetryToken, 'NOTIFICATION_DISPLAY_REQUEST_SUCCEEDED'))
+        .catch(() => undefined);
+    }
+
+    await telemetryReceivedPromise;
+  };
+
+  event.waitUntil(handlePushDelivery());
 });
 
 self.addEventListener('notificationclick', event => {
@@ -225,6 +352,7 @@ self.addEventListener('notificationclick', event => {
             type: 'VIYAAN_NOTIFICATION_CLICKED',
             url: resolvedUrl,
             deepLink: rawTarget,
+            notificationId: notifData.notificationId || null,
           });
         } catch {}
         if (chosen.url !== resolvedUrl && 'navigate' in chosen) {

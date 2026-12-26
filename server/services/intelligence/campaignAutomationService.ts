@@ -226,6 +226,18 @@ async function loadConsentAndPrefsForCustomer(
         if (p.telegram_enabled !== null && p.telegram_enabled !== undefined) telegramEnabled = Boolean(p.telegram_enabled);
       }
       activePushSubCount = Number(subs.rows[0]?.cnt || 0);
+      try {
+        await db.query(`SAVEPOINT sp_ca_fcm_cnt`);
+        const fcmRes = await db.query<any>(
+          `SELECT COUNT(*)::int AS cnt FROM customer_fcm_tokens
+           WHERE organization_id = $1::uuid AND customer_id = $2 AND status = 'ACTIVE'`,
+          [ctx.organizationId, customerId]
+        );
+        await db.query(`RELEASE SAVEPOINT sp_ca_fcm_cnt`);
+        activePushSubCount += Number(fcmRes.rows[0]?.cnt || 0);
+      } catch {
+        try { await db.query(`ROLLBACK TO SAVEPOINT sp_ca_fcm_cnt`); } catch {}
+      }
     });
   } else {
     const db = getDb();
@@ -260,6 +272,15 @@ async function loadConsentAndPrefsForCustomer(
         )
         .get(ctx.organizationId, customerId) as any;
       activePushSubCount = Number(s?.cnt || 0);
+    } catch {}
+    try {
+      const f = db
+        .prepare(
+          `SELECT COUNT(*) AS cnt FROM customer_fcm_tokens
+           WHERE organization_id = ? AND customer_id = ? AND status = 'ACTIVE'`
+        )
+        .get(ctx.organizationId, customerId) as any;
+      activePushSubCount += Number(f?.cnt || 0);
     } catch {}
   }
 

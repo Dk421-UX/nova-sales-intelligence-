@@ -10,6 +10,7 @@ import { rateLimit, validateBody } from '../middleware/security.ts';
 import { customerAiCompanionService } from '../services/ai/customerAiCompanionService.ts';
 import { universalCommEngine } from '../services/communications/universalCommEngine.ts';
 import { getRuntimeVapidKeys, webPushService } from '../services/communications/webPushService.ts';
+import { fcmPushService, getFcmRuntimeStatus } from '../services/communications/fcmPushService.ts';
 import { issueWsTicket } from '../services/connect/realtimeGateway.ts';
 import { notificationIntelligenceService } from '../services/notifications/notificationIntelligenceService.ts';
 import {
@@ -254,6 +255,22 @@ const customerPushSubSchema = z.object({
   deviceLabel: z.string().trim().max(120).nullable().optional(),
 }).strict();
 
+const customerFcmTokenSchema = z.object({
+  token: z.string().trim().min(60).max(4096),
+  deviceLabel: z.string().trim().max(120).nullable().optional(),
+  platform: z.enum(['ANDROID_CHROME', 'WINDOWS_CHROME', 'EDGE', 'IOS_PWA', 'WEB']).optional(),
+  previousToken: z.string().trim().min(60).max(4096).nullable().optional(),
+  replacedVapidEndpoint: z.string().trim().url().max(1000).nullable().optional(),
+}).strict();
+
+const customerFcmStatusSchema = z.object({
+  token: z.string().trim().min(60).max(4096),
+}).strict();
+
+const customerFcmDeleteSchema = z.object({
+  token: z.string().trim().min(60).max(4096).optional(),
+}).strict();
+
 async function resolveVerifiedCustomerIdentity(rawToken: string, authHeader: string): Promise<{
   organizationId: string;
   customerId: string;
@@ -428,7 +445,7 @@ publicRelationshipRouter.get(
       const limit = Number.isFinite(rawLimit) && rawLimit > 0 ? Math.min(100, Math.floor(rawLimit)) : 25;
       const offset = Number.isFinite(rawOffset) && rawOffset >= 0 ? Math.min(10_000, Math.floor(rawOffset)) : 0;
       const unreadOnly = String(req.query.unreadOnly || '').toLowerCase() === 'true';
-      const [notifData, prefs, devices, pushDiagnostics] = await Promise.all([
+      const [notifData, prefs, devices, fcmDevices, pushDiagnostics] = await Promise.all([
         notificationIntelligenceService.listCustomerNotifications(ident.organizationId, ident.customerId, {
           limit,
           offset,
@@ -436,15 +453,21 @@ publicRelationshipRouter.get(
         }),
         universalCommEngine.getNotificationPreferences(ident.systemCtx, ident.customerId),
         webPushService.listActiveSubscriptions(ident.systemCtx, ident.customerId),
+        fcmPushService.listPublicCustomerDevices(ident.systemCtx, ident.customerId),
         webPushService.getCustomerPushDiagnostics(ident.systemCtx, ident.customerId),
       ]);
       const vapid = getRuntimeVapidKeys();
+      const fcmStatus = getFcmRuntimeStatus();
       res.setHeader('Cache-Control', 'no-store');
       res.json({
         success: true,
         ...notifData,
         preferences: prefs,
-        activeDeviceCount: devices.length,
+        activeDeviceCount: devices.length + fcmDevices.length,
+        activeVapidDeviceCount: devices.length,
+        activeFcmDeviceCount: fcmDevices.length,
+        fcmReady: fcmStatus.productionReady,
+        fcmDevices,
         vapidPublicKey: vapid.publicKey,
         vapidReady: pushDiagnostics.vapidReady,
         pushDiagnostics,
@@ -560,8 +583,12 @@ publicRelationshipRouter.delete(
         customerId: ident.customerId,
         endpoint: req.body?.endpoint,
       });
-      const remaining = await webPushService.listActiveSubscriptions(ident.systemCtx, ident.customerId);
-      if (remaining.length === 0) {
+      const [remainingVapid, remainingFcm] = await Promise.all([
+        webPushService.listActiveSubscriptions(ident.systemCtx, ident.customerId),
+        fcmPushService.listActiveCustomerTokens(ident.systemCtx, ident.customerId),
+      ]);
+      const remainingTotal = remainingVapid.length + remainingFcm.length;
+      if (remainingTotal === 0) {
         await universalCommEngine.upsertNotificationPreferences(ident.systemCtx, ident.customerId, { webPushEnabled: false });
       }
       const now = new Date().toISOString();
@@ -570,15 +597,135 @@ publicRelationshipRouter.delete(
         customerId: ident.customerId,
         activityType: 'NOTIFICATIONS_DISABLED',
         title: 'Customer disabled browser notifications',
-        details: { remainingDevices: remaining.length },
+        details: { remainingDevices: remainingTotal },
         source: 'RELATIONSHIP_SPACE',
         dedupeKey: `push_unsub:${ident.customerId}:${now.slice(0, 13)}`,
         performedBy: 'customer',
         occurredAt: now,
       });
-      res.json({ success: true, remainingActiveDevices: remaining.length });
+      res.json({ success: true, remainingActiveDevices: remainingTotal });
     } catch (err) {
       handleRelationshipError(res, err, 'Unable to disable browser notifications.');
+    }
+  }
+);
+
+// Customer Relationship Space Firebase Cloud Messaging (FCM) Token Registration & Lifecycle
+publicRelationshipRouter.post(
+  '/:token/notifications/fcm-token',
+  rateLimit('relationship-fcm-sub', 20, 60_000),
+  validateBody(customerFcmTokenSchema),
+  async (req: Request, res: Response) => {
+    try {
+      const ident = await resolveBearerOrVerifiedCustomerIdentity(String(req.params.token || ''), String(req.headers.authorization || ''));
+      const { device, replacedPrevious } = await fcmPushService.registerCustomerToken(ident.systemCtx, {
+        customerId: ident.customerId,
+        relationshipSpaceId: ident.relationshipSpaceId,
+        token: req.body.token,
+        deviceLabel: req.body.deviceLabel ?? null,
+        platform: req.body.platform,
+        userAgent: typeof req.headers['user-agent'] === 'string' ? req.headers['user-agent'] : null,
+        previousToken: req.body.previousToken ?? null,
+      });
+
+      // Only AFTER FCM token is durably persisted, deactivate any legacy VAPID endpoint that
+      // this specific browser's PushManager replaced to avoid duplicate sends to the same browser.
+      if (req.body.replacedVapidEndpoint) {
+        await webPushService
+          .unsubscribe(ident.systemCtx, {
+            customerId: ident.customerId,
+            endpoint: req.body.replacedVapidEndpoint,
+          })
+          .catch(() => {});
+      }
+
+      await universalCommEngine.upsertNotificationPreferences(ident.systemCtx, ident.customerId, {
+        webPushEnabled: true,
+        optedOutAll: false,
+      });
+
+      const now = new Date().toISOString();
+      await recordCustomerActivity({
+        organizationId: ident.organizationId,
+        customerId: ident.customerId,
+        activityType: 'NOTIFICATIONS_ENABLED',
+        title: 'Customer enabled Firebase browser notifications',
+        details: { deviceId: device.id, deviceLabel: device.deviceLabel, platform: device.platform, provider: 'FCM' },
+        source: 'RELATIONSHIP_SPACE',
+        dedupeKey: `fcm_sub:${device.id}:${now.slice(0, 10)}`,
+        performedBy: 'customer',
+        occurredAt: now,
+      });
+
+      res.setHeader('Cache-Control', 'no-store');
+      res.status(201).json({
+        success: true,
+        device,
+        replacedPrevious,
+      });
+    } catch (err) {
+      handleRelationshipError(res, err, 'Unable to register Firebase notification token.');
+    }
+  }
+);
+
+publicRelationshipRouter.post(
+  '/:token/notifications/fcm-token/status',
+  rateLimit('relationship-fcm-status', 60, 60_000),
+  validateBody(customerFcmStatusSchema),
+  async (req: Request, res: Response) => {
+    try {
+      const ident = await resolveBearerOrVerifiedCustomerIdentity(String(req.params.token || ''), String(req.headers.authorization || ''));
+      const statusRes = await fcmPushService.verifyCustomerTokenStatus(ident.systemCtx, {
+        customerId: ident.customerId,
+        token: req.body.token,
+      });
+      res.setHeader('Cache-Control', 'no-store');
+      res.json({
+        success: true,
+        ...statusRes,
+      });
+    } catch (err) {
+      handleRelationshipError(res, err, 'Unable to verify notification registration status.');
+    }
+  }
+);
+
+publicRelationshipRouter.delete(
+  '/:token/notifications/fcm-token',
+  rateLimit('relationship-fcm-unsub', 20, 60_000),
+  validateBody(customerFcmDeleteSchema),
+  async (req: Request, res: Response) => {
+    try {
+      const ident = await resolveBearerOrVerifiedCustomerIdentity(String(req.params.token || ''), String(req.headers.authorization || ''));
+      const revokedCount = await fcmPushService.revokeCustomerToken(ident.systemCtx, {
+        customerId: ident.customerId,
+        token: req.body?.token,
+      });
+      const [remainingVapid, remainingFcm] = await Promise.all([
+        webPushService.listActiveSubscriptions(ident.systemCtx, ident.customerId),
+        fcmPushService.listActiveCustomerTokens(ident.systemCtx, ident.customerId),
+      ]);
+      const remainingTotal = remainingVapid.length + remainingFcm.length;
+      if (remainingTotal === 0) {
+        await universalCommEngine.upsertNotificationPreferences(ident.systemCtx, ident.customerId, { webPushEnabled: false });
+      }
+      const now = new Date().toISOString();
+      await recordCustomerActivity({
+        organizationId: ident.organizationId,
+        customerId: ident.customerId,
+        activityType: 'NOTIFICATIONS_DISABLED',
+        title: 'Customer disabled Firebase browser notifications',
+        details: { revokedCount, remainingDevices: remainingTotal, provider: 'FCM' },
+        source: 'RELATIONSHIP_SPACE',
+        dedupeKey: `fcm_unsub:${ident.customerId}:${now.slice(0, 13)}`,
+        performedBy: 'customer',
+        occurredAt: now,
+      });
+      res.setHeader('Cache-Control', 'no-store');
+      res.json({ success: true, revokedCount, remainingActiveDevices: remainingTotal });
+    } catch (err) {
+      handleRelationshipError(res, err, 'Unable to disable Firebase browser notifications.');
     }
   }
 );

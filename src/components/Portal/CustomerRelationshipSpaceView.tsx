@@ -44,6 +44,16 @@ import {
   setPushInviteDismissedForSession,
   syncRotatedPushSubscription,
 } from '../../utils/webPushClient.ts';
+import {
+  activateFcmOnCurrentBrowser,
+  createForegroundNotificationDeduper,
+  CustomerNotificationActivationState,
+  deactivateFcmOnCurrentBrowser,
+  ForegroundPushPayload,
+  isFirebaseMessagingConfigured,
+  restoreFcmActivationOnRefresh,
+  subscribeForegroundFcmMessages,
+} from '../../utils/firebaseMessagingClient.ts';
 
 interface CustomerRelationshipSpaceViewProps {
   token: string;
@@ -120,6 +130,17 @@ export const CustomerRelationshipSpaceView: React.FC<CustomerRelationshipSpaceVi
 
   // Notifications & Browser Push state (never requests browser permission automatically on load)
   const [vapidPublicKey, setVapidPublicKey] = useState<string>('');
+  const [fcmServerReady, setFcmServerReady] = useState<boolean>(false);
+  const [fcmClientConfigured] = useState<boolean>(() => isFirebaseMessagingConfigured());
+  const useFcmMode = fcmClientConfigured && fcmServerReady;
+  const [activationState, setActivationState] = useState<CustomerNotificationActivationState>(() => {
+    if (!isWebPushSupported()) return 'UNSUPPORTED';
+    return getBrowserNotificationPermission() === 'denied' ? 'PERMISSION_DENIED' : 'NOT_ENABLED';
+  });
+  const [foregroundToast, setForegroundToast] = useState<ForegroundPushPayload | null>(null);
+  const currentFcmTokenRef = useRef<string | null>(null);
+  const fcmRestoredSessionKeyRef = useRef<string | null>(null);
+  const foregroundDeduperRef = useRef(createForegroundNotificationDeduper(15_000));
   const [activeDeviceCount, setActiveDeviceCount] = useState<number>(0);
   const [prefs, setPrefs] = useState<any>({
     webPushEnabled: false,
@@ -208,6 +229,7 @@ export const CustomerRelationshipSpaceView: React.FC<CustomerRelationshipSpaceVi
       try {
         const res = await api.getPublicSpaceNotifications(token, { limit: NOTIF_PAGE_SIZE, offset: 0 });
         if (res.vapidPublicKey) setVapidPublicKey(res.vapidPublicKey);
+        if (typeof res.fcmReady === 'boolean') setFcmServerReady(res.fcmReady);
         setActiveDeviceCount(Number(res.activeDeviceCount || 0));
         if (res.preferences) setPrefs(res.preferences);
         if (res.pushDiagnostics) setPushDiagnostics(res.pushDiagnostics);
@@ -447,6 +469,24 @@ export const CustomerRelationshipSpaceView: React.FC<CustomerRelationshipSpaceVi
       if (!msg || typeof msg !== 'object') return;
       if (msg.type === 'VIYAAN_PUSH_RECEIVED') {
         void refreshNotificationState();
+        if (msg.payload && typeof msg.payload.title === 'string') {
+          const dedupeKey = String(
+            msg.payload.notificationId || msg.payload.tag || `${msg.payload.title}:${msg.payload.timestamp || ''}`
+          );
+          if (foregroundDeduperRef.current.shouldAccept(dedupeKey)) {
+            setForegroundToast({
+              source: msg.source === 'FCM' ? 'FCM' : 'WEB_PUSH',
+              title: String(msg.payload.title),
+              body: String(msg.payload.body || ''),
+              url: String(msg.payload.url || '/'),
+              icon: typeof msg.payload.icon === 'string' ? msg.payload.icon : undefined,
+              tag: typeof msg.payload.tag === 'string' ? msg.payload.tag : undefined,
+              notificationId: typeof msg.payload.notificationId === 'string' ? msg.payload.notificationId : undefined,
+              category: typeof msg.payload.category === 'string' ? msg.payload.category : undefined,
+              timestamp: Number(msg.payload.timestamp) || Date.now(),
+            });
+          }
+        }
         return;
       }
       if (msg.type === 'VIYAAN_NOTIFICATION_CLICKED') {
@@ -457,6 +497,47 @@ export const CustomerRelationshipSpaceView: React.FC<CustomerRelationshipSpaceVi
       }
       if (msg.type === 'VIYAAN_PUSH_SUBSCRIPTION_CHANGED') {
         setPushWorking(true);
+        // When FCM mode is active, synchronize rotated subscription strictly through Firebase FCM
+        // (never register an FCM PushSubscription endpoint into the legacy VAPID table).
+        if (useFcmMode) {
+          fcmRestoredSessionKeyRef.current = null;
+          void pushCoordinatorRef.current
+            .run(async () =>
+              restoreFcmActivationOnRefresh({
+                spaceToken: token,
+                onStateChange: st => setActivationState(st),
+                verifyTokenStatusWithBackend: fcmTok => api.verifyPublicSpaceFcmTokenStatus(token, fcmTok),
+                registerTokenWithBackend: payload => api.registerPublicSpaceFcmToken(token, payload),
+              })
+            )
+            .then(async ({ result, isLatest }) => {
+              if (!isLatest()) return;
+              setActivationState(result.state);
+              if (result.state === 'ACTIVE' && result.token) {
+                currentFcmTokenRef.current = result.token;
+                setThisDeviceSubscribed(true);
+                setSwActive(true);
+                setPushSyncFailed(false);
+                await refreshNotificationState();
+              } else if (result.state === 'ERROR') {
+                setPushSyncFailed(true);
+                setPushMessageTone('warning');
+                setPushMessage('Your browser refreshed its notification registration, but we could not save it yet. Click "Enable Notifications" to retry.');
+              }
+            })
+            .catch(() => {
+              setPushSyncFailed(true);
+              setActivationState('ERROR');
+              setPushMessageTone('warning');
+              setPushMessage('Your browser refreshed its notification registration, but we could not save it yet. Click "Enable Notifications" to retry.');
+            })
+            .finally(() => {
+              if (!pushCoordinatorRef.current.isBusy()) {
+                setPushWorking(false);
+              }
+            });
+          return;
+        }
         void pushCoordinatorRef.current
           .run(async () =>
             syncRotatedPushSubscription(msg, {
@@ -503,7 +584,87 @@ export const CustomerRelationshipSpaceView: React.FC<CustomerRelationshipSpaceVi
     };
     navigator.serviceWorker.addEventListener('message', onSwMessage);
     return () => navigator.serviceWorker.removeEventListener('message', onSwMessage);
-  }, [token, vapidPublicKey]);
+  }, [token, vapidPublicKey, useFcmMode, refreshNotificationState]);
+
+  // Foreground Firebase Messaging subscription (deduplicated against /sw.js VIYAAN_PUSH_RECEIVED)
+  useEffect(() => {
+    if (!useFcmMode) return;
+    let active = true;
+    let unsub: (() => void) | null = null;
+    void subscribeForegroundFcmMessages(payload => {
+      if (!active) return;
+      const dedupeKey = String(payload.notificationId || payload.tag || `${payload.title}:${payload.timestamp}`);
+      if (!foregroundDeduperRef.current.shouldAccept(dedupeKey)) return;
+      setForegroundToast(payload);
+      void refreshNotificationState();
+    }).then(fn => {
+      if (!active) {
+        fn();
+      } else {
+        unsub = fn;
+      }
+    });
+    return () => {
+      active = false;
+      if (unsub) unsub();
+    };
+  }, [useFcmMode, refreshNotificationState]);
+
+  // Persistent FCM activation restoration on load / page refresh (NEVER requests permission on load).
+  // Confirms actual backend registration before marking ACTIVE and auto-syncs rotated FCM tokens.
+  useEffect(() => {
+    if (!notificationsLoaded || !useFcmMode) return;
+    if (prefs?.optedOutAll) {
+      setThisDeviceSubscribed(false);
+      setActivationState('NOT_ENABLED');
+      return;
+    }
+    const restoreKey = `${token}:${browserPermission}`;
+    if (fcmRestoredSessionKeyRef.current === restoreKey) return;
+    fcmRestoredSessionKeyRef.current = restoreKey;
+
+    setPushWorking(true);
+    void pushCoordinatorRef.current
+      .run(async () =>
+        restoreFcmActivationOnRefresh({
+          spaceToken: token,
+          onStateChange: st => setActivationState(st),
+          verifyTokenStatusWithBackend: fcmTok => api.verifyPublicSpaceFcmTokenStatus(token, fcmTok),
+          registerTokenWithBackend: payload => api.registerPublicSpaceFcmToken(token, payload),
+        })
+      )
+      .then(async ({ result, isLatest }) => {
+        if (!isLatest()) return;
+        const swStatus = await getServiceWorkerReadyStatus();
+        setSwActive(swStatus.active);
+        setActivationState(result.state);
+        if (result.state === 'ACTIVE' && result.token) {
+          currentFcmTokenRef.current = result.token;
+          setThisDeviceSubscribed(true);
+          setPushSyncFailed(false);
+          await refreshNotificationState();
+        } else {
+          currentFcmTokenRef.current = null;
+          setThisDeviceSubscribed(false);
+          if (result.state === 'PERMISSION_DENIED') setPushDenied(true);
+          if (result.state === 'ERROR') {
+            fcmRestoredSessionKeyRef.current = null;
+            setPushSyncFailed(true);
+          }
+        }
+      })
+      .catch(() => {
+        fcmRestoredSessionKeyRef.current = null;
+        setThisDeviceSubscribed(false);
+        setPushSyncFailed(true);
+        setActivationState('ERROR');
+      })
+      .finally(() => {
+        if (!pushCoordinatorRef.current.isBusy()) {
+          setPushWorking(false);
+        }
+      });
+  }, [token, useFcmMode, notificationsLoaded, prefs?.optedOutAll, browserPermission, refreshNotificationState]);
 
   // Inspect local Service Worker readiness, browser permission changes, and subscription presence
   // strictly for THIS browser (never inferred from server activeDeviceCount).
@@ -570,13 +731,15 @@ export const CustomerRelationshipSpaceView: React.FC<CustomerRelationshipSpaceVi
     };
   }, [browserSupported, token]);
 
-  // Authoritative once-per-page-load reconciliation serialized through the shared coordinator.
+  // Authoritative once-per-page-load legacy VAPID reconciliation (skipped when FCM mode is active).
   // Never skips based on activeDeviceCount > 0 or localStorage; remains retryable on failure.
   useEffect(() => {
+    if (useFcmMode) return;
     const cleanKey = vapidPublicKey.trim();
     if (!notificationsLoaded || !browserSupported || cleanKey.length < 80) return;
     if (getBrowserNotificationPermission() !== 'granted' || prefs?.optedOutAll) {
       setThisDeviceSubscribed(false);
+      setActivationState(getBrowserNotificationPermission() === 'denied' ? 'PERMISSION_DENIED' : 'NOT_ENABLED');
       return;
     }
     const sessionKey = `${token}:${cleanKey}`;
@@ -615,11 +778,13 @@ export const CustomerRelationshipSpaceView: React.FC<CustomerRelationshipSpaceVi
         if (result.action === 'SYNCED_EXISTING' || result.action === 'REPLACED_STALE' || result.action === 'ALREADY_SYNCED') {
           setThisDeviceSubscribed(true);
           setPushSyncFailed(false);
+          setActivationState('ACTIVE');
           if (result.action !== 'ALREADY_SYNCED') {
             await refreshNotificationState();
           }
         } else {
           setThisDeviceSubscribed(false);
+          setActivationState('NOT_ENABLED');
         }
       })
       .catch(() => {
@@ -627,6 +792,7 @@ export const CustomerRelationshipSpaceView: React.FC<CustomerRelationshipSpaceVi
         reconciledSessionKeyRef.current = null;
         setThisDeviceSubscribed(false);
         setPushSyncFailed(true);
+        setActivationState('ERROR');
         setPushMessageTone('warning');
         setPushMessage('We could not verify your browser notification registration with the server. Click "Enable Notifications" to retry.');
       })
@@ -635,7 +801,7 @@ export const CustomerRelationshipSpaceView: React.FC<CustomerRelationshipSpaceVi
           setPushWorking(false);
         }
       });
-  }, [token, vapidPublicKey, browserSupported, notificationsLoaded, prefs?.optedOutAll, browserPermission]);
+  }, [token, vapidPublicKey, browserSupported, notificationsLoaded, prefs?.optedOutAll, browserPermission, useFcmMode]);
 
   const handleDismissPushInvite = () => {
     setPushInviteDismissedForSession(token, true);
@@ -673,17 +839,100 @@ export const CustomerRelationshipSpaceView: React.FC<CustomerRelationshipSpaceVi
     setPushMessage(null);
     setPushMessageTone('info');
     try {
+      // Customer Relationship Space FCM activation lifecycle (when Firebase client + backend FCM are configured)
+      if (useFcmMode) {
+        const { result: fcmOutcome, isLatest } = await pushCoordinatorRef.current.run(async () =>
+          activateFcmOnCurrentBrowser({
+            spaceToken: token,
+            onStateChange: st => setActivationState(st),
+            registerTokenWithBackend: payload => api.registerPublicSpaceFcmToken(token, payload),
+            legacyVapidPublicKey: vapidPublicKey,
+            restoreLegacyVapidSubscription: async payload => {
+              await api.subscribePublicSpacePush(token, {
+                endpoint: payload.endpoint,
+                p256dh: payload.p256dh,
+                authSecret: payload.authSecret,
+                deviceLabel: payload.deviceLabel,
+              });
+              sessionSyncedEndpointRef.current = payload.endpoint;
+              previousEndpointHintRef.current = payload.endpoint;
+              writePreviousEndpointHint(payload.endpoint);
+            },
+            cleanupDeadVapidEndpoint: async deadEp => {
+              await api.unsubscribePublicSpacePush(token, deadEp).catch(() => {});
+            },
+          })
+        );
+        if (!isLatest()) return;
+
+        const permNow = getBrowserNotificationPermission();
+        const swStatus = await getServiceWorkerReadyStatus();
+        setSwActive(swStatus.active);
+        setBrowserPermission(permNow);
+        setPushDenied(permNow === 'denied');
+        setActivationState(fcmOutcome.state);
+
+        if (fcmOutcome.state === 'ACTIVE' && fcmOutcome.token) {
+          currentFcmTokenRef.current = fcmOutcome.token;
+          fcmRestoredSessionKeyRef.current = `${token}:${permNow}`;
+          setThisDeviceSubscribed(true);
+          setPushSyncFailed(false);
+          setPushInviteDismissedForSession(token, false);
+          setInviteDismissed(false);
+          setPushMessageTone('success');
+          setPushMessage('Notifications enabled! Important updates will now reach this device even when the tab is closed.');
+          await refreshNotificationState();
+          return;
+        }
+
+        currentFcmTokenRef.current = null;
+        if (fcmOutcome.rollbackRestored) {
+          // Legacy VAPID fallback was safely restored so customer keeps receiving notifications
+          setThisDeviceSubscribed(true);
+          setPushSyncFailed(false);
+          setPushMessageTone('warning');
+          setPushMessage(
+            fcmOutcome.errorMessage ||
+              'Firebase activation failed, so your previous browser notifications were automatically restored.'
+          );
+          await refreshNotificationState();
+          return;
+        }
+
+        setThisDeviceSubscribed(false);
+        setPushSyncFailed(fcmOutcome.state === 'ERROR');
+        if (fcmOutcome.state === 'PERMISSION_DENIED') {
+          setPushMessageTone('warning');
+          setPushMessage(fcmOutcome.errorMessage || 'Notifications are blocked in your browser settings.');
+        } else if (fcmOutcome.state === 'UNSUPPORTED') {
+          setPushMessageTone('warning');
+          setPushMessage(fcmOutcome.errorMessage || 'This browser does not support push notifications.');
+        } else if (fcmOutcome.state === 'ERROR') {
+          setPushMessageTone('error');
+          setPushMessage(fcmOutcome.errorMessage || 'Unable to enable notifications right now. Please retry.');
+        }
+        return;
+      }
+
       const { result, isLatest } = await pushCoordinatorRef.current.run(async () => {
         if (!isWebPushSupported()) {
+          setActivationState('UNSUPPORTED');
           return { outcome: 'UNSUPPORTED' as const };
         }
         if (Notification.permission === 'denied') {
+          setActivationState('PERMISSION_DENIED');
           return { outcome: 'DENIED' as const };
         }
         if (!vapidPublicKey || vapidPublicKey.trim().length < 80) {
+          setActivationState('UNSUPPORTED');
           return { outcome: 'UNCONFIGURED' as const };
         }
 
+        if (Notification.permission !== 'granted') {
+          setActivationState('PERMISSION_REQUESTED');
+        } else {
+          setActivationState('ACTIVATING');
+        }
         const subResult = await ensureBrowserPushSubscription(vapidPublicKey);
         const prevEp =
           subResult.previousEndpoint ||
@@ -693,6 +942,7 @@ export const CustomerRelationshipSpaceView: React.FC<CustomerRelationshipSpaceVi
 
         // Reuse if already confirmed persisted to backend in this session (e.g. by just-completed reconciliation)
         if (sessionSyncedEndpointRef.current !== subResult.endpoint) {
+          setActivationState('TOKEN_REGISTERING');
           await api.subscribePublicSpacePush(token, {
             endpoint: subResult.endpoint,
             p256dh: subResult.p256dh,
@@ -744,6 +994,7 @@ export const CustomerRelationshipSpaceView: React.FC<CustomerRelationshipSpaceVi
       setPushDenied(permNow === 'denied');
       setThisDeviceSubscribed(verifiedActive);
       setPushSyncFailed(!verifiedActive);
+      setActivationState(verifiedActive ? 'ACTIVE' : 'ERROR');
       setPushInviteDismissedForSession(token, false);
       setInviteDismissed(false);
       setPushMessageTone(verifiedActive ? 'success' : 'warning');
@@ -760,6 +1011,7 @@ export const CustomerRelationshipSpaceView: React.FC<CustomerRelationshipSpaceVi
       setBrowserPermission(permNow);
       if (permNow === 'denied') setPushDenied(true);
       setPushSyncFailed(true);
+      setActivationState(permNow === 'denied' ? 'PERMISSION_DENIED' : 'ERROR');
       setPushMessageTone('error');
       setPushMessage(
         err?.message ||
@@ -777,13 +1029,24 @@ export const CustomerRelationshipSpaceView: React.FC<CustomerRelationshipSpaceVi
     setPushMessage(null);
     try {
       const { isLatest } = await pushCoordinatorRef.current.run(async () => {
+        if (useFcmMode || currentFcmTokenRef.current) {
+          await deactivateFcmOnCurrentBrowser({
+            spaceToken: token,
+            currentToken: currentFcmTokenRef.current,
+            revokeTokenWithBackend: fcmTok => api.revokePublicSpaceFcmToken(token, fcmTok),
+          });
+          currentFcmTokenRef.current = null;
+          fcmRestoredSessionKeyRef.current = null;
+        }
         let endpoint: string | undefined;
         const sub = await getCurrentBrowserPushSubscription();
         if (sub) {
           endpoint = sub.endpoint;
           await sub.unsubscribe().catch(() => {});
         }
-        await api.unsubscribePublicSpacePush(token, endpoint);
+        if (endpoint || !useFcmMode) {
+          await api.unsubscribePublicSpacePush(token, endpoint).catch(() => {});
+        }
         sessionSyncedEndpointRef.current = null;
         previousEndpointHintRef.current = null;
         writePreviousEndpointHint(null);
@@ -791,6 +1054,7 @@ export const CustomerRelationshipSpaceView: React.FC<CustomerRelationshipSpaceVi
       if (!isLatest()) return;
       setThisDeviceSubscribed(false);
       setPushSyncFailed(false);
+      setActivationState('NOT_ENABLED');
       setPushMessageTone('info');
       setPushMessage('Browser notifications have been turned off for this device.');
       await refreshNotificationState();
@@ -885,6 +1149,7 @@ export const CustomerRelationshipSpaceView: React.FC<CustomerRelationshipSpaceVi
   const documents: any[] = Array.isArray(dashboard.authorizedDocuments) ? dashboard.authorizedDocuments : [];
   const latestUpdate = updates[0] || null;
   const vapidReady = Boolean(vapidPublicKey && vapidPublicKey.trim().length >= 80 && (pushDiagnostics ? pushDiagnostics.vapidReady : true));
+  const pushTransportReady = useFcmMode || vapidReady;
   const pushDiag = deriveWebPushDiagnosticState({
     browserSupported,
     permission: browserPermission,
@@ -893,20 +1158,30 @@ export const CustomerRelationshipSpaceView: React.FC<CustomerRelationshipSpaceVi
     webPushEnabled: Boolean(prefs?.webPushEnabled),
     optedOutAll: Boolean(prefs?.optedOutAll),
     syncFailed: pushSyncFailed,
-    vapidReady,
+    vapidReady: pushTransportReady,
     serverDiagnostics: pushDiagnostics,
   });
-  const pushActive = pushDiag.setupStatus === 'SUBSCRIPTION_ACTIVE';
+  const pushActive = useFcmMode
+    ? activationState === 'ACTIVE' && thisDeviceSubscribed && !prefs?.optedOutAll
+    : pushDiag.setupStatus === 'SUBSCRIPTION_ACTIVE';
   const promptView = resolveSmartNotificationPromptView({
     diagnostics: pushDiag,
     browserSupported,
     permission: browserPermission,
-    vapidReady,
+    vapidReady: pushTransportReady,
     requiresHomeScreenInstall: iosPushGuidance.requiresHomeScreenInstall,
     dismissedForSession: inviteDismissed,
-    thisDeviceSubscribed,
+    thisDeviceSubscribed: pushActive,
     activeDeviceCount,
   });
+  const enableButtonBusyLabel =
+    activationState === 'PERMISSION_REQUESTED'
+      ? 'Requesting permission…'
+      : activationState === 'TOKEN_REGISTERING'
+        ? 'Registering device…'
+        : activationState === 'ACTIVATING'
+          ? 'Activating…'
+          : 'Enabling…';
   const currentDeviceLabel = detectDeviceLabel();
   const browserRecoveryInfo = getBrowserPermissionRecoveryInstructions();
 
@@ -1090,6 +1365,62 @@ export const CustomerRelationshipSpaceView: React.FC<CustomerRelationshipSpaceVi
           )}
         </header>
 
+        {/* Foreground Push Notification Banner (prevents silent misses while tab is actively open) */}
+        {foregroundToast && (
+          <section
+            role="status"
+            aria-live="polite"
+            className="card"
+            style={{
+              padding: '0.85rem 1.05rem',
+              borderRadius: 12,
+              background: 'linear-gradient(135deg, rgba(14,165,233,0.16), rgba(15,23,42,0.94))',
+              border: `1px solid ${brandColor}66`,
+              display: 'flex',
+              justifyContent: 'space-between',
+              alignItems: 'center',
+              gap: '0.75rem',
+              flexWrap: 'wrap',
+            }}
+          >
+            <button
+              type="button"
+              onClick={() => {
+                const nav = resolveSafeSpaceNavigation(foregroundToast.url);
+                if (nav.section) setActiveSection(nav.section);
+                else setActiveSection('notifications');
+                setForegroundToast(null);
+              }}
+              style={{
+                flex: '1 1 240px',
+                textAlign: 'left',
+                background: 'transparent',
+                border: 'none',
+                padding: 0,
+                cursor: 'pointer',
+                color: 'inherit',
+              }}
+            >
+              <div style={{ display: 'flex', alignItems: 'center', gap: '0.45rem', marginBottom: 2 }}>
+                <Bell size={14} color={brandColor} aria-hidden="true" />
+                <strong style={{ color: '#fff', fontSize: '0.9rem' }}>{foregroundToast.title}</strong>
+              </div>
+              {foregroundToast.body && (
+                <p style={{ margin: 0, fontSize: '0.82rem', color: '#e2e8f0', lineHeight: 1.45 }}>
+                  {foregroundToast.body}
+                </p>
+              )}
+            </button>
+            <button
+              type="button"
+              className="btn btn-secondary btn-sm"
+              onClick={() => setForegroundToast(null)}
+            >
+              Dismiss
+            </button>
+          </section>
+        )}
+
         {/* Stage 2 — Smart Notification Permission Experience (Compact, Non-Intrusive, Device-Independent) */}
         {promptView.mode === 'INVITATION' && (
           <section
@@ -1167,7 +1498,7 @@ export const CustomerRelationshipSpaceView: React.FC<CustomerRelationshipSpaceVi
                 onClick={() => void handleEnableBrowserPush()}
               >
                 <Bell size={14} aria-hidden="true" />{' '}
-                {pushWorking ? 'Enabling…' : pushSyncFailed ? 'Retry Enable' : 'Enable Notifications'}
+                {pushWorking ? enableButtonBusyLabel : pushSyncFailed ? 'Retry Enable' : 'Enable Notifications'}
               </button>
               <button
                 type="button"
@@ -1886,17 +2217,40 @@ export const CustomerRelationshipSpaceView: React.FC<CustomerRelationshipSpaceVi
                     <button
                       type="button"
                       className="btn btn-primary btn-sm"
-                      disabled={pushWorking || !browserSupported || !vapidReady || iosPushGuidance.requiresHomeScreenInstall}
+                      disabled={pushWorking || !browserSupported || !pushTransportReady || iosPushGuidance.requiresHomeScreenInstall}
                       onClick={() => void handleEnableBrowserPush()}
                     >
                       <Bell size={13} aria-hidden="true" />{' '}
-                      {pushWorking ? 'Enabling…' : pushSyncFailed ? 'Retry Enable' : 'Enable Notifications'}
+                      {pushWorking ? enableButtonBusyLabel : pushSyncFailed ? 'Retry Enable' : 'Enable Notifications'}
                     </button>
                   )}
                 </div>
               </div>
 
               <div style={{ display: 'flex', gap: '0.4rem', flexWrap: 'wrap', alignItems: 'center' }}>
+                <span
+                  style={{
+                    fontSize: '0.67rem',
+                    fontWeight: 700,
+                    padding: '0.12rem 0.48rem',
+                    borderRadius: 999,
+                    background:
+                      activationState === 'ACTIVE'
+                        ? 'rgba(16,185,129,0.16)'
+                        : activationState === 'ERROR' || activationState === 'PERMISSION_DENIED'
+                          ? 'rgba(239,68,68,0.16)'
+                          : 'rgba(56,189,248,0.14)',
+                    color:
+                      activationState === 'ACTIVE'
+                        ? '#6ee7b7'
+                        : activationState === 'ERROR' || activationState === 'PERMISSION_DENIED'
+                          ? '#fca5a5'
+                          : '#7dd3fc',
+                    border: '1px solid rgba(148,163,184,0.28)',
+                  }}
+                >
+                  {activationState}
+                </span>
                 {pushDiag.activeCodes.map(code => {
                   const isGood = code === 'SUBSCRIPTION_ACTIVE' || code === 'SERVICE_WORKER_READY' || code === 'DELIVERY_ACCEPTED';
                   const isBad = code === 'PERMISSION_DENIED' || code === 'DELIVERY_FAILED';

@@ -20,6 +20,7 @@ import {
   universalCommEngine,
 } from '../communications/universalCommEngine.ts';
 import { mapEventTypeToStaffCategory, webPushService } from '../communications/webPushService.ts';
+import { fcmPushService } from '../communications/fcmPushService.ts';
 import { publishConnectEvent } from '../connect/realtimeGateway.ts';
 import { TenantDomainError } from '../tenant/types.ts';
 
@@ -159,6 +160,7 @@ export const notificationIntelligenceService = {
     // No writes happen here, so losing a concurrent dedupe race leaves ZERO orphan outbox jobs.
     type PendingPushTarget = {
       customerId: string | null;
+      providerName?: string | null;
       messageCategory: 'NOTIFICATION' | 'STAFF_NOTIFICATION';
       recipientAddress: string;
       payload: Record<string, unknown>;
@@ -177,12 +179,15 @@ export const notificationIntelligenceService = {
       } else if (isWithinQuietHours(prefs.quietHoursStart, prefs.quietHoursEnd, input.nowDate || new Date())) {
         fallbackReason = 'Customer quiet hours active; deferred push and stored in-app.';
       } else {
-        const subs = await webPushService.listActiveSubscriptions(ctx, input.customerId);
-        if (subs.length === 0) {
+        const [subs, fcmTokens] = await Promise.all([
+          webPushService.listActiveSubscriptions(ctx, input.customerId),
+          fcmPushService.listActiveCustomerTokens(ctx, input.customerId),
+        ]);
+        if (subs.length === 0 && fcmTokens.length === 0) {
           fallbackReason = 'No active browser push devices registered; stored as in-app fallback.';
         } else {
-          // Never duplicate raw p256dh/authSecret into comm_outbox_messages.payload_json;
-          // live encryption keys are resolved from the subscription table at dispatch time.
+          // Never duplicate raw p256dh/authSecret or raw FCM registration tokens into comm_outbox_messages;
+          // live encryption keys and FCM tokens are resolved from their dedicated tables at dispatch time.
           const customerTag = normalizedDedupeKey
             ? `ntf:${normalizedDedupeKey.slice(0, 80)}`
             : `notif:${id}`;
@@ -194,12 +199,42 @@ export const notificationIntelligenceService = {
             input.metadata && typeof input.metadata.updateId === 'string' && input.metadata.updateId.trim()
               ? input.metadata.updateId.trim()
               : null;
+
+          // Customer Relationship Space FCM targets (strictly isolated to CUSTOMER audience)
+          for (const tok of fcmTokens.slice(0, 10)) {
+            pushTargets.push({
+              customerId: input.customerId,
+              providerName: 'firebase_fcm',
+              messageCategory: 'NOTIFICATION',
+              recipientAddress: `fcm:${tok.id}`,
+              payload: {
+                pushProvider: 'FCM',
+                fcmTokenId: tok.id,
+                deepLink: input.deepLink || null,
+                notificationId: id,
+                ...(linkedUpdateId ? { updateId: linkedUpdateId } : {}),
+                priority,
+                category: normalizedEventType,
+                tag: customerTag,
+                timestamp: createdEpochMs,
+                requireInteraction: customerRequireInteraction,
+                audienceType: 'CUSTOMER',
+              },
+              idempotencyKey: normalizedDedupeKey
+                ? `fcm:${normalizedDedupeKey}:${tok.id}`
+                : `fcm:${id}:${tok.id}`,
+            });
+          }
+
+          // Existing standards-based VAPID Web Push subscriptions (preserved untouched)
           for (const sub of subs.slice(0, 5)) {
             pushTargets.push({
               customerId: input.customerId,
+              providerName: null,
               messageCategory: 'NOTIFICATION',
               recipientAddress: sub.endpoint,
               payload: {
+                pushProvider: 'VAPID',
                 deepLink: input.deepLink || null,
                 notificationId: id,
                 ...(linkedUpdateId ? { updateId: linkedUpdateId } : {}),
@@ -323,6 +358,7 @@ export const notificationIntelligenceService = {
           const enq = await universalCommEngine.enqueueMessage(ctx, {
             customerId: target.customerId,
             channel: 'WEB_PUSH',
+            providerName: target.providerName ?? null,
             messageCategory: target.messageCategory,
             recipientAddress: target.recipientAddress,
             subject: input.title,
@@ -441,6 +477,7 @@ export const notificationIntelligenceService = {
             {
               customerId: target.customerId,
               channel: 'WEB_PUSH',
+              providerName: target.providerName ?? null,
               messageCategory: target.messageCategory,
               recipientAddress: target.recipientAddress,
               subject: input.title,

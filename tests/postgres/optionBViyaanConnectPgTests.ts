@@ -246,7 +246,7 @@ export async function runOptionBViyaanConnectPgTests(): Promise<void> {
       purpose: 'RELATIONSHIP_URL_SHARE',
       bodyTemplate: 'Hi {{customer_name}}, your personal space: {{relationship_space_url}}',
       customerIds: [custA1.customer.id, custA2.customer.id, custB1.customer.id],
-      publicBaseUrlOverride: 'https://nova-property-explorer.onrender.com',
+      publicBaseUrlOverride: 'https://nova-plot-viewer-project.vercel.app',
     });
     assert(
       distPreview.eligibleCount === 2 && distPreview.excludedCount === 1 && distPreview.urlIsolationVerified,
@@ -259,12 +259,12 @@ export async function runOptionBViyaanConnectPgTests(): Promise<void> {
       purpose: 'RELATIONSHIP_URL_SHARE',
       bodyTemplate: 'Hi {{customer_name}}, open {{relationship_space_url}}',
       customerIds: [custA1.customer.id, custA2.customer.id],
-      publicBaseUrlOverride: 'https://nova-property-explorer.onrender.com',
+      publicBaseUrlOverride: 'https://nova-plot-viewer-project.vercel.app',
     });
     assert(createdBatch.items.length === 2, 'Distribution batch persisted 2 items in PostgreSQL');
     assert(
       createdBatch.items[0].relationshipSpaceUrl !== createdBatch.items[1].relationshipSpaceUrl &&
-        Boolean(createdBatch.items[0].relationshipSpaceUrl?.startsWith('https://nova-property-explorer.onrender.com/r/')),
+        Boolean(createdBatch.items[0].relationshipSpaceUrl?.startsWith('https://nova-plot-viewer-project.vercel.app/r/')),
       'Each customer received a distinct production HTTPS Relationship Space URL'
     );
 

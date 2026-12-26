@@ -17,6 +17,10 @@ node_modules/
 *.pem
 *.key
 prod-ca-2021.crt
+*firebase-adminsdk*.json
+firebase-service-account*.json
+service-account*.json
+google-credentials*.json
 
 # Production Build Output
 dist/

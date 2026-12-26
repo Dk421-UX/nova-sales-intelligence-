@@ -1,5 +1,6 @@
 import fs from 'fs/promises'; import os from 'os'; import path from 'path'; import { fileURLToPath } from 'url';
-import { closePostgresPool, getPostgresHealth, isPostgresEnabled, migrationStatus, postgresPoolStats, runMigrations, verifyMigrations, withPostgresTransaction } from '../../server/db/postgres/index.ts';
+import { config } from '../../server/config.ts';
+import { closePostgresPool, getPostgresHealth, isPostgresEnabled, migrationStatus, postgresPoolStats, resetPostgresPoolForTests, runMigrations, verifyMigrations, withPostgresTransaction } from '../../server/db/postgres/index.ts';
 import { runStage35Tests } from './stage35Tests.ts';
 import { runStage36Tests } from './stage36Tests.ts';
 import { runStage37RlsTests } from './stage37RlsTests.ts';
@@ -42,28 +43,61 @@ async function run() {
   const failingDir = await fs.mkdtemp(path.join(os.tmpdir(), 'nova-pg-migration-failure-')); await fs.writeFile(path.join(failingDir, '9999_failure.sql'), 'SELECT invalid_sql_for_stage_3_4;'); let migrationFailed = false; try { await runMigrations(failingDir); } catch { migrationFailed = true; } const failedStatus = await migrationStatus(failingDir); await fs.rm(failingDir, { recursive: true, force: true }); if (!migrationFailed || failedStatus[0]?.applied) throw new Error('Failed migration was not rolled back without tracking.');
   const checksumDir = await fs.mkdtemp(path.join(os.tmpdir(), 'nova-pg-migration-checksum-')); const baselineMigration = path.join(path.dirname(fileURLToPath(import.meta.url)), '../../server/db/postgres/migrations/0001_postgres_infrastructure_only.sql'); const checksumMigration = path.join(checksumDir, '0001_postgres_infrastructure_only.sql'); await fs.copyFile(baselineMigration, checksumMigration); await verifyMigrations(checksumDir); await fs.writeFile(checksumMigration, 'SELECT 2;'); let checksumDetected = false; try { await verifyMigrations(checksumDir); } catch { checksumDetected = true; } await fs.rm(checksumDir, { recursive: true, force: true }); if (!checksumDetected) throw new Error('Historical migration checksum mismatch was not detected.');
   await Promise.all([runMigrations(), runMigrations()]);
-  await runStage35Tests();
-  await runStage36Tests();
-  await runStage37RlsTests();
-  await runStage38MigrationTests();
-  await runStage41IngestionTests();
-  await runStage42PgTests();
-  await runStage43PgTests();
-  await runStage44PgTests();
-  await runStage4546PgTests();
-  await runStage47PgTests();
-  await runStage5CommPgTests();
-  await runStage52PgTests();
-  await runStage53PgTests();
-  await runStage54PgTests();
-  await runStage55PgTests();
-  await runStage56PgTests();
-  await runStage57PgTests();
-  await runViyaanConnectPhase2PgTests();
-  await runImportManagerPgTests();
-  await runOptionBViyaanConnectPgTests();
-  await runPhase40HardeningPgTests();
-  await runStage3bAnd3cdePgTests();
+  const savedAppUrl = process.env.DATABASE_APP_URL;
+  const savedConfigAppUrl = config.postgres.appDatabaseUrl;
+  const savedEnforce = process.env.POSTGRES_ENFORCE_RESTRICTED_ROLE;
+  const savedConfigEnforce = config.postgres.enforceRestrictedRole;
+  // Legacy stage suites (3.8-3E) perform synthetic teardown via withPostgresTransaction() on immutable tables (e.g. audit_logs);
+  // Stage 3.7 RLS tests and Notification Reliability / Migration 0044 FCM tests enforce restricted nova_app (NOBYPASSRLS).
+  delete process.env.DATABASE_APP_URL;
+  config.postgres.appDatabaseUrl = '';
+  process.env.POSTGRES_ENFORCE_RESTRICTED_ROLE = 'false';
+  config.postgres.enforceRestrictedRole = false;
+  await resetPostgresPoolForTests();
+  try {
+    await runStage35Tests();
+    await runStage36Tests();
+    await runStage37RlsTests();
+    await runStage38MigrationTests();
+    await runStage41IngestionTests();
+    await runStage42PgTests();
+    await runStage43PgTests();
+    await runStage44PgTests();
+    await runStage4546PgTests();
+    await runStage47PgTests();
+    await runStage5CommPgTests();
+    await runStage52PgTests();
+    await runStage53PgTests();
+    await runStage54PgTests();
+    await runStage55PgTests();
+    await runStage56PgTests();
+    await runStage57PgTests();
+    await runViyaanConnectPhase2PgTests();
+    await runImportManagerPgTests();
+    await runOptionBViyaanConnectPgTests();
+    await runPhase40HardeningPgTests();
+    await runStage3bAnd3cdePgTests();
+  } finally {
+    if (savedAppUrl !== undefined) process.env.DATABASE_APP_URL = savedAppUrl;
+    else delete process.env.DATABASE_APP_URL;
+    config.postgres.appDatabaseUrl = savedConfigAppUrl;
+    if (savedEnforce !== undefined) process.env.POSTGRES_ENFORCE_RESTRICTED_ROLE = savedEnforce;
+    else delete process.env.POSTGRES_ENFORCE_RESTRICTED_ROLE;
+    config.postgres.enforceRestrictedRole = savedConfigEnforce;
+    if (savedAppUrl) {
+      const { getMigrationPool } = await import('../../server/db/postgres/index.ts');
+      const migPool = getMigrationPool();
+      try {
+        const appPass = decodeURIComponent(new URL(savedAppUrl).password).replace(/'/g, "''");
+        if (appPass) await migPool.query(`ALTER ROLE nova_app WITH LOGIN PASSWORD '${appPass}'`);
+        if (process.env.DATABASE_WORKER_URL) {
+          const wPass = decodeURIComponent(new URL(process.env.DATABASE_WORKER_URL).password).replace(/'/g, "''");
+          if (wPass) await migPool.query(`ALTER ROLE nova_worker WITH LOGIN PASSWORD '${wPass}'`);
+        }
+      } catch {}
+    }
+    await resetPostgresPoolForTests();
+  }
   await runNotificationReliabilityPgTests();
   const postRlsHealth = await getPostgresHealth(); if (!postRlsHealth.healthy) throw new Error('Post-RLS health check failed.');
   const status = await migrationStatus(); if (!status.every(item => item.checksumMatches)) throw new Error('Migration checksum verification failed.'); const poolStats = postgresPoolStats(); if (poolStats.total < 1 || poolStats.idle < 1) throw new Error('Connection cleanup verification failed.');

@@ -4,7 +4,7 @@ import http from 'node:http';
 import express from 'express';
 import jwt from 'jsonwebtoken';
 import { config } from '../../server/config.ts';
-import { getPostgresPool, migrationStatus, verifyMigrations, withPostgresTransaction, withTenantTransaction } from '../../server/db/postgres/index.ts';
+import { getMigrationPool, getPostgresPool, migrationStatus, verifyMigrations, withPostgresTransaction, withTenantTransaction } from '../../server/db/postgres/index.ts';
 import { organizationRouter } from '../../server/routes/organizationApi.ts';
 import {
   activateMembership,
@@ -120,6 +120,7 @@ export async function runStage35Tests() {
         'comm_outbox_events',
         'comm_outbox_messages',
         'comm_provider_configs',
+        'comm_rate_limit_buckets',
         'comm_suppressions',
         'comm_templates',
         'comm_worker_heartbeats',
@@ -144,12 +145,14 @@ export async function runStage35Tests() {
         'customer_aliases',
         'customer_comm_consents',
         'customer_contacts',
+        'customer_fcm_tokens',
         'customer_followups',
         'customer_lifecycle_events',
         'customer_notification_preferences',
         'customer_preferences',
         'customer_purchases',
         'customer_relationship_spaces',
+        'customer_reply_classifications',
         'customer_segments',
         'customer_web_push_subscriptions',
         'customers',
@@ -204,12 +207,16 @@ export async function runStage35Tests() {
         'property_matching_runs',
         'relationship_space_events',
         'relationship_space_tokens',
+        'retention_automation_rules',
+        'retention_automation_runs',
         'retention_recommendations',
         'revoked_access_tokens',
         'role_permissions',
         'schema_drift_events',
         'source_provenance',
+        'staff_notification_preferences',
         'staff_refresh_sessions',
+        'staff_web_push_subscriptions',
         'viyaan_notifications',
         'webhook_deliveries',
         'webhook_endpoints',
@@ -766,20 +773,26 @@ export async function runStage35Tests() {
     }
   } finally {
     // Clean up synthetic test records without touching baseline schema/migrations
-    await withPostgresTransaction({}, async tx => {
+    const migClient = await getMigrationPool().connect();
+    try {
+      await migClient.query('BEGIN');
       if (createdOrgIds.length > 0) {
-        await tx.query('DELETE FROM membership_roles WHERE organization_id = ANY($1::uuid[])', [createdOrgIds]);
-        await tx.query('DELETE FROM role_permissions WHERE organization_id = ANY($1::uuid[])', [createdOrgIds]);
-        await tx.query('DELETE FROM organization_memberships WHERE organization_id = ANY($1::uuid[])', [createdOrgIds]);
-        await tx.query('DELETE FROM organization_roles WHERE organization_id = ANY($1::uuid[])', [createdOrgIds]);
-        await tx.query('DELETE FROM organization_settings WHERE organization_id = ANY($1::uuid[])', [createdOrgIds]);
-        await tx.query('DELETE FROM organizations WHERE id = ANY($1::uuid[])', [createdOrgIds]);
+        await migClient.query('DELETE FROM membership_roles WHERE organization_id = ANY($1::uuid[])', [createdOrgIds]);
+        await migClient.query('DELETE FROM role_permissions WHERE organization_id = ANY($1::uuid[])', [createdOrgIds]);
+        await migClient.query('DELETE FROM organization_memberships WHERE organization_id = ANY($1::uuid[])', [createdOrgIds]);
+        await migClient.query('DELETE FROM organization_roles WHERE organization_id = ANY($1::uuid[])', [createdOrgIds]);
+        await migClient.query('DELETE FROM organization_settings WHERE organization_id = ANY($1::uuid[])', [createdOrgIds]);
+        await migClient.query('DELETE FROM organizations WHERE id = ANY($1::uuid[])', [createdOrgIds]);
       }
       if (createdAuthSubjects.length > 0) {
-        await tx.query('DELETE FROM platform_users WHERE auth_subject = ANY($1::text[])', [createdAuthSubjects]);
+        await migClient.query('DELETE FROM platform_users WHERE auth_subject = ANY($1::text[])', [createdAuthSubjects]);
       }
-    }).catch(err => {
+      await migClient.query('COMMIT');
+    } catch (err) {
+      await migClient.query('ROLLBACK').catch(() => {});
       console.error('Stage 3.5 synthetic test cleanup failed:', err instanceof Error ? err.message : err);
-    });
+    } finally {
+      migClient.release();
+    }
   }
 }

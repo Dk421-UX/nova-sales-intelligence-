@@ -50,6 +50,15 @@ services:
         sync: false
       - key: VAPID_SUBJECT
         sync: false
+      # Firebase Cloud Messaging Admin SDK (Customer Relationship Space push; server-only secrets)
+      # Configure ONE of: FIREBASE_SERVICE_ACCOUNT_JSON, FIREBASE_SERVICE_ACCOUNT_BASE64,
+      # FIREBASE_SERVICE_ACCOUNT_PATH (/etc/secrets/firebase-service-account.json), or discrete vars below.
+      - key: FIREBASE_SERVICE_ACCOUNT_JSON
+        sync: false
+      - key: FIREBASE_SERVICE_ACCOUNT_BASE64
+        sync: false
+      - key: FIREBASE_SERVICE_ACCOUNT_PATH
+        sync: false
       - key: ENABLE_IN_PROCESS_COMM_WORKER
         value: "true"
 

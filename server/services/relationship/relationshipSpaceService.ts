@@ -158,6 +158,18 @@ async function buildBearerDashboard(input: {
         } catch {}
 
         try {
+          await db.query(`SAVEPOINT sp_relspace_fcm_cnt`);
+          const fcmRes = await db.query<any>(
+            `SELECT COUNT(*)::int AS c FROM customer_fcm_tokens WHERE organization_id = $1::uuid AND customer_id = $2 AND status = 'ACTIVE'`,
+            [input.organizationId, input.customerId]
+          );
+          await db.query(`RELEASE SAVEPOINT sp_relspace_fcm_cnt`);
+          activePushDeviceCount += Number(fcmRes.rows[0]?.c || 0);
+        } catch {
+          try { await db.query(`ROLLBACK TO SAVEPOINT sp_relspace_fcm_cnt`); } catch {}
+        }
+
+        try {
           const prefRes = await db.query<any>(
             `SELECT web_push_enabled, opted_out_all, category_prefs_json FROM customer_notification_preferences WHERE organization_id = $1::uuid AND customer_id = $2`,
             [input.organizationId, input.customerId]
@@ -226,6 +238,13 @@ async function buildBearerDashboard(input: {
         .prepare(`SELECT COUNT(*) AS c FROM customer_web_push_subscriptions WHERE organization_id = ? AND customer_id = ? AND status = 'ACTIVE'`)
         .get(input.organizationId, input.customerId) as { c: number } | undefined;
       activePushDeviceCount = Number(devCnt?.c || 0);
+    } catch {}
+
+    try {
+      const fcmCnt = db
+        .prepare(`SELECT COUNT(*) AS c FROM customer_fcm_tokens WHERE organization_id = ? AND customer_id = ? AND status = 'ACTIVE'`)
+        .get(input.organizationId, input.customerId) as { c: number } | undefined;
+      activePushDeviceCount += Number(fcmCnt?.c || 0);
     } catch {}
 
     try {

@@ -120,6 +120,7 @@ export function aggregateCustomerDeliveryStatus(counts: {
 
 export interface PerDevicePushDiagnostic {
   subscriptionId: string | null;
+  provider?: 'VAPID' | 'FCM';
   deviceLabel: string;
   subscriptionStatus: 'ACTIVE' | 'INVALID' | 'OPTED_OUT' | 'UNKNOWN';
   deliveryStatus: 'DELIVERY_PENDING' | 'DELIVERY_ACCEPTED' | 'DELIVERY_FAILED' | 'NONE';
@@ -1600,7 +1601,12 @@ export const webPushService = {
     vapidConfigured: boolean;
     vapidReady: boolean;
     vapidDiagnostic: string | null;
+    fcmConfigured: boolean;
+    fcmReady: boolean;
+    fcmDiagnostic: string | null;
     activeDeviceCount: number;
+    activeFcmDeviceCount: number;
+    invalidFcmDeviceCount: number;
     invalidDeviceCount: number;
     optedOutDeviceCount: number;
     totalEligibleDevices: number;
@@ -1631,11 +1637,32 @@ export const webPushService = {
     const vapid = getRuntimeVapidKeys();
     const isProd = process.env.NODE_ENV === 'production';
     const vapidReady = isProd ? vapid.productionReady : Boolean(vapid.publicKey && vapid.privateKeyPem);
+    const fcmStatus = await import('./fcmPushService.ts')
+      .then(m => m.getFcmRuntimeStatus())
+      .catch(() => ({
+        configured: false,
+        productionReady: false,
+        projectId: null,
+        credentialSource: 'NONE' as const,
+        diagnosticMessage: null,
+      }));
 
     let activeDeviceCount = 0;
     let invalidDeviceCount = 0;
     let optedOutDeviceCount = 0;
+    let activeFcmDeviceCount = 0;
+    let invalidFcmDeviceCount = 0;
     let lastSubscriptionError: string | null = null;
+    let fcmRows: Array<{
+      id: string;
+      device_label: string | null;
+      platform: string | null;
+      status: string;
+      last_accepted_at: string | null;
+      last_error_code: string | null;
+      last_error_message: string | null;
+      updated_at: string | null;
+    }> = [];
     let subRows: Array<{
       id: string;
       endpoint: string;
@@ -1679,6 +1706,22 @@ export const webPushService = {
           [ctx.organizationId, customerId]
         );
         subRows = subRes.rows;
+
+        try {
+          await db.query(`SAVEPOINT sp_diag_fcm_tokens`);
+          const fcmRes = await db.query<any>(
+            `SELECT id, device_label, platform, status, last_accepted_at, last_error_code, last_error_message, updated_at
+             FROM customer_fcm_tokens
+             WHERE organization_id = $1::uuid AND customer_id = $2
+             ORDER BY updated_at DESC LIMIT 25`,
+            [ctx.organizationId, customerId]
+          );
+          await db.query(`RELEASE SAVEPOINT sp_diag_fcm_tokens`);
+          fcmRows = fcmRes.rows;
+        } catch {
+          try { await db.query(`ROLLBACK TO SAVEPOINT sp_diag_fcm_tokens`); } catch {}
+          fcmRows = [];
+        }
 
         const msgRes = await db.query<any>(
           `SELECT id, channel, recipient_address, payload_json, status, attempt_count, error_code, error_message, sent_at, updated_at, created_at
@@ -1729,6 +1772,19 @@ export const webPushService = {
         )
         .all(ctx.organizationId, customerId) as any[];
 
+      try {
+        fcmRows = db
+          .prepare(
+            `SELECT id, device_label, platform, status, last_accepted_at, last_error_code, last_error_message, updated_at
+             FROM customer_fcm_tokens
+             WHERE organization_id = ? AND customer_id = ?
+             ORDER BY updated_at DESC LIMIT 25`
+          )
+          .all(ctx.organizationId, customerId) as any[];
+      } catch {
+        fcmRows = [];
+      }
+
       recentMsgs = db
         .prepare(
           `SELECT id, channel, recipient_address, payload_json, status, attempt_count, error_code, error_message, sent_at, updated_at, created_at
@@ -1770,6 +1826,7 @@ export const webPushService = {
 
     const subById = new Map<string, (typeof subRows)[number]>();
     const subByEndpoint = new Map<string, (typeof subRows)[number]>();
+    const fcmById = new Map<string, (typeof fcmRows)[number]>();
     for (const r of subRows) {
       subById.set(String(r.id), r);
       subByEndpoint.set(String(r.endpoint), r);
@@ -1779,6 +1836,15 @@ export const webPushService = {
       else if (st === 'OPTED_OUT') optedOutDeviceCount++;
       if (!lastSubscriptionError && r.last_error) {
         lastSubscriptionError = sanitizePushProviderError(String(r.last_error), 0).replace(/^Web Push endpoint returned HTTP 0:\s*/, '');
+      }
+    }
+    for (const fr of fcmRows) {
+      fcmById.set(String(fr.id), fr);
+      const st = String(fr.status || '').toUpperCase();
+      if (st === 'ACTIVE') activeFcmDeviceCount++;
+      else if (st === 'INVALID') invalidFcmDeviceCount++;
+      if (!lastSubscriptionError && fr.last_error_message) {
+        lastSubscriptionError = sanitizePushProviderError(String(fr.last_error_message), 0).replace(/^Web Push endpoint returned HTTP 0:\s*/, '');
       }
     }
 
@@ -1843,54 +1909,111 @@ export const webPushService = {
         lastAttemptAt = String(m.updated_at || m.created_at);
       }
 
-      const matchedSub =
-        (typeof m.parsedPayload.subscriptionId === 'string' && subById.get(m.parsedPayload.subscriptionId)) ||
-        subByEndpoint.get(String(m.recipient_address)) ||
+      const matchedFcm =
+        (typeof m.parsedPayload.fcmTokenId === 'string' && fcmById.get(m.parsedPayload.fcmTokenId)) ||
+        (String(m.recipient_address).startsWith('fcm:') ? fcmById.get(String(m.recipient_address).slice(4)) : null) ||
         null;
-      const devKey = matchedSub ? String(matchedSub.id) : `unmatched:${m.id}`;
+      const matchedSub =
+        !matchedFcm &&
+        ((typeof m.parsedPayload.subscriptionId === 'string' && subById.get(m.parsedPayload.subscriptionId)) ||
+          subByEndpoint.get(String(m.recipient_address)) ||
+          null);
+      const devKey = matchedFcm
+        ? `fcm:${String(matchedFcm.id)}`
+        : matchedSub
+          ? String(matchedSub.id)
+          : `unmatched:${m.id}`;
       if (!latestMsgBySubId.has(devKey)) {
         latestMsgBySubId.set(devKey, m);
       }
     }
 
-    // Build secret-free independent per-device diagnostics (ZERO raw endpoints or keys)
-    const devices: PerDevicePushDiagnostic[] = subRows.map(sub => {
-      const subId = String(sub.id);
-      const latestDevMsg = latestMsgBySubId.get(subId) || null;
-      const st = latestDevMsg ? String(latestDevMsg.status || '').toUpperCase() : '';
-      const devDeliveryStatus: PerDevicePushDiagnostic['deliveryStatus'] = !latestDevMsg
-        ? 'NONE'
-        : st === 'SENT' || st === 'DELIVERED'
-          ? 'DELIVERY_ACCEPTED'
-          : st === 'PENDING' || st === 'PROCESSING' || st === 'RETRY_WAIT'
-            ? 'DELIVERY_PENDING'
-            : 'DELIVERY_FAILED';
-      const swEvs = latestDevMsg ? swEventsByMessageId.get(latestDevMsg.id) : undefined;
-      const rawErr = latestDevMsg?.error_message || sub.last_error || null;
-      return {
-        subscriptionId: subId,
-        deviceLabel: sub.device_label ? String(sub.device_label) : 'Browser Device',
-        subscriptionStatus: (['ACTIVE', 'INVALID', 'OPTED_OUT'].includes(String(sub.status || '').toUpperCase())
-          ? String(sub.status).toUpperCase()
-          : 'UNKNOWN') as PerDevicePushDiagnostic['subscriptionStatus'],
-        deliveryStatus: devDeliveryStatus,
-        attemptCount: latestDevMsg ? Number(latestDevMsg.attempt_count || 0) : 0,
-        lastAttemptAt: latestDevMsg ? String(latestDevMsg.updated_at || latestDevMsg.created_at || '') || null : null,
-        lastAcceptedAt:
-          (latestDevMsg && (st === 'SENT' || st === 'DELIVERED') && (latestDevMsg.sent_at || latestDevMsg.updated_at))
-            ? String(latestDevMsg.sent_at || latestDevMsg.updated_at)
-            : sub.last_delivered_at
-              ? String(sub.last_delivered_at)
-              : null,
-        lastErrorCode: latestDevMsg?.error_code ? String(latestDevMsg.error_code) : null,
-        lastError: rawErr
-          ? sanitizePushProviderError(String(rawErr), 0).replace(/^Web Push endpoint returned HTTP 0:\s*/, '')
-          : null,
-        swReceived: Boolean(swEvs?.has('SERVICE_WORKER_RECEIVED')),
-        displayRequested: Boolean(swEvs?.has('NOTIFICATION_DISPLAY_REQUEST_SUCCEEDED')),
-        clicked: Boolean(swEvs?.has('NOTIFICATION_CLICKED')),
-      };
-    });
+    // Build secret-free independent per-device diagnostics (ZERO raw endpoints, FCM tokens, or keys)
+    const devices: PerDevicePushDiagnostic[] = [
+      ...subRows.map(sub => {
+        const subId = String(sub.id);
+        const latestDevMsg = latestMsgBySubId.get(subId) || null;
+        const st = latestDevMsg ? String(latestDevMsg.status || '').toUpperCase() : '';
+        const devDeliveryStatus: PerDevicePushDiagnostic['deliveryStatus'] = !latestDevMsg
+          ? 'NONE'
+          : st === 'SENT' || st === 'DELIVERED'
+            ? 'DELIVERY_ACCEPTED'
+            : st === 'PENDING' || st === 'PROCESSING' || st === 'RETRY_WAIT'
+              ? 'DELIVERY_PENDING'
+              : 'DELIVERY_FAILED';
+        const swEvs = latestDevMsg ? swEventsByMessageId.get(latestDevMsg.id) : undefined;
+        const rawErr = latestDevMsg?.error_message || sub.last_error || null;
+        return {
+          subscriptionId: subId,
+          provider: 'VAPID' as const,
+          deviceLabel: sub.device_label ? String(sub.device_label) : 'Browser Device',
+          subscriptionStatus: (['ACTIVE', 'INVALID', 'OPTED_OUT'].includes(String(sub.status || '').toUpperCase())
+            ? String(sub.status).toUpperCase()
+            : 'UNKNOWN') as PerDevicePushDiagnostic['subscriptionStatus'],
+          deliveryStatus: devDeliveryStatus,
+          attemptCount: latestDevMsg ? Number(latestDevMsg.attempt_count || 0) : 0,
+          lastAttemptAt: latestDevMsg ? String(latestDevMsg.updated_at || latestDevMsg.created_at || '') || null : null,
+          lastAcceptedAt:
+            (latestDevMsg && (st === 'SENT' || st === 'DELIVERED') && (latestDevMsg.sent_at || latestDevMsg.updated_at))
+              ? String(latestDevMsg.sent_at || latestDevMsg.updated_at)
+              : sub.last_delivered_at
+                ? String(sub.last_delivered_at)
+                : null,
+          lastErrorCode: latestDevMsg?.error_code ? String(latestDevMsg.error_code) : null,
+          lastError: rawErr
+            ? sanitizePushProviderError(String(rawErr), 0).replace(/^Web Push endpoint returned HTTP 0:\s*/, '')
+            : null,
+          swReceived: Boolean(swEvs?.has('SERVICE_WORKER_RECEIVED')),
+          displayRequested: Boolean(swEvs?.has('NOTIFICATION_DISPLAY_REQUEST_SUCCEEDED')),
+          clicked: Boolean(swEvs?.has('NOTIFICATION_CLICKED')),
+        };
+      }),
+      ...fcmRows.map(fr => {
+        const fcmId = String(fr.id);
+        const latestDevMsg = latestMsgBySubId.get(`fcm:${fcmId}`) || null;
+        const st = latestDevMsg ? String(latestDevMsg.status || '').toUpperCase() : '';
+        const devDeliveryStatus: PerDevicePushDiagnostic['deliveryStatus'] = !latestDevMsg
+          ? 'NONE'
+          : st === 'SENT' || st === 'DELIVERED'
+            ? 'DELIVERY_ACCEPTED'
+            : st === 'PENDING' || st === 'PROCESSING' || st === 'RETRY_WAIT'
+              ? 'DELIVERY_PENDING'
+              : 'DELIVERY_FAILED';
+        const swEvs = latestDevMsg ? swEventsByMessageId.get(latestDevMsg.id) : undefined;
+        const rawErr = latestDevMsg?.error_message || fr.last_error_message || null;
+        const rawSubStatus = String(fr.status || '').toUpperCase();
+        const mappedStatus: PerDevicePushDiagnostic['subscriptionStatus'] =
+          rawSubStatus === 'ACTIVE'
+            ? 'ACTIVE'
+            : rawSubStatus === 'INVALID'
+              ? 'INVALID'
+              : rawSubStatus === 'REVOKED' || rawSubStatus === 'REPLACED'
+                ? 'OPTED_OUT'
+                : 'UNKNOWN';
+        return {
+          subscriptionId: fcmId,
+          provider: 'FCM' as const,
+          deviceLabel: fr.device_label ? String(fr.device_label) : 'Android / Web Browser (FCM)',
+          subscriptionStatus: mappedStatus,
+          deliveryStatus: devDeliveryStatus,
+          attemptCount: latestDevMsg ? Number(latestDevMsg.attempt_count || 0) : 0,
+          lastAttemptAt: latestDevMsg ? String(latestDevMsg.updated_at || latestDevMsg.created_at || '') || null : null,
+          lastAcceptedAt:
+            (latestDevMsg && (st === 'SENT' || st === 'DELIVERED') && (latestDevMsg.sent_at || latestDevMsg.updated_at))
+              ? String(latestDevMsg.sent_at || latestDevMsg.updated_at)
+              : fr.last_accepted_at
+                ? String(fr.last_accepted_at)
+                : null,
+          lastErrorCode: latestDevMsg?.error_code ? String(latestDevMsg.error_code) : (fr.last_error_code ? String(fr.last_error_code) : null),
+          lastError: rawErr
+            ? sanitizePushProviderError(String(rawErr), 0).replace(/^Web Push endpoint returned HTTP 0:\s*/, '')
+            : null,
+          swReceived: Boolean(swEvs?.has('SERVICE_WORKER_RECEIVED')),
+          displayRequested: Boolean(swEvs?.has('NOTIFICATION_DISPLAY_REQUEST_SUCCEEDED')),
+          clicked: Boolean(swEvs?.has('NOTIFICATION_CLICKED')),
+        };
+      }),
+    ];
 
     const failedDevices = devices.filter(
       d => d.deliveryStatus === 'DELIVERY_FAILED' || d.subscriptionStatus === 'INVALID'
@@ -1952,14 +2075,19 @@ export const webPushService = {
       vapidConfigured: vapid.configuredViaEnv,
       vapidReady,
       vapidDiagnostic: vapidReady ? null : (vapid.diagnosticMessage || 'Server Web Push keys are not configured.'),
+      fcmConfigured: fcmStatus.configured,
+      fcmReady: fcmStatus.productionReady,
+      fcmDiagnostic: fcmStatus.productionReady ? null : fcmStatus.diagnosticMessage,
       activeDeviceCount,
+      activeFcmDeviceCount,
+      invalidFcmDeviceCount,
       invalidDeviceCount,
       optedOutDeviceCount,
-      totalEligibleDevices: activeDeviceCount,
+      totalEligibleDevices: activeDeviceCount + activeFcmDeviceCount,
       successfulProviderAcceptances: accepted,
       failedDevices,
       pendingRetries,
-      expiredSubscriptions: invalidDeviceCount,
+      expiredSubscriptions: invalidDeviceCount + invalidFcmDeviceCount,
       fallbackAttempts,
       terminalFailures,
       partialFailure: aggregated.partialFailure,
@@ -2008,6 +2136,7 @@ export const webPushService = {
     let notifRow: any = null;
     let linkedMsgs: any[] = [];
     let subRows: any[] = [];
+    let fcmRows: any[] = [];
     const swEventsByMsg = new Map<string, Set<string>>();
 
     if (isPostgresEnabled()) {
@@ -2037,6 +2166,20 @@ export const webPushService = {
             [ctx.organizationId, notifRow.customer_id]
           );
           subRows = sRes.rows;
+          try {
+            await db.query(`SAVEPOINT sp_notif_diag_fcm`);
+            const fRes = await db.query<any>(
+              `SELECT id, device_label, platform, status, last_accepted_at, last_error_message
+               FROM customer_fcm_tokens
+               WHERE organization_id = $1::uuid AND customer_id = $2`,
+              [ctx.organizationId, notifRow.customer_id]
+            );
+            await db.query(`RELEASE SAVEPOINT sp_notif_diag_fcm`);
+            fcmRows = fRes.rows;
+          } catch {
+            try { await db.query(`ROLLBACK TO SAVEPOINT sp_notif_diag_fcm`); } catch {}
+            fcmRows = [];
+          }
         }
         if (linkedMsgs.length > 0) {
           const eRes = await db.query<{ message_id: string; new_status: string }>(
@@ -2074,6 +2217,13 @@ export const webPushService = {
           subRows = db
             .prepare(`SELECT id, endpoint, device_label, status, last_delivered_at, last_error FROM customer_web_push_subscriptions WHERE organization_id = ? AND customer_id = ?`)
             .all(ctx.organizationId, notifRow.customer_id) as any[];
+          try {
+            fcmRows = db
+              .prepare(`SELECT id, device_label, platform, status, last_accepted_at, last_error_message FROM customer_fcm_tokens WHERE organization_id = ? AND customer_id = ?`)
+              .all(ctx.organizationId, notifRow.customer_id) as any[];
+          } catch {
+            fcmRows = [];
+          }
         }
         if (linkedMsgs.length > 0) {
           const ph = linkedMsgs.map(() => '?').join(',');
@@ -2097,9 +2247,13 @@ export const webPushService = {
 
     const subById = new Map<string, any>();
     const subByEp = new Map<string, any>();
+    const fcmById = new Map<string, any>();
     for (const s of subRows) {
       subById.set(String(s.id), s);
       subByEp.set(String(s.endpoint), s);
+    }
+    for (const f of fcmRows) {
+      fcmById.set(String(f.id), f);
     }
 
     const devices: PerDevicePushDiagnostic[] = [];
@@ -2153,13 +2307,36 @@ export const webPushService = {
       const evs = swEventsByMsg.get(m.id);
       if (evs?.has('SERVICE_WORKER_RECEIVED')) anySwReceived = true;
       if (evs?.has('NOTIFICATION_CLICKED')) anyClicked = true;
-      const sub = (typeof payload.subscriptionId === 'string' && subById.get(payload.subscriptionId)) || subByEp.get(String(m.recipient_address)) || null;
+      const fcmId =
+        (typeof payload.fcmTokenId === 'string' && payload.fcmTokenId) ||
+        (String(m.recipient_address).startsWith('fcm:') ? String(m.recipient_address).slice(4) : null);
+      const fcmRec = fcmId ? fcmById.get(fcmId) || null : null;
+      const isFcmMsg = Boolean(fcmId || payload.pushProvider === 'FCM');
+      const sub =
+        !isFcmMsg &&
+        ((typeof payload.subscriptionId === 'string' && subById.get(payload.subscriptionId)) ||
+          subByEp.get(String(m.recipient_address)) ||
+          null);
+      const rawStatus = isFcmMsg
+        ? String(fcmRec?.status || '').toUpperCase()
+        : String(sub?.status || '').toUpperCase();
+      const mappedStatus: PerDevicePushDiagnostic['subscriptionStatus'] =
+        rawStatus === 'ACTIVE'
+          ? 'ACTIVE'
+          : rawStatus === 'INVALID'
+            ? 'INVALID'
+            : rawStatus === 'OPTED_OUT' || rawStatus === 'REVOKED' || rawStatus === 'REPLACED'
+              ? 'OPTED_OUT'
+              : 'UNKNOWN';
       devices.push({
-        subscriptionId: sub ? String(sub.id) : (typeof payload.subscriptionId === 'string' ? payload.subscriptionId : null),
-        deviceLabel: sub?.device_label ? String(sub.device_label) : 'Browser Device',
-        subscriptionStatus: (sub && ['ACTIVE', 'INVALID', 'OPTED_OUT'].includes(String(sub.status).toUpperCase())
-          ? String(sub.status).toUpperCase()
-          : 'UNKNOWN') as PerDevicePushDiagnostic['subscriptionStatus'],
+        subscriptionId: isFcmMsg
+          ? (fcmRec ? String(fcmRec.id) : fcmId)
+          : (sub ? String(sub.id) : (typeof payload.subscriptionId === 'string' ? payload.subscriptionId : null)),
+        provider: isFcmMsg ? 'FCM' : 'VAPID',
+        deviceLabel: isFcmMsg
+          ? (fcmRec?.device_label ? String(fcmRec.device_label) : 'Android / Web Browser (FCM)')
+          : (sub?.device_label ? String(sub.device_label) : 'Browser Device'),
+        subscriptionStatus: mappedStatus,
         deliveryStatus: dStatus,
         attemptCount: Number(m.attempt_count || 0),
         lastAttemptAt: String(m.updated_at || m.created_at || '') || null,

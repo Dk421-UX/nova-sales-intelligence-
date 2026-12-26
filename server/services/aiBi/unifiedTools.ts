@@ -848,33 +848,84 @@ export async function executeUnifiedAiTool(
     case 'notification_enabled_customers': {
       const rows = isPostgresEnabled()
         ? await runScopedRead(ctx, async db => {
-            const res = await db.query<any>(
-              `SELECT c.id, c.customer_name, c.city, COUNT(s.id)::int AS device_count, MAX(s.updated_at) AS last_updated
-               FROM customers c
-               JOIN customer_web_push_subscriptions s ON s.organization_id = c.organization_id AND s.customer_id = c.id
-               WHERE c.organization_id = $1::uuid AND COALESCE(c.customer_status, 'ACTIVE') <> 'MERGED' AND s.status = 'ACTIVE'
-               GROUP BY c.id, c.customer_name, c.city
-               ORDER BY last_updated DESC`,
-              [ctx.organizationId]
-            );
-            return res.rows.map(r => ({
-              id: String(r.id),
-              customer_name: String(r.customer_name),
-              city: r.city ?? null,
-              device_count: Number(r.device_count || 0),
-              last_updated: String(r.last_updated),
-            }));
+            try {
+              await db.query(`SAVEPOINT sp_aibi_notif_fcm`);
+              const res = await db.query<any>(
+                `SELECT c.id, c.customer_name, c.city,
+                        COUNT(d.dev_id)::int AS device_count,
+                        MAX(d.updated_at) AS last_updated
+                 FROM customers c
+                 JOIN (
+                   SELECT organization_id, customer_id, id AS dev_id, updated_at
+                   FROM customer_web_push_subscriptions WHERE status = 'ACTIVE'
+                   UNION ALL
+                   SELECT organization_id, customer_id, id AS dev_id, updated_at
+                   FROM customer_fcm_tokens WHERE status = 'ACTIVE'
+                 ) d ON d.organization_id = c.organization_id AND d.customer_id = c.id
+                 WHERE c.organization_id = $1::uuid AND COALESCE(c.customer_status, 'ACTIVE') <> 'MERGED'
+                 GROUP BY c.id, c.customer_name, c.city
+                 ORDER BY last_updated DESC`,
+                [ctx.organizationId]
+              );
+              await db.query(`RELEASE SAVEPOINT sp_aibi_notif_fcm`);
+              return res.rows.map(r => ({
+                id: String(r.id),
+                customer_name: String(r.customer_name),
+                city: r.city ?? null,
+                device_count: Number(r.device_count || 0),
+                last_updated: String(r.last_updated),
+              }));
+            } catch {
+              try { await db.query(`ROLLBACK TO SAVEPOINT sp_aibi_notif_fcm`); } catch {}
+              const res = await db.query<any>(
+                `SELECT c.id, c.customer_name, c.city, COUNT(s.id)::int AS device_count, MAX(s.updated_at) AS last_updated
+                 FROM customers c
+                 JOIN customer_web_push_subscriptions s ON s.organization_id = c.organization_id AND s.customer_id = c.id
+                 WHERE c.organization_id = $1::uuid AND COALESCE(c.customer_status, 'ACTIVE') <> 'MERGED' AND s.status = 'ACTIVE'
+                 GROUP BY c.id, c.customer_name, c.city
+                 ORDER BY last_updated DESC`,
+                [ctx.organizationId]
+              );
+              return res.rows.map(r => ({
+                id: String(r.id),
+                customer_name: String(r.customer_name),
+                city: r.city ?? null,
+                device_count: Number(r.device_count || 0),
+                last_updated: String(r.last_updated),
+              }));
+            }
           })
-        : (getDb()
-            .prepare(
-              `SELECT c.id, c.customer_name, c.city, COUNT(s.id) AS device_count, MAX(s.updated_at) AS last_updated
-               FROM customers c
-               JOIN customer_web_push_subscriptions s ON s.organization_id = c.organization_id AND s.customer_id = c.id
-               WHERE c.organization_id = ? AND COALESCE(c.customer_status, 'ACTIVE') <> 'MERGED' AND s.status = 'ACTIVE'
-               GROUP BY c.id, c.customer_name, c.city
-               ORDER BY last_updated DESC`
-            )
-            .all(ctx.organizationId) as Array<{ id: string; customer_name: string; city: string | null; device_count: number; last_updated: string }>);
+        : (() => {
+            try {
+              return getDb()
+                .prepare(
+                  `SELECT c.id, c.customer_name, c.city, COUNT(d.dev_id) AS device_count, MAX(d.updated_at) AS last_updated
+                   FROM customers c
+                   JOIN (
+                     SELECT organization_id, customer_id, id AS dev_id, updated_at
+                     FROM customer_web_push_subscriptions WHERE status = 'ACTIVE'
+                     UNION ALL
+                     SELECT organization_id, customer_id, id AS dev_id, updated_at
+                     FROM customer_fcm_tokens WHERE status = 'ACTIVE'
+                   ) d ON d.organization_id = c.organization_id AND d.customer_id = c.id
+                   WHERE c.organization_id = ? AND COALESCE(c.customer_status, 'ACTIVE') <> 'MERGED'
+                   GROUP BY c.id, c.customer_name, c.city
+                   ORDER BY last_updated DESC`
+                )
+                .all(ctx.organizationId) as Array<{ id: string; customer_name: string; city: string | null; device_count: number; last_updated: string }>;
+            } catch {
+              return getDb()
+                .prepare(
+                  `SELECT c.id, c.customer_name, c.city, COUNT(s.id) AS device_count, MAX(s.updated_at) AS last_updated
+                   FROM customers c
+                   JOIN customer_web_push_subscriptions s ON s.organization_id = c.organization_id AND s.customer_id = c.id
+                   WHERE c.organization_id = ? AND COALESCE(c.customer_status, 'ACTIVE') <> 'MERGED' AND s.status = 'ACTIVE'
+                   GROUP BY c.id, c.customer_name, c.city
+                   ORDER BY last_updated DESC`
+                )
+                .all(ctx.organizationId) as Array<{ id: string; customer_name: string; city: string | null; device_count: number; last_updated: string }>;
+            }
+          })();
 
       if (rows.length === 0) {
         return {

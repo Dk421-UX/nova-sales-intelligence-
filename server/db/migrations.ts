@@ -2981,4 +2981,47 @@ export function runMigrations(db: DatabaseType = getDb()) {
       db.exec(`CREATE UNIQUE INDEX IF NOT EXISTS idx_sq_crc_org_prov_msg ON customer_reply_classifications (organization_id, provider_message_id) WHERE provider_message_id IS NOT NULL;`);
     } catch {}
   }
+
+  // Migration 047: Customer Relationship Space Firebase Cloud Messaging (FCM) Token Registry
+  // Additive, isolated to customer Relationship Space; preserves all existing Web Push subscriptions untouched.
+  const m47Exists = db.prepare('SELECT 1 FROM schema_migrations WHERE version = 47').get();
+  if (!m47Exists) {
+    const applyM47 = db.transaction(() => {
+      db.exec(`
+        CREATE TABLE IF NOT EXISTS customer_fcm_tokens (
+          id TEXT PRIMARY KEY,
+          organization_id TEXT NOT NULL,
+          customer_id TEXT NOT NULL,
+          relationship_space_id TEXT,
+          token TEXT NOT NULL,
+          token_hash TEXT NOT NULL,
+          device_label TEXT,
+          platform TEXT NOT NULL DEFAULT 'WEB',
+          status TEXT NOT NULL DEFAULT 'ACTIVE',
+          last_registered_at TEXT NOT NULL,
+          last_seen_at TEXT NOT NULL,
+          last_accepted_at TEXT,
+          invalidated_at TEXT,
+          last_error_code TEXT,
+          last_error_message TEXT,
+          created_at TEXT NOT NULL,
+          updated_at TEXT NOT NULL,
+          UNIQUE (organization_id, token_hash)
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_sq_cfcm_org_cust_status
+          ON customer_fcm_tokens (organization_id, customer_id, status, updated_at DESC);
+
+        CREATE INDEX IF NOT EXISTS idx_sq_cfcm_org_space_status
+          ON customer_fcm_tokens (organization_id, relationship_space_id, status);
+      `);
+      db.prepare('INSERT INTO schema_migrations (version, name, applied_at) VALUES (?, ?, ?)').run(
+        47,
+        '047_customer_fcm_push_tokens',
+        new Date().toISOString()
+      );
+    });
+    applyM47();
+    console.log('[Migration] Applied: 047_customer_fcm_push_tokens');
+  }
 }

@@ -129,7 +129,7 @@ export async function runStage37RlsTests() {
     process.env.POSTGRES_ENFORCE_RESTRICTED_ROLE = 'true';
     await resetPostgresPoolForTests();
     await assert.rejects(() => assertRestrictedApplicationRole(), /Refusing privileged PostgreSQL application role/);
-    const badHealth = await getPostgresHealth();
+    const badHealth = await getPostgresHealth({ bypassCache: true });
     assert.equal(badHealth.healthy, false, 'Health check must fail safely when connected as superuser under restricted-role enforcement');
 
     // 3. Switch application pool to restricted `nova_app` role
@@ -138,7 +138,7 @@ export async function runStage37RlsTests() {
     const roleStatus = await assertRestrictedApplicationRole();
     assert.equal(roleStatus.roleName, 'nova_app');
     assert.equal(roleStatus.isRestricted, true);
-    const okHealth = await getPostgresHealth();
+    const okHealth = await getPostgresHealth({ bypassCache: true });
     assert.equal(okHealth.healthy, true);
     assert.equal(okHealth.role?.roleName, 'nova_app');
 
@@ -616,8 +616,21 @@ export async function runStage37RlsTests() {
           await cleanupClient.query(`DELETE FROM platform_users WHERE auth_subject = ANY($1::text[])`, [createdAuthSubjects]);
         }
         await cleanupClient.query('COMMIT');
-        await cleanupClient.query('ALTER ROLE nova_app WITH NOLOGIN PASSWORD NULL');
-        await cleanupClient.query('ALTER ROLE nova_worker WITH NOLOGIN PASSWORD NULL');
+        const origAppPass = prevAppUrl ? (() => { try { return decodeURIComponent(new URL(prevAppUrl).password); } catch { return ''; } })() : '';
+        const origWorkerUrl = process.env.DATABASE_WORKER_URL || '';
+        const origWorkerPass = origWorkerUrl ? (() => { try { return decodeURIComponent(new URL(origWorkerUrl).password); } catch { return ''; } })() : '';
+        if (origAppPass) {
+          const escapedApp = origAppPass.replace(/'/g, "''");
+          await cleanupClient.query(`ALTER ROLE nova_app WITH LOGIN PASSWORD '${escapedApp}'`);
+        } else {
+          await cleanupClient.query('ALTER ROLE nova_app WITH NOLOGIN PASSWORD NULL');
+        }
+        if (origWorkerPass) {
+          const escapedWorker = origWorkerPass.replace(/'/g, "''");
+          await cleanupClient.query(`ALTER ROLE nova_worker WITH LOGIN PASSWORD '${escapedWorker}'`);
+        } else {
+          await cleanupClient.query('ALTER ROLE nova_worker WITH NOLOGIN PASSWORD NULL');
+        }
       } catch (err) {
         await cleanupClient.query('ROLLBACK').catch(() => {});
         console.error('Stage 3.7 RLS test cleanup failed:', err instanceof Error ? err.message : err);

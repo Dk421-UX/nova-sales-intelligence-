@@ -14,6 +14,7 @@ import { decryptProviderSecret } from './providers/credentialVault.ts';
 import { getProviderAdapter, resolveProviderForDispatch } from './providers/providerRegistry.ts';
 import { DecryptedProviderRuntimeConfig, ExecutionChannelType, ProviderName } from './providers/types.ts';
 import { issuePushTelemetryToken, webPushService } from './webPushService.ts';
+import { fcmPushService } from './fcmPushService.ts';
 
 export type UniversalCommChannel = 'WHATSAPP' | 'SMS' | 'TELEGRAM' | 'EMAIL' | 'WEB_PUSH';
 export type OutboxMessageStatus =
@@ -1390,6 +1391,7 @@ export const universalCommEngine = {
       simulateFailure?: 'RETRYABLE' | 'NON_RETRYABLE' | 'UNCERTAIN' | null;
       fetchImpl?: typeof fetch;
       forceLiveEvaluation?: boolean;
+      messagingSendImpl?: (message: any) => Promise<string>;
     }
   ): Promise<{ finalStatus: OutboxMessageStatus; providerMessageId: string | null }> {
     const now = new Date().toISOString();
@@ -1499,59 +1501,103 @@ export const universalCommEngine = {
           messageId: msg.id,
         });
       } catch {}
-      const res = await webPushService.dispatchWebPush({
-        organizationId: msg.organizationId,
-        endpoint: msg.recipientAddress,
-        p256dh: typeof msg.payload?.p256dh === 'string' ? msg.payload.p256dh : null,
-        authSecret: typeof msg.payload?.authSecret === 'string' ? msg.payload.authSecret : null,
-        subscriptionId: typeof msg.payload?.subscriptionId === 'string' ? msg.payload.subscriptionId : null,
-        customerId: msg.customerId || null,
-        userId: typeof msg.payload?.userId === 'string' ? msg.payload.userId : null,
-        audienceType:
-          msg.payload?.audienceType === 'CUSTOMER' || msg.payload?.audienceType === 'STAFF'
-            ? msg.payload.audienceType
-            : msg.messageCategory === 'STAFF_NOTIFICATION'
-              ? 'STAFF'
-              : msg.customerId
-                ? 'CUSTOMER'
-                : null,
-        subject: process.env.VAPID_SUBJECT || 'mailto:notifications@viyaan.ai',
-        title: msg.subject || 'Notification',
-        body: msg.bodyText,
-        url: typeof msg.payload?.deepLink === 'string' ? msg.payload.deepLink : null,
-        tag:
-          typeof msg.payload?.tag === 'string' && msg.payload.tag.trim()
-            ? msg.payload.tag.trim()
-            : typeof msg.payload?.updateId === 'string'
-              ? `upd:${msg.payload.updateId}`
-              : typeof msg.payload?.notificationId === 'string'
-                ? `notif:${msg.payload.notificationId}`
-                : `msg:${msg.id}`,
-        icon: typeof msg.payload?.icon === 'string' ? msg.payload.icon : null,
-        badge: typeof msg.payload?.badge === 'string' ? msg.payload.badge : null,
-        category: typeof msg.payload?.category === 'string' ? msg.payload.category : null,
-        playSound: Boolean(msg.payload?.playSound),
-        requireInteraction: Boolean(
-          msg.payload?.requireInteraction ||
-            msg.payload?.priority === 'CRITICAL' ||
-            msg.payload?.priority === 'URGENT'
-        ),
-        timestamp:
-          typeof msg.payload?.timestamp === 'number' && Number.isFinite(msg.payload.timestamp)
-            ? msg.payload.timestamp
-            : Date.parse(msg.createdAt) || Date.now(),
-        urgency: 'high',
-        telemetryToken,
-        isMock: (process.env.NODE_ENV === 'test' && !opts?.fetchImpl) || msg.providerName.includes('mock'),
-        fetchImpl: opts?.fetchImpl,
-      });
-      accepted = res.accepted;
-      pushExpired = Boolean(res.invalidSubscription || res.pushDeliveryStatus === 'EXPIRED');
-      providerMessageId = res.providerMessageId;
-      failureClass = res.failureClass || 'NON_RETRYABLE';
-      retryAfterSeconds = res.retryAfterSeconds ?? null;
-      errorCode = res.errorCode || null;
-      errorMessage = res.errorMessage || null;
+
+      const isFcmJob =
+        msg.providerName === 'firebase_fcm' ||
+        msg.payload?.pushProvider === 'FCM' ||
+        typeof msg.payload?.fcmTokenId === 'string' ||
+        msg.recipientAddress.startsWith('fcm:');
+
+      const resolvedTag =
+        typeof msg.payload?.tag === 'string' && msg.payload.tag.trim()
+          ? msg.payload.tag.trim()
+          : typeof msg.payload?.updateId === 'string'
+            ? `upd:${msg.payload.updateId}`
+            : typeof msg.payload?.notificationId === 'string'
+              ? `notif:${msg.payload.notificationId}`
+              : `msg:${msg.id}`;
+      const resolvedRequireInteraction = Boolean(
+        msg.payload?.requireInteraction ||
+          msg.payload?.priority === 'CRITICAL' ||
+          msg.payload?.priority === 'URGENT'
+      );
+      const resolvedTimestamp =
+        typeof msg.payload?.timestamp === 'number' && Number.isFinite(msg.payload.timestamp)
+          ? msg.payload.timestamp
+          : Date.parse(msg.createdAt) || Date.now();
+
+      if (isFcmJob) {
+        const fcmTokenId =
+          (typeof msg.payload?.fcmTokenId === 'string' && msg.payload.fcmTokenId.trim()) ||
+          msg.recipientAddress.replace(/^fcm:/, '').trim();
+        const res = await fcmPushService.dispatchFcmPush({
+          organizationId: msg.organizationId,
+          fcmTokenId,
+          customerId: msg.customerId || null,
+          title: msg.subject || 'Notification',
+          body: msg.bodyText,
+          url: typeof msg.payload?.deepLink === 'string' ? msg.payload.deepLink : null,
+          tag: resolvedTag,
+          icon: typeof msg.payload?.icon === 'string' ? msg.payload.icon : null,
+          badge: typeof msg.payload?.badge === 'string' ? msg.payload.badge : null,
+          category: typeof msg.payload?.category === 'string' ? msg.payload.category : null,
+          notificationId: typeof msg.payload?.notificationId === 'string' ? msg.payload.notificationId : null,
+          requireInteraction: resolvedRequireInteraction,
+          timestamp: resolvedTimestamp,
+          telemetryToken,
+          isMock:
+            (process.env.NODE_ENV === 'test' && !opts?.messagingSendImpl && !opts?.forceLiveEvaluation) ||
+            msg.providerName.includes('mock'),
+          messagingSendImpl: opts?.messagingSendImpl,
+        });
+        accepted = res.accepted;
+        pushExpired = Boolean(res.invalidToken || res.pushDeliveryStatus === 'EXPIRED');
+        providerMessageId = res.providerMessageId;
+        failureClass = res.failureClass || 'NON_RETRYABLE';
+        retryAfterSeconds = res.retryAfterSeconds ?? null;
+        errorCode = res.errorCode || null;
+        errorMessage = res.errorMessage || null;
+      } else {
+        const res = await webPushService.dispatchWebPush({
+          organizationId: msg.organizationId,
+          endpoint: msg.recipientAddress,
+          p256dh: typeof msg.payload?.p256dh === 'string' ? msg.payload.p256dh : null,
+          authSecret: typeof msg.payload?.authSecret === 'string' ? msg.payload.authSecret : null,
+          subscriptionId: typeof msg.payload?.subscriptionId === 'string' ? msg.payload.subscriptionId : null,
+          customerId: msg.customerId || null,
+          userId: typeof msg.payload?.userId === 'string' ? msg.payload.userId : null,
+          audienceType:
+            msg.payload?.audienceType === 'CUSTOMER' || msg.payload?.audienceType === 'STAFF'
+              ? msg.payload.audienceType
+              : msg.messageCategory === 'STAFF_NOTIFICATION'
+                ? 'STAFF'
+                : msg.customerId
+                  ? 'CUSTOMER'
+                  : null,
+          subject: process.env.VAPID_SUBJECT || 'mailto:notifications@viyaan.ai',
+          title: msg.subject || 'Notification',
+          body: msg.bodyText,
+          url: typeof msg.payload?.deepLink === 'string' ? msg.payload.deepLink : null,
+          tag: resolvedTag,
+          icon: typeof msg.payload?.icon === 'string' ? msg.payload.icon : null,
+          badge: typeof msg.payload?.badge === 'string' ? msg.payload.badge : null,
+          category: typeof msg.payload?.category === 'string' ? msg.payload.category : null,
+          playSound: Boolean(msg.payload?.playSound),
+          requireInteraction: resolvedRequireInteraction,
+          timestamp: resolvedTimestamp,
+          urgency: 'high',
+          telemetryToken,
+          isMock: (process.env.NODE_ENV === 'test' && !opts?.fetchImpl) || msg.providerName.includes('mock'),
+          fetchImpl: opts?.fetchImpl,
+        });
+        accepted = res.accepted;
+        pushExpired = Boolean(res.invalidSubscription || res.pushDeliveryStatus === 'EXPIRED');
+        providerMessageId = res.providerMessageId;
+        failureClass = res.failureClass || 'NON_RETRYABLE';
+        retryAfterSeconds = res.retryAfterSeconds ?? null;
+        errorCode = res.errorCode || null;
+        errorMessage = res.errorMessage || null;
+      }
     } else if (msg.channel === 'EMAIL') {
       const cfg = await loadTenantProviderConfig(msg.organizationId, 'EMAIL');
       const allowImplicitTestMock =

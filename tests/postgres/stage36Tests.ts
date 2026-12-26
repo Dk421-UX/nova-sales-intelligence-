@@ -5,7 +5,7 @@ import express from 'express';
 import jwt from 'jsonwebtoken';
 import { buildXlsxBufferSync } from '../../server/services/ingestion/spreadsheetAdapter.ts';
 import { config } from '../../server/config.ts';
-import { migrationStatus, verifyMigrations, withPostgresTransaction } from '../../server/db/postgres/index.ts';
+import { getMigrationPool, migrationStatus, verifyMigrations, withPostgresTransaction } from '../../server/db/postgres/index.ts';
 import {
   auditRepository,
   buildPublicContext,
@@ -154,7 +154,7 @@ export async function runStage36Tests() {
     // Direct SQL cross-tenant FK rejection (23503)
     let fkViolation = false;
     try {
-      await withPostgresTransaction({}, async tx => {
+      await withPostgresTransaction({ tenantContext: ctxA }, async tx => {
         await tx.query(
           `INSERT INTO properties (id, organization_id, project_id, property_type, property_number)
            VALUES ($1, $2, $3, 'PLOT', 'CrossTenant1')`,
@@ -371,7 +371,7 @@ export async function runStage36Tests() {
         location: 'Chennai',
       });
       // Update slug deterministically in test for sync-official match inside Org A only
-      await withPostgresTransaction({}, async tx => {
+      await withPostgresTransaction({ tenantContext: ctxA }, async tx => {
         await tx.query('UPDATE projects SET slug = $1 WHERE organization_id = $2 AND id = $3', ['nova-diya-gardens', orgA.organization.id, novaProjA.id]);
       });
       const syncCrossRes = await fetch(`${baseUrl}/crm/projects/nova-diya-gardens/sync-official`, {
@@ -470,36 +470,42 @@ export async function runStage36Tests() {
       await new Promise<void>(resolve => server.close(() => resolve()));
     }
   } finally {
-    await withPostgresTransaction({}, async tx => {
+    const migClient = await getMigrationPool().connect();
+    try {
+      await migClient.query('BEGIN');
       if (createdOrgIds.length > 0) {
-        await tx.query('DELETE FROM official_content_cache WHERE organization_id = ANY($1::uuid[])', [createdOrgIds]);
-        await tx.query('DELETE FROM enquiries WHERE organization_id = ANY($1::uuid[])', [createdOrgIds]);
-        await tx.query('DELETE FROM audit_logs WHERE organization_id = ANY($1::uuid[])', [createdOrgIds]);
-        await tx.query('DELETE FROM draft_changes WHERE organization_id = ANY($1::uuid[])', [createdOrgIds]);
-        await tx.query('DELETE FROM import_rows WHERE organization_id = ANY($1::uuid[])', [createdOrgIds]);
-        await tx.query('DELETE FROM imports WHERE organization_id = ANY($1::uuid[])', [createdOrgIds]);
-        await tx.query('DELETE FROM data_conflicts WHERE organization_id = ANY($1::uuid[])', [createdOrgIds]);
-        await tx.query('DELETE FROM property_geometry WHERE organization_id = ANY($1::uuid[])', [createdOrgIds]);
-        await tx.query('DELETE FROM properties WHERE organization_id = ANY($1::uuid[])', [createdOrgIds]);
-        await tx.query('DELETE FROM floors WHERE organization_id = ANY($1::uuid[])', [createdOrgIds]);
-        await tx.query('DELETE FROM buildings WHERE organization_id = ANY($1::uuid[])', [createdOrgIds]);
-        await tx.query('DELETE FROM layouts WHERE organization_id = ANY($1::uuid[])', [createdOrgIds]);
-        await tx.query('DELETE FROM project_sources WHERE organization_id = ANY($1::uuid[])', [createdOrgIds]);
-        await tx.query('DELETE FROM project_media WHERE organization_id = ANY($1::uuid[])', [createdOrgIds]);
-        await tx.query('DELETE FROM project_versions WHERE organization_id = ANY($1::uuid[])', [createdOrgIds]);
-        await tx.query('DELETE FROM projects WHERE organization_id = ANY($1::uuid[])', [createdOrgIds]);
-        await tx.query('DELETE FROM membership_roles WHERE organization_id = ANY($1::uuid[])', [createdOrgIds]);
-        await tx.query('DELETE FROM role_permissions WHERE organization_id = ANY($1::uuid[])', [createdOrgIds]);
-        await tx.query('DELETE FROM organization_memberships WHERE organization_id = ANY($1::uuid[])', [createdOrgIds]);
-        await tx.query('DELETE FROM organization_roles WHERE organization_id = ANY($1::uuid[])', [createdOrgIds]);
-        await tx.query('DELETE FROM organization_settings WHERE organization_id = ANY($1::uuid[])', [createdOrgIds]);
-        await tx.query('DELETE FROM organizations WHERE id = ANY($1::uuid[])', [createdOrgIds]);
+        await migClient.query('DELETE FROM official_content_cache WHERE organization_id = ANY($1::uuid[])', [createdOrgIds]);
+        await migClient.query('DELETE FROM enquiries WHERE organization_id = ANY($1::uuid[])', [createdOrgIds]);
+        await migClient.query('DELETE FROM audit_logs WHERE organization_id = ANY($1::uuid[])', [createdOrgIds]);
+        await migClient.query('DELETE FROM draft_changes WHERE organization_id = ANY($1::uuid[])', [createdOrgIds]);
+        await migClient.query('DELETE FROM import_rows WHERE organization_id = ANY($1::uuid[])', [createdOrgIds]);
+        await migClient.query('DELETE FROM imports WHERE organization_id = ANY($1::uuid[])', [createdOrgIds]);
+        await migClient.query('DELETE FROM data_conflicts WHERE organization_id = ANY($1::uuid[])', [createdOrgIds]);
+        await migClient.query('DELETE FROM property_geometry WHERE organization_id = ANY($1::uuid[])', [createdOrgIds]);
+        await migClient.query('DELETE FROM properties WHERE organization_id = ANY($1::uuid[])', [createdOrgIds]);
+        await migClient.query('DELETE FROM floors WHERE organization_id = ANY($1::uuid[])', [createdOrgIds]);
+        await migClient.query('DELETE FROM buildings WHERE organization_id = ANY($1::uuid[])', [createdOrgIds]);
+        await migClient.query('DELETE FROM layouts WHERE organization_id = ANY($1::uuid[])', [createdOrgIds]);
+        await migClient.query('DELETE FROM project_sources WHERE organization_id = ANY($1::uuid[])', [createdOrgIds]);
+        await migClient.query('DELETE FROM project_media WHERE organization_id = ANY($1::uuid[])', [createdOrgIds]);
+        await migClient.query('DELETE FROM project_versions WHERE organization_id = ANY($1::uuid[])', [createdOrgIds]);
+        await migClient.query('DELETE FROM projects WHERE organization_id = ANY($1::uuid[])', [createdOrgIds]);
+        await migClient.query('DELETE FROM membership_roles WHERE organization_id = ANY($1::uuid[])', [createdOrgIds]);
+        await migClient.query('DELETE FROM role_permissions WHERE organization_id = ANY($1::uuid[])', [createdOrgIds]);
+        await migClient.query('DELETE FROM organization_memberships WHERE organization_id = ANY($1::uuid[])', [createdOrgIds]);
+        await migClient.query('DELETE FROM organization_roles WHERE organization_id = ANY($1::uuid[])', [createdOrgIds]);
+        await migClient.query('DELETE FROM organization_settings WHERE organization_id = ANY($1::uuid[])', [createdOrgIds]);
+        await migClient.query('DELETE FROM organizations WHERE id = ANY($1::uuid[])', [createdOrgIds]);
       }
       if (createdAuthSubjects.length > 0) {
-        await tx.query('DELETE FROM platform_users WHERE auth_subject = ANY($1::text[])', [createdAuthSubjects]);
+        await migClient.query('DELETE FROM platform_users WHERE auth_subject = ANY($1::text[])', [createdAuthSubjects]);
       }
-    }).catch(err => {
+      await migClient.query('COMMIT');
+    } catch (err) {
+      await migClient.query('ROLLBACK').catch(() => {});
       console.error('Stage 3.6 synthetic test cleanup failed:', err instanceof Error ? err.message : err);
-    });
+    } finally {
+      migClient.release();
+    }
   }
 }

@@ -43,6 +43,8 @@
     "dotenv": "^17.4.2",
     "exceljs": "^4.4.0",
     "express": "^5.2.1",
+    "firebase": "^13.5.1",
+    "firebase-admin": "^14.7.0",
     "jsonwebtoken": "^9.0.3",
     "lucide-react": "^1.31.0",
     "multer": "^2.2.0",

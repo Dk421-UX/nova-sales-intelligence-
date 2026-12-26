@@ -169,7 +169,22 @@ export const companyOnboardingService = {
             (await safeCountPg(`SELECT COUNT(*)::text AS c FROM organization_memberships WHERE organization_id = $1::uuid AND status = 'ACTIVE'`, [orgId])) > 1 ||
             (await safeCountPg(`SELECT COUNT(*)::text AS c FROM organization_invitations WHERE organization_id = $1::uuid`, [orgId])) > 0,
           hasRelSpaces: (await safeCountPg(`SELECT COUNT(*)::text AS c FROM customer_relationship_spaces WHERE organization_id = $1::uuid`, [orgId])) > 0,
-          hasWebPush: (await safeCountPg(`SELECT COUNT(*)::text AS c FROM customer_web_push_subscriptions WHERE organization_id = $1::uuid AND status = 'ACTIVE'`, [orgId])) > 0,
+          hasWebPush:
+            (await safeCountPg(`SELECT COUNT(*)::text AS c FROM customer_web_push_subscriptions WHERE organization_id = $1::uuid AND status = 'ACTIVE'`, [orgId])) > 0 ||
+            (await (async () => {
+              try {
+                await db.query(`SAVEPOINT sp_onb_fcm_cnt`);
+                const r = await db.query<{ c: string }>(
+                  `SELECT COUNT(*)::text AS c FROM customer_fcm_tokens WHERE organization_id = $1::uuid AND status = 'ACTIVE'`,
+                  [orgId]
+                );
+                await db.query(`RELEASE SAVEPOINT sp_onb_fcm_cnt`);
+                return Number(r.rows[0]?.c || 0) > 0;
+              } catch {
+                try { await db.query(`ROLLBACK TO SAVEPOINT sp_onb_fcm_cnt`); } catch {}
+                return false;
+              }
+            })()),
           hasExternalProviders: (await safeCountPg(`SELECT COUNT(*)::text AS c FROM comm_provider_configs WHERE organization_id = $1::uuid AND is_enabled = true`, [orgId])) > 0,
           hasAiConfig: (await safeCountPg(`SELECT COUNT(*)::text AS c FROM organization_ai_settings WHERE organization_id = $1::uuid`, [orgId])) > 0,
           pRows,
@@ -211,7 +226,9 @@ export const companyOnboardingService = {
         safeCount(`SELECT COUNT(*) AS c FROM saas_memberships WHERE organization_id = ? AND status = 'ACTIVE'`, [orgId]) > 1 ||
         safeCount(`SELECT COUNT(*) AS c FROM saas_invitations WHERE organization_id = ?`, [orgId]) > 0;
       hasRelSpaces = safeCount(`SELECT COUNT(*) AS c FROM customer_relationship_spaces WHERE organization_id = ?`, [orgId]) > 0;
-      hasWebPush = safeCount(`SELECT COUNT(*) AS c FROM customer_web_push_subscriptions WHERE organization_id = ? AND status = 'ACTIVE'`, [orgId]) > 0;
+      hasWebPush =
+        safeCount(`SELECT COUNT(*) AS c FROM customer_web_push_subscriptions WHERE organization_id = ? AND status = 'ACTIVE'`, [orgId]) > 0 ||
+        safeCount(`SELECT COUNT(*) AS c FROM customer_fcm_tokens WHERE organization_id = ? AND status = 'ACTIVE'`, [orgId]) > 0;
       hasExternalProviders = safeCount(`SELECT COUNT(*) AS c FROM comm_provider_configs WHERE organization_id = ? AND is_enabled = 1`, [orgId]) > 0;
       hasAiConfig = safeCount(`SELECT COUNT(*) AS c FROM organization_ai_settings WHERE organization_id = ?`, [orgId]) > 0;
       persistedRows = (() => {

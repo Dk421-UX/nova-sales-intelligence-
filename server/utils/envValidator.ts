@@ -2,6 +2,7 @@ import { config } from '../config.ts';
 import { resolvePostgresTlsCaConfig, validatePostgresConnectionString } from '../db/postgres/pool.ts';
 import { isMasterEncryptionKeyConfigured } from '../services/communications/providers/credentialVault.ts';
 import { getRuntimeVapidKeys } from '../services/communications/webPushService.ts';
+import { getFcmRuntimeStatus } from '../services/communications/fcmPushService.ts';
 import { validatePublicOrigin } from '../services/relationship/publicUrlPolicy.ts';
 
 export interface EnvValidationResult {
@@ -24,6 +25,8 @@ export interface EnvValidationResult {
     publicAppUrlStatus: string;
     vapidConfigured: boolean;
     vapidProductionReady: boolean;
+    fcmConfigured: boolean;
+    fcmProductionReady: boolean;
   };
   warnings: string[];
   errors: string[];
@@ -42,6 +45,7 @@ export function validateEnvironment(): EnvValidationResult {
   const hasOfficialUrl = Boolean(config.officialWebsiteUrl);
   const publicOriginCheck = validatePublicOrigin(config.publicAppUrl || undefined);
   const vapidStatus = getRuntimeVapidKeys();
+  const fcmStatus = getFcmRuntimeStatus();
 
   const isProduction = config.nodeEnv === 'production';
   const remoteSupabaseExplicitlyAllowed = isProduction || process.env.ALLOW_REMOTE_DEV_SUPABASE === 'true';
@@ -177,6 +181,17 @@ export function validateEnvironment(): EnvValidationResult {
     );
   }
 
+  if (fcmStatus.configured && !fcmStatus.productionReady) {
+    warnings.push(
+      fcmStatus.diagnosticMessage ||
+        'Firebase Admin SDK credentials are partially configured or malformed. Customer FCM push delivery will fail until corrected.'
+    );
+  } else if (isProduction && !fcmStatus.configured) {
+    warnings.push(
+      'Firebase Admin SDK credentials (FIREBASE_SERVICE_ACCOUNT_JSON / BASE64 / PATH or discrete FIREBASE_* vars) are not configured. Customer FCM notifications will remain inactive until set (existing VAPID Web Push remains operational).'
+    );
+  }
+
   const databaseProvider: 'postgresql' | 'supabase' | 'local-relational' = postgresEnabled
     ? 'postgresql'
     : isSupabaseFullyConfigured
@@ -202,7 +217,9 @@ export function validateEnvironment(): EnvValidationResult {
       publicAppUrlValid: publicOriginCheck.externalShareSafe,
       publicAppUrlStatus: publicOriginCheck.status,
       vapidConfigured: vapidStatus.configuredViaEnv,
-      vapidProductionReady: vapidStatus.productionReady
+      vapidProductionReady: vapidStatus.productionReady,
+      fcmConfigured: fcmStatus.configured,
+      fcmProductionReady: fcmStatus.productionReady
     },
     warnings,
     errors
@@ -231,6 +248,7 @@ export function printStartupStatus(validation: EnvValidationResult) {
   console.log(` Allowed CORS Origins:     ${config.corsOrigins.length > 0 ? `✓ ${config.corsOrigins.length} normalized origin(s)` : '⚠ None explicitly configured'}`);
   console.log(` Trust Proxy Hops:         ${config.trustProxyHops > 0 ? `✓ ${config.trustProxyHops}` : '⚠ Disabled'}`);
   console.log(` Web Push VAPID Keys:      ${validation.configuredItems.vapidProductionReady ? '✓ Configured & Validated' : validation.configuredItems.vapidConfigured ? '⚠ Configured (Key/Subject Invalid)' : '⚠ Not Configured via Env'}`);
+  console.log(` Firebase Customer FCM:    ${validation.configuredItems.fcmProductionReady ? '✓ Configured & Validated' : validation.configuredItems.fcmConfigured ? '⚠ Configured (Credentials Invalid)' : '⚠ Not Configured via Env (Web Push fallback active)'}`);
   console.log(` Local Storage Fallback:   ${config.dbPath}`);
 
   if (validation.warnings.length > 0) {

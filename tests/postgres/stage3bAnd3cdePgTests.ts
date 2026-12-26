@@ -33,7 +33,7 @@ export async function runStage3bAnd3cdePgTests() {
   // Seed 2 isolated test organizations using transaction context (only works on test DB)
   await withPostgresTransaction({}, async db => {
     await db.query(
-      `INSERT INTO organizations (id, name, slug, status)
+      `INSERT INTO organizations (id, display_name, slug, status)
        VALUES ($1::uuid, 'PG Stage3 Org A', $2, 'ACTIVE'), ($3::uuid, 'PG Stage3 Org B', $4, 'ACTIVE')
        ON CONFLICT DO NOTHING`,
       [orgA, `pg-s3-a-${orgA.slice(0, 8)}`, orgB, `pg-s3-b-${orgB.slice(0, 8)}`]

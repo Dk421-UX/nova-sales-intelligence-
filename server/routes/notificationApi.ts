@@ -6,6 +6,7 @@ import { z } from 'zod';
 import { authenticateToken, AuthRequest } from '../middleware/auth.ts';
 import { rateLimit, validateBody } from '../middleware/security.ts';
 import { getRuntimeVapidKeys, webPushService } from '../services/communications/webPushService.ts';
+import { getFcmRuntimeStatus } from '../services/communications/fcmPushService.ts';
 import { notificationIntelligenceService } from '../services/notifications/notificationIntelligenceService.ts';
 import { TenantDomainError } from '../services/tenant/types.ts';
 import { withSaasTenant } from './saasApi.ts';
@@ -120,6 +121,20 @@ notificationRouter.get(
     }
   }
 );
+
+notificationRouter.get('/fcm/status', authenticateToken, withSaasTenant('org:read'), async (_req: AuthRequest, res: Response) => {
+  try {
+    const fcm = getFcmRuntimeStatus();
+    res.setHeader('Cache-Control', 'no-store');
+    res.json({
+      success: true,
+      fcm,
+      serviceWorkerPath: '/sw.js',
+    });
+  } catch (err) {
+    handleNotifError(res, err, 'Failed to load Firebase Cloud Messaging status.');
+  }
+});
 
 notificationRouter.get('/push/status', authenticateToken, withSaasTenant('org:read'), async (req: AuthRequest, res: Response) => {
   try {

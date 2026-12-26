@@ -214,7 +214,12 @@ export interface CustomerPushServerDiagnostics {
   vapidConfigured: boolean;
   vapidReady: boolean;
   vapidDiagnostic: string | null;
+  fcmConfigured?: boolean;
+  fcmReady?: boolean;
+  fcmDiagnostic?: string | null;
   activeDeviceCount: number;
+  activeFcmDeviceCount?: number;
+  invalidFcmDeviceCount?: number;
   invalidDeviceCount: number;
   optedOutDeviceCount: number;
   totalEligibleDevices?: number;
@@ -235,6 +240,7 @@ export interface CustomerPushServerDiagnostics {
   lastDeliveryError: string | null;
   devices?: Array<{
     subscriptionId: string | null;
+    provider?: 'VAPID' | 'FCM';
     deviceLabel: string;
     subscriptionStatus: 'ACTIVE' | 'INVALID' | 'OPTED_OUT' | 'UNKNOWN';
     deliveryStatus: WebPushDeliveryStatus;

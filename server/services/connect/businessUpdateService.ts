@@ -23,6 +23,7 @@ import {
   universalCommEngine,
 } from '../communications/universalCommEngine.ts';
 import { webPushService } from '../communications/webPushService.ts';
+import { fcmPushService } from '../communications/fcmPushService.ts';
 import { notificationIntelligenceService } from '../notifications/notificationIntelligenceService.ts';
 import { buildCustomerRelationshipUrl, resolvePublicAppUrl } from '../relationship/publicUrlPolicy.ts';
 import { relationshipSpaceService } from '../relationship/relationshipSpaceService.ts';
@@ -261,15 +262,39 @@ async function resolveAudienceCustomersPg(
   }
 
   if (input.audienceRule === 'PUSH_SUBSCRIBED') {
-    const res = await db.query(
-      `SELECT DISTINCT c.id, c.customer_name, c.city
-       FROM customers c
-       JOIN customer_web_push_subscriptions s ON s.organization_id = c.organization_id AND s.customer_id = c.id
-       WHERE c.organization_id = $1::uuid AND COALESCE(c.customer_status, 'ACTIVE') NOT IN ('MERGED', 'DELETED') AND c.deleted_at IS NULL AND s.status = 'ACTIVE'
-       ORDER BY c.customer_name ASC`,
-      [organizationId]
-    );
-    return res.rows;
+    try {
+      await db.query(`SAVEPOINT sp_bupd_push_sub_fcm`);
+      const res = await db.query(
+        `SELECT DISTINCT c.id, c.customer_name, c.city
+         FROM customers c
+         WHERE c.organization_id = $1::uuid AND COALESCE(c.customer_status, 'ACTIVE') NOT IN ('MERGED', 'DELETED') AND c.deleted_at IS NULL
+           AND (
+             EXISTS (
+               SELECT 1 FROM customer_web_push_subscriptions s
+               WHERE s.organization_id = c.organization_id AND s.customer_id = c.id AND s.status = 'ACTIVE'
+             )
+             OR EXISTS (
+               SELECT 1 FROM customer_fcm_tokens f
+               WHERE f.organization_id = c.organization_id AND f.customer_id = c.id AND f.status = 'ACTIVE'
+             )
+           )
+         ORDER BY c.customer_name ASC`,
+        [organizationId]
+      );
+      await db.query(`RELEASE SAVEPOINT sp_bupd_push_sub_fcm`);
+      return res.rows;
+    } catch {
+      try { await db.query(`ROLLBACK TO SAVEPOINT sp_bupd_push_sub_fcm`); } catch {}
+      const res = await db.query(
+        `SELECT DISTINCT c.id, c.customer_name, c.city
+         FROM customers c
+         JOIN customer_web_push_subscriptions s ON s.organization_id = c.organization_id AND s.customer_id = c.id
+         WHERE c.organization_id = $1::uuid AND COALESCE(c.customer_status, 'ACTIVE') NOT IN ('MERGED', 'DELETED') AND c.deleted_at IS NULL AND s.status = 'ACTIVE'
+         ORDER BY c.customer_name ASC`,
+        [organizationId]
+      );
+      return res.rows;
+    }
   }
 
   if (input.audienceRule === 'PROJECT_INTEREST') {
@@ -455,15 +480,36 @@ function resolveAudienceCustomersSqlite(
   }
 
   if (input.audienceRule === 'PUSH_SUBSCRIBED') {
-    return db
-      .prepare(
-        `SELECT DISTINCT c.id, c.customer_name, c.city
-         FROM customers c
-         JOIN customer_web_push_subscriptions s ON s.organization_id = c.organization_id AND s.customer_id = c.id
-         WHERE c.organization_id = ? AND COALESCE(c.customer_status, 'ACTIVE') NOT IN ('MERGED', 'DELETED') AND c.deleted_at IS NULL AND s.status = 'ACTIVE'
-         ORDER BY c.customer_name ASC`
-      )
-      .all(organizationId) as any[];
+    try {
+      return db
+        .prepare(
+          `SELECT DISTINCT c.id, c.customer_name, c.city
+           FROM customers c
+           WHERE c.organization_id = ? AND COALESCE(c.customer_status, 'ACTIVE') NOT IN ('MERGED', 'DELETED') AND c.deleted_at IS NULL
+             AND (
+               EXISTS (
+                 SELECT 1 FROM customer_web_push_subscriptions s
+                 WHERE s.organization_id = c.organization_id AND s.customer_id = c.id AND s.status = 'ACTIVE'
+               )
+               OR EXISTS (
+                 SELECT 1 FROM customer_fcm_tokens f
+                 WHERE f.organization_id = c.organization_id AND f.customer_id = c.id AND f.status = 'ACTIVE'
+               )
+             )
+           ORDER BY c.customer_name ASC`
+        )
+        .all(organizationId) as any[];
+    } catch {
+      return db
+        .prepare(
+          `SELECT DISTINCT c.id, c.customer_name, c.city
+           FROM customers c
+           JOIN customer_web_push_subscriptions s ON s.organization_id = c.organization_id AND s.customer_id = c.id
+           WHERE c.organization_id = ? AND COALESCE(c.customer_status, 'ACTIVE') NOT IN ('MERGED', 'DELETED') AND c.deleted_at IS NULL AND s.status = 'ACTIVE'
+           ORDER BY c.customer_name ASC`
+        )
+        .all(organizationId) as any[];
+    }
   }
 
   if (input.audienceRule === 'PROJECT_INTEREST') {
@@ -1056,7 +1102,12 @@ export const businessUpdateService = {
         lastPurchaseDate: null,
       };
       const prefs = await universalCommEngine.getNotificationPreferences(ctx, c.id);
-      const activeSubs = channels.includes('WEB_PUSH') ? await webPushService.listActiveSubscriptions(ctx, c.id) : [];
+      const [activeSubs, activeFcmTokens] = channels.includes('WEB_PUSH')
+        ? await Promise.all([
+            webPushService.listActiveSubscriptions(ctx, c.id),
+            fcmPushService.listActiveCustomerTokens(ctx, c.id),
+          ])
+        : [[], []];
 
       const consentMap = new Map<string, string>();
       if (usePg) {
@@ -1085,7 +1136,7 @@ export const businessUpdateService = {
           optedOutAll: prefs.optedOutAll,
           webPushEnabled: prefs.webPushEnabled,
           categoryAllowed: Boolean(prefs.categoryPreferences[catKey]),
-          activePushSubCount: activeSubs.length,
+          activePushSubCount: activeSubs.length + activeFcmTokens.length,
           emailEnabled: prefs.emailEnabled,
           smsEnabled: prefs.smsEnabled,
           whatsappEnabled: prefs.whatsappEnabled,
@@ -1507,7 +1558,12 @@ export const businessUpdateService = {
         });
 
         const prefs = await universalCommEngine.getNotificationPreferences(ctx, c.id);
-        const activeSubs = upd.channels.includes('WEB_PUSH') ? await webPushService.listActiveSubscriptions(ctx, c.id) : [];
+        const [activeSubs, activeFcmTokens] = upd.channels.includes('WEB_PUSH')
+          ? await Promise.all([
+              webPushService.listActiveSubscriptions(ctx, c.id),
+              fcmPushService.listActiveCustomerTokens(ctx, c.id),
+            ])
+          : [[], []];
 
         // Load all channel consents for this customer once
         const consentMap = new Map<string, string>();
@@ -1539,7 +1595,7 @@ export const businessUpdateService = {
               optedOutAll: prefs.optedOutAll,
               webPushEnabled: prefs.webPushEnabled,
               categoryAllowed: Boolean(prefs.categoryPreferences[catKey]),
-              activePushSubCount: activeSubs.length,
+              activePushSubCount: activeSubs.length + activeFcmTokens.length,
               emailEnabled: prefs.emailEnabled,
               smsEnabled: prefs.smsEnabled,
               whatsappEnabled: prefs.whatsappEnabled,
@@ -1568,6 +1624,33 @@ export const businessUpdateService = {
           } else {
             let firstOutboxId: string | null = null;
             let queuedAny = false;
+            for (const tok of activeFcmTokens.slice(0, 10)) {
+              const enq = await universalCommEngine.enqueueMessage(ctx, {
+                customerId: c.id,
+                campaignId: updateId,
+                channel: 'WEB_PUSH',
+                providerName: 'firebase_fcm',
+                messageCategory: 'RELATIONSHIP_UPDATE',
+                recipientAddress: `fcm:${tok.id}`,
+                subject: titleRendered,
+                bodyText: bodyRendered,
+                payload: {
+                  pushProvider: 'FCM',
+                  fcmTokenId: tok.id,
+                  updateId,
+                  campaignId: updateId,
+                  category: upd.category,
+                  deepLink: safeDestUrl || shortPath || '/',
+                  icon: orgLogoUrl,
+                  audienceType: 'CUSTOMER',
+                },
+                idempotencyKey: `bupd_fcm:${updateId}:${c.id}:${tok.id}`,
+              });
+              if (!enq.suppressed) {
+                queuedAny = true;
+                if (!firstOutboxId) firstOutboxId = enq.message.id;
+              }
+            }
             for (const sub of activeSubs.slice(0, 5)) {
               const enq = await universalCommEngine.enqueueMessage(ctx, {
                 customerId: c.id,
@@ -1578,6 +1661,7 @@ export const businessUpdateService = {
                 subject: titleRendered,
                 bodyText: bodyRendered,
                 payload: {
+                  pushProvider: 'VAPID',
                   updateId,
                   campaignId: updateId,
                   category: upd.category,
@@ -2566,7 +2650,12 @@ export const businessUpdateService = {
       if (psInserted) personalSpaceDelivered++;
 
       const prefs = await universalCommEngine.getNotificationPreferences(ctx, c.id);
-      const activeSubs = upd.channels.includes('WEB_PUSH') ? await webPushService.listActiveSubscriptions(ctx, c.id) : [];
+      const [activeSubs, activeFcmTokens] = upd.channels.includes('WEB_PUSH')
+          ? await Promise.all([
+              webPushService.listActiveSubscriptions(ctx, c.id),
+              fcmPushService.listActiveCustomerTokens(ctx, c.id),
+            ])
+          : [[], []];
 
       const consentMap = new Map<string, string>();
       if (usePg) {
@@ -2596,7 +2685,7 @@ export const businessUpdateService = {
             optedOutAll: prefs.optedOutAll,
             webPushEnabled: prefs.webPushEnabled,
             categoryAllowed: Boolean(prefs.categoryPreferences[catKey]),
-            activePushSubCount: activeSubs.length,
+            activePushSubCount: activeSubs.length + activeFcmTokens.length,
             emailEnabled: prefs.emailEnabled,
             smsEnabled: prefs.smsEnabled,
             whatsappEnabled: prefs.whatsappEnabled,
@@ -2624,6 +2713,33 @@ export const businessUpdateService = {
         } else {
           let firstOutboxId: string | null = null;
           let queuedAny = false;
+          for (const tok of activeFcmTokens.slice(0, 10)) {
+            const enq = await universalCommEngine.enqueueMessage(ctx, {
+              customerId: c.id,
+              campaignId: updateId,
+              channel: 'WEB_PUSH',
+              providerName: 'firebase_fcm',
+              messageCategory: 'RELATIONSHIP_UPDATE',
+              recipientAddress: `fcm:${tok.id}`,
+              subject: titleRendered,
+              bodyText: bodyRendered,
+              payload: {
+                pushProvider: 'FCM',
+                fcmTokenId: tok.id,
+                updateId,
+                campaignId: updateId,
+                category: upd.category,
+                deepLink: safeDestUrl || shortPath || '/',
+                icon: orgLogoUrl,
+                audienceType: 'CUSTOMER',
+              },
+              idempotencyKey: `bupd_fcm:${updateId}:${c.id}:${tok.id}`,
+            });
+            if (!enq.suppressed) {
+              queuedAny = true;
+              if (!firstOutboxId) firstOutboxId = enq.message.id;
+            }
+          }
           for (const sub of activeSubs.slice(0, 5)) {
             const enq = await universalCommEngine.enqueueMessage(ctx, {
               customerId: c.id,
@@ -2634,6 +2750,7 @@ export const businessUpdateService = {
               subject: titleRendered,
               bodyText: bodyRendered,
               payload: {
+                pushProvider: 'VAPID',
                 updateId,
                 campaignId: updateId,
                 category: upd.category,

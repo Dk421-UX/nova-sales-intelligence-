@@ -2295,6 +2295,7 @@ export const customerRepository = {
       safeDelete(`DELETE FROM relationship_space_events WHERE organization_id = ? AND customer_id = ?`, ctx.organizationId, customerId);
       safeDelete(`DELETE FROM customer_relationship_spaces WHERE organization_id = ? AND customer_id = ?`, ctx.organizationId, customerId);
       safeDelete(`DELETE FROM customer_web_push_subscriptions WHERE organization_id = ? AND customer_id = ?`, ctx.organizationId, customerId);
+      safeDelete(`DELETE FROM customer_fcm_tokens WHERE organization_id = ? AND customer_id = ?`, ctx.organizationId, customerId);
       safeDelete(`DELETE FROM customer_notification_preferences WHERE organization_id = ? AND customer_id = ?`, ctx.organizationId, customerId);
       safeDelete(`DELETE FROM customer_comm_consents WHERE organization_id = ? AND customer_id = ?`, ctx.organizationId, customerId);
       safeDelete(`DELETE FROM customer_preferences WHERE organization_id = ? AND customer_id = ?`, ctx.organizationId, customerId);
