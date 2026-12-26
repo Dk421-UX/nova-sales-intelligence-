@@ -66,6 +66,11 @@ export interface PublicRelationshipSpaceOverviewDto {
     secondaryColor?: string;
     accentColor?: string;
     backgroundColor?: string;
+    surfaceColor?: string;
+    textPrimaryColor?: string;
+    textSecondaryColor?: string;
+    buttonColor?: string;
+    buttonTextColor?: string;
     themeColor?: string;
     supportEmail: string | null;
     supportPhone: string | null;

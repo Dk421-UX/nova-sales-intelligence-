@@ -1539,7 +1539,13 @@ export const CustomerRelationshipSpaceView: React.FC<CustomerRelationshipSpaceVi
 
   const org = dashboard.organization || overview.organization;
   const brandColor = org.primaryColor || '#d4af37';
+  const brandSecondary = org.secondaryColor || '#1e293b';
   const brandBg = org.backgroundColor || '#070b14';
+  const brandSurface = org.surfaceColor || '#0f172a';
+  const brandTextPrimary = org.textPrimaryColor || '#f8fafc';
+  const brandTextSecondary = org.textSecondaryColor || '#94a3b8';
+  const brandButtonBg = org.buttonColor || brandColor;
+  const brandButtonText = org.buttonTextColor || '#0a0d12';
   const brandAccent = org.accentColor || '#38bdf8';
   const customerFirstName = String(dashboard.profile?.displayName || overview.greetingName || 'Valued Customer').trim().split(/\s+/)[0];
   const updates: any[] = Array.isArray(dashboard.updates) ? dashboard.updates : [];
@@ -1635,11 +1641,48 @@ export const CustomerRelationshipSpaceView: React.FC<CustomerRelationshipSpaceVi
       style={{
         minHeight: '100vh',
         background: `radial-gradient(circle at top right, ${brandColor}1c, transparent 45%), ${brandBg}`,
+        color: brandTextPrimary,
         padding: '1.25rem 1rem 5.5rem',
         '--brand': brandColor,
+        '--brand-gold': brandColor,
+        '--brand-secondary': brandSecondary,
         '--brand-accent': brandAccent,
+        '--brand-surface': brandSurface,
+        '--bg-surface': brandSurface,
+        '--bg-surface-raised': brandSecondary,
+        '--text-primary': brandTextPrimary,
+        '--text-secondary': brandTextSecondary,
+        '--text-muted': brandTextSecondary,
+        '--brand-btn-bg': brandButtonBg,
+        '--brand-btn-text': brandButtonText,
       } as React.CSSProperties}
     >
+      <style>{`
+        .relationship-space .card {
+          background: var(--brand-surface);
+          border-color: color-mix(in srgb, var(--brand) 24%, var(--brand-secondary));
+          color: var(--text-primary);
+        }
+        .relationship-space .btn-primary {
+          background: var(--brand-btn-bg);
+          color: var(--brand-btn-text);
+          border-color: var(--brand-btn-bg);
+        }
+        .relationship-space .btn-primary:hover:not(:disabled) {
+          filter: brightness(1.06);
+        }
+        .relationship-space .btn-secondary {
+          background: var(--brand-secondary);
+          color: var(--text-primary);
+          border-color: color-mix(in srgb, var(--brand) 28%, transparent);
+        }
+        .relationship-space h1,
+        .relationship-space h2,
+        .relationship-space h3,
+        .relationship-space h4 {
+          color: var(--text-primary);
+        }
+      `}</style>
       <div style={{ maxWidth: 960, margin: '0 auto', display: 'flex', flexDirection: 'column', gap: '1.15rem' }}>
         {/* Offline / Reconnecting Status Banner */}
         {!isOnline && (
@@ -1675,7 +1718,8 @@ export const CustomerRelationshipSpaceView: React.FC<CustomerRelationshipSpaceVi
             borderRadius: 16,
             border: `1px solid ${brandColor}44`,
             borderTop: `4px solid ${brandColor}`,
-            background: 'linear-gradient(135deg, rgba(15,23,42,0.96), rgba(15,23,42,0.82))',
+            background: brandSurface,
+            color: brandTextPrimary,
             display: 'flex',
             flexDirection: 'column',
             gap: '1rem',

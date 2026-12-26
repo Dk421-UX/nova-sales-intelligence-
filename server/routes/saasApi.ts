@@ -622,7 +622,7 @@ saasRouter.get(
         return res.status(404).json({ error: 'Company logo not found.' });
       }
       res.setHeader('Content-Type', obj.mimeType);
-      res.setHeader('Cache-Control', 'private, max-age=300');
+      res.setHeader('Cache-Control', 'private, no-cache, must-revalidate');
       res.send(obj.buffer);
     } catch (err: any) {
       res.status(404).json({ error: err instanceof Error ? err.message : 'Company logo not found.' });

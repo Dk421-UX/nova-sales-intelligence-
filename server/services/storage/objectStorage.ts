@@ -2,7 +2,12 @@ import crypto from 'crypto';
 import fs from 'fs';
 import path from 'path';
 import { config } from '../../config.ts';
-import { getSupabaseAdmin, isSupabaseConfigured } from '../../db/supabaseClient.ts';
+import {
+  classifySupabaseStorageError,
+  diagnoseSupabaseConfiguration,
+  getSupabaseAdmin,
+  isSupabaseConfigured,
+} from '../../db/supabaseClient.ts';
 
 export const PRIVATE_IMPORTS_BUCKET = 'tenant-imports';
 export const MAX_INGESTION_FILE_BYTES = 15 * 1024 * 1024; // 15MB
@@ -576,10 +581,19 @@ export async function putPublicTenantBrandAsset(input: {
   const storageKey = `org/${safeOrg}/brand/${filename}`;
 
   const explicitLocalDriver = process.env.BRANDING_STORAGE_DRIVER === 'local';
-  const requireDurableStore = config.nodeEnv === 'production' && !explicitLocalDriver;
-  const shouldUseSupabase = isSupabaseConfigured() && config.nodeEnv !== 'test' && !explicitLocalDriver;
+  const isProdRuntime = config.nodeEnv === 'production' || String(process.env.NODE_ENV || '').toLowerCase() === 'production';
+  const requireDurableStore = isProdRuntime && !explicitLocalDriver;
+  const shouldUseSupabase = isSupabaseConfigured() && (isProdRuntime || config.nodeEnv !== 'test') && !explicitLocalDriver;
 
   if (shouldUseSupabase) {
+    const supaDiag = diagnoseSupabaseConfiguration();
+    if (supaDiag.diagnosticCode !== 'OK') {
+      if (requireDurableStore) {
+        throw new Error(
+          `Durable company logo storage misconfigured (${supaDiag.diagnosticCode}): ${supaDiag.diagnosticMessage || 'Invalid SUPABASE_URL'}. Refusing ephemeral local storage in production.`
+        );
+      }
+    }
     const supabase = getSupabaseAdmin();
     if (!supabase) {
       if (requireDurableStore) {
@@ -605,7 +619,8 @@ export async function putPublicTenantBrandAsset(input: {
             });
         }
         if (uploadRes.error) {
-          throw new Error(`Supabase branding asset upload failed: ${uploadRes.error.message}`);
+          const classified = classifySupabaseStorageError(uploadRes.error, supaDiag.hostname);
+          throw new Error(`Supabase branding asset upload failed [${classified.code}]: ${classified.message}`);
         }
         const { data: pubData } = supabase.storage
           .from(PUBLIC_TENANT_BRANDING_BUCKET)
@@ -941,11 +956,19 @@ export async function putPrivateCustomerDocument(input: {
   assertCustomerDocumentKeyBelongsToCustomer(input.organizationId, input.customerId, storageKey);
 
   const explicitLocalDriver = process.env.CUSTOMER_DOCS_STORAGE_DRIVER === 'local';
-  const runtimeEnv = String(process.env.NODE_ENV || config.nodeEnv || 'development').toLowerCase();
-  const requireDurableStore = runtimeEnv === 'production' && !explicitLocalDriver;
-  const shouldUseSupabase = isSupabaseConfigured() && runtimeEnv !== 'test' && !explicitLocalDriver;
+  const isProdRuntime = config.nodeEnv === 'production' || String(process.env.NODE_ENV || '').toLowerCase() === 'production';
+  const requireDurableStore = isProdRuntime && !explicitLocalDriver;
+  const shouldUseSupabase = isSupabaseConfigured() && (isProdRuntime || config.nodeEnv !== 'test') && !explicitLocalDriver;
 
   if (shouldUseSupabase) {
+    const supaDiag = diagnoseSupabaseConfiguration();
+    if (supaDiag.diagnosticCode !== 'OK') {
+      if (requireDurableStore) {
+        throw new Error(
+          `Durable private document storage misconfigured (${supaDiag.diagnosticCode}): ${supaDiag.diagnosticMessage || 'Invalid SUPABASE_URL'}. Refusing ephemeral local disk storage in production.`
+        );
+      }
+    }
     const supabase = getSupabaseAdmin();
     if (!supabase) {
       if (requireDurableStore) {
@@ -971,7 +994,8 @@ export async function putPrivateCustomerDocument(input: {
             });
         }
         if (uploadRes.error) {
-          throw new Error(`Supabase private document upload failed: ${uploadRes.error.message}`);
+          const classified = classifySupabaseStorageError(uploadRes.error, supaDiag.hostname);
+          throw new Error(`Supabase private document upload failed [${classified.code}]: ${classified.message}`);
         }
         return {
           provider: 'supabase',

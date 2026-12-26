@@ -10115,6 +10115,144 @@ export async function runViyaanMasterUpgradeTests(assert: AssertFn) {
           crossTenantAliasDocsRes.status === 404,
         'Group 68.6: Express mounts both /api/crm/customers and /api/customers, frontend uses canonical /crm/customers paths, and auth/invalid-ID/cross-tenant/cross-customer guards all hold'
       );
+
+      // 68.7 Storage Error Unwrapping, Project-Ref Mismatch Detection, Full 9-Color Theme Palette & Logo Replace/Remove Lifecycle
+      const {
+        classifySupabaseStorageError,
+        extractSupabaseProjectRefFromPostgresUrl,
+      } = await import('../server/db/supabaseClient.ts');
+
+      // Test nested @supabase/storage-js StorageUnknownError unwrapping (originalError.cause.code = ENOTFOUND)
+      const wrappedDnsErr = {
+        name: 'StorageUnknownError',
+        message: 'fetch failed',
+        originalError: Object.assign(new TypeError('fetch failed'), {
+          cause: Object.assign(new Error('getaddrinfo ENOTFOUND staleproj123456.supabase.co'), { code: 'ENOTFOUND' }),
+        }),
+      };
+      const clsDns = classifySupabaseStorageError(wrappedDnsErr, 'staleproj123456.supabase.co');
+      const clsAuth = classifySupabaseStorageError({ message: 'Invalid JWT', statusCode: 403 }, 'activeproj123456.supabase.co');
+      const clsTimeout = classifySupabaseStorageError({ message: 'fetch failed', cause: { code: 'UND_ERR_CONNECT_TIMEOUT' } }, 'activeproj123456.supabase.co');
+      const extractedPoolerRef = extractSupabaseProjectRefFromPostgresUrl(
+        'postgresql://postgres.activeproj123456:SuperSecretPass999@aws-0-ap-south-1.pooler.supabase.com:6543/postgres'
+      );
+      const extractedDirectRef = extractSupabaseProjectRefFromPostgresUrl(
+        'postgresql://postgres:SuperSecretPass999@db.activeproj123456.supabase.co:5432/postgres'
+      );
+
+      // Test PROJECT_REF_MISMATCH detection without leaking DB password or service key
+      const prevDbAppUrl68 = process.env.DATABASE_APP_URL;
+      const prevDbUrl68 = process.env.DATABASE_URL;
+      let diagMismatch: any;
+      try {
+        process.env.ALLOW_REMOTE_DEV_SUPABASE = 'true';
+        process.env.SUPABASE_URL = 'https://staleproj123456.supabase.co';
+        process.env.SUPABASE_SERVICE_ROLE_KEY = 'sb_secret_never_leak_77777';
+        process.env.DATABASE_APP_URL =
+          'postgresql://nova_app.activeproj123456:SuperSecretDbPass888@aws-0-ap-south-1.pooler.supabase.com:6543/postgres';
+        diagMismatch = diagnoseSupabaseConfiguration();
+      } finally {
+        if (prevAllowRemoteSupa === undefined) delete process.env.ALLOW_REMOTE_DEV_SUPABASE;
+        else process.env.ALLOW_REMOTE_DEV_SUPABASE = prevAllowRemoteSupa;
+        if (prevSupaUrl === undefined) delete process.env.SUPABASE_URL;
+        else process.env.SUPABASE_URL = prevSupaUrl;
+        if (prevSupaSvc === undefined) delete process.env.SUPABASE_SERVICE_ROLE_KEY;
+        else process.env.SUPABASE_SERVICE_ROLE_KEY = prevSupaSvc;
+        if (prevDbAppUrl68 === undefined) delete process.env.DATABASE_APP_URL;
+        else process.env.DATABASE_APP_URL = prevDbAppUrl68;
+        if (prevDbUrl68 === undefined) delete process.env.DATABASE_URL;
+        else process.env.DATABASE_URL = prevDbUrl68;
+      }
+
+      // Test full 9-color palette update, validation rejection, persistence across /r/:token & /s/:orgSlug & tenant isolation
+      const badPaletteRes = await fetch(`${t68Base}/api/saas/workspaces/${orgA}/config`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${jwtA}`, 'X-Organization-Id': orgA },
+        body: JSON.stringify({ branding: { surfaceColor: 'not-a-hex' } }),
+      });
+
+      const customPaletteRes = await fetch(`${t68Base}/api/saas/workspaces/${orgA}/config`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${jwtA}`, 'X-Organization-Id': orgA },
+        body: JSON.stringify({
+          branding: {
+            brandName: 'Nova Space2 Corp',
+            primaryColor: '#2563eb',
+            secondaryColor: '#1e3a8a',
+            accentColor: '#14b8a6',
+            backgroundColor: '#040814',
+            surfaceColor: '#0c162c',
+            textPrimaryColor: '#f1f5f9',
+            textSecondaryColor: '#cbd5e1',
+            buttonColor: '#f59e0b',
+            buttonTextColor: '#111827',
+            themeColor: '#1d4ed8',
+          },
+        }),
+      });
+
+      // Re-exchange session cookie for v3 token and verify palette consistency on BOTH /api/r/:token and /api/public/space-session/:orgSlug
+      const sessExchV3 = await fetch(`${t68Base}/api/public/space-session/exchange`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ token: rawTokA1v3, deviceLabel: 'Palette Check Browser' }),
+      });
+      const sessCookieV3 = (sessExchV3.headers.get('set-cookie') || '').split(';')[0];
+
+      const [rBrandCheck, sBrandCheck, pubBrandA, pubBrandB] = await Promise.all([
+        fetch(`${t68Base}/api/r/${rawTokA1v3}`).then(r => r.json()),
+        fetch(`${t68Base}/api/public/space-session/${slugA}`, { headers: { Cookie: sessCookieV3 } }).then(r => r.json()),
+        fetch(`${t68Base}/api/public/tenants/${slugA}/branding`).then(r => r.json()),
+        fetch(`${t68Base}/api/public/tenants/${slugB}/branding`).then(r => r.json()),
+      ]);
+
+      // Replace logo with a distinct 2nd PNG -> new content-addressed URL, then DELETE logo -> clean removal
+      const tinyPng2 = encodeRgbaToPng({
+        width: 32,
+        height: 32,
+        data: new Uint8Array(32 * 32 * 4).map((_, i) => (i % 4 === 0 ? 37 : i % 4 === 1 ? 99 : i % 4 === 2 ? 235 : 255)),
+      });
+      const logoReplaceForm = new FormData();
+      logoReplaceForm.append('logo', new Blob([new Uint8Array(tinyPng2)], { type: 'image/png' }), 'brand-v2.png');
+      const logoReplaceRes = await fetch(`${t68Base}/api/saas/workspaces/${orgA}/logo`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${jwtA}`, 'X-Organization-Id': orgA },
+        body: logoReplaceForm,
+      });
+      const logoReplaceBody = await logoReplaceRes.json();
+      const logoDeleteRes = await fetch(`${t68Base}/api/saas/workspaces/${orgA}/logo`, {
+        method: 'DELETE',
+        headers: { Authorization: `Bearer ${jwtA}`, 'X-Organization-Id': orgA },
+      });
+      const pubBrandAAfterDelete = await fetch(`${t68Base}/api/public/tenants/${slugA}/branding`).then(r => r.json());
+
+      assert(
+        clsDns.code === 'DNS_LOOKUP_FAILED' &&
+          clsAuth.code === 'AUTH_REJECTED' &&
+          clsTimeout.code === 'NETWORK_UNREACHABLE' &&
+          extractedPoolerRef === 'activeproj123456' &&
+          extractedDirectRef === 'activeproj123456' &&
+          diagMismatch.diagnosticCode === 'PROJECT_REF_MISMATCH' &&
+          diagMismatch.projectRefMismatch === true &&
+          !JSON.stringify(diagMismatch).includes('SuperSecretDbPass888') &&
+          !JSON.stringify(diagMismatch).includes('sb_secret_never_leak_77777') &&
+          badPaletteRes.status === 400 &&
+          customPaletteRes.status === 200 &&
+          rBrandCheck.overview?.organization?.surfaceColor === '#0c162c' &&
+          rBrandCheck.overview?.organization?.textPrimaryColor === '#f1f5f9' &&
+          rBrandCheck.overview?.organization?.textSecondaryColor === '#cbd5e1' &&
+          rBrandCheck.overview?.organization?.buttonColor === '#f59e0b' &&
+          rBrandCheck.overview?.organization?.buttonTextColor === '#111827' &&
+          sBrandCheck.overview?.organization?.surfaceColor === '#0c162c' &&
+          sBrandCheck.overview?.organization?.buttonColor === '#f59e0b' &&
+          pubBrandA.branding?.surfaceColor === '#0c162c' &&
+          pubBrandB.branding?.surfaceColor !== '#0c162c' &&
+          logoReplaceRes.status === 201 &&
+          Boolean(logoReplaceBody.publicBrandAssets?.logoUrl) &&
+          logoDeleteRes.status === 200 &&
+          pubBrandAAfterDelete.branding?.logoUrl === null,
+        'Group 68.7: Nested StorageUnknownError unwrapping, project-ref mismatch detection (zero secrets), full 9-color palette validation/persistence across /r and /s, tenant isolation, and logo replace/remove all pass'
+      );
       void universalCommEngine;
     } finally {
       await new Promise<void>(resolve => t68Srv.close(() => resolve()));

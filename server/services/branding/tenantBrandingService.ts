@@ -68,6 +68,11 @@ export interface ResolvedTenantBranding {
   secondaryColor: string;
   accentColor: string;
   backgroundColor: string;
+  surfaceColor: string;
+  textPrimaryColor: string;
+  textSecondaryColor: string;
+  buttonColor: string;
+  buttonTextColor: string;
   themeColor: string;
   supportEmail: string | null;
   supportPhone: string | null;
@@ -98,6 +103,11 @@ export interface PublicTenantBrandingDto {
   secondaryColor: string;
   accentColor: string;
   backgroundColor: string;
+  surfaceColor: string;
+  textPrimaryColor: string;
+  textSecondaryColor: string;
+  buttonColor: string;
+  buttonTextColor: string;
   themeColor: string;
   supportEmail: string | null;
   supportPhone: string | null;
@@ -120,6 +130,10 @@ const DEFAULT_PRIMARY = '#d4af37';
 const DEFAULT_SECONDARY = '#1e293b';
 const DEFAULT_ACCENT = '#38bdf8';
 const DEFAULT_BG = '#070b14';
+const DEFAULT_SURFACE = '#0f172a';
+const DEFAULT_TEXT_PRIMARY = '#f8fafc';
+const DEFAULT_TEXT_SECONDARY = '#94a3b8';
+const DEFAULT_BUTTON_TEXT = '#0a0d12';
 const DEFAULT_THEME = '#0a0d12';
 
 export const DEFAULT_RECALL_DEFAULTS: TenantRecallDefaults = {
@@ -250,6 +264,21 @@ export function validateAndMergeBrandingUpdate(
   if (patchRaw.backgroundColor !== undefined) {
     next.backgroundColor = normalizeHexColor(patchRaw.backgroundColor, DEFAULT_BG, true, 'backgroundColor');
   }
+  if (patchRaw.surfaceColor !== undefined) {
+    next.surfaceColor = normalizeHexColor(patchRaw.surfaceColor, DEFAULT_SURFACE, true, 'surfaceColor');
+  }
+  if (patchRaw.textPrimaryColor !== undefined) {
+    next.textPrimaryColor = normalizeHexColor(patchRaw.textPrimaryColor, DEFAULT_TEXT_PRIMARY, true, 'textPrimaryColor');
+  }
+  if (patchRaw.textSecondaryColor !== undefined) {
+    next.textSecondaryColor = normalizeHexColor(patchRaw.textSecondaryColor, DEFAULT_TEXT_SECONDARY, true, 'textSecondaryColor');
+  }
+  if (patchRaw.buttonColor !== undefined) {
+    next.buttonColor = normalizeHexColor(patchRaw.buttonColor, String(next.primaryColor || DEFAULT_PRIMARY), true, 'buttonColor');
+  }
+  if (patchRaw.buttonTextColor !== undefined) {
+    next.buttonTextColor = normalizeHexColor(patchRaw.buttonTextColor, DEFAULT_BUTTON_TEXT, true, 'buttonTextColor');
+  }
   if (patchRaw.themeColor !== undefined) {
     next.themeColor = normalizeHexColor(patchRaw.themeColor, DEFAULT_THEME, true, 'themeColor');
   }
@@ -340,6 +369,11 @@ function buildResolvedBranding(row: {
   const secondaryColor = normalizeHexColor(b.secondaryColor || b.secondary_color, DEFAULT_SECONDARY);
   const accentColor = normalizeHexColor(b.accentColor || b.accent_color, DEFAULT_ACCENT);
   const backgroundColor = normalizeHexColor(b.backgroundColor || b.background_color, DEFAULT_BG);
+  const surfaceColor = normalizeHexColor(b.surfaceColor || b.surface_color, DEFAULT_SURFACE);
+  const textPrimaryColor = normalizeHexColor(b.textPrimaryColor || b.text_primary_color, DEFAULT_TEXT_PRIMARY);
+  const textSecondaryColor = normalizeHexColor(b.textSecondaryColor || b.text_secondary_color, DEFAULT_TEXT_SECONDARY);
+  const buttonColor = normalizeHexColor(b.buttonColor || b.button_color, primaryColor);
+  const buttonTextColor = normalizeHexColor(b.buttonTextColor || b.button_text_color, DEFAULT_BUTTON_TEXT);
   const themeColor = normalizeHexColor(b.themeColor || b.theme_color, primaryColor || DEFAULT_THEME);
 
   const rawLogo = assets.logoUrl || b.logoUrl || b.logo_url || row.legacyLogoUrl || null;
@@ -381,6 +415,11 @@ function buildResolvedBranding(row: {
     secondaryColor,
     accentColor,
     backgroundColor,
+    surfaceColor,
+    textPrimaryColor,
+    textSecondaryColor,
+    buttonColor,
+    buttonTextColor,
     themeColor,
     supportEmail,
     supportPhone,
@@ -420,6 +459,11 @@ export function toPublicTenantBrandingDto(resolved: ResolvedTenantBranding): Pub
     secondaryColor: resolved.secondaryColor,
     accentColor: resolved.accentColor,
     backgroundColor: resolved.backgroundColor,
+    surfaceColor: resolved.surfaceColor,
+    textPrimaryColor: resolved.textPrimaryColor,
+    textSecondaryColor: resolved.textSecondaryColor,
+    buttonColor: resolved.buttonColor,
+    buttonTextColor: resolved.buttonTextColor,
     themeColor: resolved.themeColor,
     supportEmail: resolved.supportEmail,
     supportPhone: resolved.supportPhone,

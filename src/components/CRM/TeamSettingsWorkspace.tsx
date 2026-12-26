@@ -1,6 +1,23 @@
 import React, { useEffect, useState } from 'react';
-import { Copy, ImagePlus, MailPlus, Save, Shield, Trash2, Users } from 'lucide-react';
+import { Bell, Building2, CheckCircle2, Copy, FileText, ImagePlus, MailPlus, RotateCcw, Save, Shield, ShoppingBag, Trash2, Users } from 'lucide-react';
 import { api } from '../../services/api.ts';
+
+const DEFAULT_BRAND_PALETTE = {
+  primaryColor: '#d4af37',
+  secondaryColor: '#1e293b',
+  accentColor: '#38bdf8',
+  backgroundColor: '#070b14',
+  surfaceColor: '#0f172a',
+  textPrimaryColor: '#f8fafc',
+  textSecondaryColor: '#94a3b8',
+  buttonColor: '#d4af37',
+  buttonTextColor: '#0a0d12',
+  themeColor: '#0a0d12',
+} as const;
+
+const HEX_COLOR_RE = /^#[0-9a-fA-F]{6}$/;
+const ALLOWED_LOGO_TYPES = new Set(['image/png', 'image/jpeg', 'image/webp']);
+const MAX_LOGO_BYTES = 2 * 1024 * 1024;
 
 interface TeamSettingsWorkspaceProps {
   organizationId: string;
@@ -50,11 +67,16 @@ export const TeamSettingsWorkspace: React.FC<TeamSettingsWorkspaceProps> = ({
   const [publicCatalogEnabled, setPublicCatalogEnabled] = useState(false);
   const [customerAppEnabled, setCustomerAppEnabled] = useState(true);
   const [brandTagline, setBrandTagline] = useState('');
-  const [primaryColor, setPrimaryColor] = useState('#d4af37');
-  const [secondaryColor, setSecondaryColor] = useState('#1e293b');
-  const [accentColor, setAccentColor] = useState('#38bdf8');
-  const [backgroundColor, setBackgroundColor] = useState('#070b14');
-  const [themeColor, setThemeColor] = useState('#0a0d12');
+  const [primaryColor, setPrimaryColor] = useState<string>(DEFAULT_BRAND_PALETTE.primaryColor);
+  const [secondaryColor, setSecondaryColor] = useState<string>(DEFAULT_BRAND_PALETTE.secondaryColor);
+  const [accentColor, setAccentColor] = useState<string>(DEFAULT_BRAND_PALETTE.accentColor);
+  const [backgroundColor, setBackgroundColor] = useState<string>(DEFAULT_BRAND_PALETTE.backgroundColor);
+  const [surfaceColor, setSurfaceColor] = useState<string>(DEFAULT_BRAND_PALETTE.surfaceColor);
+  const [textPrimaryColor, setTextPrimaryColor] = useState<string>(DEFAULT_BRAND_PALETTE.textPrimaryColor);
+  const [textSecondaryColor, setTextSecondaryColor] = useState<string>(DEFAULT_BRAND_PALETTE.textSecondaryColor);
+  const [buttonColor, setButtonColor] = useState<string>(DEFAULT_BRAND_PALETTE.buttonColor);
+  const [buttonTextColor, setButtonTextColor] = useState<string>(DEFAULT_BRAND_PALETTE.buttonTextColor);
+  const [themeColor, setThemeColor] = useState<string>(DEFAULT_BRAND_PALETTE.themeColor);
   const [publicBrandLogoUrl, setPublicBrandLogoUrl] = useState<string | null>(null);
   const [brandStorageProvider, setBrandStorageProvider] = useState<string | null>(null);
   const [recallEnabled, setRecallEnabled] = useState(true);
@@ -66,6 +88,8 @@ export const TeamSettingsWorkspace: React.FC<TeamSettingsWorkspaceProps> = ({
   const [enabledModules, setEnabledModules] = useState<string[]>([]);
   const [logoUrl, setLogoUrl] = useState<string | null>(null);
   const [logoBusy, setLogoBusy] = useState(false);
+  const [logoProgressMsg, setLogoProgressMsg] = useState<string | null>(null);
+  const [savingSettings, setSavingSettings] = useState(false);
 
   const loadAll = async () => {
     if (!organizationId) return;
@@ -89,11 +113,16 @@ export const TeamSettingsWorkspace: React.FC<TeamSettingsWorkspaceProps> = ({
       setPublicCatalogEnabled(Boolean(cfgRes.settings?.publicCatalogEnabled));
       setCustomerAppEnabled(b.customerAppEnabled !== false);
       setBrandTagline(String(b.tagline || ''));
-      setPrimaryColor(String(b.primaryColor || '#d4af37'));
-      setSecondaryColor(String(b.secondaryColor || '#1e293b'));
-      setAccentColor(String(b.accentColor || '#38bdf8'));
-      setBackgroundColor(String(b.backgroundColor || '#070b14'));
-      setThemeColor(String(b.themeColor || b.primaryColor || '#0a0d12'));
+      setPrimaryColor(String(b.primaryColor || DEFAULT_BRAND_PALETTE.primaryColor));
+      setSecondaryColor(String(b.secondaryColor || DEFAULT_BRAND_PALETTE.secondaryColor));
+      setAccentColor(String(b.accentColor || DEFAULT_BRAND_PALETTE.accentColor));
+      setBackgroundColor(String(b.backgroundColor || DEFAULT_BRAND_PALETTE.backgroundColor));
+      setSurfaceColor(String(b.surfaceColor || DEFAULT_BRAND_PALETTE.surfaceColor));
+      setTextPrimaryColor(String(b.textPrimaryColor || DEFAULT_BRAND_PALETTE.textPrimaryColor));
+      setTextSecondaryColor(String(b.textSecondaryColor || DEFAULT_BRAND_PALETTE.textSecondaryColor));
+      setButtonColor(String(b.buttonColor || b.primaryColor || DEFAULT_BRAND_PALETTE.buttonColor));
+      setButtonTextColor(String(b.buttonTextColor || DEFAULT_BRAND_PALETTE.buttonTextColor));
+      setThemeColor(String(b.themeColor || b.primaryColor || DEFAULT_BRAND_PALETTE.themeColor));
       setPublicBrandLogoUrl(b.publicBrandAssets?.logoUrl || b.logoUrl || null);
       setBrandStorageProvider(b.publicBrandAssets?.storageProvider || null);
       setRecallEnabled(rd.enabled !== false);
@@ -177,29 +206,51 @@ export const TeamSettingsWorkspace: React.FC<TeamSettingsWorkspaceProps> = ({
   };
 
   const handleLogoUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0];
+    const inputEl = e.target;
+    const file = inputEl.files?.[0];
     if (!file) return;
-    setLogoBusy(true);
     setErrorMsg(null);
     setSuccessMsg(null);
+
+    if (!ALLOWED_LOGO_TYPES.has(file.type)) {
+      setErrorMsg('Unsupported logo format. Please upload a PNG, JPEG, or WebP image (SVG and HTML files are blocked).');
+      inputEl.value = '';
+      return;
+    }
+    if (file.size > MAX_LOGO_BYTES) {
+      setErrorMsg('Logo file exceeds the 2 MB limit. Please upload a smaller PNG, JPEG, or WebP image.');
+      inputEl.value = '';
+      return;
+    }
+
+    setLogoBusy(true);
+    setLogoProgressMsg('Uploading logo and generating 192×192 / 512×512 app icons…');
     try {
-      await api.uploadWorkspaceLogo(organizationId, file);
-      setSuccessMsg('Company logo updated cleanly.');
+      const uploaded: any = await api.uploadWorkspaceLogo(organizationId, file);
+      if (uploaded?.publicBrandAssets?.logoUrl) {
+        setPublicBrandLogoUrl(uploaded.publicBrandAssets.logoUrl);
+        setBrandStorageProvider(uploaded.publicBrandAssets.storageProvider || null);
+      }
+      setSuccessMsg('Company logo uploaded to durable storage and applied to your Customer Relationship Space.');
       await loadAll();
       await onConfigUpdated();
     } catch (err: any) {
       setErrorMsg(err?.message || 'Failed to upload company logo.');
     } finally {
       setLogoBusy(false);
+      setLogoProgressMsg(null);
+      inputEl.value = '';
     }
   };
 
   const handleLogoRemove = async () => {
     setLogoBusy(true);
+    setLogoProgressMsg('Removing company logo…');
     setErrorMsg(null);
     setSuccessMsg(null);
     try {
       await api.deleteWorkspaceLogo(organizationId);
+      setPublicBrandLogoUrl(null);
       setSuccessMsg('Company logo removed.');
       await loadAll();
       await onConfigUpdated();
@@ -207,13 +258,49 @@ export const TeamSettingsWorkspace: React.FC<TeamSettingsWorkspaceProps> = ({
       setErrorMsg(err?.message || 'Failed to remove company logo.');
     } finally {
       setLogoBusy(false);
+      setLogoProgressMsg(null);
     }
+  };
+
+  const handleResetDefaultTheme = () => {
+    setPrimaryColor(DEFAULT_BRAND_PALETTE.primaryColor);
+    setSecondaryColor(DEFAULT_BRAND_PALETTE.secondaryColor);
+    setAccentColor(DEFAULT_BRAND_PALETTE.accentColor);
+    setBackgroundColor(DEFAULT_BRAND_PALETTE.backgroundColor);
+    setSurfaceColor(DEFAULT_BRAND_PALETTE.surfaceColor);
+    setTextPrimaryColor(DEFAULT_BRAND_PALETTE.textPrimaryColor);
+    setTextSecondaryColor(DEFAULT_BRAND_PALETTE.textSecondaryColor);
+    setButtonColor(DEFAULT_BRAND_PALETTE.buttonColor);
+    setButtonTextColor(DEFAULT_BRAND_PALETTE.buttonTextColor);
+    setThemeColor(DEFAULT_BRAND_PALETTE.themeColor);
+    setErrorMsg(null);
+    setSuccessMsg('Theme palette reset to defaults in live preview. Click Save Changes to persist.');
   };
 
   const handleSaveSettings = async (e: React.FormEvent) => {
     e.preventDefault();
     setErrorMsg(null);
     setSuccessMsg(null);
+
+    const paletteEntries: Array<[string, string]> = [
+      ['Primary Brand Color', primaryColor],
+      ['Secondary Brand Color', secondaryColor],
+      ['Accent Color', accentColor],
+      ['Page Background', backgroundColor],
+      ['Surface / Card Background', surfaceColor],
+      ['Primary Text Color', textPrimaryColor],
+      ['Secondary Text Color', textSecondaryColor],
+      ['Button Color', buttonColor],
+      ['Button Text Color', buttonTextColor],
+      ['Theme / Status Bar Color', themeColor],
+    ];
+    const invalidColor = paletteEntries.find(([, v]) => !HEX_COLOR_RE.test(v.trim()));
+    if (invalidColor) {
+      setErrorMsg(`${invalidColor[0]} must be a valid 6-digit hex color (e.g. #d4af37).`);
+      return;
+    }
+
+    setSavingSettings(true);
     try {
       await api.updateWorkspaceConfig(organizationId, {
         displayName: displayName.trim(),
@@ -226,11 +313,16 @@ export const TeamSettingsWorkspace: React.FC<TeamSettingsWorkspaceProps> = ({
           brandName: displayName.trim(),
           shortName: (shortName.trim() || displayName.trim()).slice(0, 16),
           tagline: brandTagline.trim(),
-          primaryColor,
-          secondaryColor,
-          accentColor,
-          backgroundColor,
-          themeColor,
+          primaryColor: primaryColor.trim().toLowerCase(),
+          secondaryColor: secondaryColor.trim().toLowerCase(),
+          accentColor: accentColor.trim().toLowerCase(),
+          backgroundColor: backgroundColor.trim().toLowerCase(),
+          surfaceColor: surfaceColor.trim().toLowerCase(),
+          textPrimaryColor: textPrimaryColor.trim().toLowerCase(),
+          textSecondaryColor: textSecondaryColor.trim().toLowerCase(),
+          buttonColor: buttonColor.trim().toLowerCase(),
+          buttonTextColor: buttonTextColor.trim().toLowerCase(),
+          themeColor: themeColor.trim().toLowerCase(),
           supportEmail: businessEmail.trim() || null,
           supportPhone: contactPhone.trim() || null,
           websiteUrl: websiteUrl.trim() || null,
@@ -246,10 +338,12 @@ export const TeamSettingsWorkspace: React.FC<TeamSettingsWorkspaceProps> = ({
         },
         enabledModules,
       });
-      setSuccessMsg('Company settings saved.');
+      setSuccessMsg('Company branding, theme palette, and settings saved.');
       await onConfigUpdated();
     } catch (err: any) {
       setErrorMsg(err?.message || 'Failed to save company settings.');
+    } finally {
+      setSavingSettings(false);
     }
   };
 
@@ -420,13 +514,21 @@ export const TeamSettingsWorkspace: React.FC<TeamSettingsWorkspaceProps> = ({
             )}
             <div style={{ display: 'flex', flexDirection: 'column', gap: '0.4rem' }}>
               <div style={{ fontWeight: 600, color: '#f8fafc', fontSize: '0.9rem' }}>Company Logo</div>
-              <div style={{ fontSize: '0.78rem', color: 'var(--text-muted)' }}>Stored privately for your company workspace (PNG, JPG, or WebP, max 2 MB).</div>
+              <div style={{ fontSize: '0.78rem', color: 'var(--text-muted)' }}>
+                Stored durably for your company workspace and Customer Relationship Space (PNG, JPEG, or WebP, max 2 MB).
+                {brandStorageProvider ? ` Active store: ${brandStorageProvider}.` : ''}
+              </div>
+              {logoProgressMsg && (
+                <div role="status" style={{ fontSize: '0.76rem', color: '#7dd3fc' }}>
+                  {logoProgressMsg}
+                </div>
+              )}
               <div style={{ display: 'flex', gap: '0.5rem', flexWrap: 'wrap' }}>
-                <label className="btn btn-secondary btn-sm" style={{ cursor: 'pointer' }}>
-                  {logoBusy ? 'Uploading...' : logoUrl ? 'Replace Logo' : 'Upload Logo'}
+                <label className="btn btn-secondary btn-sm" style={{ cursor: logoBusy ? 'not-allowed' : 'pointer', opacity: logoBusy ? 0.7 : 1 }}>
+                  {logoBusy ? 'Uploading...' : logoUrl || publicBrandLogoUrl ? 'Replace Logo' : 'Upload Logo'}
                   <input type="file" accept="image/png,image/jpeg,image/webp" onChange={handleLogoUpload} disabled={logoBusy} style={{ display: 'none' }} />
                 </label>
-                {logoUrl && (
+                {(logoUrl || publicBrandLogoUrl) && (
                   <button type="button" className="btn btn-secondary btn-sm" onClick={handleLogoRemove} disabled={logoBusy}>
                     <Trash2 size={14} /> Remove Logo
                   </button>
@@ -478,66 +580,235 @@ export const TeamSettingsWorkspace: React.FC<TeamSettingsWorkspaceProps> = ({
             </div>
           </div>
 
-          {/* Multi-Tenant Brand Theme Palette & Customer App Preview */}
-          <div style={{ padding: '1rem', borderRadius: 10, background: 'rgba(15,23,42,0.65)', border: '1px solid var(--border-subtle)', display: 'flex', flexDirection: 'column', gap: '0.85rem' }}>
-            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '0.5rem' }}>
+          {/* Multi-Tenant Brand Theme Palette & Live Customer App Preview */}
+          <div style={{ padding: '1.1rem', borderRadius: 12, background: 'rgba(15,23,42,0.65)', border: '1px solid var(--border-subtle)', display: 'flex', flexDirection: 'column', gap: '1rem' }}>
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '0.6rem' }}>
               <div>
-                <strong style={{ color: '#fff', fontSize: '0.9rem' }}>Customer App Branding &amp; Theme Palette</strong>
-                <div style={{ fontSize: '0.76rem', color: 'var(--text-muted)' }}>
-                  Applied dynamically to your company&apos;s Customer Relationship Space ({orgSlug ? `/s/${orgSlug}` : '/s/your-company'}), installable PWA manifest, and push notifications.
-                  {brandStorageProvider ? ` Logo store: ${brandStorageProvider}.` : ''}
+                <strong style={{ color: '#fff', fontSize: '0.95rem' }}>Customer App Branding &amp; Theme Palette</strong>
+                <div style={{ fontSize: '0.76rem', color: 'var(--text-muted)', marginTop: 2 }}>
+                  Applied dynamically across your company&apos;s Customer Relationship Space ({orgSlug ? `/s/${orgSlug}` : '/s/your-company'} and /r/:token), installable PWA, and push notifications.
                 </div>
               </div>
-              <label style={{ display: 'inline-flex', alignItems: 'center', gap: '0.45rem', fontSize: '0.8rem', color: '#e2e8f0', cursor: 'pointer' }}>
-                <input type="checkbox" checked={customerAppEnabled} onChange={e => setCustomerAppEnabled(e.target.checked)} />
-                Enable Installable Customer App
-              </label>
-            </div>
-            <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(145px, 1fr))', gap: '0.65rem' }}>
-              {[
-                { label: 'Primary Color', val: primaryColor, set: setPrimaryColor },
-                { label: 'Secondary Color', val: secondaryColor, set: setSecondaryColor },
-                { label: 'Accent Color', val: accentColor, set: setAccentColor },
-                { label: 'Background Color', val: backgroundColor, set: setBackgroundColor },
-                { label: 'Theme / Status Bar', val: themeColor, set: setThemeColor },
-              ].map(c => (
-                <label key={c.label} style={{ display: 'flex', flexDirection: 'column', gap: '0.3rem', fontSize: '0.75rem', color: 'var(--text-secondary)' }}>
-                  {c.label}
-                  <div style={{ display: 'flex', gap: '0.4rem', alignItems: 'center' }}>
-                    <input type="color" value={/^#[0-9a-fA-F]{6}$/.test(c.val) ? c.val : '#d4af37'} onChange={e => c.set(e.target.value)} style={{ width: 34, height: 30, padding: 2, borderRadius: 6 }} />
-                    <input type="text" value={c.val} onChange={e => c.set(e.target.value)} maxLength={7} style={{ width: 88, fontSize: '0.78rem' }} />
-                  </div>
+              <div style={{ display: 'flex', alignItems: 'center', gap: '0.75rem', flexWrap: 'wrap' }}>
+                <label style={{ display: 'inline-flex', alignItems: 'center', gap: '0.45rem', fontSize: '0.8rem', color: '#e2e8f0', cursor: 'pointer' }}>
+                  <input type="checkbox" checked={customerAppEnabled} onChange={e => setCustomerAppEnabled(e.target.checked)} />
+                  Enable Installable Customer App
                 </label>
-              ))}
+                <button
+                  type="button"
+                  className="btn btn-secondary btn-sm"
+                  onClick={handleResetDefaultTheme}
+                  style={{ display: 'inline-flex', alignItems: 'center', gap: '0.35rem' }}
+                >
+                  <RotateCcw size={13} /> Reset to Default Theme
+                </button>
+              </div>
             </div>
-            {/* Live Customer App & Push Notification Preview */}
-            <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(240px, 1fr))', gap: '0.75rem' }}>
-              <div style={{ padding: '0.85rem', borderRadius: 12, background: backgroundColor, border: `1px solid ${primaryColor}55`, borderTop: `3px solid ${primaryColor}` }}>
-                <div style={{ display: 'flex', alignItems: 'center', gap: '0.6rem' }}>
-                  {logoUrl || publicBrandLogoUrl ? (
-                    <img src={logoUrl || publicBrandLogoUrl || ''} alt="Brand preview" style={{ width: 34, height: 34, objectFit: 'contain', borderRadius: 8 }} />
-                  ) : (
-                    <div style={{ width: 34, height: 34, borderRadius: 8, background: `${primaryColor}25`, color: primaryColor, display: 'flex', alignItems: 'center', justifyContent: 'center', fontWeight: 800 }}>
-                      {(displayName || 'C').slice(0, 1).toUpperCase()}
+
+            <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(158px, 1fr))', gap: '0.7rem' }}>
+              {[
+                { label: 'Primary Brand Color', val: primaryColor, set: setPrimaryColor, def: DEFAULT_BRAND_PALETTE.primaryColor },
+                { label: 'Secondary Brand Color', val: secondaryColor, set: setSecondaryColor, def: DEFAULT_BRAND_PALETTE.secondaryColor },
+                { label: 'Accent Color', val: accentColor, set: setAccentColor, def: DEFAULT_BRAND_PALETTE.accentColor },
+                { label: 'Page Background', val: backgroundColor, set: setBackgroundColor, def: DEFAULT_BRAND_PALETTE.backgroundColor },
+                { label: 'Surface / Card Background', val: surfaceColor, set: setSurfaceColor, def: DEFAULT_BRAND_PALETTE.surfaceColor },
+                { label: 'Primary Text Color', val: textPrimaryColor, set: setTextPrimaryColor, def: DEFAULT_BRAND_PALETTE.textPrimaryColor },
+                { label: 'Secondary Text Color', val: textSecondaryColor, set: setTextSecondaryColor, def: DEFAULT_BRAND_PALETTE.textSecondaryColor },
+                { label: 'Button Color', val: buttonColor, set: setButtonColor, def: DEFAULT_BRAND_PALETTE.buttonColor },
+                { label: 'Button Text Color', val: buttonTextColor, set: setButtonTextColor, def: DEFAULT_BRAND_PALETTE.buttonTextColor },
+                { label: 'Mobile Status Bar', val: themeColor, set: setThemeColor, def: DEFAULT_BRAND_PALETTE.themeColor },
+              ].map(c => {
+                const valid = HEX_COLOR_RE.test(c.val.trim());
+                return (
+                  <label key={c.label} style={{ display: 'flex', flexDirection: 'column', gap: '0.3rem', fontSize: '0.74rem', color: 'var(--text-secondary)' }}>
+                    <span>{c.label}</span>
+                    <div style={{ display: 'flex', gap: '0.4rem', alignItems: 'center' }}>
+                      <input
+                        type="color"
+                        aria-label={`${c.label} picker`}
+                        value={valid ? c.val : c.def}
+                        onChange={e => c.set(e.target.value)}
+                        style={{ width: 34, height: 30, padding: 2, borderRadius: 6, cursor: 'pointer' }}
+                      />
+                      <input
+                        type="text"
+                        aria-label={`${c.label} hex`}
+                        value={c.val}
+                        onChange={e => c.set(e.target.value)}
+                        maxLength={7}
+                        placeholder={c.def}
+                        style={{
+                          width: 92,
+                          fontSize: '0.78rem',
+                          borderColor: valid ? undefined : '#ef4444',
+                        }}
+                      />
                     </div>
-                  )}
-                  <div>
-                    <div style={{ fontSize: '0.76rem', fontWeight: 800, color: primaryColor, letterSpacing: '0.08em', textTransform: 'uppercase' }}>{displayName || 'Company Name'}</div>
-                    <div style={{ fontSize: '0.72rem', color: '#94a3b8' }}>{brandTagline || 'Customer Relationship Space'}</div>
-                  </div>
-                </div>
-              </div>
-              <div style={{ padding: '0.85rem', borderRadius: 12, background: '#0f172a', border: '1px solid rgba(148,163,184,0.22)' }}>
-                <div style={{ fontSize: '0.68rem', color: '#94a3b8', marginBottom: 4 }}>Notification Preview (uses company icon)</div>
-                <div style={{ display: 'flex', alignItems: 'center', gap: '0.6rem' }}>
-                  <img src={logoUrl || publicBrandLogoUrl || '/viyaan-ai-logo.png'} alt="Notification icon" style={{ width: 32, height: 32, objectFit: 'contain', borderRadius: 6 }} />
-                  <div>
-                    <div style={{ fontSize: '0.8rem', fontWeight: 700, color: '#fff' }}>{displayName || 'Your Company'}</div>
-                    <div style={{ fontSize: '0.74rem', color: '#cbd5e1' }}>Your project update is ready in your personal space.</div>
-                  </div>
-                </div>
-              </div>
+                  </label>
+                );
+              })}
             </div>
+
+            {/* Live Unsaved Customer App Preview (Desktop & Mobile Responsive) */}
+            {(() => {
+              const pPrimary = HEX_COLOR_RE.test(primaryColor) ? primaryColor : DEFAULT_BRAND_PALETTE.primaryColor;
+              const pSecondary = HEX_COLOR_RE.test(secondaryColor) ? secondaryColor : DEFAULT_BRAND_PALETTE.secondaryColor;
+              const pAccent = HEX_COLOR_RE.test(accentColor) ? accentColor : DEFAULT_BRAND_PALETTE.accentColor;
+              const pBg = HEX_COLOR_RE.test(backgroundColor) ? backgroundColor : DEFAULT_BRAND_PALETTE.backgroundColor;
+              const pSurface = HEX_COLOR_RE.test(surfaceColor) ? surfaceColor : DEFAULT_BRAND_PALETTE.surfaceColor;
+              const pText = HEX_COLOR_RE.test(textPrimaryColor) ? textPrimaryColor : DEFAULT_BRAND_PALETTE.textPrimaryColor;
+              const pTextMuted = HEX_COLOR_RE.test(textSecondaryColor) ? textSecondaryColor : DEFAULT_BRAND_PALETTE.textSecondaryColor;
+              const pBtnBg = HEX_COLOR_RE.test(buttonColor) ? buttonColor : pPrimary;
+              const pBtnText = HEX_COLOR_RE.test(buttonTextColor) ? buttonTextColor : DEFAULT_BRAND_PALETTE.buttonTextColor;
+              const previewLogo = logoUrl || publicBrandLogoUrl || null;
+              return (
+                <div style={{ display: 'flex', flexDirection: 'column', gap: '0.6rem' }}>
+                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 6 }}>
+                    <span style={{ fontSize: '0.74rem', fontWeight: 700, color: '#cbd5e1', textTransform: 'uppercase', letterSpacing: '0.06em' }}>
+                      Live Customer App Preview (updates before saving)
+                    </span>
+                    <span style={{ fontSize: '0.72rem', color: 'var(--text-muted)' }}>
+                      Click &ldquo;Save Workspace Settings&rdquo; below to publish
+                    </span>
+                  </div>
+                  <div
+                    style={{
+                      padding: '1rem',
+                      borderRadius: 14,
+                      background: `radial-gradient(circle at top right, ${pPrimary}22, transparent 48%), ${pBg}`,
+                      border: `1px solid ${pPrimary}55`,
+                      display: 'flex',
+                      flexDirection: 'column',
+                      gap: '0.85rem',
+                    }}
+                  >
+                    {/* Preview Header */}
+                    <div
+                      style={{
+                        padding: '0.85rem 1rem',
+                        borderRadius: 12,
+                        background: pSurface,
+                        border: `1px solid ${pPrimary}44`,
+                        borderTop: `3px solid ${pPrimary}`,
+                        display: 'flex',
+                        justifyContent: 'space-between',
+                        alignItems: 'center',
+                        flexWrap: 'wrap',
+                        gap: '0.75rem',
+                      }}
+                    >
+                      <div style={{ display: 'flex', alignItems: 'center', gap: '0.65rem' }}>
+                        {previewLogo ? (
+                          <img src={previewLogo} alt="Brand preview" style={{ width: 38, height: 38, objectFit: 'contain', borderRadius: 8, background: 'rgba(255,255,255,0.06)', padding: 3 }} />
+                        ) : (
+                          <div style={{ width: 38, height: 38, borderRadius: 8, background: `${pPrimary}25`, color: pPrimary, display: 'flex', alignItems: 'center', justifyContent: 'center', fontWeight: 800 }}>
+                            {(displayName || 'C').slice(0, 1).toUpperCase()}
+                          </div>
+                        )}
+                        <div>
+                          <div style={{ fontSize: '0.82rem', fontWeight: 800, color: pPrimary, letterSpacing: '0.06em', textTransform: 'uppercase' }}>
+                            {displayName || 'Company Name'}
+                          </div>
+                          <div style={{ fontSize: '0.74rem', color: pTextMuted }}>
+                            {brandTagline || 'Your Private Customer Relationship Space'}
+                          </div>
+                        </div>
+                      </div>
+                      <span
+                        style={{
+                          padding: '0.4rem 0.85rem',
+                          borderRadius: 8,
+                          background: pBtnBg,
+                          color: pBtnText,
+                          fontSize: '0.75rem',
+                          fontWeight: 700,
+                          display: 'inline-flex',
+                          alignItems: 'center',
+                          gap: 5,
+                        }}
+                      >
+                        <Bell size={13} /> Enable Alerts
+                      </span>
+                    </div>
+
+                    {/* Preview Navigation Bar */}
+                    <div style={{ display: 'flex', gap: '0.45rem', flexWrap: 'wrap' }}>
+                      {[
+                        { label: 'Updates', active: true },
+                        { label: 'My Projects', active: false },
+                        { label: 'My Bookings', active: false },
+                        { label: 'My Documents', active: false },
+                        { label: 'Settings', active: false },
+                      ].map(tab => (
+                        <span
+                          key={tab.label}
+                          style={{
+                            padding: '0.35rem 0.72rem',
+                            borderRadius: 999,
+                            fontSize: '0.73rem',
+                            fontWeight: 600,
+                            background: tab.active ? pBtnBg : pSecondary,
+                            color: tab.active ? pBtnText : pText,
+                            border: `1px solid ${tab.active ? pBtnBg : `${pPrimary}33`}`,
+                          }}
+                        >
+                          {tab.label}
+                        </span>
+                      ))}
+                    </div>
+
+                    {/* Preview Cards Grid: Project, Booking, Document & Notification */}
+                    <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(210px, 1fr))', gap: '0.7rem' }}>
+                      {/* Project Card */}
+                      <div style={{ padding: '0.8rem', borderRadius: 10, background: pSurface, border: `1px solid ${pSecondary}`, display: 'flex', flexDirection: 'column', gap: 6 }}>
+                        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                          <span style={{ fontSize: '0.72rem', fontWeight: 700, color: pAccent, display: 'inline-flex', alignItems: 'center', gap: 4 }}>
+                            <Building2 size={13} /> My Project
+                          </span>
+                          <span style={{ fontSize: '0.68rem', padding: '0.15rem 0.45rem', borderRadius: 999, background: `${pAccent}22`, color: pAccent }}>75% Complete</span>
+                        </div>
+                        <div style={{ fontSize: '0.82rem', fontWeight: 700, color: pText }}>Phase 2 Residency</div>
+                        <div style={{ height: 6, borderRadius: 999, background: pSecondary, overflow: 'hidden' }}>
+                          <div style={{ width: '75%', height: '100%', background: pPrimary }} />
+                        </div>
+                        <div style={{ fontSize: '0.71rem', color: pTextMuted }}>Milestone: Road &amp; utilities in progress</div>
+                      </div>
+
+                      {/* Booking & Documents Card */}
+                      <div style={{ padding: '0.8rem', borderRadius: 10, background: pSurface, border: `1px solid ${pSecondary}`, display: 'flex', flexDirection: 'column', gap: 6 }}>
+                        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                          <span style={{ fontSize: '0.72rem', fontWeight: 700, color: pPrimary, display: 'inline-flex', alignItems: 'center', gap: 4 }}>
+                            <ShoppingBag size={13} /> Booking &amp; Docs
+                          </span>
+                          <span style={{ fontSize: '0.68rem', padding: '0.15rem 0.45rem', borderRadius: 999, background: `${pPrimary}22`, color: pPrimary }}>Confirmed</span>
+                        </div>
+                        <div style={{ fontSize: '0.82rem', fontWeight: 700, color: pText }}>Unit 42A · Allotment Ready</div>
+                        <div style={{ fontSize: '0.71rem', color: pTextMuted, display: 'flex', alignItems: 'center', gap: 4 }}>
+                          <FileText size={12} /> 2 private documents shared
+                        </div>
+                        <span style={{ alignSelf: 'flex-start', padding: '0.28rem 0.65rem', borderRadius: 6, background: pBtnBg, color: pBtnText, fontSize: '0.7rem', fontWeight: 700 }}>
+                          Open Document
+                        </span>
+                      </div>
+
+                      {/* Notification Element Preview */}
+                      <div style={{ padding: '0.8rem', borderRadius: 10, background: pSurface, border: `1px solid ${pAccent}44`, display: 'flex', flexDirection: 'column', gap: 6 }}>
+                        <div style={{ fontSize: '0.68rem', color: pTextMuted, display: 'flex', alignItems: 'center', gap: 4 }}>
+                          <CheckCircle2 size={12} color={pAccent} /> Push Notification Preview
+                        </div>
+                        <div style={{ display: 'flex', alignItems: 'center', gap: '0.55rem' }}>
+                          <img src={previewLogo || '/viyaan-ai-logo.png'} alt="Notification icon" style={{ width: 30, height: 30, objectFit: 'contain', borderRadius: 6 }} />
+                          <div>
+                            <div style={{ fontSize: '0.78rem', fontWeight: 700, color: pText }}>{displayName || 'Your Company'}</div>
+                            <div style={{ fontSize: '0.71rem', color: pTextMuted }}>New milestone update ready in your space.</div>
+                          </div>
+                        </div>
+                      </div>
+                    </div>
+                  </div>
+                </div>
+              );
+            })()}
           </div>
 
           {/* Smart Recall Reminder Governance */}
@@ -610,8 +881,8 @@ export const TeamSettingsWorkspace: React.FC<TeamSettingsWorkspaceProps> = ({
             </div>
           </div>
 
-          <button type="submit" className="btn btn-primary btn-sm" style={{ alignSelf: 'flex-start' }}>
-            <Save size={14} /> Save Organization Settings
+          <button type="submit" className="btn btn-primary btn-sm" disabled={savingSettings} style={{ alignSelf: 'flex-start' }}>
+            <Save size={14} /> {savingSettings ? 'Saving Changes…' : 'Save Workspace Settings'}
           </button>
         </form>
       )}

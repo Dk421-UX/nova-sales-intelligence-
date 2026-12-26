@@ -1,4 +1,9 @@
-import { diagnoseSupabaseConfiguration, getSupabaseAdmin, isSupabaseConfigured } from '../db/supabaseClient.ts';
+import {
+  classifySupabaseStorageError,
+  diagnoseSupabaseConfiguration,
+  getSupabaseAdmin,
+  isSupabaseConfigured,
+} from '../db/supabaseClient.ts';
 import path from 'path';
 
 const LAYOUTS_BUCKET = 'layouts';
@@ -114,6 +119,9 @@ export interface StorageHealthReport {
   bucket: string;
   diagnosticCode?: string;
   hostname?: string | null;
+  storageProjectRef?: string | null;
+  databaseProjectRef?: string | null;
+  projectRefMismatch?: boolean;
   buckets?: {
     layouts: boolean;
     publicTenantBranding: boolean;
@@ -122,41 +130,9 @@ export interface StorageHealthReport {
   error?: string;
 }
 
-function classifyStorageFetchError(err: any): { code: string; message: string } {
-  const cause = err?.cause;
-  const causeCode = String(cause?.code || err?.code || '').trim();
-  const rawMsg = String(err?.message || 'Supabase Storage request failed');
-  const causeMsg = String(cause?.message || '');
-  const combined = `${rawMsg} ${causeCode} ${causeMsg}`.trim();
-
-  if (/ENOTFOUND|EAI_AGAIN/i.test(combined)) {
-    return {
-      code: 'DNS_LOOKUP_FAILED',
-      message: `DNS resolution failed for Supabase Storage host (${causeCode || 'ENOTFOUND'}). Verify SUPABASE_URL is https://<project-ref>.supabase.co and the Supabase project is active.`,
-    };
-  }
-  if (/SELF_SIGNED|CERT_|UNABLE_TO_VERIFY|ERR_TLS/i.test(combined)) {
-    return {
-      code: 'TLS_CERTIFICATE_ERROR',
-      message: `TLS verification failed connecting to Supabase Storage (${causeCode || 'TLS'}).`,
-    };
-  }
-  if (/ETIMEDOUT|ECONNREFUSED|ECONNRESET|UND_ERR_CONNECT_TIMEOUT|AbortError/i.test(combined)) {
-    return {
-      code: 'NETWORK_UNREACHABLE',
-      message: `Network connection to Supabase Storage failed (${causeCode || 'TIMEOUT'}).`,
-    };
-  }
-  if (/401|403|invalid jwt|unauthorized|forbidden/i.test(combined)) {
-    return {
-      code: 'AUTH_REJECTED',
-      message: 'Supabase Storage rejected credentials. Verify SUPABASE_SERVICE_ROLE_KEY matches SUPABASE_URL.',
-    };
-  }
-  return {
-    code: causeCode ? `STORAGE_${causeCode.toUpperCase().replace(/[^A-Z0-9_]/g, '_')}` : 'STORAGE_FETCH_FAILED',
-    message: causeCode ? `${rawMsg} (${causeCode})` : rawMsg,
-  };
+function classifyStorageFetchError(err: any, hostname?: string | null): { code: string; message: string } {
+  const res = classifySupabaseStorageError(err, hostname);
+  return { code: res.code, message: res.message };
 }
 
 /**
@@ -181,6 +157,9 @@ export async function checkStorageHealth(): Promise<StorageHealthReport> {
       bucket: LAYOUTS_BUCKET,
       diagnosticCode: cfgDiag.diagnosticCode,
       hostname: cfgDiag.hostname,
+      storageProjectRef: cfgDiag.storageProjectRef,
+      databaseProjectRef: cfgDiag.databaseProjectRef,
+      projectRefMismatch: cfgDiag.projectRefMismatch,
       error: cfgDiag.diagnosticMessage || 'Invalid Supabase Storage URL configuration.',
     };
   }
@@ -192,6 +171,9 @@ export async function checkStorageHealth(): Promise<StorageHealthReport> {
       bucket: LAYOUTS_BUCKET,
       diagnosticCode: 'MISSING_SERVICE_ROLE_KEY',
       hostname: cfgDiag.hostname,
+      storageProjectRef: cfgDiag.storageProjectRef,
+      databaseProjectRef: cfgDiag.databaseProjectRef,
+      projectRefMismatch: cfgDiag.projectRefMismatch,
       error: 'SUPABASE_SERVICE_ROLE_KEY is required for durable Storage operations.',
     };
   }
@@ -199,13 +181,16 @@ export async function checkStorageHealth(): Promise<StorageHealthReport> {
   try {
     const { data: buckets, error } = await supabase.storage.listBuckets();
     if (error) {
-      const classified = classifyStorageFetchError(error);
+      const classified = classifyStorageFetchError(error, cfgDiag.hostname);
       return {
         configured: true,
         healthy: false,
         bucket: LAYOUTS_BUCKET,
         diagnosticCode: classified.code,
         hostname: cfgDiag.hostname,
+        storageProjectRef: cfgDiag.storageProjectRef,
+        databaseProjectRef: cfgDiag.databaseProjectRef,
+        projectRefMismatch: cfgDiag.projectRefMismatch,
         error: classified.message,
       };
     }
@@ -219,6 +204,9 @@ export async function checkStorageHealth(): Promise<StorageHealthReport> {
       bucket: LAYOUTS_BUCKET,
       diagnosticCode: hasLayouts ? 'OK' : 'LAYOUTS_BUCKET_NOT_PROVISIONED',
       hostname: cfgDiag.hostname,
+      storageProjectRef: cfgDiag.storageProjectRef,
+      databaseProjectRef: cfgDiag.databaseProjectRef,
+      projectRefMismatch: cfgDiag.projectRefMismatch,
       buckets: {
         layouts: hasLayouts,
         publicTenantBranding: hasBranding,
@@ -229,13 +217,16 @@ export async function checkStorageHealth(): Promise<StorageHealthReport> {
         : { error: `Bucket '${LAYOUTS_BUCKET}' not found yet in Supabase Storage (auto-provisions on first upload).` }),
     };
   } catch (err: any) {
-    const classified = classifyStorageFetchError(err);
+    const classified = classifyStorageFetchError(err, cfgDiag.hostname);
     return {
       configured: true,
       healthy: false,
       bucket: LAYOUTS_BUCKET,
       diagnosticCode: classified.code,
       hostname: cfgDiag.hostname,
+      storageProjectRef: cfgDiag.storageProjectRef,
+      databaseProjectRef: cfgDiag.databaseProjectRef,
+      projectRefMismatch: cfgDiag.projectRefMismatch,
       error: classified.message,
     };
   }
