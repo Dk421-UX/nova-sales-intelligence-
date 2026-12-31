@@ -27,8 +27,12 @@ import {
 } from 'lucide-react';
 import { api } from '../../services/api.ts';
 import {
+  buildClientNotificationSections,
+  createNotificationTabSyncChannel,
   customerNotificationReducer,
+  filterCustomerNotifications,
   INITIAL_CUSTOMER_NOTIFICATION_STATE,
+  SmartNotificationPriority,
 } from '../../utils/notificationState.ts';
 import { resolveWebSocketUrl } from '../../utils/runtimeUrls.ts';
 import {
@@ -111,6 +115,29 @@ function formatCategoryLabel(cat: string): string {
   return map[String(cat || '').toUpperCase()] || 'Update';
 }
 
+function extractInitialSpaceSection(rawUrl?: string | null): SpaceSection {
+  try {
+    const origin = typeof window !== 'undefined' ? window.location.origin : 'https://localhost';
+    const parsed = new URL(
+      rawUrl || (typeof window !== 'undefined' ? window.location.href : '/'),
+      origin
+    );
+    const candidates = [parsed.searchParams.get('section'), parsed.hash.replace(/^#/, '')];
+    for (const c of candidates) {
+      const norm = String(c || '').trim().toLowerCase().replace(/[^a-z0-9_-]/g, '');
+      if (norm === 'updates' || norm === 'overview') return 'updates';
+      if (norm === 'activity' || norm === 'timeline') return 'activity';
+      if (norm === 'projects' || norm === 'project') return 'projects';
+      if (norm === 'bookings' || norm === 'booking' || norm === 'purchases') return 'bookings';
+      if (norm === 'documents' || norm === 'document') return 'documents';
+      if (norm === 'contact' || norm === 'requests' || norm === 'support') return 'contact';
+      if (norm === 'notifications' || norm === 'notification') return 'notifications';
+      if (norm === 'settings' || norm === 'setting') return 'settings';
+    }
+  } catch {}
+  return 'updates';
+}
+
 function resolveSafeSpaceNavigation(deepLink: string | null | undefined, eventType?: string): {
   section?: SpaceSection;
   sameOriginHref?: string;
@@ -118,32 +145,45 @@ function resolveSafeSpaceNavigation(deepLink: string | null | undefined, eventTy
   const raw = String(deepLink || '').trim();
   const evt = String(eventType || '').toUpperCase();
   if (raw) {
-    // Reject dangerous schemes and protocol-relative redirects
+    // Reject dangerous schemes, protocol-relative redirects, backend/health paths, and internal staff CRM routes
     if (/^(javascript|data|vbscript):/i.test(raw) || raw.startsWith('//')) {
-      return {};
+      return { section: 'updates' };
     }
     try {
       const origin = typeof window !== 'undefined' ? window.location.origin : 'https://localhost';
       const parsed = new URL(raw, origin);
-      if (parsed.origin !== origin) {
-        return {};
+      if (parsed.origin !== origin || /\.onrender\.com$/i.test(parsed.hostname)) {
+        return { section: 'updates' };
+      }
+      if (
+        /^\/(?:api\/)?(?:health|healthz|ready|readiness|liveness|metrics|status|uploads)(?:\/|$)/i.test(parsed.pathname) ||
+        /^\/(?:workspaces|crm|auth|admin)(?:\/|$)/i.test(parsed.pathname)
+      ) {
+        return { section: 'updates' };
+      }
+      const querySec = parsed.searchParams.get('section');
+      const hashSec = parsed.hash.replace(/^#/, '');
+      if (querySec || hashSec) {
+        return { section: extractInitialSpaceSection(parsed.href) };
       }
       const combined = `${parsed.pathname}${parsed.search}${parsed.hash}`.toLowerCase();
       if (combined.includes('booking') || combined.includes('purchase')) return { section: 'bookings' };
       if (combined.includes('document')) return { section: 'documents' };
       if (combined.includes('project') || combined.includes('property') || combined.includes('plot')) return { section: 'projects' };
+      if (combined.includes('activity') || combined.includes('timeline')) return { section: 'activity' };
       if (combined.includes('contact') || combined.includes('request')) return { section: 'contact' };
+      if (combined.includes('notification')) return { section: 'notifications' };
       if (combined.includes('setting')) return { section: 'settings' };
       if (combined.includes('update') || combined.includes('campaign')) return { section: 'updates' };
       if (
         typeof window !== 'undefined' &&
-        (parsed.pathname.startsWith('/r/') || parsed.pathname.startsWith('/portal/')) &&
+        (parsed.pathname.startsWith('/r/') || parsed.pathname.startsWith('/s/') || parsed.pathname.startsWith('/portal/')) &&
         parsed.pathname !== window.location.pathname
       ) {
         return { sameOriginHref: `${parsed.pathname}${parsed.search}${parsed.hash}` };
       }
     } catch {
-      return {};
+      return { section: 'updates' };
     }
   }
   if (evt.includes('BOOKING') || evt.includes('PURCHASE')) return { section: 'bookings' };
@@ -178,7 +218,7 @@ export const CustomerRelationshipSpaceView: React.FC<CustomerRelationshipSpaceVi
   const [dashboard, setDashboard] = useState<any | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
-  const [activeSection, setActiveSection] = useState<SpaceSection>('updates');
+  const [activeSection, setActiveSection] = useState<SpaceSection>(() => extractInitialSpaceSection());
   const [focusedUpdateId, setFocusedUpdateId] = useState<string | null>(() => extractUpdateIdFromUrl());
   const openedRecordedRef = useRef<Set<string>>(new Set());
 
@@ -254,6 +294,15 @@ export const CustomerRelationshipSpaceView: React.FC<CustomerRelationshipSpaceVi
   const [markingNotifId, setMarkingNotifId] = useState<string | null>(null);
   const [markingAllRead, setMarkingAllRead] = useState<boolean>(false);
   const [wsConnected, setWsConnected] = useState<boolean>(false);
+  const [notifCategoryFilter, setNotifCategoryFilter] = useState<'ALL' | 'PROJECT' | 'BOOKING' | 'DOCUMENT' | 'UPDATE' | 'SECURITY'>('ALL');
+  const [notifPriorityFilter, setNotifPriorityFilter] = useState<'ALL' | SmartNotificationPriority>('ALL');
+  const [notifUnreadOnly, setNotifUnreadOnly] = useState<boolean>(false);
+  const [notifDigestEnabled, setNotifDigestEnabled] = useState<boolean>(true);
+  const [expandedDigests, setExpandedDigests] = useState<Record<string, boolean>>({});
+  const [quietStartDraft, setQuietStartDraft] = useState<string>('');
+  const [quietEndDraft, setQuietEndDraft] = useState<string>('');
+  const [quietHoursFeedback, setQuietHoursFeedback] = useState<string | null>(null);
+  const tabSyncChannelRef = useRef<ReturnType<typeof createNotificationTabSyncChannel> | null>(null);
   const [selectedProjectId, setSelectedProjectId] = useState<string | null>(null);
   const [docCategoryFilter, setDocCategoryFilter] = useState<string>('ALL');
   const [docBusyId, setDocBusyId] = useState<string | null>(null);
@@ -353,11 +402,13 @@ export const CustomerRelationshipSpaceView: React.FC<CustomerRelationshipSpaceVi
     setMarkingNotifId(notifId);
     try {
       const res = await api.markPublicSpaceNotificationRead(spaceTarget, notifId);
+      const readAt = res?.notification?.readAt || new Date().toISOString();
       dispatchNotif({
         type: 'MARK_READ_APPLIED',
         notificationId: notifId,
-        readAt: res?.notification?.readAt || new Date().toISOString(),
+        readAt,
       });
+      tabSyncChannelRef.current?.broadcastRead(notifId, readAt);
     } catch (err: any) {
       dispatchNotif({
         type: 'ACTION_ERROR',
@@ -373,7 +424,9 @@ export const CustomerRelationshipSpaceView: React.FC<CustomerRelationshipSpaceVi
     setMarkingAllRead(true);
     try {
       await api.markAllPublicSpaceNotificationsRead(spaceTarget);
-      dispatchNotif({ type: 'MARK_ALL_READ_APPLIED', readAt: new Date().toISOString() });
+      const readAt = new Date().toISOString();
+      dispatchNotif({ type: 'MARK_ALL_READ_APPLIED', readAt });
+      tabSyncChannelRef.current?.broadcastReadAll(readAt);
     } catch (err: any) {
       dispatchNotif({
         type: 'ACTION_ERROR',
@@ -403,6 +456,51 @@ export const CustomerRelationshipSpaceView: React.FC<CustomerRelationshipSpaceVi
       setActiveSection(nav.section);
     }
   };
+
+  // Multi-tab notification read/unread synchronization (BroadcastChannel + localStorage fallback)
+  useEffect(() => {
+    if (!spaceScopeKey) return;
+    const channel = createNotificationTabSyncChannel(spaceScopeKey, msg => {
+      if (msg.type === 'MARK_READ') {
+        dispatchNotif({
+          type: 'MARK_READ_APPLIED',
+          notificationId: msg.notificationId,
+          readAt: msg.readAt,
+        });
+      } else if (msg.type === 'MARK_ALL_READ') {
+        dispatchNotif({
+          type: 'MARK_ALL_READ_APPLIED',
+          readAt: msg.readAt,
+        });
+      }
+    });
+    tabSyncChannelRef.current = channel;
+    return () => {
+      channel.close();
+      if (tabSyncChannelRef.current === channel) {
+        tabSyncChannelRef.current = null;
+      }
+    };
+  }, [spaceScopeKey]);
+
+  // Keep Quiet Hours draft synced with loaded customer preferences
+  useEffect(() => {
+    setQuietStartDraft(typeof prefs?.quietHoursStart === 'string' ? prefs.quietHoursStart : '');
+    setQuietEndDraft(typeof prefs?.quietHoursEnd === 'string' ? prefs.quietHoursEnd : '');
+  }, [prefs?.quietHoursStart, prefs?.quietHoursEnd]);
+
+  // Memoized filtered + Today/Yesterday/Earlier + optional digest grouping (view-layer only)
+  const groupedNotificationSections = useMemo(() => {
+    const filtered = filterCustomerNotifications(notifications, {
+      category: notifCategoryFilter,
+      priority: notifPriorityFilter,
+      unreadOnly: notifUnreadOnly,
+    });
+    return buildClientNotificationSections(filtered, {
+      enableDigest: notifDigestEnabled,
+      minGroupSize: 2,
+    });
+  }, [notifications, notifCategoryFilter, notifPriorityFilter, notifUnreadOnly, notifDigestEnabled]);
 
   // Realtime WebSocket subscription via existing /ws/connect gateway + single-use ticket.
   const spaceReady = Boolean(overview);
@@ -1331,6 +1429,29 @@ export const CustomerRelationshipSpaceView: React.FC<CustomerRelationshipSpaceVi
     }
   };
 
+  const handleSaveQuietHours = async (clear = false) => {
+    if (!spaceTarget) return;
+    setSavingPrefs(true);
+    setQuietHoursFeedback(null);
+    try {
+      const payload = clear
+        ? { quietHoursStart: null, quietHoursEnd: null }
+        : {
+            quietHoursStart: quietStartDraft.trim() || null,
+            quietHoursEnd: quietEndDraft.trim() || null,
+          };
+      const res = await api.updatePublicSpaceNotificationPrefs(spaceTarget, payload);
+      if (res.preferences) setPrefs(res.preferences);
+      setQuietHoursFeedback(
+        clear ? 'Quiet hours cleared.' : payload.quietHoursStart && payload.quietHoursEnd ? `Quiet hours saved (${payload.quietHoursStart} – ${payload.quietHoursEnd}).` : 'Quiet hours cleared.'
+      );
+    } catch (err: any) {
+      setQuietHoursFeedback(err?.message || 'Unable to update quiet hours.');
+    } finally {
+      setSavingPrefs(false);
+    }
+  };
+
   const handleSubmitCustomerRequest = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!spaceTarget || !reqMessage.trim()) return;
@@ -1960,6 +2081,8 @@ export const CustomerRelationshipSpaceView: React.FC<CustomerRelationshipSpaceVi
                 <img
                   src={foregroundToast.image}
                   alt=""
+                  loading="lazy"
+                  decoding="async"
                   onError={e => {
                     (e.currentTarget as HTMLImageElement).style.display = 'none';
                   }}
@@ -2317,6 +2440,8 @@ export const CustomerRelationshipSpaceView: React.FC<CustomerRelationshipSpaceVi
                       <img
                         src={upd.imageUrl}
                         alt={upd.title}
+                        loading="lazy"
+                        decoding="async"
                         style={{ maxHeight: 240, width: '100%', objectFit: 'cover', borderRadius: 10, marginTop: '0.35rem' }}
                       />
                     )}
@@ -2496,7 +2621,7 @@ export const CustomerRelationshipSpaceView: React.FC<CustomerRelationshipSpaceVi
                       <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(180px, 1fr))', gap: '0.65rem' }}>
                         {pr.media.map((med: any) => (
                           <a key={med.id} href={med.url} target="_blank" rel="noopener noreferrer" style={{ textDecoration: 'none', borderRadius: 10, overflow: 'hidden', border: '1px solid rgba(148,163,184,0.2)', background: '#020617' }}>
-                            {med.kind === 'IMAGE' && <img src={med.url} alt={med.title} style={{ width: '100%', height: 130, objectFit: 'cover', display: 'block' }} />}
+                            {med.kind === 'IMAGE' && <img src={med.url} alt={med.title} loading="lazy" decoding="async" style={{ width: '100%', height: 130, objectFit: 'cover', display: 'block' }} />}
                             <div style={{ padding: '0.45rem 0.65rem', fontSize: '0.76rem', color: '#e2e8f0' }}>{med.title}</div>
                           </a>
                         ))}
@@ -2934,73 +3059,322 @@ export const CustomerRelationshipSpaceView: React.FC<CustomerRelationshipSpaceVi
                 </div>
               )}
 
-              {notifications.length === 0 && !notifLoading && !notifError ? (
-                <p style={{ margin: 0, fontSize: '0.86rem', color: '#94a3b8' }}>
-                  You are all caught up. Important updates, booking changes, and messages from {org.displayName} will appear here.
-                </p>
-              ) : (
-                <div style={{ display: 'flex', flexDirection: 'column', gap: '0.55rem' }}>
-                  {notifications.map(notif => (
-                    <article
-                      key={notif.id}
-                      style={{
-                        padding: '0.85rem 0.95rem',
-                        borderRadius: 10,
-                        background: notif.isRead ? 'rgba(15,23,42,0.55)' : 'rgba(56,189,248,0.09)',
-                        border: notif.isRead
-                          ? '1px solid rgba(148,163,184,0.14)'
-                          : `1px solid ${brandColor}55`,
-                        display: 'flex',
-                        justifyContent: 'space-between',
-                        alignItems: 'flex-start',
-                        gap: '0.75rem',
-                      }}
-                    >
+              {/* Smart Category, Priority & Digest Filter Controls */}
+              <div style={{ display: 'flex', flexWrap: 'wrap', gap: '0.45rem', alignItems: 'center', justifyContent: 'space-between' }}>
+                <div style={{ display: 'flex', flexWrap: 'wrap', gap: '0.35rem' }}>
+                  {(
+                    [
+                      { key: 'ALL', label: 'All' },
+                      { key: 'PROJECT', label: 'Projects' },
+                      { key: 'BOOKING', label: 'Bookings' },
+                      { key: 'DOCUMENT', label: 'Documents' },
+                      { key: 'UPDATE', label: 'Updates' },
+                    ] as const
+                  ).map(tab => {
+                    const active = notifCategoryFilter === tab.key && !notifUnreadOnly;
+                    return (
                       <button
+                        key={tab.key}
                         type="button"
-                        onClick={() => handleNotificationClick(notif)}
+                        onClick={() => {
+                          setNotifUnreadOnly(false);
+                          setNotifCategoryFilter(tab.key);
+                        }}
                         style={{
-                          flex: 1,
-                          textAlign: 'left',
-                          background: 'transparent',
-                          border: 'none',
-                          padding: 0,
+                          padding: '0.28rem 0.65rem',
+                          borderRadius: 999,
+                          fontSize: '0.74rem',
+                          fontWeight: 600,
                           cursor: 'pointer',
-                          color: 'inherit',
+                          border: active ? `1px solid ${brandColor}` : '1px solid rgba(148,163,184,0.22)',
+                          background: active ? `${brandColor}24` : 'rgba(15,23,42,0.7)',
+                          color: active ? '#fff' : '#cbd5e1',
                         }}
                       >
-                        <div style={{ display: 'flex', alignItems: 'center', gap: '0.45rem', flexWrap: 'wrap', marginBottom: 4 }}>
-                          {!notif.isRead && (
-                            <span
-                              style={{
-                                width: 8,
-                                height: 8,
-                                borderRadius: 999,
-                                background: brandColor,
-                                display: 'inline-block',
-                              }}
-                              aria-label="Unread"
-                            />
-                          )}
-                          <strong style={{ color: '#fff', fontSize: '0.9rem' }}>{notif.title}</strong>
-                          <span style={{ fontSize: '0.72rem', color: '#94a3b8' }}>
-                            {notif.createdAt ? new Date(notif.createdAt).toLocaleString() : ''}
-                          </span>
-                        </div>
-                        <p style={{ margin: 0, fontSize: '0.84rem', color: '#cbd5e1', lineHeight: 1.5 }}>{notif.body}</p>
+                        {tab.label}
                       </button>
-                      {!notif.isRead && (
-                        <button
-                          type="button"
-                          className="btn btn-secondary btn-sm"
-                          disabled={markingNotifId === notif.id}
-                          onClick={() => void handleMarkNotificationRead(notif.id)}
-                          style={{ flexShrink: 0 }}
-                        >
-                          <CheckCircle2 size={13} /> {markingNotifId === notif.id ? '…' : 'Mark read'}
-                        </button>
-                      )}
-                    </article>
+                    );
+                  })}
+                  <button
+                    type="button"
+                    onClick={() => setNotifUnreadOnly(v => !v)}
+                    style={{
+                      padding: '0.28rem 0.65rem',
+                      borderRadius: 999,
+                      fontSize: '0.74rem',
+                      fontWeight: 600,
+                      cursor: 'pointer',
+                      border: notifUnreadOnly ? '1px solid #f87171' : '1px solid rgba(148,163,184,0.22)',
+                      background: notifUnreadOnly ? 'rgba(239,68,68,0.18)' : 'rgba(15,23,42,0.7)',
+                      color: notifUnreadOnly ? '#fecaca' : '#cbd5e1',
+                    }}
+                  >
+                    Unread ({unreadCount})
+                  </button>
+                </div>
+
+                <div style={{ display: 'flex', alignItems: 'center', gap: '0.45rem', flexWrap: 'wrap' }}>
+                  <select
+                    aria-label="Filter notifications by priority"
+                    value={notifPriorityFilter}
+                    onChange={e => setNotifPriorityFilter(e.target.value as 'ALL' | SmartNotificationPriority)}
+                    style={{
+                      padding: '0.28rem 0.55rem',
+                      borderRadius: 8,
+                      fontSize: '0.74rem',
+                      background: '#0f172a',
+                      color: '#e2e8f0',
+                      border: '1px solid rgba(148,163,184,0.25)',
+                    }}
+                  >
+                    <option value="ALL">All Priorities</option>
+                    <option value="CRITICAL">Critical</option>
+                    <option value="IMPORTANT">Important</option>
+                    <option value="INFORMATIONAL">Informational</option>
+                    <option value="OPTIONAL">Optional</option>
+                  </select>
+                  <button
+                    type="button"
+                    onClick={() => setNotifDigestEnabled(v => !v)}
+                    style={{
+                      padding: '0.28rem 0.6rem',
+                      borderRadius: 8,
+                      fontSize: '0.73rem',
+                      fontWeight: 600,
+                      cursor: 'pointer',
+                      border: notifDigestEnabled ? '1px solid rgba(56,189,248,0.45)' : '1px solid rgba(148,163,184,0.22)',
+                      background: notifDigestEnabled ? 'rgba(56,189,248,0.14)' : 'rgba(15,23,42,0.7)',
+                      color: notifDigestEnabled ? '#7dd3fc' : '#94a3b8',
+                    }}
+                    title="Group multiple informational updates into expandable summaries without delaying Critical or Important alerts"
+                  >
+                    Smart Digest: {notifDigestEnabled ? 'On' : 'Off'}
+                  </button>
+                </div>
+              </div>
+
+              {groupedNotificationSections.length === 0 && !notifLoading && !notifError ? (
+                <p style={{ margin: 0, fontSize: '0.86rem', color: '#94a3b8' }}>
+                  {notifications.length === 0
+                    ? `You are all caught up. Important updates, booking changes, and messages from ${org.displayName} will appear here.`
+                    : 'No notifications match the selected filters.'}
+                </p>
+              ) : (
+                <div style={{ display: 'flex', flexDirection: 'column', gap: '0.95rem' }}>
+                  {groupedNotificationSections.map(section => (
+                    <div key={section.bucket} style={{ display: 'flex', flexDirection: 'column', gap: '0.55rem' }}>
+                      <div
+                        style={{
+                          fontSize: '0.72rem',
+                          fontWeight: 700,
+                          letterSpacing: '0.08em',
+                          textTransform: 'uppercase',
+                          color: '#94a3b8',
+                          paddingBottom: '0.15rem',
+                          borderBottom: '1px solid rgba(148,163,184,0.12)',
+                        }}
+                      >
+                        {section.label}
+                      </div>
+
+                      {section.entries.map(entry => {
+                        if (entry.kind === 'DIGEST') {
+                          const isExpanded = Boolean(expandedDigests[entry.digestKey]);
+                          return (
+                            <div
+                              key={entry.digestKey}
+                              style={{
+                                borderRadius: 10,
+                                background: 'rgba(56,189,248,0.07)',
+                                border: '1px solid rgba(56,189,248,0.28)',
+                                padding: '0.8rem 0.95rem',
+                                display: 'flex',
+                                flexDirection: 'column',
+                                gap: '0.6rem',
+                              }}
+                            >
+                              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '0.65rem', flexWrap: 'wrap' }}>
+                                <div>
+                                  <div style={{ display: 'flex', alignItems: 'center', gap: '0.45rem', flexWrap: 'wrap' }}>
+                                    <span
+                                      style={{
+                                        fontSize: '0.66rem',
+                                        fontWeight: 700,
+                                        padding: '0.12rem 0.45rem',
+                                        borderRadius: 999,
+                                        background: 'rgba(56,189,248,0.18)',
+                                        color: '#7dd3fc',
+                                      }}
+                                    >
+                                      SMART DIGEST · {entry.count}
+                                    </span>
+                                    {entry.unreadCount > 0 && (
+                                      <span style={{ fontSize: '0.7rem', color: '#fde68a', fontWeight: 600 }}>
+                                        {entry.unreadCount} unread
+                                      </span>
+                                    )}
+                                  </div>
+                                  <strong style={{ display: 'block', color: '#fff', fontSize: '0.9rem', marginTop: 3 }}>
+                                    {entry.summaryTitle}
+                                  </strong>
+                                  <div style={{ fontSize: '0.78rem', color: '#94a3b8', marginTop: 2 }}>
+                                    {entry.summaryBody}
+                                  </div>
+                                </div>
+                                <button
+                                  type="button"
+                                  className="btn btn-secondary btn-sm"
+                                  onClick={() =>
+                                    setExpandedDigests(prev => ({ ...prev, [entry.digestKey]: !prev[entry.digestKey] }))
+                                  }
+                                >
+                                  {isExpanded ? 'Collapse' : `View All (${entry.count})`}
+                                </button>
+                              </div>
+
+                              {isExpanded && (
+                                <div style={{ display: 'flex', flexDirection: 'column', gap: '0.45rem', paddingTop: '0.35rem', borderTop: '1px solid rgba(148,163,184,0.16)' }}>
+                                  {entry.items.map(subNotif => (
+                                    <div
+                                      key={subNotif.id}
+                                      style={{
+                                        padding: '0.65rem 0.75rem',
+                                        borderRadius: 8,
+                                        background: subNotif.isRead ? 'rgba(15,23,42,0.5)' : 'rgba(56,189,248,0.09)',
+                                        border: '1px solid rgba(148,163,184,0.14)',
+                                        display: 'flex',
+                                        justifyContent: 'space-between',
+                                        alignItems: 'flex-start',
+                                        gap: '0.6rem',
+                                      }}
+                                    >
+                                      <button
+                                        type="button"
+                                        onClick={() => handleNotificationClick(subNotif)}
+                                        style={{ flex: 1, textAlign: 'left', background: 'transparent', border: 'none', padding: 0, cursor: 'pointer', color: 'inherit' }}
+                                      >
+                                        <div style={{ display: 'flex', alignItems: 'center', gap: '0.4rem', flexWrap: 'wrap' }}>
+                                          {!subNotif.isRead && (
+                                            <span style={{ width: 7, height: 7, borderRadius: 999, background: brandColor, display: 'inline-block' }} />
+                                          )}
+                                          <strong style={{ color: '#fff', fontSize: '0.84rem' }}>{subNotif.title}</strong>
+                                          <span style={{ fontSize: '0.7rem', color: '#94a3b8' }}>
+                                            {subNotif.createdAt ? new Date(subNotif.createdAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }) : ''}
+                                          </span>
+                                        </div>
+                                        <p style={{ margin: '0.2rem 0 0', fontSize: '0.8rem', color: '#cbd5e1', lineHeight: 1.45 }}>
+                                          {subNotif.body}
+                                        </p>
+                                      </button>
+                                      {!subNotif.isRead && (
+                                        <button
+                                          type="button"
+                                          className="btn btn-secondary btn-sm"
+                                          disabled={markingNotifId === subNotif.id}
+                                          onClick={() => void handleMarkNotificationRead(subNotif.id)}
+                                          style={{ flexShrink: 0 }}
+                                        >
+                                          {markingNotifId === subNotif.id ? '…' : 'Mark read'}
+                                        </button>
+                                      )}
+                                    </div>
+                                  ))}
+                                </div>
+                              )}
+                            </div>
+                          );
+                        }
+
+                        const { item: notif, meta } = entry;
+                        const prioStyles =
+                          meta.smartPriority === 'CRITICAL'
+                            ? { bg: 'rgba(239,68,68,0.18)', color: '#fca5a5', border: 'rgba(248,113,113,0.4)' }
+                            : meta.smartPriority === 'IMPORTANT'
+                              ? { bg: 'rgba(245,158,11,0.16)', color: '#fde68a', border: 'rgba(251,191,36,0.38)' }
+                              : meta.smartPriority === 'OPTIONAL'
+                                ? { bg: 'rgba(148,163,184,0.16)', color: '#cbd5e1', border: 'rgba(148,163,184,0.28)' }
+                                : { bg: 'rgba(56,189,248,0.15)', color: '#7dd3fc', border: 'rgba(56,189,248,0.32)' };
+
+                        return (
+                          <article
+                            key={notif.id}
+                            style={{
+                              padding: '0.85rem 0.95rem',
+                              borderRadius: 10,
+                              background: notif.isRead ? 'rgba(15,23,42,0.55)' : 'rgba(56,189,248,0.09)',
+                              border: notif.isRead
+                                ? '1px solid rgba(148,163,184,0.14)'
+                                : `1px solid ${meta.smartPriority === 'CRITICAL' ? 'rgba(248,113,113,0.55)' : `${brandColor}55`}`,
+                              display: 'flex',
+                              flexDirection: 'column',
+                              gap: '0.45rem',
+                            }}
+                          >
+                            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', gap: '0.75rem', flexWrap: 'wrap' }}>
+                              <div style={{ flex: 1, minWidth: 200 }}>
+                                <div style={{ display: 'flex', alignItems: 'center', gap: '0.4rem', flexWrap: 'wrap', marginBottom: 4 }}>
+                                  {!notif.isRead && (
+                                    <span
+                                      style={{
+                                        width: 8,
+                                        height: 8,
+                                        borderRadius: 999,
+                                        background: meta.smartPriority === 'CRITICAL' ? '#ef4444' : brandColor,
+                                        display: 'inline-block',
+                                      }}
+                                      aria-label="Unread"
+                                    />
+                                  )}
+                                  <span
+                                    style={{
+                                      fontSize: '0.66rem',
+                                      fontWeight: 700,
+                                      padding: '0.1rem 0.45rem',
+                                      borderRadius: 999,
+                                      background: prioStyles.bg,
+                                      color: prioStyles.color,
+                                      border: `1px solid ${prioStyles.border}`,
+                                    }}
+                                  >
+                                    {meta.smartPriority}
+                                  </span>
+                                  {meta.mandatory && (
+                                    <span style={{ fontSize: '0.65rem', fontWeight: 700, color: '#fca5a5' }}>
+                                      Mandatory
+                                    </span>
+                                  )}
+                                  <span style={{ fontSize: '0.7rem', color: '#94a3b8' }}>
+                                    {org.displayName} · {notif.createdAt ? new Date(notif.createdAt).toLocaleString() : ''}
+                                  </span>
+                                </div>
+                                <strong style={{ display: 'block', color: '#fff', fontSize: '0.92rem' }}>{notif.title}</strong>
+                                <p style={{ margin: '0.2rem 0 0', fontSize: '0.84rem', color: '#cbd5e1', lineHeight: 1.5 }}>{notif.body}</p>
+                                <div style={{ fontSize: '0.74rem', color: '#94a3b8', marginTop: 4 }}>{meta.whyItMatters}</div>
+                              </div>
+                              <div style={{ display: 'flex', gap: '0.4rem', flexWrap: 'wrap', alignItems: 'center' }}>
+                                <button
+                                  type="button"
+                                  className="btn btn-primary btn-sm"
+                                  onClick={() => handleNotificationClick(notif)}
+                                >
+                                  {meta.actionLabel}
+                                </button>
+                                {!notif.isRead && (
+                                  <button
+                                    type="button"
+                                    className="btn btn-secondary btn-sm"
+                                    disabled={markingNotifId === notif.id}
+                                    onClick={() => void handleMarkNotificationRead(notif.id)}
+                                  >
+                                    <CheckCircle2 size={13} /> {markingNotifId === notif.id ? '…' : 'Mark read'}
+                                  </button>
+                                )}
+                              </div>
+                            </div>
+                          </article>
+                        );
+                      })}
+                    </div>
                   ))}
                 </div>
               )}
@@ -3029,11 +3403,12 @@ export const CustomerRelationshipSpaceView: React.FC<CustomerRelationshipSpaceVi
               </p>
               <div style={{ display: 'flex', flexDirection: 'column', gap: '0.55rem' }}>
                 {[
-                  { key: 'companyUpdates', label: 'Important company updates' },
-                  { key: 'projectUpdates', label: 'Project updates' },
+                  { key: 'projectUpdates', label: 'Project updates & milestones' },
                   { key: 'bookingUpdates', label: 'Booking & purchase updates' },
+                  { key: 'documentUpdates', label: 'Shared documents & approvals' },
                   { key: 'appointmentReminders', label: 'Appointment reminders' },
-                  { key: 'announcements', label: 'Relevant announcements' },
+                  { key: 'companyUpdates', label: 'Important company updates' },
+                  { key: 'announcements', label: 'Optional announcements & offers' },
                 ].map(cat => {
                   const checked = Boolean(prefs?.categoryPreferences?.[cat.key] ?? true);
                   return (
@@ -3060,6 +3435,68 @@ export const CustomerRelationshipSpaceView: React.FC<CustomerRelationshipSpaceVi
                     </label>
                   );
                 })}
+              </div>
+
+              {/* Quiet Hours & Mandatory Protection Policy */}
+              <div
+                style={{
+                  marginTop: '0.35rem',
+                  padding: '0.85rem 0.95rem',
+                  borderRadius: 10,
+                  background: 'rgba(15,23,42,0.85)',
+                  border: '1px solid rgba(148,163,184,0.16)',
+                  display: 'flex',
+                  flexDirection: 'column',
+                  gap: '0.6rem',
+                }}
+              >
+                <div>
+                  <strong style={{ color: '#fff', fontSize: '0.86rem' }}>Quiet Hours (Optional)</strong>
+                  <div style={{ fontSize: '0.76rem', color: '#94a3b8', marginTop: 2 }}>
+                    Pause non-critical browser push alerts during quiet hours (e.g. 22:00 to 08:00). Notifications remain safely saved in-app.
+                  </div>
+                </div>
+                <div style={{ display: 'flex', gap: '0.5rem', flexWrap: 'wrap', alignItems: 'center' }}>
+                  <input
+                    type="time"
+                    aria-label="Quiet hours start"
+                    value={quietStartDraft}
+                    onChange={e => setQuietStartDraft(e.target.value)}
+                    style={{ padding: '0.35rem 0.55rem', borderRadius: 8, background: '#020617', color: '#fff', border: '1px solid rgba(148,163,184,0.28)' }}
+                  />
+                  <span style={{ color: '#94a3b8', fontSize: '0.8rem' }}>to</span>
+                  <input
+                    type="time"
+                    aria-label="Quiet hours end"
+                    value={quietEndDraft}
+                    onChange={e => setQuietEndDraft(e.target.value)}
+                    style={{ padding: '0.35rem 0.55rem', borderRadius: 8, background: '#020617', color: '#fff', border: '1px solid rgba(148,163,184,0.28)' }}
+                  />
+                  <button
+                    type="button"
+                    className="btn btn-primary btn-sm"
+                    disabled={savingPrefs}
+                    onClick={() => void handleSaveQuietHours(false)}
+                  >
+                    Save Quiet Hours
+                  </button>
+                  {(prefs?.quietHoursStart || prefs?.quietHoursEnd) && (
+                    <button
+                      type="button"
+                      className="btn btn-secondary btn-sm"
+                      disabled={savingPrefs}
+                      onClick={() => void handleSaveQuietHours(true)}
+                    >
+                      Clear
+                    </button>
+                  )}
+                </div>
+                {quietHoursFeedback && (
+                  <div style={{ fontSize: '0.76rem', color: '#6ee7b7' }}>{quietHoursFeedback}</div>
+                )}
+                <div style={{ fontSize: '0.74rem', color: '#94a3b8', borderTop: '1px solid rgba(148,163,184,0.14)', paddingTop: '0.45rem' }}>
+                  <strong style={{ color: '#cbd5e1' }}>Mandatory protection:</strong> Critical account security and urgent payment or booking cancellation alerts are always delivered and cannot be silenced by optional category toggles.
+                </div>
               </div>
             </section>
           </div>

@@ -1,11 +1,202 @@
+import crypto from 'crypto';
+import os from 'os';
 import { NextFunction, Request, Response } from 'express';
 import { ZodType } from 'zod';
 
-type Bucket = { count: number; resetAt: number };
+type Bucket = { count: number; resetAt: number; lastLoggedAt?: number; suppressedLogCount?: number };
 const buckets = new Map<string, Bucket>();
 const MAX_RATE_LIMIT_BUCKETS = Math.max(1000, Number(process.env.RATE_LIMIT_MAX_BUCKETS || 20_000));
 const PRUNE_INTERVAL_MS = 60_000;
+const LOG_SUPPRESSION_WINDOW_MS = 10_000;
+const MAX_TELEMETRY_EVENTS = 100;
 let lastPruneAt = 0;
+
+const INSTANCE_ID =
+  String(process.env.RENDER_INSTANCE_ID || process.env.HOSTNAME || os.hostname() || `pid-${process.pid}`).slice(0, 64);
+
+export type RateLimitKeyStrategy =
+  | 'auto'
+  | 'ip'
+  | 'user'
+  | 'user_or_tenant'
+  | 'login_account'
+  | 'refresh_session'
+  | 'space_session';
+
+export interface RateLimitOptions {
+  /**
+   * Keying strategy:
+   * - `auto` (default): trusted authenticated user/tenant ID when already verified by auth middleware; IP otherwise.
+   * - `ip`: normalized client IP (via Express trust-proxy validated `req.ip`).
+   * - `user`: trusted authenticated `req.user.id` (falls back to IP if unauthenticated).
+   * - `user_or_tenant`: trusted `org:<orgId>:user:<userId>` when available.
+   * - `login_account`: `ip + hashed normalized login identifier` (strictly for brute-force protection).
+   * - `refresh_session`: hashed HttpOnly `viyaan_refresh_token` cookie when present; falls back to IP.
+   * - `space_session`: hashed HttpOnly `viyaan_space_session` cookie or `/r/:token` hash; falls back to IP.
+   */
+  keyStrategy?: RateLimitKeyStrategy;
+  /** When true (e.g. login brute-force protection), successful responses (<400) release the slot. */
+  skipSuccessfulRequests?: boolean;
+  /** Optional custom safe message for HTTP 429 responses. */
+  message?: string;
+}
+
+export interface RateLimitTelemetryEvent {
+  timestamp: string;
+  requestId: string | null;
+  endpoint: string;
+  method: string;
+  authenticated: boolean;
+  userId: string | null;
+  organizationId: string | null;
+  policyName: string;
+  keyStrategy: RateLimitKeyStrategy;
+  requestCount: number;
+  limit: number;
+  windowMs: number;
+  retryAfterSeconds: number;
+  instanceId: string;
+}
+
+const recentRateLimitEvents: RateLimitTelemetryEvent[] = [];
+
+function hashIdentifier(value: string): string {
+  return crypto.createHash('sha256').update(value).digest('hex').slice(0, 16);
+}
+
+function readCookieSafe(cookieHeader: string | undefined, name: string): string {
+  if (!cookieHeader) return '';
+  const parts = cookieHeader.split(';');
+  for (const part of parts) {
+    const eq = part.indexOf('=');
+    if (eq <= 0) continue;
+    if (part.slice(0, eq).trim() === name) {
+      try {
+        return decodeURIComponent(part.slice(eq + 1).trim());
+      } catch {
+        return part.slice(eq + 1).trim();
+      }
+    }
+  }
+  return '';
+}
+
+/**
+ * Extracts and normalizes the client IP using Express's trust-proxy-validated `req.ip`.
+ * Never manually parses untrusted `X-Forwarded-For` headers when `trust proxy` is disabled.
+ */
+export function extractSafeClientIp(req: Request): string {
+  const raw = String(req.ip || req.socket?.remoteAddress || 'unknown').trim();
+  if (!raw) return 'unknown';
+  // Normalize IPv4-mapped IPv6 addresses (e.g. ::ffff:203.0.113.5 -> 203.0.113.5)
+  const normalized = raw.startsWith('::ffff:') ? raw.slice(7) : raw;
+  return normalized || 'unknown';
+}
+
+/**
+ * Produces a token-free endpoint path for structured observability logs.
+ * Strips query parameters and redacts opaque customer relationship URL tokens (`/r/:token`).
+ */
+export function sanitizeEndpointForLogs(req: Request): string {
+  const rawUrl = String(req.originalUrl || req.url || '/').split('?')[0];
+  return rawUrl.replace(/(\/api\/r\/|\/r\/)[^/]+/i, '$1:token').slice(0, 180);
+}
+
+function resolveRateLimitBucketKey(
+  name: string,
+  req: Request,
+  strategy: RateLimitKeyStrategy
+): { key: string; resolvedStrategy: RateLimitKeyStrategy; authenticated: boolean; userId: string | null; organizationId: string | null } {
+  const authReq = req as any;
+  const userId = typeof authReq.user?.id === 'string' && authReq.user.id.trim() ? authReq.user.id.trim() : null;
+  const organizationId =
+    typeof authReq.tenantContext?.organizationId === 'string' && authReq.tenantContext.organizationId.trim()
+      ? authReq.tenantContext.organizationId.trim()
+      : null;
+  const authenticated = Boolean(userId);
+  const clientIp = extractSafeClientIp(req);
+
+  if (strategy === 'ip') {
+    return { key: `${name}:ip:${clientIp}`, resolvedStrategy: 'ip', authenticated, userId, organizationId };
+  }
+
+  if (strategy === 'login_account') {
+    const body = req.body && typeof req.body === 'object' ? req.body : {};
+    const rawId = String(body.identifier || body.username || body.email || '').trim().toLowerCase();
+    const acctPart = rawId ? hashIdentifier(rawId) : 'anon';
+    return {
+      key: `${name}:ip:${clientIp}:acct:${acctPart}`,
+      resolvedStrategy: 'login_account',
+      authenticated,
+      userId,
+      organizationId,
+    };
+  }
+
+  if (strategy === 'refresh_session') {
+    const cookieTok = readCookieSafe(req.headers?.cookie, 'viyaan_refresh_token');
+    const bodyTok = req.body && typeof req.body?.refreshToken === 'string' ? req.body.refreshToken.trim() : '';
+    const tok = cookieTok || bodyTok;
+    if (tok && tok.length >= 16) {
+      return {
+        key: `${name}:sess:${hashIdentifier(tok)}`,
+        resolvedStrategy: 'refresh_session',
+        authenticated,
+        userId,
+        organizationId,
+      };
+    }
+    return { key: `${name}:ip:${clientIp}`, resolvedStrategy: 'ip', authenticated, userId, organizationId };
+  }
+
+  if (strategy === 'space_session') {
+    const sessionCookie = readCookieSafe(req.headers?.cookie, 'viyaan_space_session');
+    const paramToken = typeof req.params?.token === 'string' ? req.params.token.trim() : '';
+    const secretMaterial = sessionCookie || paramToken;
+    if (secretMaterial && secretMaterial.length >= 10) {
+      return {
+        key: `${name}:space:${hashIdentifier(secretMaterial)}`,
+        resolvedStrategy: 'space_session',
+        authenticated: Boolean(sessionCookie),
+        userId,
+        organizationId,
+      };
+    }
+    return { key: `${name}:ip:${clientIp}`, resolvedStrategy: 'ip', authenticated, userId, organizationId };
+  }
+
+  if (strategy === 'user_or_tenant') {
+    if (organizationId && userId) {
+      return {
+        key: `${name}:org:${organizationId}:user:${userId}`,
+        resolvedStrategy: 'user_or_tenant',
+        authenticated: true,
+        userId,
+        organizationId,
+      };
+    }
+    if (userId) {
+      return { key: `${name}:user:${userId}`, resolvedStrategy: 'user', authenticated: true, userId, organizationId };
+    }
+    return { key: `${name}:ip:${clientIp}`, resolvedStrategy: 'ip', authenticated: false, userId: null, organizationId };
+  }
+
+  if (strategy === 'user' || strategy === 'auto') {
+    if (userId) {
+      const key = organizationId ? `${name}:org:${organizationId}:user:${userId}` : `${name}:user:${userId}`;
+      return {
+        key,
+        resolvedStrategy: organizationId ? 'user_or_tenant' : 'user',
+        authenticated: true,
+        userId,
+        organizationId,
+      };
+    }
+    return { key: `${name}:ip:${clientIp}`, resolvedStrategy: 'ip', authenticated: false, userId: null, organizationId };
+  }
+
+  return { key: `${name}:ip:${clientIp}`, resolvedStrategy: 'ip', authenticated, userId, organizationId };
+}
 
 function pruneExpiredBuckets(now: number): void {
   if (now - lastPruneAt < PRUNE_INTERVAL_MS && buckets.size < MAX_RATE_LIMIT_BUCKETS) return;
@@ -25,27 +216,97 @@ function pruneExpiredBuckets(now: number): void {
   }
 }
 
-export function rateLimit(name: string, max: number, windowMs: number) {
+export function rateLimit(name: string, max: number, windowMs: number, options: RateLimitOptions = {}) {
+  const strategy: RateLimitKeyStrategy = options.keyStrategy || 'auto';
+  const skipSuccessful = Boolean(options.skipSuccessfulRequests);
+  const userMessage = options.message || 'Too many requests. Please try again shortly.';
+
   return (req: Request, res: Response, next: NextFunction) => {
     const now = Date.now();
     pruneExpiredBuckets(now);
-    const key = `${name}:${req.ip || 'unknown'}`;
-    const existing = buckets.get(key);
+    const resolved = resolveRateLimitBucketKey(name, req, strategy);
+    const existing = buckets.get(resolved.key);
     const bucket = !existing || existing.resetAt <= now ? { count: 0, resetAt: now + windowMs } : existing;
     bucket.count += 1;
-    buckets.set(key, bucket);
+    buckets.set(resolved.key, bucket);
+
+    const retryAfterSeconds = Math.max(1, Math.ceil((bucket.resetAt - now) / 1000));
     res.setHeader('RateLimit-Limit', String(max));
     res.setHeader('RateLimit-Remaining', String(Math.max(0, max - bucket.count)));
+    res.setHeader('RateLimit-Reset', String(retryAfterSeconds));
+
     if (bucket.count > max) {
-      res.setHeader('Retry-After', String(Math.ceil((bucket.resetAt - now) / 1000)));
-      return res.status(429).json({ error: { code: 'RATE_LIMITED', message: 'Too many requests. Please retry later.' } });
+      res.setHeader('Retry-After', String(retryAfterSeconds));
+      const event: RateLimitTelemetryEvent = {
+        timestamp: new Date(now).toISOString(),
+        requestId: typeof (req as any).requestId === 'string' ? (req as any).requestId : null,
+        endpoint: sanitizeEndpointForLogs(req),
+        method: req.method || 'GET',
+        authenticated: resolved.authenticated,
+        userId: resolved.userId,
+        organizationId: resolved.organizationId,
+        policyName: name,
+        keyStrategy: resolved.resolvedStrategy,
+        requestCount: bucket.count,
+        limit: max,
+        windowMs,
+        retryAfterSeconds,
+        instanceId: INSTANCE_ID,
+      };
+      recentRateLimitEvents.push(event);
+      if (recentRateLimitEvents.length > MAX_TELEMETRY_EVENTS) {
+        recentRateLimitEvents.shift();
+      }
+      if (!bucket.lastLoggedAt || now - bucket.lastLoggedAt >= LOG_SUPPRESSION_WINDOW_MS) {
+        const suppressed = bucket.suppressedLogCount || 0;
+        bucket.lastLoggedAt = now;
+        bucket.suppressedLogCount = 0;
+        console.warn('[RateLimit] HTTP 429 throttled', {
+          ...event,
+          ...(suppressed > 0 ? { suppressedSinceLastLog: suppressed } : {}),
+        });
+      } else {
+        bucket.suppressedLogCount = (bucket.suppressedLogCount || 0) + 1;
+      }
+
+      return res.status(429).json({
+        success: false,
+        error: {
+          code: 'RATE_LIMIT_EXCEEDED',
+          message: userMessage,
+        },
+        retryAfterSeconds,
+      });
     }
+
+    if (skipSuccessful && typeof (res as any).once === 'function') {
+      res.once('finish', () => {
+        if (res.statusCode > 0 && res.statusCode < 400) {
+          const current = buckets.get(resolved.key);
+          if (current && current.resetAt === bucket.resetAt && current.count > 0) {
+            current.count -= 1;
+            if (current.count <= 0) {
+              buckets.delete(resolved.key);
+            }
+          }
+        }
+      });
+    }
+
     next();
   };
 }
 
-export function getRateLimitStats(): { activeBuckets: number; maxBuckets: number } {
-  return { activeBuckets: buckets.size, maxBuckets: MAX_RATE_LIMIT_BUCKETS };
+export function getRateLimitStats(): { activeBuckets: number; maxBuckets: number; recentThrottleCount: number } {
+  return {
+    activeBuckets: buckets.size,
+    maxBuckets: MAX_RATE_LIMIT_BUCKETS,
+    recentThrottleCount: recentRateLimitEvents.length,
+  };
+}
+
+export function getRecentRateLimitEvents(limit = 25): RateLimitTelemetryEvent[] {
+  return recentRateLimitEvents.slice(-Math.max(1, Math.min(MAX_TELEMETRY_EVENTS, limit)));
 }
 
 export function validateBody<T>(schema: ZodType<T>) {
@@ -79,4 +340,7 @@ export function applySecurityHeaders(isProduction: boolean) {
   };
 }
 
-export function resetRateLimitsForTests() { buckets.clear(); }
+export function resetRateLimitsForTests() {
+  buckets.clear();
+  recentRateLimitEvents.length = 0;
+}

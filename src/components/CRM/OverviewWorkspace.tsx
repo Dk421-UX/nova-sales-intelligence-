@@ -114,7 +114,12 @@ export const OverviewWorkspace: React.FC<OverviewWorkspaceProps> = ({
   };
 
   useEffect(() => {
+    if (!organizationId) return;
     void loadOverviewSignals();
+    return () => {
+      // Invalidate any in-flight responses if unmounted or switched to another organization
+      epochRef.current += 1;
+    };
   }, [organizationId]);
 
   const toggleDismissChecklist = (dismiss: boolean) => {

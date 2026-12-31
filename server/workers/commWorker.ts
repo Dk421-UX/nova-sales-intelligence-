@@ -29,6 +29,7 @@ import {
 import { withPostgresTransaction } from '../db/postgres/transaction.ts';
 import { runScopedRead, ScopeContext } from '../repositories/types.ts';
 import { OutboxMessageRecord, universalCommEngine } from '../services/communications/universalCommEngine.ts';
+import { classifyOperationalError, logOperationalEvent } from '../utils/observability.ts';
 
 export interface CommWorkerOptions {
   workerId?: string;
@@ -346,10 +347,19 @@ export class DurableCommunicationWorker {
         } catch (err: any) {
           failed++;
           this.failedCount++;
-          console.error(
-            `[CommWorker ${this.workerId}] Unexpected dispatch error for messageId=${msg.id} (channel=${msg.channel}):`,
-            err instanceof Error ? err.message.slice(0, 180) : 'Unknown error'
-          );
+          const classified = classifyOperationalError(err, 500);
+          logOperationalEvent('error', 'comm_worker.dispatch_exception', {
+            workerId: this.workerId,
+            messageId: msg.id,
+            organizationId: msg.organizationId,
+            channel: msg.channel,
+            category: classified.category,
+            correlationRequestId:
+              msg.payload && typeof (msg.payload as any).correlationRequestId === 'string'
+                ? (msg.payload as any).correlationRequestId
+                : null,
+            message: err instanceof Error ? err.message : 'Unknown error',
+          });
         } finally {
           this.activeJobs--;
         }

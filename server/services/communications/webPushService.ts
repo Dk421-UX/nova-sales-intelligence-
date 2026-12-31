@@ -17,6 +17,10 @@ import { withPostgresTransaction } from '../../db/postgres/transaction.ts';
 import { assertStaffContext, runScopedRead, runScopedWrite, ScopeContext } from '../../repositories/types.ts';
 import { isValidUuid, TenantDomainError } from '../tenant/types.ts';
 import { assertSsrfSafeOutboundUrl, validateOutboundUrlSyntax } from '../../utils/ssrfGuard.ts';
+import {
+  extractSafeCustomerSection,
+  validateNotificationDestination,
+} from './notificationDestinationPolicy.ts';
 
 export type WebPushUrgency = 'very-low' | 'low' | 'normal' | 'high';
 
@@ -133,19 +137,12 @@ export function sanitizePublicNotificationImageUrl(rawUrl?: string | null): stri
 }
 
 /**
- * Extracts a safe Relationship Space section hash (e.g. `#updates`, `#bookings`, `#notifications`, `#documents`)
+ * Extracts a safe Relationship Space section from `?section=<sec>` or `#<sec>`
+ * (e.g. `updates`, `activity`, `projects`, `bookings`, `documents`, `contact`, `notifications`, `settings`)
  * while stripping any raw `/r/<token>` credential from a deep-link string.
  */
 export function extractSafeRelationshipSection(rawDeepLink?: string | null): string | null {
-  const raw = String(rawDeepLink || '').trim();
-  if (!raw) return null;
-  const hashIdx = raw.indexOf('#');
-  if (hashIdx === -1) return null;
-  const section = raw.slice(hashIdx + 1).trim().toLowerCase().replace(/[^a-z0-9_-]/g, '');
-  if (['updates', 'bookings', 'notifications', 'documents', 'overview', 'requests', 'settings'].includes(section)) {
-    return section;
-  }
-  return null;
+  return extractSafeCustomerSection(rawDeepLink);
 }
 
 /**
@@ -288,6 +285,8 @@ export function buildSafeWebPushPayloadJson(input: {
   image?: string | null;
   actionTitle?: string | null;
   category?: string | null;
+  audienceType?: 'CUSTOMER' | 'STAFF' | null;
+  organizationId?: string | null;
   playSound?: boolean;
   requireInteraction?: boolean;
   timestamp?: number | null;
@@ -304,13 +303,34 @@ export function buildSafeWebPushPayloadJson(input: {
     typeof input.timestamp === 'number' && Number.isFinite(input.timestamp) && input.timestamp > 0
       ? Math.floor(input.timestamp)
       : Date.now();
+  const effectiveAudience: 'CUSTOMER' | 'STAFF' =
+    input.audienceType === 'STAFF'
+      ? 'STAFF'
+      : input.audienceType === 'CUSTOMER'
+        ? 'CUSTOMER'
+        : typeof input.url === 'string' && input.url.trim().startsWith('/workspaces')
+          ? 'STAFF'
+          : 'CUSTOMER';
+  const validatedUrl = validateNotificationDestination({
+    rawUrl: input.url,
+    audience: effectiveAudience,
+    organizationId: input.organizationId ?? null,
+    // Preserve backward compatibility for direct VAPID callers explicitly passing `/r/...` in unit tests
+    // while worker dispatch always emits signed `/api/public/push-open?t=...`.
+    allowRawRelationshipToken: Boolean(
+      effectiveAudience === 'CUSTOMER' &&
+        typeof input.url === 'string' &&
+        input.url.trim().startsWith('/r/')
+    ),
+  });
   const baseObj: Record<string, unknown> = {
     title: truncateCodePoints(String(input.title || 'VIYAAN AI Notification'), 180),
     body: String(input.body || ''),
-    url: typeof input.url === 'string' && input.url.trim() ? input.url.trim().slice(0, 600) : '/',
+    url: validatedUrl.safePath,
     icon: safeIcon,
     badge: safeBadge,
     category: input.category || 'systemAlert',
+    audienceType: effectiveAudience,
     playSound: Boolean(input.playSound),
     requireInteraction: Boolean(input.requireInteraction),
     timestamp: resolvedTimestamp,
@@ -2800,6 +2820,8 @@ export const webPushService = {
       image: input.image,
       actionTitle: input.actionTitle,
       category: input.category,
+      audienceType: input.audienceType ?? null,
+      organizationId: input.organizationId,
       playSound: input.playSound,
       requireInteraction: input.requireInteraction,
       timestamp: input.timestamp,

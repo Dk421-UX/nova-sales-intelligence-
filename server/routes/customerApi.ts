@@ -141,13 +141,26 @@ customerRouter.post('/intelligence/parse-date', authenticateToken, withSaasTenan
   }
 });
 
+function clampPagination(rawLimit: unknown, rawOffset: unknown, defaults = { limit: 50, maxLimit: 200, maxOffset: 50_000 }) {
+  const parsedLimit = Number(rawLimit);
+  const parsedOffset = Number(rawOffset);
+  const limit = Number.isFinite(parsedLimit) && parsedLimit > 0
+    ? Math.max(1, Math.min(defaults.maxLimit, Math.floor(parsedLimit)))
+    : defaults.limit;
+  const offset = Number.isFinite(parsedOffset) && parsedOffset >= 0
+    ? Math.max(0, Math.min(defaults.maxOffset, Math.floor(parsedOffset)))
+    : 0;
+  return { limit, offset };
+}
+
 customerRouter.get('/purchases/ledger', authenticateToken, withSaasTenant('properties:read'), async (req: AuthRequest, res: Response) => {
   try {
+    const { limit, offset } = clampPagination(req.query.limit, req.query.offset, { limit: 50, maxLimit: 200, maxOffset: 50_000 });
     const purchases = await customerRepository.listPurchases(req.tenantContext!, {
       customerId: req.query.customerId ? String(req.query.customerId) : undefined,
       projectId: req.query.projectId ? String(req.query.projectId) : undefined,
-      limit: req.query.limit ? Number(req.query.limit) : 50,
-      offset: req.query.offset ? Number(req.query.offset) : 0,
+      limit,
+      offset,
     });
     res.json({ success: true, purchases });
   } catch (err) {
@@ -166,13 +179,14 @@ customerRouter.post('/purchases', authenticateToken, withSaasTenant('properties:
 
 customerRouter.get('/ids', authenticateToken, withSaasTenant('properties:read'), async (req: AuthRequest, res: Response) => {
   try {
+    const { limit } = clampPagination(req.query.limit, 0, { limit: 500, maxLimit: 2000, maxOffset: 0 });
     const result = await customerRepository.listCustomerIds(req.tenantContext!, {
-      q: req.query.q ? String(req.query.q) : undefined,
-      city: req.query.city ? String(req.query.city) : undefined,
+      q: req.query.q ? String(req.query.q).slice(0, 200) : undefined,
+      city: req.query.city ? String(req.query.city).slice(0, 100) : undefined,
       status: req.query.status ? String(req.query.status) : undefined,
       verificationStatus: req.query.verificationStatus ? String(req.query.verificationStatus) : undefined,
       segmentId: req.query.segmentId ? String(req.query.segmentId) : undefined,
-      limit: req.query.limit ? Number(req.query.limit) : 500,
+      limit,
     });
     res.json({ success: true, ...result });
   } catch (err) {
@@ -182,11 +196,10 @@ customerRouter.get('/ids', authenticateToken, withSaasTenant('properties:read'),
 
 customerRouter.get('/', authenticateToken, withSaasTenant('properties:read'), async (req: AuthRequest, res: Response) => {
   try {
-    const limit = req.query.limit ? Number(req.query.limit) : 50;
-    const offset = req.query.offset ? Number(req.query.offset) : 0;
+    const { limit, offset } = clampPagination(req.query.limit, req.query.offset, { limit: 50, maxLimit: 200, maxOffset: 50_000 });
     const filters = {
-      q: req.query.q ? String(req.query.q) : undefined,
-      city: req.query.city ? String(req.query.city) : undefined,
+      q: req.query.q ? String(req.query.q).slice(0, 200) : undefined,
+      city: req.query.city ? String(req.query.city).slice(0, 100) : undefined,
       status: req.query.status ? String(req.query.status) : undefined,
       verificationStatus: req.query.verificationStatus ? String(req.query.verificationStatus) : undefined,
       segmentId: req.query.segmentId ? String(req.query.segmentId) : undefined,
@@ -198,7 +211,7 @@ customerRouter.get('/', authenticateToken, withSaasTenant('properties:read'), as
       customerRepository.listCustomers(req.tenantContext!, filters),
       customerRepository.countCustomers(req.tenantContext!, filters),
     ]);
-    res.json({ success: true, customers, totalCount, limit: Math.max(1, Math.min(200, limit || 50)), offset: Math.max(0, offset || 0) });
+    res.json({ success: true, customers, totalCount, limit, offset });
   } catch (err) {
     handleCustomerError(res, err, 'Failed to load customer directory.');
   }
@@ -525,6 +538,86 @@ customerRouter.get(
 // =========================================================================
 // CUSTOMER PROJECTS (MY PROJECTS MANAGEMENT)
 // =========================================================================
+const projectMilestoneSchema = z.object({
+  id: z.string().trim().max(80).optional(),
+  title: z.string().trim().min(1).max(160),
+  status: z.enum(['PENDING', 'IN_PROGRESS', 'COMPLETED']).optional(),
+  targetDate: z.string().trim().max(40).nullable().optional(),
+  completedAt: z.string().trim().max(40).nullable().optional(),
+  note: z.string().trim().max(400).nullable().optional(),
+}).strict();
+
+const projectMediaSchema = z.object({
+  id: z.string().trim().max(80).optional(),
+  title: z.string().trim().max(140).optional(),
+  url: z.string().trim().min(1).max(500),
+  kind: z.enum(['IMAGE', 'DOCUMENT']).optional(),
+}).strict();
+
+const customerProjectStatusEnum = z.enum(['PLANNING', 'UPCOMING', 'IN_PROGRESS', 'ON_HOLD', 'COMPLETED', 'CANCELLED']);
+
+const createCustomerProjectSchema = z.object({
+  catalogProjectId: z.string().trim().max(160).nullable().optional(),
+  title: z.string().trim().max(180).optional(),
+  description: z.string().trim().max(2000).nullable().optional(),
+  location: z.string().trim().max(180).nullable().optional(),
+  city: z.string().trim().max(120).nullable().optional(),
+  category: z.string().trim().max(80).nullable().optional(),
+  status: customerProjectStatusEnum.optional(),
+  progressPercent: z.number().finite().min(0).max(100).optional(),
+  startDate: z.string().trim().max(40).nullable().optional(),
+  expectedCompletionDate: z.string().trim().max(40).nullable().optional(),
+  milestones: z.array(projectMilestoneSchema).max(30).optional(),
+  customerNotes: z.string().trim().max(2000).nullable().optional(),
+  internalNotes: z.string().trim().max(2000).nullable().optional(),
+  media: z.array(projectMediaSchema).max(20).optional(),
+  notifyCustomer: z.boolean().optional(),
+}).strict();
+
+const updateCustomerProjectSchema = createCustomerProjectSchema
+  .omit({ catalogProjectId: true })
+  .extend({ archive: z.boolean().optional() })
+  .strict();
+
+const paymentMilestoneSchema = z.object({
+  id: z.string().trim().max(80).optional(),
+  label: z.string().trim().min(1).max(160).optional(),
+  title: z.string().trim().min(1).max(160).optional(),
+  dueDate: z.string().trim().max(40).nullable().optional(),
+  status: z.enum(['PENDING', 'PAID', 'OVERDUE', 'WAIVED']).optional(),
+  amount: z.number().finite().nonnegative().nullable().optional(),
+}).strict();
+
+const customerBookingStatusEnum = z.enum([
+  'INITIATED', 'PENDING_CONFIRMATION', 'CONFIRMED', 'PROCESSING', 'COMPLETED', 'CANCELLED',
+  'RECORDED', 'BOOKED', 'AGREEMENT_SIGNED', 'PENDING',
+]);
+
+const createCustomerBookingSchema = z.object({
+  purchaseReference: z.string().trim().max(120).nullable().optional(),
+  projectId: z.string().trim().max(160).nullable().optional(),
+  projectName: z.string().trim().max(180).nullable().optional(),
+  propertyId: z.string().trim().max(160).nullable().optional(),
+  unitLabel: z.string().trim().max(120).nullable().optional(),
+  purchaseDate: z.string().trim().max(40).nullable().optional(),
+  amount: z.number().finite().nonnegative().max(100_000_000_000).nullable().optional(),
+  currency: z.string().trim().min(3).max(10).optional(),
+  transactionStatus: customerBookingStatusEnum.optional(),
+  paymentStatus: z.string().trim().max(48).nullable().optional(),
+  paymentMilestones: z.array(paymentMilestoneSchema).max(25).optional(),
+  registrationStatus: z.string().trim().max(80).nullable().optional(),
+  showAmountToCustomer: z.boolean().optional(),
+  customerNotes: z.string().trim().max(2000).nullable().optional(),
+  internalNotes: z.string().trim().max(2000).nullable().optional(),
+  metadata: z.record(z.string(), z.unknown()).optional(),
+  notifyCustomer: z.boolean().optional(),
+}).strict();
+
+const updateCustomerBookingSchema = createCustomerBookingSchema
+  .omit({ propertyId: true, metadata: true })
+  .extend({ archive: z.boolean().optional() })
+  .strict();
+
 customerRouter.get(
   '/:customerId/projects',
   authenticateToken,
@@ -546,6 +639,7 @@ customerRouter.post(
   '/:customerId/projects',
   authenticateToken,
   withSaasTenant('properties:write'),
+  validateBody(createCustomerProjectSchema),
   async (req: AuthRequest, res: Response) => {
     try {
       const project = await customerProjectBookingService.createCustomerProject(req.tenantContext!, {
@@ -563,12 +657,14 @@ customerRouter.patch(
   '/:customerId/projects/:projectId',
   authenticateToken,
   withSaasTenant('properties:write'),
+  validateBody(updateCustomerProjectSchema),
   async (req: AuthRequest, res: Response) => {
     try {
       const project = await customerProjectBookingService.updateCustomerProject(
         req.tenantContext!,
         String(req.params.projectId),
-        req.body || {}
+        req.body,
+        String(req.params.customerId)
       );
       res.json({ success: true, project });
     } catch (err) {
@@ -601,6 +697,7 @@ customerRouter.post(
   '/:customerId/bookings',
   authenticateToken,
   withSaasTenant('properties:write'),
+  validateBody(createCustomerBookingSchema),
   async (req: AuthRequest, res: Response) => {
     try {
       const booking = await customerProjectBookingService.createCustomerBooking(req.tenantContext!, {
@@ -618,12 +715,14 @@ customerRouter.patch(
   '/:customerId/bookings/:bookingId',
   authenticateToken,
   withSaasTenant('properties:write'),
+  validateBody(updateCustomerBookingSchema),
   async (req: AuthRequest, res: Response) => {
     try {
       const booking = await customerProjectBookingService.updateCustomerBooking(
         req.tenantContext!,
         String(req.params.bookingId),
-        req.body || {}
+        req.body,
+        String(req.params.customerId)
       );
       res.json({ success: true, booking });
     } catch (err) {

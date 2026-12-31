@@ -4,6 +4,7 @@ import { withPostgresTransaction } from '../../db/postgres/transaction.ts';
 import { ensurePlatformUser } from './platformUserService.ts';
 import { seedDefaultRolesForOrganization } from './roleService.ts';
 import { invalidateTenantContextCache } from './tenantContextService.ts';
+import { invalidateAllOrganizationCaches } from '../../utils/tenantCache.ts';
 import {
   assertValidSlug,
   assertValidUuid,
@@ -289,6 +290,7 @@ export async function updateOrganizationSettings(
 
   const updated = await (executor ? run(executor) : withPostgresTransaction({}, run));
   invalidateTenantContextCache(orgId);
+  invalidateAllOrganizationCaches(orgId);
   return updated;
 }
 
@@ -313,6 +315,7 @@ async function setOrganizationStatus(
   };
   const updated = await (executor ? run(executor) : withPostgresTransaction({}, run));
   invalidateTenantContextCache(orgId);
+  invalidateAllOrganizationCaches(orgId);
   return updated;
 }
 

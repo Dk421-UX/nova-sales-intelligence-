@@ -15,12 +15,16 @@ import { getProviderAdapter, resolveProviderForDispatch } from './providers/prov
 import { DecryptedProviderRuntimeConfig, ExecutionChannelType, ProviderName } from './providers/types.ts';
 import {
   buildSignedCustomerPushLaunchPath,
-  containsRawRelationshipSpaceToken,
   extractSafeRelationshipSection,
   issuePushTelemetryToken,
   sanitizePublicNotificationImageUrl,
   webPushService,
 } from './webPushService.ts';
+import {
+  extractSafeUpdateId,
+  validateNotificationDestination,
+} from './notificationDestinationPolicy.ts';
+import { classifySmartNotificationPriority } from '../notifications/notificationIntelligenceEngine.ts';
 import { fcmPushService } from './fcmPushService.ts';
 
 export type UniversalCommChannel = 'WHATSAPP' | 'SMS' | 'TELEGRAM' | 'EMAIL' | 'WEB_PUSH';
@@ -94,6 +98,7 @@ export interface NotificationCategoryPreferences {
   companyUpdates: boolean;
   projectUpdates: boolean;
   bookingUpdates: boolean;
+  documentUpdates?: boolean;
   appointmentReminders: boolean;
   announcements: boolean;
 }
@@ -102,6 +107,7 @@ export const DEFAULT_CATEGORY_PREFS: NotificationCategoryPreferences = {
   companyUpdates: true,
   projectUpdates: true,
   bookingUpdates: true,
+  documentUpdates: true,
   appointmentReminders: true,
   announcements: true,
 };
@@ -248,8 +254,9 @@ export function computeRetryDelayMs(
 
 function mapNotificationCategoryToPrefKey(categoryRaw?: unknown): keyof NotificationCategoryPreferences {
   const c = String(categoryRaw || '').toUpperCase();
+  if (c.includes('DOCUMENT')) return 'documentUpdates';
   if (c.includes('PROJECT')) return 'projectUpdates';
-  if (c.includes('BOOKING') || c.includes('DOCUMENT') || c.includes('PURCHASE')) return 'bookingUpdates';
+  if (c.includes('BOOKING') || c.includes('PURCHASE')) return 'bookingUpdates';
   if (c.includes('APPOINTMENT') || c.includes('REMINDER') || c.includes('VISIT')) return 'appointmentReminders';
   if (c.includes('ANNOUNCEMENT') || c.includes('PROMOTIONAL') || c.includes('OFFER')) return 'announcements';
   return 'companyUpdates';
@@ -295,6 +302,7 @@ export async function evaluateDeterministicSendPolicy(
     templateId?: string | null;
     nowDate?: Date;
     excludeMessageId?: string | null;
+    isMandatory?: boolean;
   },
   tx?: DbExecutor
 ): Promise<{ allowed: boolean; reasonCode?: string; reason?: string }> {
@@ -365,7 +373,7 @@ export async function evaluateDeterministicSendPolicy(
       );
       const pref = prefRes.rows[0];
       if (pref) {
-        if (Boolean(pref.opted_out_all)) {
+        if (Boolean(pref.opted_out_all) && !input.isMandatory) {
           return { allowed: false, reasonCode: 'OPTED_OUT_ALL', reason: 'Customer opted out of all notifications.' };
         }
         const chMap: Record<UniversalCommChannel, boolean> = {
@@ -378,7 +386,7 @@ export async function evaluateDeterministicSendPolicy(
         if (!chMap[input.channel]) {
           return { allowed: false, reasonCode: 'CHANNEL_OPTED_OUT', reason: `Customer disabled ${input.channel} notifications.` };
         }
-        if (isWithinQuietHours(pref.quiet_hours_start, pref.quiet_hours_end, input.nowDate || new Date())) {
+        if (!input.isMandatory && isWithinQuietHours(pref.quiet_hours_start, pref.quiet_hours_end, input.nowDate || new Date())) {
           return { allowed: false, reasonCode: 'QUIET_HOURS_ACTIVE', reason: `Blocked by customer quiet hours (${pref.quiet_hours_start}–${pref.quiet_hours_end}).` };
         }
         // Direct browser push alerts (NOTIFICATION / TRANSACTIONAL / RELATIONSHIP_UPDATE) can fan out
@@ -508,7 +516,7 @@ export async function evaluateDeterministicSendPolicy(
       .prepare(`SELECT * FROM customer_notification_preferences WHERE organization_id = ? AND customer_id = ?`)
       .get(input.organizationId, input.customerId) as any;
     if (pref) {
-      if (Boolean(pref.opted_out_all)) {
+      if (Boolean(pref.opted_out_all) && !input.isMandatory) {
         return { allowed: false, reasonCode: 'OPTED_OUT_ALL', reason: 'Customer opted out of all notifications.' };
       }
       const chMap: Record<UniversalCommChannel, boolean> = {
@@ -521,7 +529,7 @@ export async function evaluateDeterministicSendPolicy(
       if (!chMap[input.channel]) {
         return { allowed: false, reasonCode: 'CHANNEL_OPTED_OUT', reason: `Customer disabled ${input.channel} notifications.` };
       }
-      if (isWithinQuietHours(pref.quiet_hours_start, pref.quiet_hours_end, input.nowDate || new Date())) {
+      if (!input.isMandatory && isWithinQuietHours(pref.quiet_hours_start, pref.quiet_hours_end, input.nowDate || new Date())) {
         return { allowed: false, reasonCode: 'QUIET_HOURS_ACTIVE', reason: `Blocked by customer quiet hours (${pref.quiet_hours_start}–${pref.quiet_hours_end}).` };
       }
       const isDirectWebPush =
@@ -963,6 +971,11 @@ export const universalCommEngine = {
         : null;
     const now = new Date().toISOString();
     const actor = 'userId' in ctx && ctx.userId ? ctx.userId : 'system';
+    const ctxRequestId = 'requestId' in ctx && typeof ctx.requestId === 'string' && ctx.requestId.trim() ? ctx.requestId.trim() : null;
+    const enrichedPayload: Record<string, unknown> =
+      ctxRequestId && !input.payload?.correlationRequestId
+        ? { ...(input.payload || {}), correlationRequestId: ctxRequestId }
+        : { ...(input.payload || {}) };
 
     if (isPostgresEnabled()) {
       const existingCheck = await runScopedRead(
@@ -994,6 +1007,7 @@ export const universalCommEngine = {
           messageCategory: category,
           templateId: input.templateId,
           nowDate: input.nowDate,
+          isMandatory: Boolean(input.payload?.mandatory),
         },
         input.tx
       );
@@ -1036,7 +1050,7 @@ export const universalCommEngine = {
                 input.templateId ?? null,
                 input.subject ?? null,
                 input.bodyText,
-                JSON.stringify(input.payload || {}),
+                JSON.stringify(enrichedPayload),
                 idempotencyKey,
                 initialStatus,
                 maxAttempts,
@@ -1076,7 +1090,7 @@ export const universalCommEngine = {
                 input.templateId ?? null,
                 input.subject ?? null,
                 input.bodyText,
-                JSON.stringify(input.payload || {}),
+                JSON.stringify(enrichedPayload),
                 idempotencyKey,
                 initialStatus,
                 maxAttempts,
@@ -1147,6 +1161,7 @@ export const universalCommEngine = {
       messageCategory: category,
       templateId: input.templateId,
       nowDate: input.nowDate,
+      isMandatory: Boolean(input.payload?.mandatory),
     });
 
     const sqliteRes = db.transaction(() =>
@@ -1205,6 +1220,11 @@ export const universalCommEngine = {
         : null;
     const now = new Date().toISOString();
     const actor = 'userId' in ctx && ctx.userId ? ctx.userId : 'system';
+    const ctxRequestId = 'requestId' in ctx && typeof ctx.requestId === 'string' && ctx.requestId.trim() ? ctx.requestId.trim() : null;
+    const enrichedPayload: Record<string, unknown> =
+      ctxRequestId && !input.payload?.correlationRequestId
+        ? { ...(input.payload || {}), correlationRequestId: ctxRequestId }
+        : { ...(input.payload || {}) };
     const id = `cmsg_${crypto.randomUUID().slice(0, 12)}`;
     const initialStatus: OutboxMessageStatus = policy.allowed ? 'PENDING' : 'SUPPRESSED';
 
@@ -1233,7 +1253,7 @@ export const universalCommEngine = {
         input.templateId ?? null,
         input.subject ?? null,
         input.bodyText,
-        JSON.stringify(input.payload || {}),
+        JSON.stringify(enrichedPayload),
         idempotencyKey,
         initialStatus,
         maxAttempts,
@@ -1427,6 +1447,7 @@ export const universalCommEngine = {
         messageCategory: msg.messageCategory,
         templateId: msg.templateId,
         excludeMessageId: msg.id,
+        isMandatory: Boolean(msg.payload?.mandatory),
       });
       if (!livePolicy.allowed) {
         await persistDispatchSuppression(
@@ -1546,25 +1567,46 @@ export const universalCommEngine = {
         msg.payload?.audienceType === 'CUSTOMER' ||
         (Boolean(msg.customerId) && msg.messageCategory !== 'STAFF_NOTIFICATION');
       const rawDeepLink = typeof msg.payload?.deepLink === 'string' ? msg.payload.deepLink : null;
+      const smartEventDecision = classifySmartNotificationPriority(
+        typeof msg.payload?.category === 'string' ? msg.payload.category : 'UPDATE',
+        msg.payload
+      );
       const resolvedSection =
-        typeof msg.payload?.section === 'string' && msg.payload.section.trim()
-          ? msg.payload.section.trim()
-          : extractSafeRelationshipSection(rawDeepLink);
-      // Zero-token-leak deep linking: for Customer Relationship Space notifications, issue a signed
-      // opaque `/api/public/push-open?t=...` launch path so raw `/r/<token>` credentials are NEVER
-      // sent inside FCM or Web Push provider payloads.
-      let resolvedPushUrl: string | null = rawDeepLink;
+        (typeof msg.payload?.section === 'string' && msg.payload.section.trim()
+          ? extractSafeRelationshipSection(`#${msg.payload.section.trim()}`) || extractSafeRelationshipSection(rawDeepLink)
+          : extractSafeRelationshipSection(rawDeepLink)) ||
+        (isCustomerPush ? smartEventDecision.defaultSection : null);
+      const resolvedUpdateId =
+        (typeof msg.payload?.updateId === 'string' && msg.payload.updateId.trim() ? msg.payload.updateId.trim() : null) ||
+        extractSafeUpdateId(rawDeepLink);
+      // Zero-token-leak & destination-validated deep linking:
+      // - For Customer Relationship Space notifications: ALWAYS route through the signed opaque
+      //   `/api/public/push-open?t=...` launcher (preserving `updateId` and `section` such as
+      //   `projects`, `bookings`, `documents`, `updates`, `activity`) unless `rawDeepLink` is
+      //   already a validated tenant-scoped customer app path (`/s/:orgSlug...` or `/portal/:orgSlug...`).
+      //   This guarantees customer notifications NEVER land on `/`, `/health`, Render backend URLs,
+      //   internal `/workspaces/*` CRM routes, or leak raw `/r/<token>` URLs.
+      // - For Staff notifications: validate strictly to `/workspaces/:orgId/...` routes.
+      let resolvedPushUrl: string | null = null;
       if (isCustomerPush && msg.customerId) {
-        const shouldUseSignedLauncher =
-          !rawDeepLink ||
-          rawDeepLink === '/' ||
-          containsRawRelationshipSpaceToken(rawDeepLink);
-        if (shouldUseSignedLauncher) {
+        const validatedCustomerDirect = validateNotificationDestination({
+          rawUrl: rawDeepLink,
+          audience: 'CUSTOMER',
+          allowRawRelationshipToken: false,
+        });
+        const isAlreadyApprovedDirectSpaceRoute =
+          validatedCustomerDirect.valid &&
+          (validatedCustomerDirect.safePath.startsWith('/s/') ||
+            validatedCustomerDirect.safePath.startsWith('/portal/') ||
+            validatedCustomerDirect.safePath.startsWith('/api/public/push-open?'));
+        if (isAlreadyApprovedDirectSpaceRoute) {
+          resolvedPushUrl = validatedCustomerDirect.safePath;
+        } else {
           try {
             resolvedPushUrl = buildSignedCustomerPushLaunchPath({
               organizationId: msg.organizationId,
               customerId: msg.customerId,
-              updateId: typeof msg.payload?.updateId === 'string' ? msg.payload.updateId : null,
+              updateId: resolvedUpdateId,
               notificationId: typeof msg.payload?.notificationId === 'string' ? msg.payload.notificationId : null,
               section: resolvedSection,
             });
@@ -1572,8 +1614,24 @@ export const universalCommEngine = {
             resolvedPushUrl = '/';
           }
         }
+      } else if (!isCustomerPush) {
+        resolvedPushUrl = validateNotificationDestination({
+          rawUrl: rawDeepLink,
+          audience: 'STAFF',
+          organizationId: msg.organizationId,
+        }).safePath;
+      } else {
+        resolvedPushUrl = validateNotificationDestination({
+          rawUrl: rawDeepLink,
+          audience: 'CUSTOMER',
+          allowRawRelationshipToken: false,
+        }).safePath;
       }
-      const resolvedActionTitle = isCustomerPush ? 'Open Space' : 'View';
+      const resolvedActionTitle = isCustomerPush
+        ? (typeof msg.payload?.actionLabel === 'string' && msg.payload.actionLabel.trim()
+            ? msg.payload.actionLabel.trim().slice(0, 32)
+            : 'Open Space')
+        : 'View';
       let resolvedIcon = typeof msg.payload?.icon === 'string' && msg.payload.icon.trim() ? msg.payload.icon : null;
       let resolvedBadge = typeof msg.payload?.badge === 'string' && msg.payload.badge.trim() ? msg.payload.badge : null;
       let resolvedCompanyName =
@@ -2957,7 +3015,9 @@ export const universalCommEngine = {
   async upsertNotificationPreferences(
     ctx: ScopeContext,
     customerId: string,
-    patch: Partial<Omit<CustomerNotificationPreferences, 'organizationId' | 'customerId' | 'updatedAt'>>
+    patch: Partial<Omit<CustomerNotificationPreferences, 'organizationId' | 'customerId' | 'updatedAt' | 'categoryPreferences'>> & {
+      categoryPreferences?: Partial<NotificationCategoryPreferences>;
+    }
   ): Promise<CustomerNotificationPreferences> {
     assertStaffContext(ctx);
     const cur = await this.getNotificationPreferences(ctx, customerId);

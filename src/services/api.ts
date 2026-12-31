@@ -30,6 +30,92 @@ function getPublicWorkspaceHeaders(extra: Record<string, string> = {}): Record<s
 // Coalesces identical simultaneous GET requests (e.g. StrictMode double-effects or concurrent sub-panels)
 // keyed strictly by active organization + public workspace slug + URL, and evicted immediately on settle.
 const inFlightGetRequests = new Map<string, Promise<any>>();
+const inFlightLogoRequests = new Map<string, Promise<string | null>>();
+
+// Short-lived read-through cache strictly for non-sensitive workspace bootstrap metadata
+// (invalidated immediately on any auth, org switch, logout, or workspace/project/branding mutation).
+type CachedMetaEntry<T> = { value: T; expiresAt: number; scopeKey: string };
+const WORKSPACE_META_CACHE_TTL_MS = 15_000;
+const CRM_PROJECTS_CACHE_TTL_MS = 10_000;
+const PUBLIC_BRANDING_CACHE_TTL_MS = 30_000;
+let cachedWorkspacesMeta: CachedMetaEntry<OrganizationSummary[]> | null = null;
+const cachedWorkspaceConfigs = new Map<string, CachedMetaEntry<any>>();
+const cachedCrmProjects = new Map<string, CachedMetaEntry<Project[]>>();
+const cachedPublicTenantBrandings = new Map<string, CachedMetaEntry<{ success: boolean; branding: any }>>();
+
+function getCurrentAuthScopeKey(): string {
+  try {
+    const tok = typeof localStorage !== 'undefined' ? localStorage.getItem(AUTH_TOKEN_KEY) || '' : '';
+    const org = typeof localStorage !== 'undefined' ? localStorage.getItem(ACTIVE_ORG_KEY) || '' : '';
+    // Use only tail fingerprint of JWT (never stores raw secret in cache keys)
+    return `${tok.slice(-12)}|${org}`;
+  } catch {
+    return '|';
+  }
+}
+
+export function invalidateWorkspaceBootstrapCache(): void {
+  cachedWorkspacesMeta = null;
+  cachedWorkspaceConfigs.clear();
+  cachedCrmProjects.clear();
+  cachedPublicTenantBrandings.clear();
+}
+
+export function invalidateCrmProjectsCache(): void {
+  cachedCrmProjects.clear();
+}
+
+const MAX_SAFE_GET_RETRIES = 2;
+
+export function parseRetryAfterMs(headerValue: string | null | undefined): number | null {
+  if (!headerValue) return null;
+  const trimmed = String(headerValue).trim();
+  if (!trimmed) return null;
+  const sec = Number(trimmed);
+  if (Number.isFinite(sec) && sec >= 0) {
+    return Math.min(10_000, Math.max(350, Math.round(sec * 1000)));
+  }
+  const parsedDate = Date.parse(trimmed);
+  if (!Number.isNaN(parsedDate)) {
+    const delta = parsedDate - Date.now();
+    if (delta > 0) {
+      return Math.min(10_000, Math.max(350, delta));
+    }
+  }
+  return null;
+}
+
+export function computeRetryBackoffMs(attempt: number, retryAfterMs?: number | null, jitterFn = Math.random): number {
+  const jitter = Math.round(Math.max(0, Math.min(1, jitterFn())) * 250);
+  if (typeof retryAfterMs === 'number' && Number.isFinite(retryAfterMs) && retryAfterMs > 0) {
+    return Math.min(10_000, retryAfterMs + jitter);
+  }
+  const base = Math.min(8_000, 400 * Math.pow(2, Math.max(0, attempt)));
+  return base + jitter;
+}
+
+async function sleepWithAbort(ms: number, signal?: AbortSignal | null): Promise<void> {
+  if (signal?.aborted) {
+    const abortErr: any = new Error('Request cancelled.');
+    abortErr.name = 'AbortError';
+    throw abortErr;
+  }
+  await new Promise<void>((resolve, reject) => {
+    const onAbort = () => {
+      clearTimeout(timer);
+      const abortErr: any = new Error('Request cancelled.');
+      abortErr.name = 'AbortError';
+      reject(abortErr);
+    };
+    const timer = setTimeout(() => {
+      if (signal) signal.removeEventListener('abort', onAbort);
+      resolve();
+    }, ms);
+    if (signal) {
+      signal.addEventListener('abort', onAbort, { once: true });
+    }
+  });
+}
 
 function buildInFlightGetKey(url: string, options: RequestInit): string | null {
   const method = (options.method || 'GET').toUpperCase();
@@ -74,10 +160,14 @@ async function request<T = any>(
         cache: options.cache ?? 'no-store',
       });
     } catch (netErr: any) {
-      // Polite bounded single retry for GET requests during server cold-wake
+      if (netErr?.name === 'AbortError' || options.signal?.aborted) {
+        throw netErr;
+      }
+      // Controlled bounded retry with exponential backoff + jitter ONLY for safe idempotent GET requests
       const method = (options.method || 'GET').toUpperCase();
-      if (method === 'GET' && retryCount < 1) {
-        await new Promise(r => setTimeout(r, 1000));
+      if (method === 'GET' && retryCount < MAX_SAFE_GET_RETRIES) {
+        const delayMs = computeRetryBackoffMs(retryCount);
+        await sleepWithAbort(delayMs, options.signal);
         return request<T>(endpoint, options, fallbackMessage, retryCount + 1, didRefreshAuth);
       }
       console.error(`[API Network Error] ${options.method || 'GET'} ${url}:`, netErr);
@@ -89,6 +179,19 @@ async function request<T = any>(
 
     const contentType = res.headers.get('content-type') || '';
 
+    // Respect HTTP 429 Retry-After / exponential backoff + jitter ONLY for safe idempotent GET requests
+    const methodUpper = (options.method || 'GET').toUpperCase();
+    if (
+      methodUpper === 'GET' &&
+      retryCount < MAX_SAFE_GET_RETRIES &&
+      (res.status === 429 || res.status === 502 || res.status === 503 || res.status === 504)
+    ) {
+      const retryAfterMs = res.status === 429 ? parseRetryAfterMs(res.headers.get('retry-after')) : null;
+      const delayMs = computeRetryBackoffMs(retryCount, retryAfterMs);
+      await sleepWithAbort(delayMs, options.signal);
+      return request<T>(endpoint, options, fallbackMessage, retryCount + 1, didRefreshAuth);
+    }
+
     if (contentType.includes('application/json')) {
       let data: any;
       try {
@@ -98,14 +201,16 @@ async function request<T = any>(
       }
 
       if (!res.ok) {
-        // Transparent single-flight refresh when an authenticated request hits an expired 15m access JWT
+        // Transparent single-flight + cross-tab coordinated refresh when an authenticated request hits an expired 15m access JWT
         const headersObj = (options.headers && !(options.headers instanceof Headers) && !Array.isArray(options.headers))
           ? (options.headers as Record<string, string>)
           : null;
-        const hadAuthHeader = Boolean(headersObj?.Authorization || headersObj?.authorization);
+        const authVal = headersObj?.Authorization || headersObj?.authorization || '';
+        const failedToken = authVal.startsWith('Bearer ') ? authVal.slice(7).trim() : null;
+        const hadAuthHeader = Boolean(authVal);
         const isAuthEndpoint = endpoint.startsWith('/saas/auth/') || endpoint.startsWith('/crm/auth/');
         if (hadAuthHeader && !didRefreshAuth && !isAuthEndpoint && isExpiredAccessTokenResponse(res.status, data)) {
-          const refreshedToken = await refreshStaffAccessToken();
+          const refreshedToken = await refreshStaffAccessToken(failedToken);
           if (refreshedToken) {
             const nextHeaders = { ...(headersObj || {}), Authorization: `Bearer ${refreshedToken}` };
             return request<T>(endpoint, { ...options, headers: nextHeaders }, fallbackMessage, retryCount, true);
@@ -184,10 +289,15 @@ export const api = {
   },
 
   setActiveOrganizationId(organizationId: string | null): void {
+    const prev = localStorage.getItem(ACTIVE_ORG_KEY);
     if (organizationId) {
       localStorage.setItem(ACTIVE_ORG_KEY, organizationId);
     } else {
       localStorage.removeItem(ACTIVE_ORG_KEY);
+    }
+    if (prev !== (organizationId || null)) {
+      cachedWorkspaceConfigs.clear();
+      cachedCrmProjects.clear();
     }
   },
 
@@ -202,6 +312,7 @@ export const api = {
   clearWorkspaceState(): void {
     localStorage.removeItem(AUTH_TOKEN_KEY);
     localStorage.removeItem(ACTIVE_ORG_KEY);
+    invalidateWorkspaceBootstrapCache();
   },
 
   async getOrganizations(): Promise<OrganizationSummary[]> {
@@ -371,13 +482,24 @@ export const api = {
     return { ...data.user, organizations: data.organizations };
   },
 
-  async getCrmProjects(): Promise<Project[]> {
+  async getCrmProjects(forceRefresh = false): Promise<Project[]> {
+    const scopeKey = getCurrentAuthScopeKey();
+    const cached = cachedCrmProjects.get(scopeKey);
+    if (!forceRefresh && cached && cached.expiresAt > Date.now()) {
+      return cached.value;
+    }
     const data = await request<{ projects: Project[] }>(
       '/crm/projects',
       { headers: getCrmHeaders() },
       'Failed to load projects'
     );
-    return data.projects || [];
+    const list = data.projects || [];
+    cachedCrmProjects.set(scopeKey, {
+      value: list,
+      expiresAt: Date.now() + CRM_PROJECTS_CACHE_TTL_MS,
+      scopeKey,
+    });
+    return list;
   },
 
   async createProject(payload: {
@@ -403,11 +525,12 @@ export const api = {
       },
       'Failed to create project'
     );
+    cachedCrmProjects.clear();
     return data.project;
   },
 
   async deleteProject(id: string): Promise<{ success: boolean; message: string }> {
-    return request(
+    const res = await request<{ success: boolean; message: string }>(
       `/crm/projects/${id}`,
       {
         method: 'DELETE',
@@ -415,6 +538,8 @@ export const api = {
       },
       'Failed to delete project'
     );
+    cachedCrmProjects.clear();
+    return res;
   },
 
   async updateProject(id: string, updates: Partial<Project>): Promise<Project> {
@@ -427,6 +552,7 @@ export const api = {
       },
       'Failed to update project'
     );
+    cachedCrmProjects.clear();
     return data.project;
   },
 
@@ -453,7 +579,7 @@ export const api = {
   },
 
   async reconfigureProjectType(id: string, newType: 'PLOT' | 'APARTMENT' | 'COMMERCIAL', reason: string) {
-    return request(
+    const res = await request(
       `/crm/projects/${id}/reconfigure`,
       {
         method: 'POST',
@@ -462,6 +588,8 @@ export const api = {
       },
       'Failed to reconfigure project'
     );
+    cachedCrmProjects.clear();
+    return res;
   },
 
   async getCrmProperties(filter: any): Promise<{ properties: Property[]; total: number }> {
@@ -734,7 +862,7 @@ export const api = {
   },
 
   async clearProjectInventory(projectId: string, confirmation: string) {
-    return request(
+    const res = await request(
       `/crm/projects/${projectId}/clear-inventory`,
       {
         method: 'POST',
@@ -743,6 +871,8 @@ export const api = {
       },
       'Failed to clear project inventory'
     );
+    cachedCrmProjects.clear();
+    return res;
   },
 
   // -------------------------------------------------------------
@@ -937,7 +1067,15 @@ export const api = {
       },
       'Sign in failed'
     );
+    invalidateWorkspaceBootstrapCache();
     if (data.token) localStorage.setItem(AUTH_TOKEN_KEY, data.token);
+    if (Array.isArray(data.organizations)) {
+      cachedWorkspacesMeta = {
+        value: data.organizations,
+        expiresAt: Date.now() + WORKSPACE_META_CACHE_TTL_MS,
+        scopeKey: getCurrentAuthScopeKey(),
+      };
+    }
     return data;
   },
 
@@ -984,6 +1122,7 @@ export const api = {
       'Failed to update password'
     );
     if (data.token) localStorage.setItem(AUTH_TOKEN_KEY, data.token);
+    invalidateWorkspaceBootstrapCache();
     return data;
   },
 
@@ -1006,15 +1145,23 @@ export const api = {
       },
       'Company registration failed'
     );
+    invalidateWorkspaceBootstrapCache();
     if (data.token) localStorage.setItem(AUTH_TOKEN_KEY, data.token);
     if (data.organization?.id) localStorage.setItem(ACTIVE_ORG_KEY, data.organization.id);
+    if (Array.isArray(data.organizations)) {
+      cachedWorkspacesMeta = {
+        value: data.organizations,
+        expiresAt: Date.now() + WORKSPACE_META_CACHE_TTL_MS,
+        scopeKey: getCurrentAuthScopeKey(),
+      };
+    }
     return data;
   },
 
   async uploadWorkspaceLogo(organizationId: string, file: File) {
     const fd = new FormData();
     fd.append('logo', file);
-    return request<{ success: boolean; hasLogo: boolean; mimeType: string; sizeBytes: number }>(
+    const res = await request<{ success: boolean; hasLogo: boolean; mimeType: string; sizeBytes: number }>(
       `/saas/workspaces/${encodeURIComponent(organizationId)}/logo`,
       {
         method: 'POST',
@@ -1023,10 +1170,13 @@ export const api = {
       },
       'Failed to upload company logo'
     );
+    cachedWorkspaceConfigs.delete(organizationId);
+    cachedPublicTenantBrandings.clear();
+    return res;
   },
 
   async deleteWorkspaceLogo(organizationId: string) {
-    return request<{ success: boolean; hasLogo: boolean }>(
+    const res = await request<{ success: boolean; hasLogo: boolean }>(
       `/saas/workspaces/${encodeURIComponent(organizationId)}/logo`,
       {
         method: 'DELETE',
@@ -1034,40 +1184,81 @@ export const api = {
       },
       'Failed to remove company logo'
     );
+    cachedWorkspaceConfigs.delete(organizationId);
+    cachedPublicTenantBrandings.clear();
+    return res;
   },
 
   async fetchWorkspaceLogoBlobUrl(organizationId: string): Promise<string | null> {
-    try {
-      const res = await fetch(`${API_BASE}/saas/workspaces/${encodeURIComponent(organizationId)}/logo`, {
-        headers: getCrmHeaders(),
-      });
-      if (!res.ok) return null;
-      const blob = await res.blob();
-      return URL.createObjectURL(blob);
-    } catch {
-      return null;
-    }
+    const dedupeKey = `${getCurrentAuthScopeKey()}|logo|${organizationId}`;
+    const existing = inFlightLogoRequests.get(dedupeKey);
+    if (existing) return existing;
+
+    const promise = (async () => {
+      try {
+        const res = await fetch(`${API_BASE}/saas/workspaces/${encodeURIComponent(organizationId)}/logo`, {
+          headers: getCrmHeaders(),
+          credentials: 'include',
+          cache: 'no-store',
+        });
+        if (!res.ok) return null;
+        const blob = await res.blob();
+        return URL.createObjectURL(blob);
+      } catch {
+        return null;
+      }
+    })().finally(() => {
+      inFlightLogoRequests.delete(dedupeKey);
+    });
+    inFlightLogoRequests.set(dedupeKey, promise);
+    return promise;
   },
 
-  async getSaasWorkspaces(): Promise<OrganizationSummary[]> {
+  async getSaasWorkspaces(forceRefresh = false): Promise<OrganizationSummary[]> {
+    const scopeKey = getCurrentAuthScopeKey();
+    if (
+      !forceRefresh &&
+      cachedWorkspacesMeta &&
+      cachedWorkspacesMeta.scopeKey.split('|')[0] === scopeKey.split('|')[0] &&
+      cachedWorkspacesMeta.expiresAt > Date.now()
+    ) {
+      return cachedWorkspacesMeta.value;
+    }
     const data = await request<{ success: boolean; organizations: OrganizationSummary[] }>(
       '/saas/workspaces',
       { headers: getCrmHeaders() },
       'Failed to load workspaces'
     );
-    return data.organizations || [];
+    const list = data.organizations || [];
+    cachedWorkspacesMeta = {
+      value: list,
+      expiresAt: Date.now() + WORKSPACE_META_CACHE_TTL_MS,
+      scopeKey,
+    };
+    return list;
   },
 
-  async getWorkspaceConfig(organizationId: string) {
-    return request<{ success: boolean; organization: any; settings: any; applicationProfile?: any; tenantContext: any }>(
+  async getWorkspaceConfig(organizationId: string, forceRefresh = false) {
+    const scopeKey = getCurrentAuthScopeKey();
+    const cached = cachedWorkspaceConfigs.get(organizationId);
+    if (!forceRefresh && cached && cached.scopeKey === scopeKey && cached.expiresAt > Date.now()) {
+      return cached.value;
+    }
+    const data = await request<{ success: boolean; organization: any; settings: any; applicationProfile?: any; tenantContext: any }>(
       `/saas/workspaces/${encodeURIComponent(organizationId)}/config`,
       { headers: getCrmHeaders() },
       'Failed to load workspace settings'
     );
+    cachedWorkspaceConfigs.set(organizationId, {
+      value: data,
+      expiresAt: Date.now() + WORKSPACE_META_CACHE_TTL_MS,
+      scopeKey,
+    });
+    return data;
   },
 
   async updateWorkspaceConfig(organizationId: string, payload: Record<string, unknown>) {
-    return request<{ success: boolean }>(
+    const res = await request<{ success: boolean }>(
       `/saas/workspaces/${encodeURIComponent(organizationId)}/config`,
       {
         method: 'PATCH',
@@ -1076,6 +1267,10 @@ export const api = {
       },
       'Failed to update workspace settings'
     );
+    cachedWorkspaceConfigs.delete(organizationId);
+    cachedWorkspacesMeta = null;
+    cachedPublicTenantBrandings.clear();
+    return res;
   },
 
   async submitPublicContact(payload: {
@@ -1106,7 +1301,7 @@ export const api = {
   },
 
   async acceptInvitation(token: string) {
-    return request<{ success: boolean; organizationId: string; roleKeys: string[]; organizations: OrganizationSummary[] }>(
+    const res = await request<{ success: boolean; organizationId: string; roleKeys: string[]; organizations: OrganizationSummary[] }>(
       '/saas/invitations/accept',
       {
         method: 'POST',
@@ -1115,6 +1310,8 @@ export const api = {
       },
       'Failed to accept invitation'
     );
+    invalidateWorkspaceBootstrapCache();
+    return res;
   },
 
   async listWorkspaceInvitations(organizationId: string) {
@@ -3390,12 +3587,23 @@ export const api = {
     );
   },
   // Passwordless Customer Personal Space Interactive APIs (/api/r/:token/* OR cookie-backed /api/public/space-session/:orgSlug/*)
-  async getPublicTenantBranding(orgSlug: string) {
-    return request<{ success: boolean; branding: any }>(
+  async getPublicTenantBranding(orgSlug: string, forceRefresh = false) {
+    const slugKey = String(orgSlug || '').trim().toLowerCase();
+    const cached = cachedPublicTenantBrandings.get(slugKey);
+    if (!forceRefresh && cached && cached.expiresAt > Date.now()) {
+      return cached.value;
+    }
+    const res = await request<{ success: boolean; branding: any }>(
       `/public/tenants/${encodeURIComponent(orgSlug)}/branding`,
       {},
       'Unable to load company branding.'
     );
+    cachedPublicTenantBrandings.set(slugKey, {
+      value: res,
+      expiresAt: Date.now() + PUBLIC_BRANDING_CACHE_TTL_MS,
+      scopeKey: slugKey,
+    });
+    return res;
   },
   async exchangeRelationshipTokenForSession(token: string, deviceLabel?: string | null) {
     return request<{

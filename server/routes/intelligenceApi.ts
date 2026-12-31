@@ -1,7 +1,7 @@
 import { Response, Router } from 'express';
 import { z } from 'zod';
 import { authenticateToken, AuthRequest } from '../middleware/auth.ts';
-import { validateBody } from '../middleware/security.ts';
+import { rateLimit, validateBody } from '../middleware/security.ts';
 import { intelligenceRepository } from '../repositories/intelligenceRepository.ts';
 import { excelReportService, ExcelReportType, SUPPORTED_EXCEL_REPORT_TYPES } from '../services/intelligence/excelReportService.ts';
 import { listAuthorizedMetrics } from '../services/intelligence/metricRegistry.ts';
@@ -113,7 +113,12 @@ const recordFeedbackSchema = z.object({
 
 export const intelligenceRouter = Router();
 
-intelligenceRouter.get('/overview', authenticateToken, withSaasTenant('org:read'), async (req: AuthRequest, res: Response) => {
+intelligenceRouter.get(
+  '/overview',
+  authenticateToken,
+  withSaasTenant('org:read'),
+  rateLimit('analytics_read', Number(process.env.ANALYTICS_RATE_LIMIT || 120), 60_000, { keyStrategy: 'user_or_tenant' }),
+  async (req: AuthRequest, res: Response) => {
   try {
     const overview = await intelligenceRepository.getIntelligenceOverview(req.tenantContext!);
     res.json({ success: true, overview });
@@ -367,7 +372,12 @@ intelligenceRouter.get('/business-pulse', authenticateToken, withSaasTenant('org
   }
 });
 
-intelligenceRouter.get('/analytics/series', authenticateToken, withSaasTenant('org:read'), async (req: AuthRequest, res: Response) => {
+intelligenceRouter.get(
+  '/analytics/series',
+  authenticateToken,
+  withSaasTenant('org:read'),
+  rateLimit('analytics_read', Number(process.env.ANALYTICS_RATE_LIMIT || 120), 60_000, { keyStrategy: 'user_or_tenant' }),
+  async (req: AuthRequest, res: Response) => {
   try {
     const series = await universalBusinessInsightsService.getAdvancedAnalyticsSeries(req.tenantContext!, {
       days: req.query.days ? Number(req.query.days) : undefined,
@@ -440,7 +450,12 @@ intelligenceRouter.get('/forecast', authenticateToken, withSaasTenant('projects:
   }
 });
 
-intelligenceRouter.get('/reports/export', authenticateToken, withSaasTenant('projects:read'), async (req: AuthRequest, res: Response) => {
+intelligenceRouter.get(
+  '/reports/export',
+  authenticateToken,
+  withSaasTenant('projects:read'),
+  rateLimit('analytics_export', Number(process.env.ANALYTICS_EXPORT_RATE_LIMIT || 30), 60_000, { keyStrategy: 'user_or_tenant' }),
+  async (req: AuthRequest, res: Response) => {
   try {
     const rawType = String(req.query.type || 'SALES_PERFORMANCE').trim().toUpperCase() as ExcelReportType;
     if (!SUPPORTED_EXCEL_REPORT_TYPES.includes(rawType)) {

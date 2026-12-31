@@ -142,12 +142,12 @@ export const NotificationsCenterWorkspace: React.FC<NotificationsCenterWorkspace
       } else if (res.deliveredDevices > 0) {
         setFeedback({
           ok: true,
-          text: `Encrypted Web Push delivered to ${res.deliveredDevices} of ${res.totalDevices} registered browser device(s).`,
+          text: `Encrypted Web Push accepted by the push service for ${res.deliveredDevices} of ${res.totalDevices} registered browser device(s). Actual OS banner visibility depends on browser and device notification settings.`,
         });
       } else {
         setFeedback({
           ok: false,
-          text: `Push attempted on ${res.totalDevices} device(s), 0 delivered (${res.expiredDevices} expired, ${res.failedDevices} failed). Inspect diagnostics below.`,
+          text: `Push attempted on ${res.totalDevices} device(s), 0 accepted (${res.expiredDevices} expired, ${res.failedDevices} failed). Inspect diagnostics below.`,
         });
       }
       await loadAll();
@@ -315,13 +315,20 @@ export const NotificationsCenterWorkspace: React.FC<NotificationsCenterWorkspace
               <ShieldCheck size={14} /> Real Server Dispatch Telemetry (RFC 8291 aes128gcm)
             </div>
             <div>
-              Targeted: <strong>{testReport.totalDevices}</strong> · Delivered: <strong style={{ color: '#34d399' }}>{testReport.deliveredDevices}</strong> · Expired Cleaned: <strong>{testReport.expiredDevices}</strong> · Failed: <strong style={{ color: testReport.failedDevices > 0 ? '#f87171' : '#94a3b8' }}>{testReport.failedDevices}</strong>
+              Targeted: <strong>{testReport.totalDevices}</strong> · Provider Accepted: <strong style={{ color: '#34d399' }}>{testReport.deliveredDevices}</strong> · Expired Cleaned: <strong>{testReport.expiredDevices}</strong> · Failed: <strong style={{ color: testReport.failedDevices > 0 ? '#f87171' : '#94a3b8' }}>{testReport.failedDevices}</strong>
             </div>
             {Array.isArray(testReport.results) && testReport.results.length > 0 && (
               <ul style={{ margin: '0.4rem 0 0 1.1rem', padding: 0, fontSize: '0.75rem' }}>
                 {testReport.results.map((r: any, idx: number) => (
                   <li key={idx}>
-                    {r.deviceLabel || 'Browser'} — <strong>{r.delivered ? 'HTTP 201 Delivered' : r.expired ? '410 Expired (Removed)' : `Failed (${r.httpStatus || r.error})`}</strong>
+                    {r.deviceLabel || 'Browser'} —{' '}
+                    <strong>
+                      {r.status === 'ACCEPTED_BY_PUSH_SERVICE'
+                        ? 'Accepted by Push Service (awaiting OS display)'
+                        : r.status === 'EXPIRED'
+                          ? '410 Expired (Removed)'
+                          : `Failed (${r.errorCode || r.errorMessage || 'Provider rejected'})`}
+                    </strong>
                   </li>
                 ))}
               </ul>

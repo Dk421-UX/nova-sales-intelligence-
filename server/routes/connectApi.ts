@@ -78,9 +78,9 @@ export const connectRouter = Router();
 // Single-use 30-second WebSocket handshake ticket (prevents JWT exposure in WS URL query strings)
 connectRouter.post(
   '/ws-ticket',
-  rateLimit('connect_ws_ticket', 60, 60_000),
   authenticateToken,
   withSaasTenant('org:read'),
+  rateLimit('connect_ws_ticket', 60, 60_000, { keyStrategy: 'user_or_tenant' }),
   (req: AuthRequest, res: Response) => {
     try {
       const ctx = req.tenantContext!;
@@ -172,9 +172,9 @@ connectRouter.get('/conversations/:id', authenticateToken, withSaasTenant('org:r
 // Send Customer-Facing PUBLIC Reply (requires properties:write — VIEWER denied!)
 connectRouter.post(
   '/conversations/:id/reply',
-  rateLimit('connect_reply', 60, 60_000),
   authenticateToken,
   withSaasTenant('properties:write'),
+  rateLimit('connect_reply', 60, 60_000, { keyStrategy: 'user_or_tenant' }),
   validateBody(messageBodySchema),
   async (req: AuthRequest, res: Response) => {
     try {
@@ -194,9 +194,9 @@ connectRouter.post(
 // Add Staff-Only INTERNAL_NOTE (NEVER exposed to customer portal!)
 connectRouter.post(
   '/conversations/:id/internal-notes',
-  rateLimit('connect_note', 60, 60_000),
   authenticateToken,
   withSaasTenant('properties:write'),
+  rateLimit('connect_note', 60, 60_000, { keyStrategy: 'user_or_tenant' }),
   validateBody(messageBodySchema),
   async (req: AuthRequest, res: Response) => {
     try {
@@ -267,9 +267,9 @@ connectRouter.get(
 // Upload Staff Attachment to Conversation (PUBLIC or INTERNAL_NOTE visibility)
 connectRouter.post(
   '/conversations/:id/attachments',
-  rateLimit('connect_upload', 30, 60_000),
   authenticateToken,
   withSaasTenant('properties:write'),
+  rateLimit('connect_upload', 30, 60_000, { keyStrategy: 'user_or_tenant' }),
   staffAttachmentUpload.single('file'),
   async (req: AuthRequest, res: Response) => {
     try {
@@ -388,7 +388,7 @@ connectRouter.get('/team-channels/:channelId/messages', authenticateToken, withS
   }
 });
 
-connectRouter.post('/team-channels/:channelId/messages', rateLimit('team_msg', 60, 60_000), authenticateToken, withSaasTenant('properties:write'), validateBody(teamMsgSchema), async (req: AuthRequest, res: Response) => {
+connectRouter.post('/team-channels/:channelId/messages', authenticateToken, withSaasTenant('properties:write'), rateLimit('team_msg', 60, 60_000, { keyStrategy: 'user_or_tenant' }), validateBody(teamMsgSchema), async (req: AuthRequest, res: Response) => {
   try {
     const message = await teamAndNotificationRepository.postTeamMessage(
       req.tenantContext!,
@@ -456,7 +456,7 @@ connectRouter.patch('/notification-preferences', authenticateToken, withSaasTena
   }
 });
 
-connectRouter.post('/email/test-connection', rateLimit('smtp_test', 10, 60_000), authenticateToken, withSaasTenant('org:manage'), async (req: AuthRequest, res: Response) => {
+connectRouter.post('/email/test-connection', authenticateToken, withSaasTenant('org:manage'), rateLimit('smtp_test', 10, 60_000, { keyStrategy: 'user_or_tenant' }), async (req: AuthRequest, res: Response) => {
   try {
     const result = await transactionalEmailService.testSmtpConnection(req.tenantContext!.organizationId);
     res.json({ success: true, ...result });
@@ -505,7 +505,7 @@ const privacyAnonymizeSchema = z.object({
   confirmed: z.boolean(),
 }).strict();
 
-connectRouter.post('/conversations/:id/ai-analyze', rateLimit('connect_ai', 30, 60_000), authenticateToken, withSaasTenant('org:read'), async (req: AuthRequest, res: Response) => {
+connectRouter.post('/conversations/:id/ai-analyze', authenticateToken, withSaasTenant('org:read'), rateLimit('connect_ai', 30, 60_000, { keyStrategy: 'user_or_tenant' }), async (req: AuthRequest, res: Response) => {
   try {
     const suggestion = await connectIntelligenceService.analyzeConversationAndDraft(req.tenantContext!, String(req.params.id));
     res.status(201).json({ success: true, suggestion });

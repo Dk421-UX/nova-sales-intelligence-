@@ -7,6 +7,7 @@ import { PublishBar } from '../components/CRM/PublishBar.tsx';
 import {
   mapPrimaryNavToSection,
   mapSectionToPrimaryNav,
+  parseAppLocation,
   PrimaryNavKey,
   WorkspaceSectionKey,
 } from '../utils/appRouter.ts';
@@ -236,7 +237,6 @@ export const CrmDashboardView: React.FC<CrmDashboardViewProps> = ({
   useEffect(() => {
     let active = true;
     if (!selectedOrganizationId) {
-      setCompanyLogoUrl(null);
       setUnreadNotificationsCount(0);
       return;
     }
@@ -246,6 +246,23 @@ export const CrmDashboardView: React.FC<CrmDashboardViewProps> = ({
         if (active) setUnreadNotificationsCount(Number(r.unreadCount || 0));
       })
       .catch(() => {});
+    return () => {
+      active = false;
+    };
+  }, [selectedOrganizationId]);
+
+  // Fetch company logo ONLY when workspaceConfig confirms a custom logo exists
+  // (avoids guaranteed 404 requests on every workspace load for companies without a logo).
+  useEffect(() => {
+    let active = true;
+    const hasLogo = Boolean(workspaceConfig?.settings?.hasLogo);
+    if (!selectedOrganizationId || !hasLogo) {
+      setCompanyLogoUrl(prev => {
+        if (prev) URL.revokeObjectURL(prev);
+        return null;
+      });
+      return;
+    }
     api.fetchWorkspaceLogoBlobUrl(selectedOrganizationId).then(url => {
       if (!active) {
         if (url) URL.revokeObjectURL(url);
@@ -256,8 +273,10 @@ export const CrmDashboardView: React.FC<CrmDashboardViewProps> = ({
         return url;
       });
     });
-    return () => { active = false; };
-  }, [selectedOrganizationId]);
+    return () => {
+      active = false;
+    };
+  }, [selectedOrganizationId, workspaceConfig?.settings?.hasLogo]);
 
   // Listen for Service Worker Web Push events (sound coordination + badge refresh + subscription renewal)
   useEffect(() => {
@@ -273,6 +292,22 @@ export const CrmDashboardView: React.FC<CrmDashboardViewProps> = ({
           .getStaffUnreadNotificationCount()
           .then(r => setUnreadNotificationsCount(Number(r.unreadCount || 0)))
           .catch(() => {});
+      } else if (msg.type === 'VIYAAN_NOTIFICATION_CLICKED' && typeof msg.url === 'string') {
+        try {
+          const parsedUrl = new URL(msg.url, window.location.origin);
+          if (parsedUrl.origin === window.location.origin) {
+            const parsedRoute = parseAppLocation({
+              pathname: parsedUrl.pathname,
+              search: parsedUrl.search,
+              hash: parsedUrl.hash,
+            });
+            if (parsedRoute.view === 'crm' && parsedRoute.organizationId === selectedOrganizationId) {
+              setActiveTab(parsedRoute.section);
+              if (parsedRoute.projectId) setSelectedProjectId(parsedRoute.projectId);
+              onRouteChange?.(parsedRoute.organizationId, parsedRoute.section, parsedRoute.projectId);
+            }
+          }
+        } catch {}
       } else if (msg.type === 'VIYAAN_PUSH_SUBSCRIPTION_CHANGED' && msg.subscription?.endpoint) {
         api
           .subscribeStaffPush({
@@ -285,7 +320,7 @@ export const CrmDashboardView: React.FC<CrmDashboardViewProps> = ({
     };
     navigator.serviceWorker.addEventListener('message', onSwMessage);
     return () => navigator.serviceWorker.removeEventListener('message', onSwMessage);
-  }, []);
+  }, [selectedOrganizationId, onRouteChange]);
 
   // Lazy-load the 7-endpoint project inventory bundle ONLY when viewing the Properties workspace
   // (prevents 7 unnecessary API calls during initial Overview / Customers dashboard login).

@@ -3,7 +3,10 @@ import { getPostgresHealth, isPostgresEnabled } from '../db/postgres/index.ts';
 import { diagnoseSupabaseConfiguration, getSupabase, getSupabaseAdmin, isSupabaseConfigured } from '../db/supabaseClient.ts';
 import { checkStorageHealth, StorageHealthReport } from './storageService.ts';
 import { isMasterEncryptionKeyConfigured } from './communications/providers/credentialVault.ts';
+import { getRuntimeVapidKeys } from './communications/webPushService.ts';
+import { getFcmRuntimeStatus } from './communications/fcmPushService.ts';
 import { getWorkerHealthMetricsAsync, isInProcessCommWorkerRunning, WorkerOperationalStatus } from '../workers/commWorker.ts';
+import { getAllTenantCacheStats, TenantCacheStats } from '../utils/tenantCache.ts';
 import { config } from '../config.ts';
 
 export interface HealthReport {
@@ -46,10 +49,51 @@ export interface HealthReport {
     onDemandFallbackAvailable: boolean;
     diagnosticMessage: string | null;
   };
+  notifications: {
+    vapidConfiguredViaEnv: boolean;
+    vapidProductionReady: boolean;
+    fcmConfigured: boolean;
+    fcmReady: boolean;
+    activeTransports: Array<'FCM' | 'VAPID'>;
+  };
+  caches: Record<string, TenantCacheStats>;
+  runtime: {
+    uptimeSeconds: number;
+    rssMb: number;
+    heapUsedMb: number;
+    heapTotalMb: number;
+    nodeVersion: string;
+  };
   officialWebsite: {
     url: string;
     configured: boolean;
     brandingReady: boolean;
+  };
+}
+
+function getNotificationReadinessSummary() {
+  const vapid = getRuntimeVapidKeys();
+  const fcm = getFcmRuntimeStatus();
+  const activeTransports: Array<'FCM' | 'VAPID'> = [];
+  if (fcm.productionReady) activeTransports.push('FCM');
+  if (vapid.productionReady) activeTransports.push('VAPID');
+  return {
+    vapidConfiguredViaEnv: Boolean(vapid.configuredViaEnv),
+    vapidProductionReady: Boolean(vapid.productionReady),
+    fcmConfigured: Boolean(fcm.configured),
+    fcmReady: Boolean(fcm.productionReady),
+    activeTransports,
+  };
+}
+
+function getRuntimeResourceSummary() {
+  const mem = process.memoryUsage();
+  return {
+    uptimeSeconds: Math.round(process.uptime()),
+    rssMb: Math.round((mem.rss / 1024 / 1024) * 10) / 10,
+    heapUsedMb: Math.round((mem.heapUsed / 1024 / 1024) * 10) / 10,
+    heapTotalMb: Math.round((mem.heapTotal / 1024 / 1024) * 10) / 10,
+    nodeVersion: process.version,
   };
 }
 
@@ -113,6 +157,9 @@ export async function getSystemHealth(): Promise<HealthReport> {
         onDemandFallbackAvailable: workerMetrics?.onDemandFallbackAvailable ?? process.env.COMM_DISABLE_ONDEMAND_FALLBACK !== 'true',
         diagnosticMessage: workerMetrics?.diagnosticMessage ?? null,
       },
+      notifications: getNotificationReadinessSummary(),
+      caches: getAllTenantCacheStats(),
+      runtime: getRuntimeResourceSummary(),
       officialWebsite: {
         url: config.officialWebsiteUrl,
         configured: Boolean(config.officialWebsiteUrl),
@@ -185,7 +232,8 @@ export async function getSystemHealth(): Promise<HealthReport> {
     database: {
       provider: isSupabaseActive ? 'SUPABASE' : 'SQLITE',
       connected: dbConnected && (isProd ? supabaseReachable : true),
-      error: dbError,
+      diagnosticCode: dbConnected ? undefined : 'DATABASE_ERROR',
+      error: dbConnected ? undefined : (isProd ? 'DATABASE_ERROR' : dbError),
       supabaseConfigured: isSupabaseConfigured(),
       supabaseReachable,
       supabaseTablesReady,
@@ -220,6 +268,9 @@ export async function getSystemHealth(): Promise<HealthReport> {
       onDemandFallbackAvailable: workerMetrics?.onDemandFallbackAvailable ?? process.env.COMM_DISABLE_ONDEMAND_FALLBACK !== 'true',
       diagnosticMessage: workerMetrics?.diagnosticMessage ?? null,
     },
+    notifications: getNotificationReadinessSummary(),
+    caches: getAllTenantCacheStats(),
+    runtime: getRuntimeResourceSummary(),
     officialWebsite: {
       url: config.officialWebsiteUrl,
       configured: Boolean(config.officialWebsiteUrl),

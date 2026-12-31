@@ -1,7 +1,10 @@
+import crypto from 'crypto';
 import { Router, Request, Response, NextFunction } from 'express';
 import { z } from 'zod';
 import { config } from '../config.ts';
 import { rateLimit, validateBody } from '../middleware/security.ts';
+import { resolveCanonicalFrontendOrigin } from '../services/communications/notificationDestinationPolicy.ts';
+import { isBackendServiceOrigin } from '../services/relationship/publicUrlPolicy.ts';
 import { getAllProjects, getProjectBySlug, getProjectLayout, getProjectBuildings } from '../services/projectService.ts';
 import { getProperties, getPropertyById, compareProperties } from '../services/propertyService.ts';
 import { officialWebsiteService } from '../services/officialWebsiteService.ts';
@@ -148,6 +151,106 @@ publicRouter.post(
   }
 );
 
+function isBrowserHtmlNavigation(req: Request): boolean {
+  const accept = String(req.headers.accept || '').toLowerCase();
+  const fetchMode = String(req.headers['sec-fetch-mode'] || '').toLowerCase();
+  const fetchDest = String(req.headers['sec-fetch-dest'] || '').toLowerCase();
+  if (accept.includes('application/json') && !accept.includes('text/html')) {
+    return false;
+  }
+  return accept.includes('text/html') || fetchMode === 'navigate' || fetchDest === 'document';
+}
+
+function escapeRecoveryHtml(raw: string): string {
+  return String(raw || '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
+function buildPushOpenFrontendUrl(req: Request, safeRelativePath: string): string {
+  const cleanRel = safeRelativePath.startsWith('/') && !safeRelativePath.startsWith('//') ? safeRelativePath : '/';
+  const canonicalOrigin = resolveCanonicalFrontendOrigin();
+  const reqHost = String(req.get('host') || req.hostname || '').trim();
+  if (canonicalOrigin && reqHost && isBackendServiceOrigin(reqHost)) {
+    return `${canonicalOrigin}${cleanRel}`;
+  }
+  return cleanRel;
+}
+
+function renderPushOpenRecoveryHtml(input: {
+  title: string;
+  message: string;
+  actionLabel: string;
+  actionHref: string;
+}): string {
+  const safeTitle = escapeRecoveryHtml(input.title);
+  const safeMsg = escapeRecoveryHtml(input.message);
+  const safeBtn = escapeRecoveryHtml(input.actionLabel);
+  const safeHref = escapeRecoveryHtml(input.actionHref);
+  return `<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta name="robots" content="noindex, nofollow" />
+  <title>${safeTitle}</title>
+  <style>
+    body{margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;background:#070b14;color:#f8fafc;font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif;padding:20px}
+    .card{max-width:440px;width:100%;background:#0f172a;border:1px solid rgba(148,163,184,0.22);border-radius:16px;padding:28px;box-shadow:0 20px 50px rgba(0,0,0,0.45)}
+    h1{margin:0 0 10px;font-size:1.25rem;color:#fff}
+    p{margin:0 0 22px;font-size:0.94rem;line-height:1.55;color:#cbd5e1}
+    a.btn{display:inline-block;padding:11px 18px;border-radius:10px;background:#d4af37;color:#0a0d12;font-weight:700;text-decoration:none;font-size:0.92rem}
+    .foot{margin-top:18px;font-size:0.75rem;color:#64748b}
+  </style>
+</head>
+<body>
+  <main class="card">
+    <h1>${safeTitle}</h1>
+    <p>${safeMsg}</p>
+    <a class="btn" href="${safeHref}">${safeBtn}</a>
+    <div class="foot">Powered by VIYAAN AI</div>
+  </main>
+</body>
+</html>`;
+}
+
+function sendPushOpenError(
+  req: Request,
+  res: Response,
+  opts: {
+    status: number;
+    code: string;
+    error: string;
+    htmlTitle: string;
+    htmlMessage: string;
+    recoveryPath?: string;
+    actionLabel?: string;
+  }
+) {
+  if (isBrowserHtmlNavigation(req)) {
+    const recoveryHref = buildPushOpenFrontendUrl(req, opts.recoveryPath || '/');
+    res.setHeader('Content-Type', 'text/html; charset=utf-8');
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Content-Security-Policy', "default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'");
+    return res.status(opts.status).send(
+      renderPushOpenRecoveryHtml({
+        title: opts.htmlTitle,
+        message: opts.htmlMessage,
+        actionLabel: opts.actionLabel || 'Open Application',
+        actionHref: recoveryHref,
+      })
+    );
+  }
+  return res.status(opts.status).json({
+    success: false,
+    code: opts.code,
+    error: opts.error,
+  });
+}
+
 // Zero-token-leak Customer Push Notification Deep-Link Launcher (`GET /api/public/push-open?t=<signedToken>`)
 // Mounted before resolvePublicWorkspace so Android/desktop notification clicks securely resolve the
 // customer's active Relationship Space server-side WITHOUT ever putting raw `/r/<token>` credentials
@@ -162,17 +265,25 @@ publicRouter.get(
 
     const rawToken = typeof req.query.t === 'string' ? req.query.t.trim() : '';
     if (!rawToken) {
-      return res.status(400).json({ success: false, code: 'MISSING_LAUNCH_TOKEN', error: 'Missing notification link token.' });
+      return sendPushOpenError(req, res, {
+        status: 400,
+        code: 'MISSING_LAUNCH_TOKEN',
+        error: 'Missing notification link token.',
+        htmlTitle: 'Notification Link Incomplete',
+        htmlMessage: 'This notification link is missing required verification details. Please open your Customer Space directly using the personal link shared by your company.',
+      });
     }
 
     try {
       const { verifyPushLaunchToken } = await import('../services/communications/webPushService.ts');
       const verified = verifyPushLaunchToken(rawToken);
       if (!verified.valid) {
-        return res.status(401).json({
-          success: false,
+        return sendPushOpenError(req, res, {
+          status: 401,
           code: verified.reason || 'INVALID_LAUNCH_TOKEN',
           error: 'This notification link is invalid or has expired.',
+          htmlTitle: 'Notification Link Expired',
+          htmlMessage: 'For your security, notification deep links expire automatically. Open your personal Customer Space link or installed company app to view your latest updates.',
         });
       }
 
@@ -183,13 +294,15 @@ publicRouter.get(
       // Fail-closed authorization check: customer MUST be active (not deleted/merged) and
       // MUST already possess an ACTIVE Relationship Space & ACTIVE token (never reactivate revoked spaces).
       let isActiveSpace = false;
+      let orgSlug: string | null = null;
       if (isPostgresEnabled()) {
-        isActiveSpace = await withPostgresTransaction(
+        const check = await withPostgresTransaction(
           { readOnly: true, tenantContext: { source: 'system', organizationId } },
           async pg => {
-            const r = await pg.query<{ ok: number }>(
-              `SELECT 1 AS ok
+            const r = await pg.query<{ ok: number; org_slug: string | null }>(
+              `SELECT 1 AS ok, o.slug AS org_slug
                FROM customers c
+               JOIN organizations o ON o.id = c.organization_id
                JOIN customer_relationship_spaces s
                  ON s.organization_id = c.organization_id AND s.customer_id = c.id AND s.status = 'ACTIVE'
                JOIN relationship_space_tokens t
@@ -201,14 +314,17 @@ publicRouter.get(
                LIMIT 1`,
               [organizationId, customerId]
             );
-            return Boolean(r.rows[0]);
+            return r.rows[0] || null;
           }
         );
+        isActiveSpace = Boolean(check?.ok);
+        orgSlug = check?.org_slug ? String(check.org_slug).trim() : null;
       } else {
         const row = getDb()
           .prepare(
-            `SELECT 1 AS ok
+            `SELECT 1 AS ok, o.slug AS org_slug
              FROM customers c
+             LEFT JOIN saas_organizations o ON o.id = c.organization_id
              JOIN customer_relationship_spaces s
                ON s.organization_id = c.organization_id AND s.customer_id = c.id AND s.status = 'ACTIVE'
              JOIN relationship_space_tokens t
@@ -219,20 +335,25 @@ publicRouter.get(
                AND COALESCE(UPPER(c.customer_status), 'ACTIVE') NOT IN ('DELETED', 'MERGED')
              LIMIT 1`
           )
-          .get(organizationId, customerId);
-        isActiveSpace = Boolean(row);
+          .get(organizationId, customerId) as { ok?: number; org_slug?: string | null } | undefined;
+        isActiveSpace = Boolean(row?.ok);
+        orgSlug = row?.org_slug ? String(row.org_slug).trim() : null;
       }
 
       if (!isActiveSpace) {
-        return res.status(404).json({
-          success: false,
+        return sendPushOpenError(req, res, {
+          status: 404,
           code: 'RELATIONSHIP_SPACE_UNAVAILABLE',
           error: 'This customer Relationship Space is no longer active.',
+          htmlTitle: 'Customer Space Access Updated',
+          htmlMessage: 'Your previous access link is no longer active or has been revoked. Please contact the company to receive your updated personal Customer Space link.',
         });
       }
 
       const { relationshipSpaceService } = await import('../services/relationship/relationshipSpaceService.ts');
       const sysUid = '00000000-0000-4000-8000-000000000001';
+      // CRITICAL: PostgreSQL validateTenantContext() enforces strict UUID format on requestId.
+      // Using crypto.randomUUID() prevents HTTP 500 PUSH_OPEN_ERROR crashes on PostgreSQL production.
       const systemCtx = {
         source: 'staff' as const,
         organizationId,
@@ -241,7 +362,7 @@ publicRouter.get(
         membershipVersion: 1,
         roleKeys: ['SYSTEM_PUSH_LAUNCHER'] as readonly string[],
         permissions: ['org:read'] as any,
-        requestId: `push_open_${Date.now()}`,
+        requestId: crypto.randomUUID(),
       };
 
       const linkRes = await relationshipSpaceService.issueShortShareLink(systemCtx, {
@@ -250,18 +371,36 @@ publicRouter.get(
       });
       const shortPath = String(linkRes.shortRelationshipPath || '').trim();
       if (!shortPath.startsWith('/r/') || shortPath.startsWith('//')) {
-        return res.status(404).json({
-          success: false,
+        return sendPushOpenError(req, res, {
+          status: 404,
           code: 'RELATIONSHIP_SPACE_UNAVAILABLE',
           error: 'Unable to resolve customer Relationship Space.',
+          htmlTitle: 'Customer Space Unavailable',
+          htmlMessage: 'We could not open your Customer Space from this notification right now. Please reopen your personal link shared by the company.',
+          recoveryPath: orgSlug ? `/s/${encodeURIComponent(orgSlug)}` : '/',
+          actionLabel: orgSlug ? 'Open Customer Space' : 'Open Application',
         });
       }
 
-      const queryPart = updateId ? `?update=${encodeURIComponent(updateId)}` : '';
+      const queryParams = new URLSearchParams();
+      if (updateId) queryParams.set('update', updateId);
+      if (section) queryParams.set('section', section);
+      const queryPart = queryParams.toString() ? `?${queryParams.toString()}` : '';
       const hashPart = section ? `#${section}` : '';
-      return res.redirect(302, `${shortPath}${queryPart}${hashPart}`);
-    } catch {
-      return res.status(500).json({ success: false, code: 'PUSH_OPEN_ERROR', error: 'Unable to open notification destination.' });
+      const relativeTarget = `${shortPath}${queryPart}${hashPart}`;
+      const redirectTarget = buildPushOpenFrontendUrl(req, relativeTarget);
+      return res.redirect(302, redirectTarget);
+    } catch (err: any) {
+      console.error('[Public Push Open Error]', {
+        message: err instanceof Error ? err.message.slice(0, 180) : 'unknown error',
+      });
+      return sendPushOpenError(req, res, {
+        status: 500,
+        code: 'PUSH_OPEN_ERROR',
+        error: 'Unable to open notification destination.',
+        htmlTitle: 'Unable to Open Notification',
+        htmlMessage: 'We could not open your notification destination right now. Please tap below to open the application or try again in a moment.',
+      });
     }
   }
 );
@@ -290,8 +429,11 @@ publicRouter.get(
 );
 
 // Multi-tenant public branding, dynamic PWA manifest, initial HTML shell & HttpOnly customer device sessions
+// (each route enforces its own endpoint-specific / session-scoped limiter without overlapping outer caps)
 publicRouter.use(tenantPwaPublicRouter);
 
+// Public storefront catalog endpoints share one dedicated storefront IP limiter
+publicRouter.use(rateLimit('public_storefront', Number(process.env.PUBLIC_RATE_LIMIT || 180), 60_000, { keyStrategy: 'ip' }));
 publicRouter.use(resolvePublicWorkspace);
 
 // 0. Public storefront brand metadata (safe public fields only; zero employee/private data)
@@ -500,7 +642,10 @@ publicRouter.post('/enquiries', rateLimit('public_enquiries', 10, 15 * 60_000), 
           m.notificationIntelligenceService.emitNotification(
             {
               organizationId: req.publicContext!.organizationId,
-              userId: 'system_public_inquiry',
+              userId: '00000000-0000-4000-8000-000000000003',
+              membershipId: '00000000-0000-4000-8000-000000000003',
+              membershipVersion: 1,
+              requestId: crypto.randomUUID(),
               roleKeys: ['SYSTEM'],
               permissions: ['org:manage'],
               source: 'system',
@@ -538,7 +683,10 @@ publicRouter.post('/enquiries', rateLimit('public_enquiries', 10, 15 * 60_000), 
           m.notificationIntelligenceService.emitNotification(
             {
               organizationId: req.sqlitePublicOrgId!,
-              userId: 'system_public_inquiry',
+              userId: '00000000-0000-4000-8000-000000000003',
+              membershipId: '00000000-0000-4000-8000-000000000003',
+              membershipVersion: 1,
+              requestId: crypto.randomUUID(),
               roleKeys: ['SYSTEM'],
               permissions: ['org:manage'],
               source: 'system',

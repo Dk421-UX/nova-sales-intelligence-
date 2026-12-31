@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { AlertTriangle, Calendar, CheckCircle2, RefreshCw, Sparkles } from 'lucide-react';
 import { api } from '../../services/api.ts';
 import { WorkspaceSectionKey } from '../../utils/appRouter.ts';
@@ -9,26 +9,39 @@ interface BusinessPulsePanelProps {
 }
 
 export const BusinessPulsePanel: React.FC<BusinessPulsePanelProps> = ({ organizationId, onNavigate }) => {
+  const epochRef = useRef(0);
   const [pulse, setPulse] = useState<any | null>(null);
   const [fromDate, setFromDate] = useState('');
   const [toDate, setToDate] = useState('');
   const [loading, setLoading] = useState(true);
 
   const loadPulse = async () => {
+    if (!organizationId) return;
+    const epoch = ++epochRef.current;
     setLoading(true);
     try {
       const res = await api.getBusinessPulse({
         from: fromDate || undefined,
         to: toDate || undefined,
       });
+      if (epoch !== epochRef.current) return;
       setPulse(res.pulse || null);
+    } catch {
+      if (epoch !== epochRef.current) return;
+      setPulse(null);
     } finally {
-      setLoading(false);
+      if (epoch === epochRef.current) {
+        setLoading(false);
+      }
     }
   };
 
   useEffect(() => {
+    if (!organizationId) return;
     void loadPulse();
+    return () => {
+      epochRef.current += 1;
+    };
   }, [organizationId]);
 
   const renderSection = (title: string, items: any[], accent: string) => (

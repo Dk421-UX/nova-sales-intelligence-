@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import React, { lazy, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Plus,
   RefreshCw,
@@ -20,7 +20,11 @@ import {
   normalizePhoneForWhatsApp,
 } from '../../utils/whatsappHelper.ts';
 import { Project } from '../../types/models.ts';
-import { Customer360Panel } from './Customer360Panel.tsx';
+import { LazyBoundary } from './LazyBoundary.tsx';
+
+const Customer360Panel = lazy(() =>
+  import('./Customer360Panel.tsx').then(m => ({ default: m.Customer360Panel }))
+);
 
 const TRUST_BADGE_MAP: Record<string, { label: string; color: string; bg: string }> = {
   VERIFIED: { label: 'Verified', color: '#34d399', bg: 'rgba(16,185,129,0.14)' },
@@ -1591,9 +1595,10 @@ export const CustomerMasterWorkspace: React.FC<CustomerMasterWorkspaceProps> = (
           </div>
 
           {selectedProfile && (
-            <Customer360Panel
-              key={selectedProfile.customer.id}
-              selectedProfile={selectedProfile}
+            <LazyBoundary label="Customer 360" resetKey={selectedProfile.customer.id}>
+              <Customer360Panel
+                key={selectedProfile.customer.id}
+                selectedProfile={selectedProfile}
               profileLoading={profileLoading}
               hasPrevCustomer={hasPrevCustomer}
               hasNextCustomer={hasNextCustomer}
@@ -1723,7 +1728,8 @@ export const CustomerMasterWorkspace: React.FC<CustomerMasterWorkspaceProps> = (
               onRecordPurchase={stablePanelHandlers.onRecordPurchase}
               onSavePreferences={stablePanelHandlers.onSavePreferences}
               onAddIdentifier={stablePanelHandlers.onAddIdentifier}
-            />
+              />
+            </LazyBoundary>
           )}
         </div>
       ) : (

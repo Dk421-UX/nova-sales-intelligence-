@@ -50,6 +50,13 @@ import { applySecurityHeaders, rateLimit } from './middleware/security.ts';
 import { createCompressionMiddleware } from './middleware/compression.ts';
 import { resolveSafeFilePath } from './services/storage/fileSecurity.ts';
 import { createCorsMiddleware } from './utils/corsPolicy.ts';
+import {
+  classifyOperationalError,
+  getHttpObservabilitySnapshot,
+  logOperationalEvent,
+  recordHttpRequestMetric,
+  redactSensitiveString,
+} from './utils/observability.ts';
 import { DurableCommunicationWorker, registerInProcessCommWorker } from './workers/commWorker.ts';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -60,13 +67,33 @@ const app = express();
 app.disable('x-powered-by');
 app.use(applySecurityHeaders(config.nodeEnv === 'production'));
 
-// Structured request correlation ID middleware (never logs tokens, passwords, or message bodies)
+// Structured request correlation ID & bounded latency/error telemetry middleware
+// (never logs tokens, passwords, cookies, Authorization headers, or message bodies)
 app.use((req, res, next) => {
   const incoming = typeof req.headers['x-request-id'] === 'string' && /^[a-zA-Z0-9._-]{8,64}$/.test(req.headers['x-request-id'])
     ? req.headers['x-request-id']
     : `req_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
   res.setHeader('X-Request-Id', incoming);
   (req as any).requestId = incoming;
+  const startedAtNs = process.hrtime.bigint();
+  res.on('finish', () => {
+    const durationMs = Number(process.hrtime.bigint() - startedAtNs) / 1_000_000;
+    recordHttpRequestMetric(res.statusCode, durationMs);
+    if (res.statusCode >= 500 || durationMs >= 1000) {
+      logOperationalEvent(
+        res.statusCode >= 500 ? 'error' : 'warn',
+        res.statusCode >= 500 ? 'http.request.server_error' : 'http.request.slow',
+        {
+          requestId: incoming,
+          method: req.method,
+          path: redactSensitiveString(req.originalUrl || req.path, 200),
+          statusCode: res.statusCode,
+          durationMs: Math.round(durationMs * 10) / 10,
+          organizationId: (req as any).tenantContext?.organizationId || null,
+        }
+      );
+    }
+  });
   next();
 });
 
@@ -252,8 +279,19 @@ try {
   throw e;
 }
 
-// Dynamic Health check endpoint (Liveness)
-app.get(['/api/health', '/health', '/api/liveness', '/liveness'], async (req, res) => {
+// Fast Liveness Probe (instant 200 — confirms Express event loop is alive without blocking on DB/external dependencies)
+app.get(['/api/liveness', '/liveness'], (req, res) => {
+  res.json({
+    status: 'alive',
+    service: 'viyaan-ai-api',
+    uptimeSeconds: Math.round(process.uptime()),
+    timestamp: new Date().toISOString(),
+    requestId: (req as any).requestId || null,
+  });
+});
+
+// Comprehensive Dependency Health Endpoint (secret-free status of DB, Storage, Worker, Notifications, Realtime, Caches & HTTP metrics)
+app.get(['/api/health', '/health'], async (req, res) => {
   try {
     const health = await getSystemHealth();
     const pubOrigin = validatePublicOrigin();
@@ -265,20 +303,29 @@ app.get(['/api/health', '/health', '/api/liveness', '/liveness'], async (req, re
         mode: pubOrigin.externalShareSafe ? 'PUBLIC_HTTPS' : config.nodeEnv === 'production' ? 'UNCONFIGURED' : 'LOCAL_DEVELOPMENT',
       },
       connectRealtime: getConnectRealtimeStats(),
+      httpMetrics: getHttpObservabilitySnapshot(),
       requestId: (req as any).requestId || null,
     });
   } catch (err: any) {
-    console.error('[Health Check Error]:', err?.message || err);
+    const classified = classifyOperationalError(err, 500);
+    logOperationalEvent('error', 'health.check.failed', {
+      requestId: (req as any).requestId || null,
+      category: classified.category,
+      message: err?.message || 'Health check failed.',
+    });
     res.status(500).json({
       status: 'error',
+      code: classified.category,
       timestamp: new Date().toISOString(),
-      error: config.nodeEnv === 'production' ? 'Health check failed.' : (err?.message || 'Health check failed.')
+      requestId: (req as any).requestId || null,
+      error: config.nodeEnv === 'production' ? 'Health check failed.' : redactSensitiveString(err?.message || 'Health check failed.'),
     });
   }
 });
 
 // Explicit Database Readiness Probe (Readiness)
 app.get(['/api/ready', '/ready', '/api/readiness', '/readiness'], async (req, res) => {
+  const requestId = (req as any).requestId || null;
   if (isPostgresEnabled()) {
     const pgHealth = await getPostgresHealth({ bypassCache: true });
     if (pgHealth.healthy) {
@@ -288,6 +335,7 @@ app.get(['/api/ready', '/ready', '/api/readiness', '/readiness'], async (req, re
         latencyMs: pgHealth.latencyMs,
         roleRestricted: pgHealth.role?.isRestricted ?? true,
         timestamp: new Date().toISOString(),
+        requestId,
       });
     }
     return res.status(503).json({
@@ -295,6 +343,7 @@ app.get(['/api/ready', '/ready', '/api/readiness', '/readiness'], async (req, re
       databaseProvider: 'postgresql',
       diagnosticCode: pgHealth.diagnosticCode || 'DATABASE_ERROR',
       timestamp: new Date().toISOString(),
+      requestId,
     });
   }
   const stats = getHydrationStats();
@@ -302,29 +351,53 @@ app.get(['/api/ready', '/ready', '/api/readiness', '/readiness'], async (req, re
     return res.json({
       status: 'ready',
       hydration: stats,
-      timestamp: new Date().toISOString()
+      timestamp: new Date().toISOString(),
+      requestId,
     });
   } else {
     return res.status(503).json({
       status: 'not_ready',
       hydration: stats,
-      timestamp: new Date().toISOString()
+      timestamp: new Date().toISOString(),
+      requestId,
     });
   }
 });
 
 // Startup Readiness Gate: Guarantees full data hydration before serving customer API requests
+const sendNotReadyResponse = (
+  req: express.Request,
+  res: express.Response,
+  payload: { code: string; diagnosticCode?: string; message: string }
+) => {
+  const urlPath = String(req.originalUrl || req.path || '');
+  const accept = String(req.headers.accept || '').toLowerCase();
+  const isPushOpenHtmlNav =
+    (urlPath.startsWith('/api/public/push-open') || urlPath.startsWith('/public/push-open')) &&
+    (accept.includes('text/html') || String(req.headers['sec-fetch-mode'] || '').toLowerCase() === 'navigate');
+  if (isPushOpenHtmlNav) {
+    res.setHeader('Content-Type', 'text/html; charset=utf-8');
+    res.setHeader('Cache-Control', 'no-store, private');
+    res.setHeader('Referrer-Policy', 'no-referrer');
+    res.setHeader('Retry-After', '3');
+    return res.status(503).send(
+      '<!DOCTYPE html><html lang="en"><head><meta charset="UTF-8" /><meta name="viewport" content="width=device-width, initial-scale=1.0" /><meta http-equiv="refresh" content="3" /><title>Opening Your Space…</title><style>body{margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;background:#070b14;color:#f8fafc;font-family:system-ui,-apple-system,sans-serif;padding:20px}.card{max-width:420px;background:#0f172a;border:1px solid rgba(148,163,184,0.22);border-radius:14px;padding:26px;text-align:center}h1{margin:0 0 8px;font-size:1.15rem}p{margin:0;color:#cbd5e1;font-size:0.9rem;line-height:1.5}</style></head><body><main class="card"><h1>Opening your Customer Space…</h1><p>Reconnecting to your workspace. This page will automatically refresh in a moment.</p></main></body></html>'
+    );
+  }
+  return res.status(503).json({
+    success: false,
+    error: payload,
+  });
+};
+
 const readinessMiddleware = async (req: express.Request, res: express.Response, next: express.NextFunction) => {
   if (isPostgresEnabled()) {
     const pgHealth = await getPostgresHealth({ bypassCache: false });
     if (!pgHealth.healthy) {
-      return res.status(503).json({
-        success: false,
-        error: {
-          code: 'DATABASE_NOT_READY',
-          diagnosticCode: pgHealth.diagnosticCode || 'DATABASE_ERROR',
-          message: 'PostgreSQL database is unavailable. Please retry shortly.'
-        }
+      return sendNotReadyResponse(req, res, {
+        code: 'DATABASE_NOT_READY',
+        diagnosticCode: pgHealth.diagnosticCode || 'DATABASE_ERROR',
+        message: 'PostgreSQL database is unavailable. Please retry shortly.',
       });
     }
     return next();
@@ -332,23 +405,17 @@ const readinessMiddleware = async (req: express.Request, res: express.Response, 
   try {
     await waitForHydration();
     if (!isDatabaseReady()) {
-      return res.status(503).json({
-        success: false,
-        error: {
-          code: 'DATABASE_NOT_READY',
-          message: 'Workspace data is temporarily synchronizing or unavailable. Please retry shortly.'
-        }
+      return sendNotReadyResponse(req, res, {
+        code: 'DATABASE_NOT_READY',
+        message: 'Workspace data is temporarily synchronizing or unavailable. Please retry shortly.',
       });
     }
     next();
   } catch (err: any) {
     console.error('[Readiness Middleware Error]:', err.message);
-    return res.status(503).json({
-      success: false,
-      error: {
-        code: 'DATABASE_NOT_READY',
-        message: 'Workspace data is temporarily synchronizing or unavailable. Please retry shortly.'
-      }
+    return sendNotReadyResponse(req, res, {
+      code: 'DATABASE_NOT_READY',
+      message: 'Workspace data is temporarily synchronizing or unavailable. Please retry shortly.',
     });
   }
 };
@@ -377,9 +444,11 @@ app.use(
 );
 
 
-// API Routers (mounted with and without /api prefix to support all proxy/Vercel rewrites)
-app.use('/api/public', rateLimit('public', Number(process.env.PUBLIC_RATE_LIMIT || 120), 60_000), publicRouter);
-app.use('/public', rateLimit('public', Number(process.env.PUBLIC_RATE_LIMIT || 120), 60_000), publicRouter);
+// API Routers (mounted with and without /api prefix to support all proxy/Vercel rewrites).
+// Public route-specific rate limiters live inside `publicRouter` / `tenantPwaPublicRouter`
+// to avoid overlapping double rate-limiting across brand assets, PWA shells, and customer sessions.
+app.use('/api/public', publicRouter);
+app.use('/public', publicRouter);
 
 app.use('/api/crm/ingestion', ingestionRouter);
 app.use('/crm/ingestion', ingestionRouter);
@@ -512,15 +581,31 @@ if (!process.env.VERCEL) {
 
 // Global Error Handler (guarantees clean, non-technical JSON output on all errors — never leaks stack traces or raw DB errors)
 app.use((err: any, req: express.Request, res: express.Response, next: express.NextFunction) => {
-  const status = err?.code === 'LIMIT_FILE_SIZE' || err?.code === 'LIMIT_FILE_COUNT' ? 400 : (err?.status || 500);
-  console.error('[Server Error]', { method: req.method, path: req.path, status, code: err?.code, message: err?.message });
+  if (res.headersSent) return next(err);
+  const status = err?.code === 'LIMIT_FILE_SIZE' || err?.code === 'LIMIT_FILE_COUNT' ? 400 : (err?.status || err?.statusCode || 500);
+  const classified = classifyOperationalError(err, status);
+  const requestId = (req as any).requestId || null;
+  logOperationalEvent(classified.statusCode >= 500 ? 'error' : 'warn', 'http.unhandled_error', {
+    requestId,
+    method: req.method,
+    path: redactSensitiveString(req.originalUrl || req.path, 200),
+    statusCode: classified.statusCode,
+    category: classified.category,
+    errorCode: err?.code || null,
+    message: err?.message || 'Unhandled error',
+    organizationId: (req as any).tenantContext?.organizationId || null,
+  });
   const rawMessage = typeof err?.message === 'string' ? err.message : '';
   const looksInternal = /sqlite|postgres|syntax error|column|relation|constraint|stack|ECONNREFUSED|ENOTFOUND/i.test(rawMessage);
   const safeMessage =
-    status >= 500 || looksInternal
-      ? "We couldn't complete that request right now. Please try again."
-      : humanizeBusinessText(rawMessage || 'Please check your input and try again.');
-  res.status(status).json({ error: safeMessage });
+    classified.statusCode >= 500 || looksInternal
+      ? classified.safeMessage
+      : humanizeBusinessText(redactSensitiveString(rawMessage || classified.safeMessage, 240));
+  res.status(classified.statusCode).json({
+    error: safeMessage,
+    code: classified.category,
+    requestId,
+  });
 });
 
 // Start Server (Binds to 0.0.0.0 for cloud/Render compatibility, skipped in Vercel Serverless)

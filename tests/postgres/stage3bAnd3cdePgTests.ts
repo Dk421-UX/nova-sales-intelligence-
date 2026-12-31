@@ -30,13 +30,22 @@ export async function runStage3bAnd3cdePgTests() {
   const memA = crypto.randomUUID();
   const memB = crypto.randomUUID();
 
-  // Seed 2 isolated test organizations using transaction context (only works on test DB)
+  // Seed 2 isolated test organizations and staff users using transaction context (only works on test DB)
   await withPostgresTransaction({}, async db => {
     await db.query(
       `INSERT INTO organizations (id, display_name, slug, status)
        VALUES ($1::uuid, 'PG Stage3 Org A', $2, 'ACTIVE'), ($3::uuid, 'PG Stage3 Org B', $4, 'ACTIVE')
        ON CONFLICT DO NOTHING`,
       [orgA, `pg-s3-a-${orgA.slice(0, 8)}`, orgB, `pg-s3-b-${orgB.slice(0, 8)}`]
+    );
+    await db.query(
+      `INSERT INTO platform_users (id, auth_subject, email, display_name, is_active)
+       VALUES ($1::uuid, $2, $3, 'PG Stage3 User A', true), ($4::uuid, $5, $6, 'PG Stage3 User B', true)
+       ON CONFLICT DO NOTHING`,
+      [
+        userA, `pg-s3-ua-${userA.slice(0, 8)}`, `pg-s3-ua-${userA.slice(0, 8)}@pgtest.local`,
+        userB, `pg-s3-ub-${userB.slice(0, 8)}`, `pg-s3-ub-${userB.slice(0, 8)}@pgtest.local`,
+      ]
     );
   });
 
@@ -62,6 +71,16 @@ export async function runStage3bAnd3cdePgTests() {
   });
 
   // 1. Stage 3B: Concurrent SKIP LOCKED claiming + Multi-Tenant Fairness
+  // Cancel any leftover pending/retry_wait outbox rows from earlier test suites on this isolated test DB
+  // so multi-tenant fairness between Org A and Org B is verified deterministically across repeat runs.
+  try {
+  await withPostgresTransaction({}, async db => {
+    await db.query(
+      `UPDATE comm_outbox_messages SET status = 'CANCELLED', lease_owner = NULL, lease_expires_at = NULL
+       WHERE status IN ('PENDING', 'RETRY_WAIT')`
+    );
+  });
+
   await withTenantTransaction(ctxA, async db => {
     for (let i = 0; i < 6; i++) {
       await db.query(
@@ -150,4 +169,15 @@ export async function runStage3bAnd3cdePgTests() {
   assert(orgBList.length === 0, 'Org B must see 0 automation rules belonging to Org A under FORCE RLS');
 
   console.log('PASS: Stage 3B (0042) & Stage 3C/3D/3E (0043) PostgreSQL concurrency, fairness, and RLS integration tests.');
+  } finally {
+    await withPostgresTransaction({}, async db => {
+      await db.query(`DELETE FROM comm_outbox_messages WHERE organization_id IN ($1::uuid, $2::uuid)`, [orgA, orgB]).catch(() => {});
+      await db.query(`DELETE FROM retention_automation_rules WHERE organization_id IN ($1::uuid, $2::uuid)`, [orgA, orgB]).catch(() => {});
+      await db.query(`DELETE FROM customer_reply_classifications WHERE organization_id IN ($1::uuid, $2::uuid)`, [orgA, orgB]).catch(() => {});
+      await db.query(`DELETE FROM customer_activities WHERE organization_id IN ($1::uuid, $2::uuid)`, [orgA, orgB]).catch(() => {});
+      await db.query(`DELETE FROM customers WHERE organization_id IN ($1::uuid, $2::uuid)`, [orgA, orgB]).catch(() => {});
+      await db.query(`DELETE FROM organizations WHERE id IN ($1::uuid, $2::uuid)`, [orgA, orgB]).catch(() => {});
+      await db.query(`DELETE FROM platform_users WHERE id IN ($1::uuid, $2::uuid)`, [userA, userB]).catch(() => {});
+    }).catch(() => {});
+  }
 }

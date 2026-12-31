@@ -176,271 +176,284 @@ export async function buildBearerDashboard(input: {
 }): Promise<NonNullable<PublicRelationshipSpaceOverviewDto['dashboard']>> {
   // The link is a bearer credential, so return ONLY explicitly allowlisted customer-facing fields.
   // Never include customerId, email, phone, financial amounts, internal notes, or private storage paths.
-  const domain = await realEstateRelationshipAdapter.loadVerifiedDomainData({
-    organizationId: input.organizationId,
-    customerId: input.customerId,
-  });
+  // Run the three independent read-only data sources concurrently to minimize end-to-end latency.
+  const loadSpaceMetadata = async () => {
+    const publishedUpdates: NonNullable<PublicRelationshipSpaceOverviewDto['dashboard']>['updates'] = [];
+    const publishedDocs: NonNullable<PublicRelationshipSpaceOverviewDto['dashboard']>['authorizedDocuments'] = [];
+    const activityTimeline: NonNullable<NonNullable<PublicRelationshipSpaceOverviewDto['dashboard']>['activityTimeline']> = [];
+    let activePushDeviceCount = 0;
+    let notificationPreferences = {
+      webPushEnabled: false,
+      optedOutAll: false,
+      categoryPreferences: { ...DEFAULT_CATEGORY_PREFS },
+    };
 
-  const publishedUpdates: NonNullable<PublicRelationshipSpaceOverviewDto['dashboard']>['updates'] = [];
-  const publishedDocs: NonNullable<PublicRelationshipSpaceOverviewDto['dashboard']>['authorizedDocuments'] = [];
-  const activityTimeline: NonNullable<NonNullable<PublicRelationshipSpaceOverviewDto['dashboard']>['activityTimeline']> = [];
-  let activePushDeviceCount = 0;
-  let notificationPreferences = {
-    webPushEnabled: false,
-    optedOutAll: false,
-    categoryPreferences: { ...DEFAULT_CATEGORY_PREFS },
-  };
-
-  if (isPostgresEnabled()) {
-    await withPostgresTransaction(
-      { readOnly: true, tenantContext: { organizationId: input.organizationId, source: 'system' } },
-      async db => {
-        try {
-          let updRows: any[] = [];
+    if (isPostgresEnabled()) {
+      await withPostgresTransaction(
+        { readOnly: true, tenantContext: { organizationId: input.organizationId, source: 'system' } },
+        async db => {
           try {
-            await db.query(`SAVEPOINT sp_relspace_upd_v2`);
-            const updRes = await db.query<any>(
+            let updRows: any[] = [];
+            try {
+              await db.query(`SAVEPOINT sp_relspace_upd_v2`);
+              const updRes = await db.query<any>(
+                `SELECT d.id AS delivery_id, d.update_id, d.rendered_title, d.rendered_body,
+                        d.opened_at, d.viewed_at, d.acknowledged_at, d.created_at,
+                        u.category, u.image_url, u.attachment_url, u.attachment_name, u.published_at, u.expires_at
+                 FROM business_update_deliveries d
+                 JOIN business_updates u ON u.id = d.update_id AND u.organization_id = d.organization_id
+                 WHERE d.organization_id = $1::uuid AND d.customer_id = $2 AND d.channel = 'PERSONAL_SPACE'
+                   AND u.status IN ('PUBLISHED', 'ARCHIVED')
+                 ORDER BY COALESCE(u.published_at, d.created_at) DESC LIMIT 40`,
+                [input.organizationId, input.customerId]
+              );
+              await db.query(`RELEASE SAVEPOINT sp_relspace_upd_v2`);
+              updRows = updRes.rows;
+            } catch {
+              try { await db.query(`ROLLBACK TO SAVEPOINT sp_relspace_upd_v2`); } catch {}
+              const updRes = await db.query<any>(
+                `SELECT d.id AS delivery_id, d.update_id, d.rendered_title, d.rendered_body, d.viewed_at, d.created_at,
+                        u.category, u.image_url, u.attachment_url, u.attachment_name, u.published_at, u.expires_at
+                 FROM business_update_deliveries d
+                 JOIN business_updates u ON u.id = d.update_id AND u.organization_id = d.organization_id
+                 WHERE d.organization_id = $1::uuid AND d.customer_id = $2 AND d.channel = 'PERSONAL_SPACE'
+                   AND u.status IN ('PUBLISHED', 'ARCHIVED')
+                 ORDER BY COALESCE(u.published_at, d.created_at) DESC LIMIT 40`,
+                [input.organizationId, input.customerId]
+              );
+              updRows = updRes.rows;
+            }
+            const nowIso = new Date().toISOString();
+            for (const r of updRows) {
+              if (r.expires_at && String(r.expires_at) < nowIso) continue;
+              const safeImg = isSafePublicUrl(r.image_url) ? r.image_url : null;
+              const safeAtt = isSafePublicUrl(r.attachment_url) ? r.attachment_url : null;
+              publishedUpdates.push({
+                id: String(r.update_id),
+                title: String(r.rendered_title),
+                summary: String(r.rendered_body),
+                occurredAt: String(r.published_at || r.created_at),
+                category: String(r.category || 'ANNOUNCEMENT'),
+                imageUrl: safeImg,
+                attachmentUrl: safeAtt,
+                attachmentName: r.attachment_name ? String(r.attachment_name) : null,
+                isPublishedUpdate: true,
+                openedAt: r.opened_at ? String(r.opened_at) : null,
+                viewedAt: r.viewed_at ? String(r.viewed_at) : null,
+                acknowledgedAt: r.acknowledged_at ? String(r.acknowledged_at) : null,
+              });
+              if (safeAtt) {
+                publishedDocs.push({
+                  id: `doc_${r.delivery_id}`,
+                  title: String(r.attachment_name || r.rendered_title || 'Shared Document'),
+                  documentType: String(r.category || 'DOCUMENT_SHARED'),
+                  projectOrGroupName: input.organization.displayName,
+                  url: safeAtt,
+                  publishedAt: String(r.published_at || r.created_at),
+                });
+              }
+            }
+          } catch {}
+
+          try {
+            await db.query(`SAVEPOINT sp_relspace_timeline`);
+            const actRes = await db.query<any>(
+              `SELECT id, activity_type, title, occurred_at
+               FROM customer_activities
+               WHERE organization_id = $1::uuid AND customer_id = $2
+               ORDER BY occurred_at DESC LIMIT 40`,
+              [input.organizationId, input.customerId]
+            );
+            await db.query(`RELEASE SAVEPOINT sp_relspace_timeline`);
+            for (const a of actRes.rows) {
+              const actType = String(a.activity_type || '').toUpperCase();
+              if (!CUSTOMER_SAFE_TIMELINE_TYPES.has(actType)) continue;
+              activityTimeline.push({
+                id: String(a.id),
+                activityType: actType,
+                title: String(a.title || actType),
+                occurredAt: String(a.occurred_at),
+              });
+            }
+          } catch {
+            try { await db.query(`ROLLBACK TO SAVEPOINT sp_relspace_timeline`); } catch {}
+          }
+
+          // Collapse VAPID active count + notification preferences into a single PostgreSQL round trip
+          try {
+            const metaRes = await db.query<any>(
+              `SELECT
+                 (SELECT COUNT(*)::int FROM customer_web_push_subscriptions WHERE organization_id = $1::uuid AND customer_id = $2 AND status = 'ACTIVE') AS vapid_count,
+                 (SELECT web_push_enabled FROM customer_notification_preferences WHERE organization_id = $1::uuid AND customer_id = $2 LIMIT 1) AS web_push_enabled,
+                 (SELECT opted_out_all FROM customer_notification_preferences WHERE organization_id = $1::uuid AND customer_id = $2 LIMIT 1) AS opted_out_all,
+                 (SELECT category_prefs_json FROM customer_notification_preferences WHERE organization_id = $1::uuid AND customer_id = $2 LIMIT 1) AS category_prefs_json`,
+              [input.organizationId, input.customerId]
+            );
+            const meta = metaRes.rows[0];
+            if (meta) {
+              activePushDeviceCount = Number(meta.vapid_count || 0);
+              if (meta.web_push_enabled !== null && meta.web_push_enabled !== undefined) {
+                const parsedCats = parseJsonSafe<Record<string, boolean>>(meta.category_prefs_json, {});
+                notificationPreferences = {
+                  webPushEnabled: Boolean(meta.web_push_enabled),
+                  optedOutAll: Boolean(meta.opted_out_all),
+                  categoryPreferences: {
+                    ...DEFAULT_CATEGORY_PREFS,
+                    ...parsedCats,
+                  },
+                };
+              }
+            }
+          } catch {}
+
+          try {
+            await db.query(`SAVEPOINT sp_relspace_fcm_cnt`);
+            const fcmRes = await db.query<any>(
+              `SELECT COUNT(*)::int AS c FROM customer_fcm_tokens WHERE organization_id = $1::uuid AND customer_id = $2 AND status = 'ACTIVE'`,
+              [input.organizationId, input.customerId]
+            );
+            await db.query(`RELEASE SAVEPOINT sp_relspace_fcm_cnt`);
+            activePushDeviceCount += Number(fcmRes.rows[0]?.c || 0);
+          } catch {
+            try { await db.query(`ROLLBACK TO SAVEPOINT sp_relspace_fcm_cnt`); } catch {}
+          }
+        }
+      );
+    } else {
+      const db = getDb();
+      try {
+        let updRows: any[] = [];
+        try {
+          updRows = db
+            .prepare(
               `SELECT d.id AS delivery_id, d.update_id, d.rendered_title, d.rendered_body,
                       d.opened_at, d.viewed_at, d.acknowledged_at, d.created_at,
                       u.category, u.image_url, u.attachment_url, u.attachment_name, u.published_at, u.expires_at
                FROM business_update_deliveries d
                JOIN business_updates u ON u.id = d.update_id AND u.organization_id = d.organization_id
-               WHERE d.organization_id = $1::uuid AND d.customer_id = $2 AND d.channel = 'PERSONAL_SPACE'
+               WHERE d.organization_id = ? AND d.customer_id = ? AND d.channel = 'PERSONAL_SPACE'
                  AND u.status IN ('PUBLISHED', 'ARCHIVED')
-               ORDER BY COALESCE(u.published_at, d.created_at) DESC LIMIT 40`,
-              [input.organizationId, input.customerId]
-            );
-            await db.query(`RELEASE SAVEPOINT sp_relspace_upd_v2`);
-            updRows = updRes.rows;
-          } catch {
-            try { await db.query(`ROLLBACK TO SAVEPOINT sp_relspace_upd_v2`); } catch {}
-            const updRes = await db.query<any>(
+               ORDER BY COALESCE(u.published_at, d.created_at) DESC LIMIT 40`
+            )
+            .all(input.organizationId, input.customerId) as any[];
+        } catch {
+          updRows = db
+            .prepare(
               `SELECT d.id AS delivery_id, d.update_id, d.rendered_title, d.rendered_body, d.viewed_at, d.created_at,
                       u.category, u.image_url, u.attachment_url, u.attachment_name, u.published_at, u.expires_at
                FROM business_update_deliveries d
                JOIN business_updates u ON u.id = d.update_id AND u.organization_id = d.organization_id
-               WHERE d.organization_id = $1::uuid AND d.customer_id = $2 AND d.channel = 'PERSONAL_SPACE'
+               WHERE d.organization_id = ? AND d.customer_id = ? AND d.channel = 'PERSONAL_SPACE'
                  AND u.status IN ('PUBLISHED', 'ARCHIVED')
-               ORDER BY COALESCE(u.published_at, d.created_at) DESC LIMIT 40`,
-              [input.organizationId, input.customerId]
-            );
-            updRows = updRes.rows;
-          }
-          const nowIso = new Date().toISOString();
-          for (const r of updRows) {
-            if (r.expires_at && String(r.expires_at) < nowIso) continue;
-            const safeImg = isSafePublicUrl(r.image_url) ? r.image_url : null;
-            const safeAtt = isSafePublicUrl(r.attachment_url) ? r.attachment_url : null;
-            publishedUpdates.push({
-              id: String(r.update_id),
-              title: String(r.rendered_title),
-              summary: String(r.rendered_body),
-              occurredAt: String(r.published_at || r.created_at),
-              category: String(r.category || 'ANNOUNCEMENT'),
-              imageUrl: safeImg,
-              attachmentUrl: safeAtt,
-              attachmentName: r.attachment_name ? String(r.attachment_name) : null,
-              isPublishedUpdate: true,
-              openedAt: r.opened_at ? String(r.opened_at) : null,
-              viewedAt: r.viewed_at ? String(r.viewed_at) : null,
-              acknowledgedAt: r.acknowledged_at ? String(r.acknowledged_at) : null,
+               ORDER BY COALESCE(u.published_at, d.created_at) DESC LIMIT 40`
+            )
+            .all(input.organizationId, input.customerId) as any[];
+        }
+        const nowIso = new Date().toISOString();
+        for (const r of updRows) {
+          if (r.expires_at && String(r.expires_at) < nowIso) continue;
+          const safeImg = isSafePublicUrl(r.image_url) ? r.image_url : null;
+          const safeAtt = isSafePublicUrl(r.attachment_url) ? r.attachment_url : null;
+          publishedUpdates.push({
+            id: String(r.update_id),
+            title: String(r.rendered_title),
+            summary: String(r.rendered_body),
+            occurredAt: String(r.published_at || r.created_at),
+            category: String(r.category || 'ANNOUNCEMENT'),
+            imageUrl: safeImg,
+            attachmentUrl: safeAtt,
+            attachmentName: r.attachment_name ? String(r.attachment_name) : null,
+            isPublishedUpdate: true,
+            openedAt: r.opened_at ? String(r.opened_at) : null,
+            viewedAt: r.viewed_at ? String(r.viewed_at) : null,
+            acknowledgedAt: r.acknowledged_at ? String(r.acknowledged_at) : null,
+          });
+          if (safeAtt) {
+            publishedDocs.push({
+              id: `doc_${r.delivery_id}`,
+              title: String(r.attachment_name || r.rendered_title || 'Shared Document'),
+              documentType: String(r.category || 'DOCUMENT_SHARED'),
+              projectOrGroupName: input.organization.displayName,
+              url: safeAtt,
+              publishedAt: String(r.published_at || r.created_at),
             });
-            if (safeAtt) {
-              publishedDocs.push({
-                id: `doc_${r.delivery_id}`,
-                title: String(r.attachment_name || r.rendered_title || 'Shared Document'),
-                documentType: String(r.category || 'DOCUMENT_SHARED'),
-                projectOrGroupName: input.organization.displayName,
-                url: safeAtt,
-                publishedAt: String(r.published_at || r.created_at),
-              });
-            }
           }
-        } catch {}
+        }
+      } catch {}
 
-        try {
-          await db.query(`SAVEPOINT sp_relspace_timeline`);
-          const actRes = await db.query<any>(
+      try {
+        const actRows = db
+          .prepare(
             `SELECT id, activity_type, title, occurred_at
              FROM customer_activities
-             WHERE organization_id = $1::uuid AND customer_id = $2
-             ORDER BY occurred_at DESC LIMIT 40`,
-            [input.organizationId, input.customerId]
-          );
-          await db.query(`RELEASE SAVEPOINT sp_relspace_timeline`);
-          for (const a of actRes.rows) {
-            const actType = String(a.activity_type || '').toUpperCase();
-            if (!CUSTOMER_SAFE_TIMELINE_TYPES.has(actType)) continue;
-            activityTimeline.push({
-              id: String(a.id),
-              activityType: actType,
-              title: String(a.title || actType),
-              occurredAt: String(a.occurred_at),
-            });
-          }
-        } catch {
-          try { await db.query(`ROLLBACK TO SAVEPOINT sp_relspace_timeline`); } catch {}
-        }
-
-        try {
-          const devRes = await db.query<any>(
-            `SELECT COUNT(*)::int AS c FROM customer_web_push_subscriptions WHERE organization_id = $1::uuid AND customer_id = $2 AND status = 'ACTIVE'`,
-            [input.organizationId, input.customerId]
-          );
-          activePushDeviceCount = Number(devRes.rows[0]?.c || 0);
-        } catch {}
-
-        try {
-          await db.query(`SAVEPOINT sp_relspace_fcm_cnt`);
-          const fcmRes = await db.query<any>(
-            `SELECT COUNT(*)::int AS c FROM customer_fcm_tokens WHERE organization_id = $1::uuid AND customer_id = $2 AND status = 'ACTIVE'`,
-            [input.organizationId, input.customerId]
-          );
-          await db.query(`RELEASE SAVEPOINT sp_relspace_fcm_cnt`);
-          activePushDeviceCount += Number(fcmRes.rows[0]?.c || 0);
-        } catch {
-          try { await db.query(`ROLLBACK TO SAVEPOINT sp_relspace_fcm_cnt`); } catch {}
-        }
-
-        try {
-          const prefRes = await db.query<any>(
-            `SELECT web_push_enabled, opted_out_all, category_prefs_json FROM customer_notification_preferences WHERE organization_id = $1::uuid AND customer_id = $2`,
-            [input.organizationId, input.customerId]
-          );
-          const prefRow = prefRes.rows[0];
-          if (prefRow) {
-            const parsedCats = parseJsonSafe<Record<string, boolean>>(prefRow.category_prefs_json, {});
-            notificationPreferences = {
-              webPushEnabled: Boolean(prefRow.web_push_enabled),
-              optedOutAll: Boolean(prefRow.opted_out_all),
-              categoryPreferences: {
-                ...DEFAULT_CATEGORY_PREFS,
-                ...parsedCats,
-              },
-            };
-          }
-        } catch {}
-      }
-    );
-  } else {
-    const db = getDb();
-    try {
-      let updRows: any[] = [];
-      try {
-        updRows = db
-          .prepare(
-            `SELECT d.id AS delivery_id, d.update_id, d.rendered_title, d.rendered_body,
-                    d.opened_at, d.viewed_at, d.acknowledged_at, d.created_at,
-                    u.category, u.image_url, u.attachment_url, u.attachment_name, u.published_at, u.expires_at
-             FROM business_update_deliveries d
-             JOIN business_updates u ON u.id = d.update_id AND u.organization_id = d.organization_id
-             WHERE d.organization_id = ? AND d.customer_id = ? AND d.channel = 'PERSONAL_SPACE'
-               AND u.status IN ('PUBLISHED', 'ARCHIVED')
-             ORDER BY COALESCE(u.published_at, d.created_at) DESC LIMIT 40`
+             WHERE organization_id = ? AND customer_id = ?
+             ORDER BY occurred_at DESC LIMIT 40`
           )
           .all(input.organizationId, input.customerId) as any[];
-      } catch {
-        updRows = db
-          .prepare(
-            `SELECT d.id AS delivery_id, d.update_id, d.rendered_title, d.rendered_body, d.viewed_at, d.created_at,
-                    u.category, u.image_url, u.attachment_url, u.attachment_name, u.published_at, u.expires_at
-             FROM business_update_deliveries d
-             JOIN business_updates u ON u.id = d.update_id AND u.organization_id = d.organization_id
-             WHERE d.organization_id = ? AND d.customer_id = ? AND d.channel = 'PERSONAL_SPACE'
-               AND u.status IN ('PUBLISHED', 'ARCHIVED')
-             ORDER BY COALESCE(u.published_at, d.created_at) DESC LIMIT 40`
-          )
-          .all(input.organizationId, input.customerId) as any[];
-      }
-      const nowIso = new Date().toISOString();
-      for (const r of updRows) {
-        if (r.expires_at && String(r.expires_at) < nowIso) continue;
-        const safeImg = isSafePublicUrl(r.image_url) ? r.image_url : null;
-        const safeAtt = isSafePublicUrl(r.attachment_url) ? r.attachment_url : null;
-        publishedUpdates.push({
-          id: String(r.update_id),
-          title: String(r.rendered_title),
-          summary: String(r.rendered_body),
-          occurredAt: String(r.published_at || r.created_at),
-          category: String(r.category || 'ANNOUNCEMENT'),
-          imageUrl: safeImg,
-          attachmentUrl: safeAtt,
-          attachmentName: r.attachment_name ? String(r.attachment_name) : null,
-          isPublishedUpdate: true,
-          openedAt: r.opened_at ? String(r.opened_at) : null,
-          viewedAt: r.viewed_at ? String(r.viewed_at) : null,
-          acknowledgedAt: r.acknowledged_at ? String(r.acknowledged_at) : null,
-        });
-        if (safeAtt) {
-          publishedDocs.push({
-            id: `doc_${r.delivery_id}`,
-            title: String(r.attachment_name || r.rendered_title || 'Shared Document'),
-            documentType: String(r.category || 'DOCUMENT_SHARED'),
-            projectOrGroupName: input.organization.displayName,
-            url: safeAtt,
-            publishedAt: String(r.published_at || r.created_at),
+        for (const a of actRows) {
+          const actType = String(a.activity_type || '').toUpperCase();
+          if (!CUSTOMER_SAFE_TIMELINE_TYPES.has(actType)) continue;
+          activityTimeline.push({
+            id: String(a.id),
+            activityType: actType,
+            title: String(a.title || actType),
+            occurredAt: String(a.occurred_at),
           });
         }
-      }
-    } catch {}
+      } catch {}
 
-    try {
-      const actRows = db
-        .prepare(
-          `SELECT id, activity_type, title, occurred_at
-           FROM customer_activities
-           WHERE organization_id = ? AND customer_id = ?
-           ORDER BY occurred_at DESC LIMIT 40`
-        )
-        .all(input.organizationId, input.customerId) as any[];
-      for (const a of actRows) {
-        const actType = String(a.activity_type || '').toUpperCase();
-        if (!CUSTOMER_SAFE_TIMELINE_TYPES.has(actType)) continue;
-        activityTimeline.push({
-          id: String(a.id),
-          activityType: actType,
-          title: String(a.title || actType),
-          occurredAt: String(a.occurred_at),
-        });
-      }
-    } catch {}
+      try {
+        const devCnt = db
+          .prepare(`SELECT COUNT(*) AS c FROM customer_web_push_subscriptions WHERE organization_id = ? AND customer_id = ? AND status = 'ACTIVE'`)
+          .get(input.organizationId, input.customerId) as { c: number } | undefined;
+        activePushDeviceCount = Number(devCnt?.c || 0);
+      } catch {}
 
-    try {
-      const devCnt = db
-        .prepare(`SELECT COUNT(*) AS c FROM customer_web_push_subscriptions WHERE organization_id = ? AND customer_id = ? AND status = 'ACTIVE'`)
-        .get(input.organizationId, input.customerId) as { c: number } | undefined;
-      activePushDeviceCount = Number(devCnt?.c || 0);
-    } catch {}
+      try {
+        const fcmCnt = db
+          .prepare(`SELECT COUNT(*) AS c FROM customer_fcm_tokens WHERE organization_id = ? AND customer_id = ? AND status = 'ACTIVE'`)
+          .get(input.organizationId, input.customerId) as { c: number } | undefined;
+        activePushDeviceCount += Number(fcmCnt?.c || 0);
+      } catch {}
 
-    try {
-      const fcmCnt = db
-        .prepare(`SELECT COUNT(*) AS c FROM customer_fcm_tokens WHERE organization_id = ? AND customer_id = ? AND status = 'ACTIVE'`)
-        .get(input.organizationId, input.customerId) as { c: number } | undefined;
-      activePushDeviceCount += Number(fcmCnt?.c || 0);
-    } catch {}
+      try {
+        const prefRow = db
+          .prepare(`SELECT web_push_enabled, opted_out_all, category_prefs_json FROM customer_notification_preferences WHERE organization_id = ? AND customer_id = ?`)
+          .get(input.organizationId, input.customerId) as any;
+        if (prefRow) {
+          const parsedCats = parseJsonSafe<Record<string, boolean>>(prefRow.category_prefs_json, {});
+          notificationPreferences = {
+            webPushEnabled: Boolean(prefRow.web_push_enabled),
+            optedOutAll: Boolean(prefRow.opted_out_all),
+            categoryPreferences: {
+              ...DEFAULT_CATEGORY_PREFS,
+              ...parsedCats,
+            },
+          };
+        }
+      } catch {}
+    }
 
-    try {
-      const prefRow = db
-        .prepare(`SELECT web_push_enabled, opted_out_all, category_prefs_json FROM customer_notification_preferences WHERE organization_id = ? AND customer_id = ?`)
-        .get(input.organizationId, input.customerId) as any;
-      if (prefRow) {
-        const parsedCats = parseJsonSafe<Record<string, boolean>>(prefRow.category_prefs_json, {});
-        notificationPreferences = {
-          webPushEnabled: Boolean(prefRow.web_push_enabled),
-          optedOutAll: Boolean(prefRow.opted_out_all),
-          categoryPreferences: {
-            ...DEFAULT_CATEGORY_PREFS,
-            ...parsedCats,
-          },
-        };
-      }
-    } catch {}
-  }
+    return { publishedUpdates, publishedDocs, activityTimeline, activePushDeviceCount, notificationPreferences };
+  };
 
-  const { customerDocumentService } = await import('./customerDocumentService.ts');
-  const privateDocuments = await customerDocumentService
-    .listVisibleForCustomer(input.organizationId, input.customerId)
-    .catch(() => []);
+  const loadPrivateDocuments = async () => {
+    const { customerDocumentService } = await import('./customerDocumentService.ts');
+    return customerDocumentService
+      .listVisibleForCustomer(input.organizationId, input.customerId)
+      .catch(() => []);
+  };
+
+  const [domain, spaceMeta, privateDocuments] = await Promise.all([
+    realEstateRelationshipAdapter.loadVerifiedDomainData({
+      organizationId: input.organizationId,
+      customerId: input.customerId,
+    }),
+    loadSpaceMetadata(),
+    loadPrivateDocuments(),
+  ]);
+
+  const { publishedUpdates, publishedDocs, activityTimeline, activePushDeviceCount, notificationPreferences } = spaceMeta;
 
   const mergedUpdates = [...publishedUpdates, ...domain.updates];
   const mergedDocs = [

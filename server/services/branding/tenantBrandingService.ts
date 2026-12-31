@@ -28,6 +28,12 @@ import {
   deletePublicTenantBrandAsset,
   putPublicTenantBrandAsset,
 } from '../storage/objectStorage.ts';
+import {
+  invalidateAllOrganizationCaches,
+  registerOrganizationCacheInvalidator,
+  registerTenantCacheStatsProvider,
+  TenantScopedLruCache,
+} from '../../utils/tenantCache.ts';
 import { TenantDomainError } from '../tenant/types.ts';
 import { generateTenantIconDerivatives } from './iconGenerator.ts';
 
@@ -482,12 +488,58 @@ export function toPublicTenantBrandingDto(resolved: ResolvedTenantBranding): Pub
   };
 }
 
+const TENANT_BRANDING_CACHE_TTL_MS = Math.max(
+  5_000,
+  Number(process.env.TENANT_BRANDING_CACHE_TTL_MS || 60_000)
+);
+
+const tenantBrandingCache = new TenantScopedLruCache<ResolvedTenantBranding>({
+  namespace: 'tenant_branding',
+  maxEntries: 500,
+  ttlMs: TENANT_BRANDING_CACHE_TTL_MS,
+  cloneOnRead: val => ({
+    ...val,
+    recallDefaults: {
+      ...val.recallDefaults,
+      channels: [...val.recallDefaults.channels],
+    },
+  }),
+});
+
+registerOrganizationCacheInvalidator(orgId => {
+  tenantBrandingCache.invalidateOrganization(orgId);
+});
+registerTenantCacheStatsProvider('tenant_branding', () => tenantBrandingCache.getStats());
+
+export function invalidateTenantBrandingCache(organizationId?: string): void {
+  if (!organizationId) {
+    tenantBrandingCache.clear();
+    return;
+  }
+  tenantBrandingCache.invalidateOrganization(organizationId);
+}
+
+export function getTenantBrandingCacheStats() {
+  return tenantBrandingCache.getStats();
+}
+
+function cacheResolvedBranding(resolved: ResolvedTenantBranding): void {
+  const orgKey = `org:${resolved.organizationId.toLowerCase()}`;
+  const slugKey = `slug:${resolved.slug.toLowerCase()}`;
+  tenantBrandingCache.set(orgKey, resolved.organizationId, resolved);
+  tenantBrandingCache.set(slugKey, resolved.organizationId, resolved);
+}
+
 export async function resolvePublicTenantBrandingBySlug(orgSlug: string): Promise<ResolvedTenantBranding | null> {
   const cleanSlug = String(orgSlug || '').trim().toLowerCase();
   if (!cleanSlug || cleanSlug.length > 80) return null;
 
+  const cached = tenantBrandingCache.get(`slug:${cleanSlug}`);
+  if (cached) return cached;
+
+  let resolved: ResolvedTenantBranding | null = null;
   if (isPostgresEnabled()) {
-    return withPostgresTransaction({ readOnly: true }, async db => {
+    resolved = await withPostgresTransaction({ readOnly: true }, async db => {
       try {
         await db.query(`SAVEPOINT sp_resolve_tenant_branding`);
         const res = await db.query<any>(`SELECT * FROM public.resolve_public_tenant_branding($1)`, [cleanSlug]);
@@ -529,38 +581,48 @@ export async function resolvePublicTenantBrandingBySlug(orgSlug: string): Promis
         });
       }
     });
+  } else {
+    const db = getDb();
+    const row = db
+      .prepare(
+        `SELECT o.id AS organization_id, o.slug, o.display_name,
+                s.branding, s.business_email, s.contact_phone, s.locale, s.timezone
+         FROM saas_organizations o
+         LEFT JOIN saas_organization_settings s ON s.organization_id = o.id
+         WHERE LOWER(o.slug) = LOWER(?) AND o.status = 'ACTIVE'
+         LIMIT 1`
+      )
+      .get(cleanSlug) as any;
+    if (row) {
+      resolved = buildResolvedBranding({
+        organizationId: String(row.organization_id),
+        slug: String(row.slug),
+        displayName: String(row.display_name),
+        branding: row.branding,
+        businessEmail: row.business_email ?? null,
+        contactPhone: row.contact_phone ?? null,
+        locale: row.locale ?? 'en-IN',
+        timezone: row.timezone ?? 'Asia/Kolkata',
+      });
+    }
   }
 
-  const db = getDb();
-  const row = db
-    .prepare(
-      `SELECT o.id AS organization_id, o.slug, o.display_name,
-              s.branding, s.business_email, s.contact_phone, s.locale, s.timezone
-       FROM saas_organizations o
-       LEFT JOIN saas_organization_settings s ON s.organization_id = o.id
-       WHERE LOWER(o.slug) = LOWER(?) AND o.status = 'ACTIVE'
-       LIMIT 1`
-    )
-    .get(cleanSlug) as any;
-  if (!row) return null;
-  return buildResolvedBranding({
-    organizationId: String(row.organization_id),
-    slug: String(row.slug),
-    displayName: String(row.display_name),
-    branding: row.branding,
-    businessEmail: row.business_email ?? null,
-    contactPhone: row.contact_phone ?? null,
-    locale: row.locale ?? 'en-IN',
-    timezone: row.timezone ?? 'Asia/Kolkata',
-  });
+  if (resolved) {
+    cacheResolvedBranding(resolved);
+  }
+  return resolved;
 }
 
 export async function resolveTenantBrandingByOrgId(organizationId: string): Promise<ResolvedTenantBranding | null> {
   const orgId = String(organizationId || '').trim();
   if (!orgId) return null;
 
+  const cached = tenantBrandingCache.get(`org:${orgId.toLowerCase()}`);
+  if (cached) return cached;
+
+  let resolved: ResolvedTenantBranding | null = null;
   if (isPostgresEnabled()) {
-    return withPostgresTransaction(
+    resolved = await withPostgresTransaction(
       { readOnly: true, tenantContext: { organizationId: orgId, source: 'system' } },
       async db => {
         const res = await db.query<any>(
@@ -586,30 +648,36 @@ export async function resolveTenantBrandingByOrgId(organizationId: string): Prom
         });
       }
     );
+  } else {
+    const db = getDb();
+    const row = db
+      .prepare(
+        `SELECT o.id AS organization_id, o.slug, o.display_name,
+                s.branding, s.business_email, s.contact_phone, s.locale, s.timezone
+         FROM saas_organizations o
+         LEFT JOIN saas_organization_settings s ON s.organization_id = o.id
+         WHERE o.id = ?
+         LIMIT 1`
+      )
+      .get(orgId) as any;
+    if (row) {
+      resolved = buildResolvedBranding({
+        organizationId: String(row.organization_id),
+        slug: String(row.slug),
+        displayName: String(row.display_name),
+        branding: row.branding,
+        businessEmail: row.business_email ?? null,
+        contactPhone: row.contact_phone ?? null,
+        locale: row.locale ?? 'en-IN',
+        timezone: row.timezone ?? 'Asia/Kolkata',
+      });
+    }
   }
 
-  const db = getDb();
-  const row = db
-    .prepare(
-      `SELECT o.id AS organization_id, o.slug, o.display_name,
-              s.branding, s.business_email, s.contact_phone, s.locale, s.timezone
-       FROM saas_organizations o
-       LEFT JOIN saas_organization_settings s ON s.organization_id = o.id
-       WHERE o.id = ?
-       LIMIT 1`
-    )
-    .get(orgId) as any;
-  if (!row) return null;
-  return buildResolvedBranding({
-    organizationId: String(row.organization_id),
-    slug: String(row.slug),
-    displayName: String(row.display_name),
-    branding: row.branding,
-    businessEmail: row.business_email ?? null,
-    contactPhone: row.contact_phone ?? null,
-    locale: row.locale ?? 'en-IN',
-    timezone: row.timezone ?? 'Asia/Kolkata',
-  });
+  if (resolved) {
+    cacheResolvedBranding(resolved);
+  }
+  return resolved;
 }
 
 async function readRawOrgBranding(organizationId: string): Promise<Record<string, any>> {
@@ -642,11 +710,13 @@ async function writeRawOrgBranding(organizationId: string, branding: Record<stri
         );
       }
     );
+    invalidateAllOrganizationCaches(organizationId);
     return;
   }
   getDb()
     .prepare(`UPDATE saas_organization_settings SET branding = ?, updated_at = ? WHERE organization_id = ?`)
     .run(JSON.stringify(branding), new Date().toISOString(), organizationId);
+  invalidateAllOrganizationCaches(organizationId);
 }
 
 /**

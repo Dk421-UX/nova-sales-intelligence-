@@ -10,6 +10,7 @@ import { getPostgresHealth, isPostgresEnabled } from '../../db/postgres/index.ts
 import { assertStaffContext, runScopedRead, ScopeContext } from '../../repositories/types.ts';
 import { getProviderCircuitHealth } from '../ai/universalAiGateway.ts';
 import { getWorkerHealthMetrics, getWorkerHealthMetricsAsync } from '../../workers/commWorker.ts';
+import { getHttpObservabilitySnapshot, HttpObservabilitySnapshot } from '../../utils/observability.ts';
 
 export interface OperationalAlert {
   severity: 'CRITICAL' | 'WARNING' | 'INFO';
@@ -54,6 +55,7 @@ export interface OperationalStatusReport {
     heapUsedMb: number;
     heapTotalMb: number;
   };
+  httpMetrics: HttpObservabilitySnapshot;
   alerts: OperationalAlert[];
 }
 
@@ -235,6 +237,7 @@ export const operationalMonitoringService = {
       notifications: { unreadStaff, unreadCustomers },
       ai: { circuitBreakers, openCircuits, errors24h: aiErrors24h },
       resources: { rssMb, heapUsedMb, heapTotalMb },
+      httpMetrics: getHttpObservabilitySnapshot(),
       alerts,
     };
   },

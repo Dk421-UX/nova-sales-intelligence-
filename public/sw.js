@@ -77,15 +77,53 @@ function sendPushTelemetry(receiptToken, eventName) {
   }
 }
 
-function sanitizeSameOriginNavigationUrl(rawInput) {
-  const fallback = self.location.origin + '/';
+const BLOCKED_NAV_PATH_RE =
+  /^\/(?:api\/)?(?:health|healthz|ready|readyz|readiness|live|livez|liveness|metrics|status|debug|internal|webhooks)(?:\/|$)/i;
+const PRIVATE_UPLOAD_PATH_RE = /^\/uploads(?:\/|$)/i;
+const STAFF_ONLY_PATH_RE = /^\/(?:workspaces|crm|auth|admin|dashboard)(?:\/|$)/i;
+const BACKEND_HOST_RE = /\.onrender\.com$/i;
+
+function sanitizeSameOriginNavigationUrl(rawInput, audienceHint) {
+  const fallback =
+    audienceHint === 'STAFF'
+      ? self.location.origin + '/workspaces'
+      : self.location.origin + '/';
   const rawTarget = typeof rawInput === 'string' ? rawInput.trim() : '';
-  if (!rawTarget || rawTarget.startsWith('//') || /^(javascript|data|vbscript):/i.test(rawTarget)) {
+  if (
+    !rawTarget ||
+    rawTarget.length > 800 ||
+    /[\r\n\0]/.test(rawTarget) ||
+    rawTarget.startsWith('//') ||
+    rawTarget.includes('\\') ||
+    /^(javascript|data|vbscript|file|blob|about):/i.test(rawTarget)
+  ) {
     return fallback;
   }
   try {
     const parsed = new URL(rawTarget, self.location.origin);
     if (parsed.origin !== self.location.origin) {
+      return fallback;
+    }
+    if (BACKEND_HOST_RE.test(parsed.hostname)) {
+      return fallback;
+    }
+    const p = parsed.pathname || '/';
+    if (p.includes('..') || BLOCKED_NAV_PATH_RE.test(p) || PRIVATE_UPLOAD_PATH_RE.test(p)) {
+      return fallback;
+    }
+    if (/^\/(?:api|public|crm|ai|webhooks)(?:\/|$)/i.test(p)) {
+      if (p === '/api/public/push-open' && audienceHint !== 'STAFF') {
+        const launchTok = (parsed.searchParams.get('t') || '').trim();
+        if (launchTok.length >= 12 && launchTok.length <= 512) {
+          return parsed.href;
+        }
+      }
+      return fallback;
+    }
+    if (audienceHint === 'CUSTOMER' && STAFF_ONLY_PATH_RE.test(p)) {
+      return fallback;
+    }
+    if (audienceHint === 'STAFF' && (p.startsWith('/r/') || p.startsWith('/s/') || p === '/api/public/push-open')) {
       return fallback;
     }
     return parsed.href;
@@ -167,6 +205,15 @@ function parseIncomingPushPayload(event) {
     const rawTag = fcmData.tag || fcmNotif.tag || parsed.tag;
     const rawNotifId = fcmData.notificationId || parsed.notificationId;
     const rawCategory = fcmData.category || parsed.category;
+    const rawAudience = fcmData.audienceType || parsed.audienceType;
+    const normalizedAudience =
+      typeof rawAudience === 'string' && rawAudience.trim().toUpperCase() === 'STAFF'
+        ? 'STAFF'
+        : typeof rawAudience === 'string' && rawAudience.trim().toUpperCase() === 'CUSTOMER'
+          ? 'CUSTOMER'
+          : isFcm
+            ? 'CUSTOMER'
+            : undefined;
     const rawPlaySound = fcmData.playSound !== undefined ? fcmData.playSound : parsed.playSound;
     const rawRequireInteraction =
       fcmData.requireInteraction !== undefined ? fcmData.requireInteraction : parsed.requireInteraction;
@@ -193,6 +240,7 @@ function parseIncomingPushPayload(event) {
       tag: typeof rawTag === 'string' && rawTag.trim() ? rawTag.trim() : undefined,
       notificationId: typeof rawNotifId === 'string' && rawNotifId.trim() ? rawNotifId.trim() : undefined,
       category: typeof rawCategory === 'string' && rawCategory.trim() ? rawCategory.trim() : defaults.category,
+      audienceType: normalizedAudience,
       playSound: parseBoolFlag(rawPlaySound),
       requireInteraction: parseBoolFlag(rawRequireInteraction),
       timestamp: parsedTs,
@@ -207,8 +255,12 @@ function parseIncomingPushPayload(event) {
   }
 }
 
-self.addEventListener('install', () => {
-  self.skipWaiting();
+self.addEventListener('install', event => {
+  if (event && typeof event.waitUntil === 'function') {
+    event.waitUntil(Promise.resolve(self.skipWaiting()));
+  } else {
+    self.skipWaiting();
+  }
 });
 
 self.addEventListener('activate', event => {
@@ -266,16 +318,27 @@ self.addEventListener('push', event => {
   const dedupeKey = data.tag || (data.notificationId ? 'notif:' + data.notificationId : '');
   const isDuplicateTag = Boolean(dedupeKey && isDuplicateRecentTag(dedupeKey));
 
-  const safeNavUrl = sanitizeSameOriginNavigationUrl(data.url);
+  const safeNavUrl = sanitizeSameOriginNavigationUrl(data.url, data.audienceType);
   let targetPathname = '/';
+  let safeRelativeUrl = '/';
   try {
-    targetPathname = new URL(safeNavUrl).pathname;
+    const parsedSafe = new URL(safeNavUrl);
+    targetPathname = parsedSafe.pathname;
+    safeRelativeUrl = parsedSafe.pathname + parsedSafe.search + parsedSafe.hash;
   } catch {}
+  const resolvedAudience =
+    data.audienceType ||
+    (targetPathname === '/api/public/push-open' || targetPathname.startsWith('/r/') || targetPathname.startsWith('/s/')
+      ? 'CUSTOMER'
+      : targetPathname.startsWith('/workspaces/')
+        ? 'STAFF'
+        : undefined);
 
   const notificationData = {
-    url: data.url,
+    url: safeRelativeUrl,
     category: data.category,
     source: data.source,
+    ...(resolvedAudience ? { audienceType: resolvedAudience } : {}),
   };
   if (data.notificationId) {
     notificationData.notificationId = data.notificationId;
@@ -416,16 +479,24 @@ self.addEventListener('notificationclick', event => {
   event.notification.close();
   const notifData = (event.notification && event.notification.data) || {};
   const rawTarget = notifData.url || '/';
+  const audienceHint =
+    notifData.audienceType === 'STAFF' || notifData.audienceType === 'CUSTOMER'
+      ? notifData.audienceType
+      : undefined;
   const telemetryToken = typeof notifData.telemetryToken === 'string' ? notifData.telemetryToken : undefined;
-  const resolvedUrl = sanitizeSameOriginNavigationUrl(rawTarget);
+  const resolvedUrl = sanitizeSameOriginNavigationUrl(rawTarget, audienceHint);
   let targetPathname = '/';
   try {
     targetPathname = new URL(resolvedUrl).pathname;
   } catch {}
 
+  const isSignedPushLauncher = targetPathname === '/api/public/push-open';
+  const isStaffTarget = audienceHint === 'STAFF' || targetPathname.startsWith('/workspaces/');
+
   const navigateOrOpen = () =>
     self.clients.matchAll({ type: 'window', includeUncontrolled: true }).then(clientList => {
       let exactPathClient = null;
+      let matchingSpaceOrWorkspaceClient = null;
       let sameOriginClient = null;
       for (const client of clientList) {
         try {
@@ -434,28 +505,41 @@ self.addEventListener('notificationclick', event => {
           if (!sameOriginClient && 'focus' in client) {
             sameOriginClient = client;
           }
-          if (
-            (parsedClient.pathname === targetPathname ||
-              (targetPathname === '/api/public/push-open' &&
-                (parsedClient.pathname.startsWith('/s/') || parsedClient.pathname.startsWith('/r/')))) &&
-            'focus' in client
-          ) {
+          if (parsedClient.pathname === targetPathname && 'focus' in client) {
             exactPathClient = client;
             break;
+          }
+          if (!matchingSpaceOrWorkspaceClient && 'focus' in client) {
+            const isClientCustomerSpace =
+              parsedClient.pathname.startsWith('/s/') || parsedClient.pathname.startsWith('/r/');
+            const isClientStaffWorkspace = parsedClient.pathname.startsWith('/workspaces/');
+            if (isSignedPushLauncher && isClientCustomerSpace) {
+              matchingSpaceOrWorkspaceClient = client;
+            } else if (isStaffTarget && isClientStaffWorkspace) {
+              matchingSpaceOrWorkspaceClient = client;
+            } else if (
+              !isStaffTarget &&
+              (targetPathname.startsWith('/r/') || targetPathname.startsWith('/s/')) &&
+              isClientCustomerSpace
+            ) {
+              matchingSpaceOrWorkspaceClient = client;
+            }
           }
         } catch {}
       }
 
-      const isSignedPushLauncher = targetPathname === '/api/public/push-open';
-      const chosen = isSignedPushLauncher ? sameOriginClient : exactPathClient || sameOriginClient;
+      const chosen = isSignedPushLauncher
+        ? matchingSpaceOrWorkspaceClient || sameOriginClient
+        : exactPathClient || matchingSpaceOrWorkspaceClient || sameOriginClient;
       if (chosen) {
         if (!isSignedPushLauncher) {
           try {
             chosen.postMessage({
               type: 'VIYAAN_NOTIFICATION_CLICKED',
               url: resolvedUrl,
-              deepLink: rawTarget,
+              deepLink: resolvedUrl,
               notificationId: notifData.notificationId || null,
+              audienceType: audienceHint || null,
             });
           } catch {}
         }
@@ -481,6 +565,12 @@ self.addEventListener('notificationclick', event => {
       navigateOrOpen(),
     ])
   );
+});
+
+self.addEventListener('notificationclose', event => {
+  if (event && typeof event.waitUntil === 'function') {
+    event.waitUntil(Promise.resolve());
+  }
 });
 
 self.addEventListener('pushsubscriptionchange', event => {

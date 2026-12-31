@@ -32,13 +32,16 @@ import { withPostgresTransaction } from '../../db/postgres/transaction.ts';
 import { assertStaffContext, runScopedRead, runScopedWrite, ScopeContext } from '../../repositories/types.ts';
 import { TenantDomainError } from '../tenant/types.ts';
 import {
-  containsRawRelationshipSpaceToken,
   DEFAULT_PUBLIC_NOTIFICATION_BADGE,
   DEFAULT_PUBLIC_NOTIFICATION_ICON,
   parseRetryAfterSeconds,
   sanitizePublicNotificationIconUrl,
   sanitizePublicNotificationImageUrl,
 } from './webPushService.ts';
+import {
+  resolveCanonicalFrontendOrigin,
+  validateNotificationDestination,
+} from './notificationDestinationPolicy.ts';
 
 export type FcmDevicePlatform = 'ANDROID_CHROME' | 'WINDOWS_CHROME' | 'EDGE' | 'IOS_PWA' | 'WEB';
 export type FcmTokenStatus = 'ACTIVE' | 'INVALID' | 'REVOKED' | 'REPLACED';
@@ -188,39 +191,23 @@ export function sanitizeFcmErrorMessage(raw: string): string {
 }
 
 /**
- * Validates that a notification deep-link is a safe same-origin relative path (or canonical
- * PUBLIC_APP_URL path) to prevent open-redirect attacks.
- * By default blocks raw customer Relationship Space tokens (`/r/<token>`) from ever leaking
- * into external FCM payloads; callers must use signed `/api/public/push-open?t=...` paths instead.
+ * Validates that a customer FCM notification deep-link is a safe, approved frontend route:
+ * - Rejects backend/Render origins (`*.onrender.com`), health/diagnostic endpoints (`/health`, `/api/health`,
+ *   `/ready`, `/liveness`, `/uploads/*`), internal staff CRM routes (`/workspaces/*`), external domains,
+ *   and malformed/open-redirect URLs.
+ * - By default blocks raw customer Relationship Space tokens (`/r/<token>`) from ever leaking
+ *   into external FCM payloads; callers must use signed `/api/public/push-open?t=...` paths instead.
  */
 export function sanitizeSameOriginDeepLink(
   rawUrl?: string | null,
-  opts?: { allowRawRelationshipToken?: boolean }
+  opts?: { allowRawRelationshipToken?: boolean; publicOriginOverride?: string | null }
 ): string {
-  const raw = String(rawUrl || '').trim();
-  if (!raw || raw.startsWith('//') || /^(javascript|data|vbscript):/i.test(raw) || /[\r\n\0]/.test(raw)) {
-    return '/';
-  }
-  const rejectIfRawToken = (pathCandidate: string): string => {
-    if (!opts?.allowRawRelationshipToken && containsRawRelationshipSpaceToken(pathCandidate)) {
-      return '/';
-    }
-    return pathCandidate;
-  };
-  if (raw.startsWith('/')) {
-    return rejectIfRawToken(raw.slice(0, 600));
-  }
-  const canonicalOrigin = config.publicAppUrl ? config.publicAppUrl.replace(/\/+$/, '') : '';
-  if (canonicalOrigin) {
-    try {
-      const parsed = new URL(raw);
-      const allowed = new URL(canonicalOrigin);
-      if (parsed.origin === allowed.origin) {
-        return rejectIfRawToken(`${parsed.pathname}${parsed.search}${parsed.hash}`.slice(0, 600) || '/');
-      }
-    } catch {}
-  }
-  return '/';
+  return validateNotificationDestination({
+    rawUrl,
+    audience: 'CUSTOMER',
+    allowRawRelationshipToken: Boolean(opts?.allowRawRelationshipToken),
+    publicOriginOverride: opts?.publicOriginOverride,
+  }).safePath;
 }
 
 interface ResolvedFcmAdminCredentials {
@@ -478,10 +465,7 @@ export function buildFcmWebPushMessage(input: {
   const safeIconRaw = sanitizePublicNotificationIconUrl(input.icon || DEFAULT_PUBLIC_NOTIFICATION_ICON);
   const safeBadge = sanitizePublicNotificationIconUrl(input.badge || DEFAULT_PUBLIC_NOTIFICATION_BADGE);
   const safeImageRaw = sanitizePublicNotificationImageUrl(input.image);
-  const canonicalHttpsOrigin =
-    config.publicAppUrl && /^https:\/\//i.test(config.publicAppUrl) && !/localhost|127\.0\.0\.1/i.test(config.publicAppUrl)
-      ? config.publicAppUrl.replace(/\/+$/, '')
-      : null;
+  const canonicalHttpsOrigin = resolveCanonicalFrontendOrigin();
   // Resolve relative public brand/media paths against canonical HTTPS origin so Android Chrome can fetch reliably
   const safeIcon =
     safeIconRaw.startsWith('/') && canonicalHttpsOrigin && safeIconRaw.startsWith('/api/public/brand-assets/')
@@ -513,6 +497,7 @@ export function buildFcmWebPushMessage(input: {
   const buildData = (bodyText: string): Record<string, string> => {
     const out: Record<string, string> = {
       viyaanProvider: 'FCM',
+      audienceType: 'CUSTOMER',
       title: safeTitle,
       body: bodyText,
       url: safePath,

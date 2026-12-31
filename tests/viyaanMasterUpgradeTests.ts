@@ -10267,4 +10267,2483 @@ export async function runViyaanMasterUpgradeTests(assert: AssertFn) {
       }
     }
   }
+
+  // =========================================================================
+  // TEST GROUP 69: Phase 1 — HTTP 429 Elimination, Identity-Aware Rate Limiting,
+  //   Proxy Safety, Frontend Retry/Refresh Coordination & 10/25/50/100 Concurrency
+  // =========================================================================
+  console.log('\n--- TEST GROUP 69: HTTP 429 Elimination, Auth Reliability & Concurrency ---');
+  {
+    const fsMod = await import('fs');
+    const pathMod = await import('path');
+    const jwtMod = (await import('jsonwebtoken')).default;
+    const { config: appCfg } = await import('../server/config.ts');
+    const {
+      extractSafeClientIp,
+      getRecentRateLimitEvents,
+      rateLimit,
+      resetRateLimitsForTests,
+      sanitizeEndpointForLogs,
+    } = await import('../server/middleware/security.ts');
+    const { saasRouter } = await import('../server/routes/saasApi.ts');
+    const { publicRouter } = await import('../server/routes/publicApi.ts');
+    const { intelligenceRouter } = await import('../server/routes/intelligenceApi.ts');
+    const { registerIndividualUser } = await import('../server/services/tenant/saasAuthService.ts');
+    const { parseRetryAfterMs, computeRetryBackoffMs } = await import('../src/services/api.ts');
+    const { refreshStaffAccessToken, resetAuthRefreshStateForTests } = await import('../src/services/authRefresh.ts');
+
+    resetRateLimitsForTests();
+    const now69 = new Date().toISOString();
+    const org1 = crypto.randomUUID();
+    const org2 = crypto.randomUUID();
+    db.prepare(`INSERT INTO saas_organizations (id, slug, display_name, status, created_at, updated_at) VALUES (?, ?, 'RateLimit Org 1', 'ACTIVE', ?, ?)`).run(org1, `rl1-${org1.slice(0, 6)}`, now69, now69);
+    db.prepare(`INSERT INTO saas_organizations (id, slug, display_name, status, created_at, updated_at) VALUES (?, ?, 'RateLimit Org 2', 'ACTIVE', ?, ?)`).run(org2, `rl2-${org2.slice(0, 6)}`, now69, now69);
+    db.prepare(`INSERT INTO saas_organization_settings (organization_id, branding, public_catalog_enabled, locale, timezone, created_at, updated_at) VALUES (?, '{}', 1, 'en-IN', 'Asia/Kolkata', ?, ?)`).run(org1, now69, now69);
+    db.prepare(`INSERT INTO saas_organization_settings (organization_id, branding, public_catalog_enabled, locale, timezone, created_at, updated_at) VALUES (?, '{}', 1, 'en-IN', 'Asia/Kolkata', ?, ?)`).run(org2, now69, now69);
+
+    const email1 = `rl_user1_${org1.slice(0, 6)}@test.example`;
+    const email2 = `rl_user2_${org1.slice(0, 6)}@test.example`;
+    const passValid = 'StrongPass!2026';
+    const reg1 = await registerIndividualUser({ email: email1, password: passValid, displayName: 'Office Employee 1' });
+    const reg2 = await registerIndividualUser({ email: email2, password: passValid, displayName: 'Office Employee 2' });
+    db.prepare(`INSERT INTO saas_memberships (id, organization_id, user_id, status, role_keys, permissions, version, created_at, updated_at) VALUES (?, ?, ?, 'ACTIVE', '["OWNER"]', '["org:read","org:manage","projects:read","projects:write","properties:read"]', 1, ?, ?)`).run(crypto.randomUUID(), org1, reg1.user.authSubject, now69, now69);
+    db.prepare(`INSERT INTO saas_memberships (id, organization_id, user_id, status, role_keys, permissions, version, created_at, updated_at) VALUES (?, ?, ?, 'ACTIVE', '["OWNER"]', '["org:read","org:manage","projects:read","projects:write","properties:read"]', 1, ?, ?)`).run(crypto.randomUUID(), org2, reg2.user.authSubject, now69, now69);
+
+    const t69App = express();
+    t69App.set('trust proxy', false);
+    t69App.use((req, _res, next) => {
+      (req as any).requestId = `req_t69_${crypto.randomUUID().slice(0, 6)}`;
+      next();
+    });
+    t69App.use(express.json());
+    t69App.use('/api/saas', saasRouter);
+    t69App.use('/api/public', publicRouter);
+    t69App.use('/api/crm/intelligence', intelligenceRouter);
+    // Dedicated strict test route to verify untrusted X-Forwarded-For spoofing cannot bypass rate limits
+    t69App.get('/api/test-ip-limit', rateLimit('t69_strict_ip', 3, 60_000, { keyStrategy: 'ip' }), (_req, res) => {
+      res.json({ ok: true });
+    });
+
+    const t69Srv = await new Promise<http.Server>(resolve => {
+      const s = t69App.listen(0, '127.0.0.1', () => resolve(s));
+    });
+    const t69Base = `http://127.0.0.1:${(t69Srv.address() as any).port}`;
+
+    // Second app with trust proxy = 1 to verify trusted proxy IP extraction
+    const t69ProxyApp = express();
+    t69ProxyApp.set('trust proxy', 1);
+    t69ProxyApp.get('/api/proxy-ip-limit', rateLimit('t69_proxy_ip', 2, 60_000, { keyStrategy: 'ip' }), (req, res) => {
+      res.json({ ip: extractSafeClientIp(req) });
+    });
+    const t69ProxySrv = await new Promise<http.Server>(resolve => {
+      const s = t69ProxyApp.listen(0, '127.0.0.1', () => resolve(s));
+    });
+    const t69ProxyBase = `http://127.0.0.1:${(t69ProxySrv.address() as any).port}`;
+
+    try {
+      // 69.1 Authentication: 12 valid logins from same office IP succeed (skipSuccessfulRequests), while 11 invalid logins trigger 429 RATE_LIMIT_EXCEEDED without blocking colleague email2
+      let validLoginsOk = 0;
+      let lastRefreshCookie = '';
+      for (let i = 0; i < 12; i++) {
+        const r = await fetch(`${t69Base}/api/saas/auth/login`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ identifier: email1, password: passValid }),
+        });
+        if (r.status === 200) {
+          validLoginsOk++;
+          const sc = r.headers.get('set-cookie');
+          if (sc) lastRefreshCookie = sc.split(';')[0];
+        }
+      }
+
+      // Now brute-force wrong password on email1 -> 10 failures (401), 11th MUST return 429 RATE_LIMIT_EXCEEDED with Retry-After!
+      let eleventhStatus = 0;
+      let eleventhBody: any = null;
+      let eleventhRetryAfter = 0;
+      for (let i = 0; i < 11; i++) {
+        const r = await fetch(`${t69Base}/api/saas/auth/login`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ identifier: email1, password: 'WrongPassword!999' }),
+        });
+        if (i === 10) {
+          eleventhStatus = r.status;
+          eleventhRetryAfter = Number(r.headers.get('retry-after') || '0');
+          eleventhBody = await r.json();
+        }
+      }
+
+      // Colleague email2 on the EXACT SAME office IP must STILL sign in cleanly (200)!
+      const colleagueLoginRes = await fetch(`${t69Base}/api/saas/auth/login`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ identifier: email2, password: passValid }),
+      });
+
+      // Verify structured telemetry captured the 429 without leaking password or email
+      const rlEvents = getRecentRateLimitEvents(10);
+      const loginEvt = rlEvents.find(e => e.policyName === 'auth_login_failures');
+      const rlDump = JSON.stringify(rlEvents);
+
+      // Session refresh succeeds cleanly
+      const refreshRes = await fetch(`${t69Base}/api/saas/auth/refresh`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Cookie: lastRefreshCookie },
+        body: '{}',
+      });
+
+      assert(
+        validLoginsOk === 12 &&
+          eleventhStatus === 429 &&
+          eleventhBody?.success === false &&
+          eleventhBody?.error?.code === 'RATE_LIMIT_EXCEEDED' &&
+          eleventhRetryAfter > 0 &&
+          colleagueLoginRes.status === 200 &&
+          Boolean(loginEvt && loginEvt.endpoint === '/api/saas/auth/login' && loginEvt.limit === 10 && loginEvt.instanceId) &&
+          !rlDump.includes('WrongPassword!999') &&
+          !rlDump.includes(email1) &&
+          refreshRes.status === 200,
+        'Group 69.1: Valid logins do not trip brute-force lockout, invalid logins trigger structured 429 RATE_LIMIT_EXCEEDED with Retry-After & secret-free telemetry, colleague on same IP is unaffected, and refresh succeeds'
+      );
+
+      // 69.2 Proxy safety, untrusted X-Forwarded-For spoofing defense, IPv4-mapped IPv6 normalization, token redaction & no overlapping /api/public wrapper
+      const spoofStatuses: number[] = [];
+      for (let i = 1; i <= 4; i++) {
+        const r = await fetch(`${t69Base}/api/test-ip-limit`, {
+          headers: { 'X-Forwarded-For': `198.51.100.${i}` },
+        });
+        spoofStatuses.push(r.status);
+      }
+      // On trust proxy = 1 server, distinct proxied IPs get independent buckets, whereas attacker prepending spoofed IP cannot bypass rightmost trusted hop
+      const proxyA1 = await fetch(`${t69ProxyBase}/api/proxy-ip-limit`, { headers: { 'X-Forwarded-For': '203.0.113.10' } });
+      const proxyA2 = await fetch(`${t69ProxyBase}/api/proxy-ip-limit`, { headers: { 'X-Forwarded-For': '10.0.0.1, 203.0.113.10' } });
+      const proxyA3 = await fetch(`${t69ProxyBase}/api/proxy-ip-limit`, { headers: { 'X-Forwarded-For': '10.0.0.2, 203.0.113.10' } });
+      const proxyB1 = await fetch(`${t69ProxyBase}/api/proxy-ip-limit`, { headers: { 'X-Forwarded-For': '203.0.113.20' } });
+
+      const normalizedIp = extractSafeClientIp({ ip: '::ffff:203.0.113.5' } as any);
+      const redactedEndpoint = sanitizeEndpointForLogs({ originalUrl: '/api/r/SecretCustomerToken12345/documents?foo=bar' } as any);
+      const serverIndexSrc69 = fsMod.readFileSync(pathMod.resolve(process.cwd(), 'server', 'index.ts'), 'utf8');
+      const noOuterPublicDoubleLimit = !serverIndexSrc69.includes("app.use('/api/public', rateLimit(");
+
+      assert(
+        spoofStatuses[0] === 200 &&
+          spoofStatuses[2] === 200 &&
+          spoofStatuses[3] === 429 &&
+          proxyA1.status === 200 &&
+          proxyA2.status === 200 &&
+          proxyA3.status === 429 &&
+          proxyB1.status === 200 &&
+          normalizedIp === '203.0.113.5' &&
+          redactedEndpoint === '/api/r/:token/documents' &&
+          noOuterPublicDoubleLimit,
+        'Group 69.2: Untrusted X-Forwarded-For spoofing cannot bypass rate limits, trust-proxy isolates distinct real IPs, IPv4-mapped IPv6 normalizes, /r/:token is redacted in logs, and outer /api/public double-limiting is removed'
+      );
+
+      // 69.3 Frontend retry backoff/jitter, Retry-After parsing, and single-flight + cooldown refresh coordination
+      const parsedSec = parseRetryAfterMs('3');
+      const parsedClamped = parseRetryAfterMs('999');
+      const bo0 = computeRetryBackoffMs(0, null, () => 0);
+      const bo1 = computeRetryBackoffMs(1, null, () => 0);
+      const bo2 = computeRetryBackoffMs(2, null, () => 0);
+      const boRetryAfter = computeRetryBackoffMs(0, 2000, () => 0.5);
+
+      // Mock fetch to verify 5 simultaneous refresh calls produce exactly ONE network request
+      const origGlobalFetch = globalThis.fetch;
+      let refreshNetworkCalls = 0;
+      resetAuthRefreshStateForTests();
+      try {
+        (globalThis as any).fetch = async () => {
+          refreshNetworkCalls++;
+          await new Promise(r => setTimeout(r, 25));
+          return new Response(JSON.stringify({ success: true, token: 'fresh_jwt_token_69' }), {
+            status: 200,
+            headers: { 'Content-Type': 'application/json' },
+          });
+        };
+        const results = await Promise.all([
+          refreshStaffAccessToken('expired_tok_1'),
+          refreshStaffAccessToken('expired_tok_1'),
+          refreshStaffAccessToken('expired_tok_1'),
+          refreshStaffAccessToken('expired_tok_1'),
+          refreshStaffAccessToken('expired_tok_1'),
+        ]);
+        // Now simulate 429 failure -> subsequent immediate call must be suppressed by cooldown (no retry storm!)
+        resetAuthRefreshStateForTests();
+        let failCalls = 0;
+        (globalThis as any).fetch = async () => {
+          failCalls++;
+          return new Response(JSON.stringify({ success: false }), {
+            status: 429,
+            headers: { 'Content-Type': 'application/json', 'Retry-After': '5' },
+          });
+        };
+        const fail1 = await refreshStaffAccessToken('expired_tok_2');
+        const fail2 = await refreshStaffAccessToken('expired_tok_2');
+
+        assert(
+          parsedSec === 3000 &&
+            parsedClamped === 10_000 &&
+            bo0 === 400 &&
+            bo1 === 800 &&
+            bo2 === 1600 &&
+            boRetryAfter === 2125 &&
+            refreshNetworkCalls === 1 &&
+            results.every(r => r === 'fresh_jwt_token_69') &&
+            fail1 === null &&
+            fail2 === null &&
+            failCalls === 1,
+          'Group 69.3: Retry-After clamping, exponential backoff with jitter, single-flight refresh coalescing (5->1), and 429 refresh cooldown storm guard all pass'
+        );
+      } finally {
+        globalThis.fetch = origGlobalFetch;
+        resetAuthRefreshStateForTests();
+      }
+
+      // 69.4 Controlled Concurrency Benchmark: 10, 25, 50, and 100 concurrent distinct authenticated users behind ONE shared office IP
+      resetRateLimitsForTests();
+      const userPoolSize = 100;
+      const concUsers: Array<{ userId: string; jwt: string }> = [];
+      for (let i = 0; i < userPoolSize; i++) {
+        const uid = crypto.randomUUID();
+        const uname = `conc_${i}_${uid.slice(0, 6)}`;
+        db.prepare(`INSERT INTO saas_users (id, auth_subject, username, email, display_name, password_hash, email_verified, is_active, created_at, updated_at) VALUES (?, ?, ?, ?, ?, 'h', 1, 1, ?, ?)`).run(uid, uid, uname, `${uname}@conc.test`, `Conc User ${i}`, now69, now69);
+        db.prepare(`INSERT INTO saas_memberships (id, organization_id, user_id, status, role_keys, permissions, version, created_at, updated_at) VALUES (?, ?, ?, 'ACTIVE', '["ADMIN"]', '["org:read","projects:read","properties:read"]', 1, ?, ?)`).run(crypto.randomUUID(), org1, uid, now69, now69);
+        const tok = jwtMod.sign({ sub: uid, id: uid, username: uname, email: `${uname}@conc.test`, role: 'ADMIN', authMode: 'saas', orgId: org1, membershipVersion: 1 }, appCfg.jwtSecret, { expiresIn: '1h' });
+        concUsers.push({ userId: uid, jwt: tok });
+      }
+
+      const calcP95 = (arr: number[]) => {
+        if (arr.length === 0) return 0;
+        const sorted = [...arr].sort((a, b) => a - b);
+        return sorted[Math.min(sorted.length - 1, Math.floor(sorted.length * 0.95))];
+      };
+
+      const tiers = [10, 25, 50, 100] as const;
+      const tierSummaries: Array<{ users: number; totalReqs: number; ok: number; r429: number; r5xx: number; p95Ms: number }> = [];
+      for (const n of tiers) {
+        const latencies: number[] = [];
+        let ok = 0;
+        let r429 = 0;
+        let r5xx = 0;
+        await Promise.all(
+          concUsers.slice(0, n).map(async u => {
+            // Each simulated user performs workspace init: /auth/me + /workspaces + /workspaces/:org1/config
+            const paths = [
+              '/api/saas/auth/me',
+              '/api/saas/workspaces',
+              `/api/saas/workspaces/${org1}/config`,
+            ];
+            for (const p of paths) {
+              const t0 = Date.now();
+              const resp = await fetch(`${t69Base}${p}`, {
+                headers: { Authorization: `Bearer ${u.jwt}`, 'X-Organization-Id': org1 },
+              });
+              latencies.push(Date.now() - t0);
+              if (resp.status === 200) ok++;
+              else if (resp.status === 429) r429++;
+              else if (resp.status >= 500) r5xx++;
+            }
+          })
+        );
+        tierSummaries.push({ users: n, totalReqs: n * 3, ok, r429, r5xx, p95Ms: calcP95(latencies) });
+      }
+
+      // Cross-tenant check: user in org1 MUST still get 403 accessing org2 config
+      const crossTenantCfg = await fetch(`${t69Base}/api/saas/workspaces/${org2}/config`, {
+        headers: { Authorization: `Bearer ${concUsers[0].jwt}`, 'X-Organization-Id': org2 },
+      });
+
+      console.log('  [Concurrency Benchmark - Shared Office IP]', JSON.stringify(tierSummaries));
+
+      assert(
+        tierSummaries.every(s => s.ok === s.totalReqs && s.r429 === 0 && s.r5xx === 0) &&
+          crossTenantCfg.status === 403,
+        'Group 69.4: Controlled concurrency tiers (10, 25, 50, 100 concurrent users behind one shared IP) achieve 100% success, 0% HTTP 429, 0% HTTP 5xx, and strict cross-tenant 403 isolation'
+      );
+    } finally {
+      resetRateLimitsForTests();
+      await new Promise<void>(resolve => t69Srv.close(() => resolve()));
+      await new Promise<void>(resolve => t69ProxySrv.close(() => resolve()));
+    }
+  }
+
+  // =========================================================================
+  // GROUP 70: PHASE 2 — NOTIFICATION RELIABILITY, NAVIGATION, SECURITY &
+  //           HIGH-VOLUME BENCHMARKS (10 / 50 / 100 / 250)
+  // =========================================================================
+  console.log('\n--- Group 70: Phase 2 Notification Reliability, Navigation, Security & Volume Benchmarks ---');
+  {
+    const expressMod70 = (await import('express')).default;
+    const vmMod70 = await import('vm');
+    const fsMod70 = await import('fs');
+    const pathMod70 = await import('path');
+    const {
+      extractSafeCustomerSection,
+      redactNotificationUrlForLog,
+      resolveCanonicalFrontendOrigin,
+      validateNotificationDestination,
+    } = await import('../server/services/communications/notificationDestinationPolicy.ts');
+    const {
+      buildFcmWebPushMessage,
+      fcmPushService,
+      sanitizeSameOriginDeepLink,
+    } = await import('../server/services/communications/fcmPushService.ts');
+    const {
+      buildSafeWebPushPayloadJson,
+      extractSafeRelationshipSection,
+      issuePushLaunchToken,
+      webPushService,
+    } = await import('../server/services/communications/webPushService.ts');
+    const { sanitizeCampaignDestinationUrl } = await import(
+      '../server/services/campaigns/retentionCampaignEngine.ts'
+    );
+    const { notificationIntelligenceService } = await import(
+      '../server/services/notifications/notificationIntelligenceService.ts'
+    );
+    const { universalCommEngine } = await import(
+      '../server/services/communications/universalCommEngine.ts'
+    );
+    const { DurableCommunicationWorker } = await import('../server/workers/commWorker.ts');
+    const { relationshipSpaceService } = await import(
+      '../server/services/relationship/relationshipSpaceService.ts'
+    );
+    const { customerProjectBookingService } = await import(
+      '../server/services/relationship/customerProjectBookingService.ts'
+    );
+    const { publicRouter } = await import('../server/routes/publicApi.ts');
+    const { resetRateLimitsForTests } = await import('../server/middleware/security.ts');
+
+    // 70.1 Notification URL & Destination Validation (frontend-only, zero backend/health/open-redirect, route separation)
+    const prodVercelOrigin = 'https://viyaan-ai-data-intelligence-platform.vercel.app';
+    const renderBackendOrigin = 'https://nova-property-explorer.onrender.com';
+    const org70Staff = crypto.randomUUID();
+    const origPubAppUrl70 = process.env.PUBLIC_APP_URL;
+
+    try {
+      process.env.PUBLIC_APP_URL = prodVercelOrigin;
+      const validFrontendOrigin = resolveCanonicalFrontendOrigin();
+      const validSignedLauncher = validateNotificationDestination({
+        rawUrl: '/api/public/push-open?t=signed_valid_launch_token_123456',
+        audience: 'CUSTOMER',
+      });
+      const validAbsoluteVercel = validateNotificationDestination({
+        rawUrl: `${prodVercelOrigin}/s/nova?section=bookings#bookings`,
+        audience: 'CUSTOMER',
+      });
+      const rejectRenderRoot = validateNotificationDestination({
+        rawUrl: `${renderBackendOrigin}/`,
+        audience: 'CUSTOMER',
+      });
+      const rejectRenderHealth = validateNotificationDestination({
+        rawUrl: `${renderBackendOrigin}/api/health`,
+        audience: 'CUSTOMER',
+      });
+      const rejectHealthPath = validateNotificationDestination({
+        rawUrl: '/health',
+        audience: 'CUSTOMER',
+      });
+      const rejectApiHealthPath = validateNotificationDestination({
+        rawUrl: '/api/health',
+        audience: 'CUSTOMER',
+      });
+      const rejectReadyPath = validateNotificationDestination({
+        rawUrl: '/api/ready',
+        audience: 'STAFF',
+        organizationId: org70Staff,
+      });
+      const rejectExternalOpenRedirect = validateNotificationDestination({
+        rawUrl: 'https://evil.example/phish',
+        audience: 'CUSTOMER',
+      });
+      const rejectProtoRel = validateNotificationDestination({
+        rawUrl: '//evil.example/hijack',
+        audience: 'CUSTOMER',
+      });
+      const rejectJsScheme = validateNotificationDestination({
+        rawUrl: 'javascript:alert(1)',
+        audience: 'CUSTOMER',
+      });
+      const rejectMalformedCtrl = validateNotificationDestination({
+        rawUrl: '/s/nova\r\nX-Injected: 1',
+        audience: 'CUSTOMER',
+      });
+      const rejectCustomerStaffRoute = validateNotificationDestination({
+        rawUrl: `/workspaces/${org70Staff}/customers`,
+        audience: 'CUSTOMER',
+      });
+      const rejectStaffCustomerRoute = validateNotificationDestination({
+        rawUrl: '/api/public/push-open?t=signed_valid_launch_token_123456',
+        audience: 'STAFF',
+        organizationId: org70Staff,
+      });
+      const normalizeStaffShortNotif = validateNotificationDestination({
+        rawUrl: '/notifications',
+        audience: 'STAFF',
+        organizationId: org70Staff,
+      });
+      const normalizeStaffShortInteg = validateNotificationDestination({
+        rawUrl: '/integrations',
+        audience: 'STAFF',
+        organizationId: org70Staff,
+      });
+
+      // Verify FCM builder rejects backend PUBLIC_APP_URL for fcmOptions.link
+      process.env.PUBLIC_APP_URL = renderBackendOrigin;
+      const blockedBackendOrigin = resolveCanonicalFrontendOrigin();
+      const fcmMsgWithBackendEnv = buildFcmWebPushMessage({
+        token: 'fcm_tok_' + 'a'.repeat(80),
+        title: 'Booking Update',
+        body: 'Status updated',
+        url: '/api/public/push-open?t=signed_valid_launch_token_123456',
+      }) as any;
+      process.env.PUBLIC_APP_URL = prodVercelOrigin;
+
+      const fcmMsgWithHealthInput = buildFcmWebPushMessage({
+        token: 'fcm_tok_' + 'b'.repeat(80),
+        title: 'Malicious',
+        body: 'Try health',
+        url: '/api/health',
+      }) as any;
+      const vapidPayloadWithRender = JSON.parse(
+        buildSafeWebPushPayloadJson({
+          title: 'Malicious VAPID',
+          body: 'Try Render',
+          url: `${renderBackendOrigin}/api/health`,
+          audienceType: 'CUSTOMER',
+        })
+      );
+      const redactedLog = redactNotificationUrlForLog(
+        '/r/SecretRawCustomerToken999?t=SignedSecretLaunchToken123456'
+      );
+
+      assert(
+        validFrontendOrigin === prodVercelOrigin &&
+          blockedBackendOrigin === null &&
+          validSignedLauncher.valid === true &&
+          validSignedLauncher.safePath === '/api/public/push-open?t=signed_valid_launch_token_123456' &&
+          validAbsoluteVercel.valid === true &&
+          validAbsoluteVercel.safePath === '/s/nova?section=bookings#bookings' &&
+          rejectRenderRoot.valid === false &&
+          rejectRenderRoot.safePath === '/' &&
+          rejectRenderHealth.valid === false &&
+          rejectHealthPath.valid === false &&
+          rejectApiHealthPath.valid === false &&
+          rejectReadyPath.valid === false &&
+          rejectReadyPath.safePath === `/workspaces/${org70Staff}/notifications` &&
+          rejectExternalOpenRedirect.valid === false &&
+          rejectProtoRel.valid === false &&
+          rejectJsScheme.valid === false &&
+          rejectMalformedCtrl.valid === false &&
+          rejectCustomerStaffRoute.valid === false &&
+          rejectStaffCustomerRoute.valid === false &&
+          normalizeStaffShortNotif.valid === true &&
+          normalizeStaffShortNotif.safePath === `/workspaces/${org70Staff}/notifications` &&
+          normalizeStaffShortInteg.valid === true &&
+          normalizeStaffShortInteg.safePath === `/workspaces/${org70Staff}/integrations` &&
+          sanitizeSameOriginDeepLink(`${renderBackendOrigin}/api/health`) === '/' &&
+          sanitizeCampaignDestinationUrl(`${renderBackendOrigin}/api/health`) === null &&
+          sanitizeCampaignDestinationUrl('/health') === null &&
+          !String(fcmMsgWithBackendEnv?.webpush?.fcmOptions?.link || '').includes('onrender.com') &&
+          fcmMsgWithHealthInput?.data?.url === '/' &&
+          vapidPayloadWithRender.url === '/' &&
+          extractSafeCustomerSection('/?section=documents') === 'documents' &&
+          extractSafeCustomerSection('/?section=projects') === 'projects' &&
+          extractSafeCustomerSection('/?section=bookings') === 'bookings' &&
+          extractSafeRelationshipSection('/?section=projects') === 'projects' &&
+          !redactedLog.includes('SecretRawCustomerToken999') &&
+          !redactedLog.includes('SignedSecretLaunchToken123456'),
+        'Group 70.1: Strict notification destination validation allows approved frontend routes, rejects Render/backend/health/external/malformed URLs, separates customer vs staff routes, extracts query+hash sections, and redacts tokens in logs'
+      );
+
+      // 70.2 End-to-End Customer Deep-Link Sections (Projects, Bookings, Documents) + /api/public/push-open Frontend Redirect + HTML Browser Recovery
+      resetRateLimitsForTests();
+      const org70 = crypto.randomUUID();
+      const org70B = crypto.randomUUID();
+      const now70 = new Date().toISOString();
+      db.prepare(`INSERT INTO saas_organizations (id, slug, display_name, status, created_at, updated_at) VALUES (?, ?, ?, 'ACTIVE', ?, ?)`).run(org70, 'acme-phase2', 'Acme Realty', now70, now70);
+      db.prepare(`INSERT INTO saas_organization_settings (organization_id, branding, created_at, updated_at) VALUES (?, ?, ?, ?)`).run(org70, JSON.stringify({ brandName: 'Acme Realty', primaryColor: '#2563eb' }), now70, now70);
+      db.prepare(`INSERT INTO saas_organizations (id, slug, display_name, status, created_at, updated_at) VALUES (?, ?, ?, 'ACTIVE', ?, ?)`).run(org70B, 'beta-phase2', 'Beta Homes', now70, now70);
+
+      const cust70A = `cust_p2_a_${crypto.randomUUID().slice(0, 8)}`;
+      const cust70B = `cust_p2_b_${crypto.randomUUID().slice(0, 8)}`;
+      const cust70Org2 = `cust_p2_o2_${crypto.randomUUID().slice(0, 8)}`;
+      db.prepare(`INSERT INTO customers (id, organization_id, customer_name, customer_status, created_at, updated_at) VALUES (?, ?, 'Priya Phase2', 'ACTIVE', ?, ?)`).run(cust70A, org70, now70, now70);
+      db.prepare(`INSERT INTO customers (id, organization_id, customer_name, customer_status, created_at, updated_at) VALUES (?, ?, 'Arjun Phase2', 'ACTIVE', ?, ?)`).run(cust70B, org70, now70, now70);
+      db.prepare(`INSERT INTO customers (id, organization_id, customer_name, customer_status, created_at, updated_at) VALUES (?, ?, 'Other Org Cust', 'ACTIVE', ?, ?)`).run(cust70Org2, org70B, now70, now70);
+
+      const ctx70: any = {
+        source: 'staff',
+        organizationId: org70,
+        userId: crypto.randomUUID(),
+        membershipId: crypto.randomUUID(),
+        membershipVersion: 1,
+        roleKeys: ['OWNER'],
+        permissions: ['org:read', 'org:manage', 'projects:read', 'projects:write', 'properties:read', 'properties:write'],
+        requestId: crypto.randomUUID(),
+      };
+      const ctx70B: any = {
+        ...ctx70,
+        organizationId: org70B,
+        requestId: crypto.randomUUID(),
+      };
+
+      const link70A = await relationshipSpaceService.issueShortShareLink(ctx70, { customerId: cust70A, rotateIfExists: false });
+      const rawTok70A = link70A.shortCode;
+      await universalCommEngine.upsertNotificationPreferences(ctx70, cust70A, {
+        webPushEnabled: true,
+        optedOutAll: false,
+      });
+      const fcmTok70A = `fcm_phase2_a_${'x'.repeat(72)}`;
+      const reg70A = await fcmPushService.registerCustomerToken(ctx70, {
+        customerId: cust70A,
+        token: fcmTok70A,
+        deviceLabel: 'Android Chrome Phase2',
+        platform: 'ANDROID_CHROME',
+      });
+
+      // Verify cross-customer token hijacking is rejected with HTTP 409
+      let hijackBlocked409 = false;
+      try {
+        await fcmPushService.registerCustomerToken(ctx70, {
+          customerId: cust70B,
+          token: fcmTok70A,
+          deviceLabel: 'Hijacker Device',
+        });
+      } catch (err: any) {
+        hijackBlocked409 = err?.statusCode === 409 && err?.code === 'FCM_TOKEN_OWNED_BY_OTHER_CUSTOMER';
+      }
+
+      // Create a customer project & booking -> emits `/?section=projects` and `/?section=bookings` notifications
+      await customerProjectBookingService.createCustomerProject(ctx70, {
+        customerId: cust70A,
+        title: 'Emerald Enclave Phase 2',
+        status: 'IN_PROGRESS',
+        progressPercent: 60,
+        notifyCustomer: true,
+      });
+      await customerProjectBookingService.createCustomerBooking(ctx70, {
+        customerId: cust70A,
+        projectName: 'Emerald Enclave Phase 2',
+        unitLabel: 'Plot B-14',
+        transactionStatus: 'CONFIRMED',
+        notifyCustomer: true,
+      });
+      await notificationIntelligenceService.emitNotification(ctx70, {
+        audienceType: 'CUSTOMER',
+        customerId: cust70A,
+        eventType: 'DOCUMENT_SHARED',
+        title: 'Sale Agreement Ready',
+        body: 'Your sale agreement PDF is available.',
+        deepLink: '/?section=documents',
+        dedupeKey: `p2_doc_${crypto.randomUUID().slice(0, 8)}`,
+      });
+
+      const worker70 = new DurableCommunicationWorker({ workerId: 'p2-worker-70', batchSize: 10, concurrency: 4 });
+      const claimed70 = await worker70.claimNextBatch(10);
+      const capturedFcm70: any[] = [];
+      for (const m of claimed70) {
+        await universalCommEngine.dispatchClaimedMessage(m, {
+          messagingSendImpl: async msg => {
+            capturedFcm70.push(msg);
+            return `projects/viyaan/messages/${crypto.randomUUID().slice(0, 8)}`;
+          },
+        });
+      }
+
+      const app70 = expressMod70();
+      app70.use(expressMod70.json());
+      app70.use('/api/public', publicRouter);
+      const srv70 = await new Promise<any>(resolve => {
+        const s = app70.listen(0, '127.0.0.1', () => resolve(s));
+      });
+      const base70 = `http://127.0.0.1:${srv70.address().port}`;
+
+      try {
+        const launchUrls70 = capturedFcm70.map(m => String(m?.data?.url || ''));
+        const redirectLocations70: string[] = [];
+        for (const lUrl of launchUrls70) {
+          const r = await fetch(`${base70}${lUrl}`, { redirect: 'manual' });
+          assert(r.status === 302, `Expected 302 redirect for ${lUrl}, got ${r.status}`);
+          redirectLocations70.push(r.headers.get('location') || '');
+        }
+
+        // Verify Render Host header redirects to canonical Vercel HTTPS frontend origin (NEVER Render!)
+        const httpMod70 = await import('http');
+        const renderHostResp = await new Promise<{ status: number; location: string }>((resolve, reject) => {
+          const req = httpMod70.request(
+            {
+              hostname: '127.0.0.1',
+              port: srv70.address().port,
+              path: launchUrls70[0],
+              method: 'GET',
+              headers: { Host: 'nova-property-explorer.onrender.com' },
+            },
+            res => {
+              res.resume();
+              resolve({ status: res.statusCode || 0, location: String(res.headers.location || '') });
+            }
+          );
+          req.on('error', reject);
+          req.end();
+        });
+        const renderHostLoc = renderHostResp.location;
+
+        // Verify browser HTML navigation on expired token gets clean HTML recovery page (NEVER raw JSON!)
+        const expiredTok70 = issuePushLaunchToken({
+          organizationId: org70,
+          customerId: cust70A,
+          ttlSeconds: 60,
+          nowSec: Math.floor(Date.now() / 1000) - 3600,
+        });
+        const htmlExpiredResp = await fetch(
+          `${base70}/api/public/push-open?t=${encodeURIComponent(expiredTok70)}`,
+          {
+            redirect: 'manual',
+            headers: { Accept: 'text/html,application/xhtml+xml', 'Sec-Fetch-Mode': 'navigate' },
+          }
+        );
+        const htmlExpiredBody = await htmlExpiredResp.text();
+
+        // Verify revoked customer space returns HTML recovery page to browser navigation (NEVER raw JSON!)
+        await relationshipSpaceService.revokeToken(ctx70, cust70A, 'Phase 2 revocation check');
+        const htmlRevokedResp = await fetch(`${base70}${launchUrls70[0]}`, {
+          redirect: 'manual',
+          headers: { Accept: 'text/html' },
+        });
+        const htmlRevokedBody = await htmlRevokedResp.text();
+
+        assert(
+          hijackBlocked409 &&
+            capturedFcm70.length === 3 &&
+            launchUrls70.every(u => u.startsWith('/api/public/push-open?t=')) &&
+            capturedFcm70.every(m => !JSON.stringify(m).includes(rawTok70A)) &&
+            capturedFcm70.every(m => m.data.audienceType === 'CUSTOMER') &&
+            capturedFcm70.every(m => String(m?.webpush?.fcmOptions?.link || '').startsWith(`${prodVercelOrigin}/api/public/push-open?t=`)) &&
+            redirectLocations70.some(loc => loc === `/r/${rawTok70A}?section=projects#projects`) &&
+            redirectLocations70.some(loc => loc === `/r/${rawTok70A}?section=bookings#bookings`) &&
+            redirectLocations70.some(loc => loc === `/r/${rawTok70A}?section=documents#documents`) &&
+            renderHostResp.status === 302 &&
+            renderHostLoc.startsWith(`${prodVercelOrigin}/r/${rawTok70A}?`) &&
+            !renderHostLoc.includes('onrender.com') &&
+            htmlExpiredResp.status === 401 &&
+            (htmlExpiredResp.headers.get('content-type') || '').includes('text/html') &&
+            htmlExpiredBody.includes('Notification Link Expired') &&
+            !htmlExpiredBody.includes('onrender.com') &&
+            htmlRevokedResp.status === 404 &&
+            (htmlRevokedResp.headers.get('content-type') || '').includes('text/html') &&
+            htmlRevokedBody.includes('Customer Space Access Updated'),
+          'Group 70.2: Project/Booking/Document notifications all use signed push-open launcher with preserved sections, redirect to Vercel frontend even behind Render host, return safe HTML recovery pages to browsers on expiry/revocation, and block cross-customer device hijack'
+        );
+      } finally {
+        await new Promise<void>(resolve => srv70.close(() => resolve()));
+      }
+
+      // 70.3 Service Worker (public/sw.js) VM Audit: install/activate/notificationclose, backend/health/cross-audience blocking, matching tab priority
+      const swSrc70 = fsMod70.readFileSync(pathMod70.resolve(process.cwd(), 'public', 'sw.js'), 'utf8');
+      const swListeners70: Record<string, (ev: any) => void> = {};
+      const swShown70: Array<{ title: string; options: any }> = [];
+      const swOpened70: string[] = [];
+      const swNavigated70: Array<{ id: string; url: string }> = [];
+      const swFocused70: string[] = [];
+      const swPosted70: Array<{ id: string; msg: any }> = [];
+      let swSkippedWaiting = false;
+      let swClaimedClients = false;
+      let swDeletedOldCache = false;
+
+      let activeMockClients70: any[] = [];
+      const swSandbox70: any = {
+        URL,
+        Map,
+        Date,
+        Promise,
+        Number,
+        Boolean,
+        String,
+        console,
+        fetch: async () => ({ ok: true, status: 202 }),
+        caches: {
+          keys: async () => ['viyaan-static-shell-v0', 'viyaan-static-shell-v1'],
+          delete: async (k: string) => {
+            if (k === 'viyaan-static-shell-v0') swDeletedOldCache = true;
+            return true;
+          },
+        },
+        self: {
+          location: { origin: prodVercelOrigin },
+          skipWaiting: async () => {
+            swSkippedWaiting = true;
+          },
+          addEventListener: (type: string, fn: (ev: any) => void) => {
+            swListeners70[type] = fn;
+          },
+          registration: {
+            showNotification: async (title: string, options: any) => {
+              swShown70.push({ title, options });
+            },
+          },
+          clients: {
+            claim: async () => {
+              swClaimedClients = true;
+            },
+            matchAll: async () => activeMockClients70,
+            openWindow: async (url: string) => {
+              swOpened70.push(url);
+              return null;
+            },
+          },
+        },
+      };
+      vmMod70.runInNewContext(swSrc70, swSandbox70);
+
+      const waitPromises70: Promise<any>[] = [];
+      const makeWaitEvent = (extra: Record<string, any> = {}) => ({
+        ...extra,
+        waitUntil: (p: Promise<any>) => waitPromises70.push(Promise.resolve(p)),
+      });
+
+      // Lifecycle: install, activate, notificationclose
+      swListeners70['install'](makeWaitEvent());
+      swListeners70['activate'](makeWaitEvent());
+      swListeners70['notificationclose'](makeWaitEvent());
+      await Promise.all(waitPromises70.splice(0));
+
+      // Push event with malicious Render health URL -> must sanitize to origin root `/`
+      activeMockClients70 = [];
+      swListeners70['push'](
+        makeWaitEvent({
+          data: {
+            json: () => ({
+              data: {
+                viyaanProvider: 'FCM',
+                audienceType: 'CUSTOMER',
+                title: 'Acme Realty — Update',
+                body: 'Test sanitization',
+                url: `${renderBackendOrigin}/api/health`,
+                tag: 'p2_health_attack',
+              },
+            }),
+          },
+        })
+      );
+      await Promise.all(waitPromises70.splice(0));
+      const shownSanitizedUrl = swShown70[0]?.options?.data?.url;
+
+      // Click with `/api/health`, external URL, and customer attempting `/workspaces/:org/customers` -> all fall back to origin root `/`
+      for (const badData of [
+        { url: '/api/health', audienceType: 'CUSTOMER' },
+        { url: '/health', audienceType: 'CUSTOMER' },
+        { url: `${renderBackendOrigin}/api/health`, audienceType: 'CUSTOMER' },
+        { url: 'https://evil.example/redirect', audienceType: 'CUSTOMER' },
+        { url: `/workspaces/${org70}/customers`, audienceType: 'CUSTOMER' },
+      ]) {
+        swListeners70['notificationclick'](
+          makeWaitEvent({
+            notification: { close: () => {}, data: badData },
+          })
+        );
+      }
+      await Promise.all(waitPromises70.splice(0));
+
+      // Click with signed `/api/public/push-open?t=...` when TWO tabs are open: `/` (unrelated) and `/s/acme-phase2` (matching customer space)
+      // Must select and navigate `/s/acme-phase2` tab (NOT the unrelated `/` tab!)
+      const makeMockClient = (id: string, url: string) => ({
+        url,
+        visibilityState: 'hidden',
+        focused: false,
+        focus: async () => {
+          swFocused70.push(id);
+        },
+        navigate: async (nextUrl: string) => {
+          swNavigated70.push({ id, url: nextUrl });
+          return {
+            focus: async () => {
+              swFocused70.push(id);
+            },
+          };
+        },
+        postMessage: (m: any) => {
+          swPosted70.push({ id, msg: m });
+        },
+      });
+      activeMockClients70 = [
+        makeMockClient('tab_root', `${prodVercelOrigin}/`),
+        makeMockClient('tab_space', `${prodVercelOrigin}/s/acme-phase2`),
+        makeMockClient('tab_crm', `${prodVercelOrigin}/workspaces/${org70}/overview`),
+      ];
+      swListeners70['notificationclick'](
+        makeWaitEvent({
+          notification: {
+            close: () => {},
+            data: {
+              url: '/api/public/push-open?t=signed_customer_tok_987654321',
+              audienceType: 'CUSTOMER',
+            },
+          },
+        })
+      );
+      // Staff notification click must select the open CRM `/workspaces/...` tab and reject customer `/r/...` routes
+      swListeners70['notificationclick'](
+        makeWaitEvent({
+          notification: {
+            close: () => {},
+            data: {
+              url: `/workspaces/${org70}/notifications`,
+              audienceType: 'STAFF',
+            },
+          },
+        })
+      );
+      await Promise.all(waitPromises70.splice(0));
+
+      assert(
+        swSkippedWaiting &&
+          swClaimedClients &&
+          swDeletedOldCache &&
+          typeof swListeners70['notificationclose'] === 'function' &&
+          shownSanitizedUrl === '/' &&
+          swOpened70.length === 5 &&
+          swOpened70.every(u => u === `${prodVercelOrigin}/`) &&
+          swNavigated70.some(n => n.id === 'tab_space' && n.url === `${prodVercelOrigin}/api/public/push-open?t=signed_customer_tok_987654321`) &&
+          swNavigated70.some(n => n.id === 'tab_crm' && n.url === `${prodVercelOrigin}/workspaces/${org70}/notifications`) &&
+          swPosted70.some(p => p.id === 'tab_crm' && p.msg?.type === 'VIYAAN_NOTIFICATION_CLICKED'),
+        'Group 70.3: public/sw.js handles install/activate/notificationclose cleanly, blocks Render/health/external/cross-audience URLs, prioritizes matching customer space & staff workspace tabs, and falls back safely'
+      );
+
+      // 70.4 Delivery Reliability (Retryable 429 + Retry-After, Expired 410/Unregistered cleanup, Multi-Tenant isolation)
+      const custRel70 = `cust_p2_rel_${crypto.randomUUID().slice(0, 8)}`;
+      db.prepare(`INSERT INTO customers (id, organization_id, customer_name, customer_status, created_at, updated_at) VALUES (?, ?, 'Reliability Cust', 'ACTIVE', ?, ?)`).run(custRel70, org70, now70, now70);
+      await universalCommEngine.upsertNotificationPreferences(ctx70, custRel70, {
+        webPushEnabled: true,
+        optedOutAll: false,
+      });
+      const tokRetry70 = `fcm_retry_70_${'r'.repeat(70)}`;
+      const tokExpire70 = `fcm_expire_70_${'e'.repeat(70)}`;
+      await fcmPushService.registerCustomerToken(ctx70, { customerId: custRel70, token: tokRetry70, deviceLabel: 'Retry Device' });
+      const expReg = await fcmPushService.registerCustomerToken(ctx70, { customerId: custRel70, token: tokExpire70, deviceLabel: 'Expired Device' });
+
+      const emitRel = await notificationIntelligenceService.emitNotification(ctx70, {
+        audienceType: 'CUSTOMER',
+        customerId: custRel70,
+        eventType: 'BOOKING_UPDATE',
+        title: 'Reliability Test',
+        body: 'Testing retryable + expired device isolation',
+        deepLink: '/?section=bookings',
+        dedupeKey: `rel_test_70_${crypto.randomUUID().slice(0, 8)}`,
+      });
+      // Confirm duplicate emission with identical dedupeKey does not duplicate outbox rows
+      const emitRelDup = await notificationIntelligenceService.emitNotification(ctx70, {
+        audienceType: 'CUSTOMER',
+        customerId: custRel70,
+        eventType: 'BOOKING_UPDATE',
+        title: 'Reliability Test',
+        body: 'Testing retryable + expired device isolation',
+        deepLink: '/?section=bookings',
+        dedupeKey: emitRel.notification.dedupeKey,
+      });
+
+      const relWorker = new DurableCommunicationWorker({ workerId: 'p2-rel-worker', batchSize: 10, concurrency: 4 });
+      const relBatch = await relWorker.claimNextBatch(10);
+      let retryWaitSeen = false;
+      let expiredFailedSeen = false;
+      for (const m of relBatch) {
+        const isExpDevice = m.recipientAddress === `fcm:${expReg.device.id}`;
+        const res = await universalCommEngine.dispatchClaimedMessage(m, {
+          messagingSendImpl: async () => {
+            if (isExpDevice) {
+              const e: any = new Error('Requested entity was not found.');
+              e.code = 'messaging/registration-token-not-registered';
+              throw e;
+            }
+            const e: any = new Error('Quota exceeded');
+            e.code = 'messaging/quota-exceeded';
+            e.retryAfter = '15';
+            throw e;
+          },
+        });
+        if (res.finalStatus === 'RETRY_WAIT') retryWaitSeen = true;
+        if (res.finalStatus === 'FAILED') expiredFailedSeen = true;
+      }
+      const expTokRow = db
+        .prepare(`SELECT status FROM customer_fcm_tokens WHERE organization_id = ? AND id = ?`)
+        .get(org70, expReg.device.id) as { status?: string } | undefined;
+
+      // Cross-tenant isolation check: Org2 listing notifications must NEVER see Org1 notifications
+      const org2CustNotifs = await notificationIntelligenceService.listCustomerNotifications(org70B, custRel70);
+      const org1CustNotifs = await notificationIntelligenceService.listCustomerNotifications(org70, custRel70);
+      const org2StaffNotifs = await notificationIntelligenceService.listStaffNotifications(ctx70B);
+
+      assert(
+        emitRel.webPushQueued === true &&
+          emitRel.queuedDeviceCount === 2 &&
+          emitRelDup.deduplicated === true &&
+          retryWaitSeen &&
+          expiredFailedSeen &&
+          expTokRow?.status === 'INVALID' &&
+          org1CustNotifs.total >= 1 &&
+          org2CustNotifs.total === 0 &&
+          !org2StaffNotifs.notifications.some(n => n.organizationId === org70),
+        'Group 70.4: Retryable FCM errors enter RETRY_WAIT, unregistered tokens auto-invalidate as INVALID/FAILED, dedupeKey blocks duplicates, and cross-tenant isolation holds'
+      );
+
+      // 70.5 Controlled High-Volume Notification Benchmarks: 10, 50, 100, and 250 Simultaneous Notifications
+      const benchOrg = crypto.randomUUID();
+      db.prepare(`INSERT INTO saas_organizations (id, slug, display_name, status, created_at, updated_at) VALUES (?, ?, 'Bench Corp', 'ACTIVE', ?, ?)`).run(benchOrg, 'bench-p2', now70, now70);
+      const benchCtx: any = {
+        ...ctx70,
+        organizationId: benchOrg,
+        requestId: crypto.randomUUID(),
+      };
+      // Create 250 distinct customers each with an active FCM device so daily frequency caps never distort throughput
+      const benchCustomerIds: string[] = [];
+      db.transaction(() => {
+        const insCust = db.prepare(`INSERT INTO customers (id, organization_id, customer_name, customer_status, created_at, updated_at) VALUES (?, ?, ?, 'ACTIVE', ?, ?)`);
+        const insPref = db.prepare(`INSERT INTO customer_notification_preferences (id, organization_id, customer_id, web_push_enabled, opted_out_all, max_messages_per_day, updated_at) VALUES (?, ?, ?, 1, 0, 50, ?)`);
+        const insFcm = db.prepare(`INSERT INTO customer_fcm_tokens (id, organization_id, customer_id, token, token_hash, device_label, platform, status, last_registered_at, last_seen_at, created_at, updated_at) VALUES (?, ?, ?, ?, ?, 'Bench Chrome', 'ANDROID_CHROME', 'ACTIVE', ?, ?, ?, ?)`);
+        for (let i = 0; i < 250; i++) {
+          const cid = `cust_bench_${i}_${benchOrg.slice(0, 6)}`;
+          benchCustomerIds.push(cid);
+          insCust.run(cid, benchOrg, `Bench Customer ${i}`, now70, now70);
+          insPref.run(`cnp_b_${i}_${benchOrg.slice(0, 6)}`, benchOrg, cid, now70);
+          const rawT = `fcm_bench_${i}_${'z'.repeat(70)}`;
+          const hashT = crypto.createHash('sha256').update(rawT).digest('hex');
+          insFcm.run(`fcmtok_b_${i}_${benchOrg.slice(0, 6)}`, benchOrg, cid, rawT, hashT, now70, now70, now70, now70);
+        }
+      })();
+
+      // Drain any unrelated pre-existing pending rows in outbox before benchmarking
+      db.prepare(`UPDATE comm_outbox_messages SET status = 'CANCELLED' WHERE organization_id != ? AND status IN ('PENDING', 'RETRY_WAIT')`).run(benchOrg);
+
+      const calcPercentile = (arr: number[], p: number) => {
+        if (arr.length === 0) return 0;
+        const sorted = [...arr].sort((a, b) => a - b);
+        return Number(sorted[Math.min(sorted.length - 1, Math.floor(sorted.length * p))].toFixed(2));
+      };
+      const calcAvg = (arr: number[]) =>
+        arr.length === 0 ? 0 : Number((arr.reduce((a, b) => a + b, 0) / arr.length).toFixed(2));
+
+      const volumeTiers = [10, 50, 100, 250] as const;
+      const benchResults: Array<{
+        volume: number;
+        outboxInsertAvgMs: number;
+        outboxInsertP95Ms: number;
+        queueWaitAvgMs: number;
+        workerProcAvgMs: number;
+        workerProcP95Ms: number;
+        providerAvgMs: number;
+        sentCount: number;
+        failedCount: number;
+        retryCount: number;
+        duplicateCount: number;
+        throughputPerSec: number;
+      }> = [];
+
+      const benchWorker = new DurableCommunicationWorker({
+        workerId: 'p2-bench-worker',
+        batchSize: 25,
+        concurrency: 8,
+      });
+
+      for (const vol of volumeTiers) {
+        const tierRunId = `tier_${vol}_${Date.now()}`;
+        const insertLatencies: number[] = [];
+        const enqueuedAtMap = new Map<string, number>();
+        const benchStartMs = performance.now();
+
+        // Emit `vol` notifications simultaneously
+        const emitOutcomes = await Promise.all(
+          benchCustomerIds.slice(0, vol).map(async (cid, idx) => {
+            const t0 = performance.now();
+            const res = await notificationIntelligenceService.emitNotification(benchCtx, {
+              audienceType: 'CUSTOMER',
+              customerId: cid,
+              eventType: 'PROJECT_UPDATE',
+              title: `Phase 2 Volume Tier ${vol} #${idx + 1}`,
+              body: `Benchmark notification ${idx + 1} of ${vol}`,
+              deepLink: '/?section=projects',
+              dedupeKey: `${tierRunId}:${cid}`,
+            });
+            insertLatencies.push(performance.now() - t0);
+            for (const oid of res.queuedOutboxMessageIds || []) {
+              enqueuedAtMap.set(oid, performance.now());
+            }
+            return res;
+          })
+        );
+
+        const queueWaits: number[] = [];
+        const workerLatencies: number[] = [];
+        const providerLatencies: number[] = [];
+        const dispatchedIds = new Set<string>();
+        let sentCount = 0;
+        let failedCount = 0;
+        let retryCount = 0;
+        let duplicateCount = 0;
+
+        // Drain all `vol` messages using bounded concurrency (8 workers/batch of 25)
+        while (true) {
+          const claimed = await benchWorker.claimNextBatch(25);
+          if (claimed.length === 0) break;
+          await Promise.all(
+            claimed.map(async msg => {
+              if (dispatchedIds.has(msg.id)) duplicateCount++;
+              dispatchedIds.add(msg.id);
+              const claimedAt = performance.now();
+              const enqAt = enqueuedAtMap.get(msg.id);
+              if (enqAt !== undefined) queueWaits.push(Math.max(0, claimedAt - enqAt));
+
+              const res = await universalCommEngine.dispatchClaimedMessage(msg, {
+                messagingSendImpl: async () => {
+                  const p0 = performance.now();
+                  await Promise.resolve();
+                  providerLatencies.push(performance.now() - p0);
+                  return `projects/bench/messages/${msg.id}`;
+                },
+              });
+              workerLatencies.push(performance.now() - claimedAt);
+              if (res.finalStatus === 'SENT') sentCount++;
+              else if (res.finalStatus === 'RETRY_WAIT') retryCount++;
+              else failedCount++;
+            })
+          );
+        }
+
+        const totalElapsedSec = Math.max(0.001, (performance.now() - benchStartMs) / 1000);
+        benchResults.push({
+          volume: vol,
+          outboxInsertAvgMs: calcAvg(insertLatencies),
+          outboxInsertP95Ms: calcPercentile(insertLatencies, 0.95),
+          queueWaitAvgMs: calcAvg(queueWaits),
+          workerProcAvgMs: calcAvg(workerLatencies),
+          workerProcP95Ms: calcPercentile(workerLatencies, 0.95),
+          providerAvgMs: calcAvg(providerLatencies),
+          sentCount,
+          failedCount,
+          retryCount,
+          duplicateCount,
+          throughputPerSec: Number((sentCount / totalElapsedSec).toFixed(1)),
+        });
+
+        assert(
+          emitOutcomes.length === vol && emitOutcomes.every(e => e.webPushQueued),
+          `Tier ${vol} queued all ${vol} push notifications`
+        );
+      }
+
+      console.log('  [Notification Volume Benchmark 10/50/100/250]', JSON.stringify(benchResults));
+
+      assert(
+        benchResults.length === 4 &&
+          benchResults.every(
+            r => r.sentCount === r.volume && r.failedCount === 0 && r.retryCount === 0 && r.duplicateCount === 0
+          ),
+        'Group 70.5: High-volume notification benchmarks (10, 50, 100, 250 simultaneous notifications) achieve 100% dispatch acceptance, 0% failures, 0% retries, and 0% duplicates'
+      );
+    } finally {
+      if (origPubAppUrl70 === undefined) delete process.env.PUBLIC_APP_URL;
+      else process.env.PUBLIC_APP_URL = origPubAppUrl70;
+      resetRateLimitsForTests();
+    }
+  }
+
+  // =========================================================================
+  // GROUP 71: Phase 3 — Extreme Performance, Safe Caching, Intelligent
+  // Notifications & High-Traffic Concurrency Load Tests (50–1,000 Users)
+  // =========================================================================
+  console.log('\n[Group 71] Phase 3 Performance, Caching, Intelligent Notifications & 50–1000 Concurrent Load Tests');
+  {
+    const express71 = (await import('express')).default;
+    const http71 = await import('http');
+    const jwt71 = (await import('jsonwebtoken')).default;
+    const { config: appConfig71 } = await import('../server/config.ts');
+    const { resetRateLimitsForTests } = await import('../server/middleware/security.ts');
+    const { saasRouter, getWorkspaceConfigCacheStats, invalidateWorkspaceConfigCache } = await import('../server/routes/saasApi.ts');
+    const { customerRouter } = await import('../server/routes/customerApi.ts');
+    const { notificationRouter } = await import('../server/routes/notificationApi.ts');
+    const { publicRouter } = await import('../server/routes/publicApi.ts');
+    const { publicRelationshipRouter } = await import('../server/routes/relationshipApi.ts');
+    const {
+      resolveTenantBrandingByOrgId,
+      resolvePublicTenantBrandingBySlug,
+      invalidateTenantBrandingCache,
+      getTenantBrandingCacheStats,
+    } = await import('../server/services/branding/tenantBrandingService.ts');
+    const {
+      classifySmartNotificationPriority,
+      normalizeSmartPriority,
+      enrichNotificationCard,
+      buildNotificationDigestEntries,
+      normalizeDeliveryLifecycleState,
+      isEventSuppressedByCategoryPreferences,
+    } = await import('../server/services/notifications/notificationIntelligenceEngine.ts');
+    const { notificationIntelligenceService } = await import('../server/services/notifications/notificationIntelligenceService.ts');
+    const { universalCommEngine } = await import('../server/services/communications/universalCommEngine.ts');
+    const { fcmPushService } = await import('../server/services/communications/fcmPushService.ts');
+    const { relationshipSpaceService } = await import('../server/services/relationship/relationshipSpaceService.ts');
+    const { DurableCommunicationWorker } = await import('../server/workers/commWorker.ts');
+    const {
+      customerNotificationReducer,
+      INITIAL_CUSTOMER_NOTIFICATION_STATE,
+      filterCustomerNotifications,
+      buildClientNotificationSections,
+    } = await import('../src/utils/notificationState.ts');
+
+    const db = getDb();
+    const now71 = new Date().toISOString();
+    const orgA71 = crypto.randomUUID();
+    const orgB71 = crypto.randomUUID();
+    const slugA71 = `alpha-p3-${orgA71.slice(0, 6)}`;
+    const slugB71 = `beta-p3-${orgB71.slice(0, 6)}`;
+    const userA71 = crypto.randomUUID();
+    const userB71 = crypto.randomUUID();
+    const memA71 = crypto.randomUUID();
+    const memB71 = crypto.randomUUID();
+
+    const ownerPermsJson = JSON.stringify(['org:read', 'org:manage', 'projects:read', 'projects:write', 'properties:read', 'properties:write', 'members:read']);
+    db.prepare(`INSERT INTO saas_organizations (id, slug, display_name, status, created_at, updated_at) VALUES (?, ?, 'Alpha Estates P3', 'ACTIVE', ?, ?)`).run(orgA71, slugA71, now71, now71);
+    db.prepare(`INSERT INTO saas_organizations (id, slug, display_name, status, created_at, updated_at) VALUES (?, ?, 'Beta Realty P3', 'ACTIVE', ?, ?)`).run(orgB71, slugB71, now71, now71);
+    db.prepare(`INSERT INTO saas_organization_settings (organization_id, branding, public_catalog_enabled, locale, timezone, created_at, updated_at) VALUES (?, ?, 1, 'en-IN', 'Asia/Kolkata', ?, ?)`).run(
+      orgA71,
+      JSON.stringify({ brandName: 'Alpha Estates P3', primaryColor: '#d4af37', backgroundColor: '#070b14' }),
+      now71,
+      now71
+    );
+    db.prepare(`INSERT INTO saas_organization_settings (organization_id, branding, public_catalog_enabled, locale, timezone, created_at, updated_at) VALUES (?, ?, 1, 'en-IN', 'Asia/Kolkata', ?, ?)`).run(
+      orgB71,
+      JSON.stringify({ brandName: 'Beta Realty P3', primaryColor: '#10b981', backgroundColor: '#020617' }),
+      now71,
+      now71
+    );
+    db.prepare(`INSERT INTO saas_users (id, auth_subject, email, display_name, password_hash, is_active, created_at, updated_at) VALUES (?, ?, ?, 'Alpha Owner', 'hash', 1, ?, ?)`).run(userA71, userA71, `owner-${slugA71}@test.local`, now71, now71);
+    db.prepare(`INSERT INTO saas_users (id, auth_subject, email, display_name, password_hash, is_active, created_at, updated_at) VALUES (?, ?, ?, 'Beta Owner', 'hash', 1, ?, ?)`).run(userB71, userB71, `owner-${slugB71}@test.local`, now71, now71);
+    db.prepare(`INSERT INTO saas_memberships (id, organization_id, user_id, status, role_keys, permissions, version, created_at, updated_at) VALUES (?, ?, ?, 'ACTIVE', '["OWNER"]', ?, 1, ?, ?)`).run(memA71, orgA71, userA71, ownerPermsJson, now71, now71);
+    db.prepare(`INSERT INTO saas_memberships (id, organization_id, user_id, status, role_keys, permissions, version, created_at, updated_at) VALUES (?, ?, ?, 'ACTIVE', '["OWNER"]', ?, 1, ?, ?)`).run(memB71, orgB71, userB71, ownerPermsJson, now71, now71);
+
+    // Mount real production routers on an isolated ephemeral port
+    const app71 = express71();
+    app71.set('trust proxy', 1);
+    app71.use(express71.json({ limit: '1mb' }));
+    app71.get('/api/health', (_req, res) => res.json({ status: 'ok' }));
+    app71.use('/api/saas', saasRouter);
+    app71.use('/api/crm/customers', customerRouter);
+    app71.use('/api/v1/notifications', notificationRouter);
+    app71.use('/api/public', publicRouter);
+    app71.use('/api/r', publicRelationshipRouter);
+
+    const server71 = http71.createServer(app71);
+    await new Promise<void>(resolve => server71.listen(0, '127.0.0.1', () => resolve()));
+    const port71 = (server71.address() as any).port;
+    const base71 = `http://127.0.0.1:${port71}`;
+
+    const signJwt71 = (uid: string, email: string) =>
+      jwt71.sign({ id: uid, username: email, email, role: 'OWNER', fullName: 'Load User' }, appConfig71.jwtSecret, { expiresIn: '1h' });
+
+    const jwtA71 = signJwt71(userA71, `owner-${slugA71}@test.local`);
+    const jwtB71 = signJwt71(userB71, `owner-${slugB71}@test.local`);
+
+    try {
+      resetRateLimitsForTests();
+      invalidateTenantBrandingCache();
+      invalidateWorkspaceConfigCache();
+      // Cancel unrelated pending/retry rows from earlier test groups so Group 71 worker claims stay isolated
+      db.prepare(`UPDATE comm_outbox_messages SET status = 'CANCELLED' WHERE organization_id NOT IN (?, ?) AND status IN ('PENDING', 'RETRY_WAIT', 'PROCESSING')`).run(orgA71, orgB71);
+
+      // 71.1 Backend Safe Caching, Strict Tenant Isolation, Immediate Invalidation & Non-Cached Auth
+      const bA1 = await resolveTenantBrandingByOrgId(orgA71);
+      const bB1 = await resolveTenantBrandingByOrgId(orgB71);
+      // Mutating returned clone must NOT corrupt cached entry
+      if (bA1) (bA1 as any).displayName = 'MUTATED_LOCAL_ONLY';
+      const bA2 = await resolveTenantBrandingByOrgId(orgA71);
+      const bASlug = await resolvePublicTenantBrandingBySlug(slugA71);
+      const bBSlug = await resolvePublicTenantBrandingBySlug(slugB71);
+      const statsAfterHits = getTenantBrandingCacheStats();
+
+      // Warm Org B workspace config cache via Org B owner
+      const cfgBWarm = await fetch(`${base71}/api/saas/workspaces/${orgB71}/config`, {
+        headers: { Authorization: `Bearer ${jwtB71}`, 'X-Organization-Id': orgB71 },
+      });
+      const cfgAWarm = await fetch(`${base71}/api/saas/workspaces/${orgA71}/config`, {
+        headers: { Authorization: `Bearer ${jwtA71}`, 'X-Organization-Id': orgA71 },
+      });
+      const cfgACached = await fetch(`${base71}/api/saas/workspaces/${orgA71}/config`, {
+        headers: { Authorization: `Bearer ${jwtA71}`, 'X-Organization-Id': orgA71 },
+      });
+      const cfgStatsBeforePatch = getWorkspaceConfigCacheStats();
+
+      // Security check: Org A user must STILL get 403 accessing Org B even when Org B config is warm in cache!
+      const crossTenantAuthCheck = await fetch(`${base71}/api/saas/workspaces/${orgB71}/config`, {
+        headers: { Authorization: `Bearer ${jwtA71}`, 'X-Organization-Id': orgB71 },
+      });
+
+      // Mutation invalidation: PATCH Org A branding -> must invalidate BOTH workspace config cache AND branding cache immediately!
+      const patchRes = await fetch(`${base71}/api/saas/workspaces/${orgA71}/config`, {
+        method: 'PATCH',
+        headers: {
+          Authorization: `Bearer ${jwtA71}`,
+          'X-Organization-Id': orgA71,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          displayName: 'Alpha Estates Updated',
+          branding: { brandName: 'Alpha Estates Updated', primaryColor: '#3b82f6' },
+        }),
+      });
+      const bAAfterPatch = await resolveTenantBrandingByOrgId(orgA71);
+      const bASlugAfterPatch = await resolvePublicTenantBrandingBySlug(slugA71);
+      const cfgAAfterPatchRes = await fetch(`${base71}/api/saas/workspaces/${orgA71}/config`, {
+        headers: { Authorization: `Bearer ${jwtA71}`, 'X-Organization-Id': orgA71 },
+      });
+      const cfgAAfterPatchJson: any = await cfgAAfterPatchRes.json();
+
+      assert(
+        bA2?.displayName === 'Alpha Estates P3' &&
+          bASlug?.organizationId === orgA71 &&
+          bBSlug?.organizationId === orgB71 &&
+          bB1?.primaryColor === '#10b981' &&
+          statsAfterHits.hits >= 3 &&
+          cfgBWarm.status === 200 &&
+          cfgAWarm.status === 200 &&
+          cfgACached.status === 200 &&
+          cfgStatsBeforePatch.hits >= 1 &&
+          crossTenantAuthCheck.status === 403 &&
+          patchRes.status === 200 &&
+          bAAfterPatch?.displayName === 'Alpha Estates Updated' &&
+          bAAfterPatch?.primaryColor === '#3b82f6' &&
+          bASlugAfterPatch?.displayName === 'Alpha Estates Updated' &&
+          cfgAAfterPatchJson?.organization?.displayName === 'Alpha Estates Updated' &&
+          cfgAAfterPatchJson?.settings?.branding?.primaryColor === '#3b82f6',
+        'Group 71.1: Tenant-scoped L1 branding & workspace-config caches accelerate reads, isolate tenants, reject mutation poisoning, never cache auth decisions (403 cross-tenant), and invalidate immediately on write'
+      );
+
+      // 71.2 Smart Notification Priority Engine, Context Cards, Mandatory Protection & Contextual Push Actions
+      const prioCrit = classifySmartNotificationPriority('SECURITY_ALERT');
+      const prioImp = classifySmartNotificationPriority('DOCUMENT_UPLOADED');
+      const prioInfo = classifySmartNotificationPriority('PROJECT_UPDATE');
+      const prioOpt = classifySmartNotificationPriority('PROMOTIONAL_APPROVED');
+      const legacyNorm = normalizeSmartPriority('RELEVANT', 'RELATIONSHIP_UPDATE');
+
+      const docCard = enrichNotificationCard({
+        eventType: 'DOCUMENT_UPLOADED',
+        audienceType: 'CUSTOMER',
+        organizationId: orgA71,
+        deepLink: '/?section=documents',
+        createdAt: now71,
+        companyName: 'Alpha Estates Updated',
+      });
+      const secSuppressedCheck = isEventSuppressedByCategoryPreferences({
+        eventType: 'SECURITY_ALERT',
+        categoryPreferences: { companyUpdates: false, projectUpdates: false, bookingUpdates: false, documentUpdates: false, announcements: false },
+      });
+      const projSuppressedCheck = isEventSuppressedByCategoryPreferences({
+        eventType: 'PROJECT_UPDATE',
+        categoryPreferences: { projectUpdates: false },
+      });
+
+      // Verify actual emitNotification respects optional category toggle (suppresses PROJECT_UPDATE push)
+      // while NEVER silencing mandatory SECURITY_ALERT even during quiet hours or category opt-out!
+      const custNotif71 = `cust_p3_ntf_${crypto.randomUUID().slice(0, 8)}`;
+      db.prepare(`INSERT INTO customers (id, organization_id, customer_name, customer_status, created_at, updated_at) VALUES (?, ?, 'Priya Nair', 'ACTIVE', ?, ?)`).run(custNotif71, orgA71, now71, now71);
+      const ctxA71: any = {
+        source: 'staff',
+        organizationId: orgA71,
+        userId: userA71,
+        membershipId: memA71,
+        membershipVersion: 1,
+        roleKeys: ['OWNER'],
+        permissions: ['org:read', 'org:manage', 'projects:read', 'projects:write'],
+        requestId: crypto.randomUUID(),
+      };
+      await universalCommEngine.upsertNotificationPreferences(ctxA71, custNotif71, {
+        webPushEnabled: true,
+        optedOutAll: false,
+        quietHoursStart: '00:00',
+        quietHoursEnd: '23:59',
+        categoryPreferences: { projectUpdates: false, documentUpdates: true },
+      });
+      await fcmPushService.registerCustomerToken(ctxA71, {
+        customerId: custNotif71,
+        token: `fcm_p3_smart_${'k'.repeat(70)}`,
+        deviceLabel: 'Android Chrome P3',
+        platform: 'ANDROID_CHROME',
+      });
+
+      const emitProjMuted = await notificationIntelligenceService.emitNotification(ctxA71, {
+        audienceType: 'CUSTOMER',
+        customerId: custNotif71,
+        eventType: 'PROJECT_UPDATE',
+        title: 'Tower B Plastering Progress',
+        body: 'Level 4 plastering is underway.',
+        dedupeKey: `p3_proj_muted_${orgA71}`,
+      });
+      const emitMandatorySec = await notificationIntelligenceService.emitNotification(ctxA71, {
+        audienceType: 'CUSTOMER',
+        customerId: custNotif71,
+        eventType: 'SECURITY_ALERT',
+        title: 'New Device Session Opened',
+        body: 'A new browser opened your personal Relationship Space.',
+        dedupeKey: `p3_sec_mandatory_${orgA71}`,
+      });
+
+      // Verify contextual actionTitle in dispatched FCM payload
+      let capturedFcmActionTitle = '';
+      const secOutboxId = emitMandatorySec.queuedOutboxMessageIds?.[0];
+      const secMsgRow = secOutboxId
+        ? (db.prepare(`SELECT * FROM comm_outbox_messages WHERE id = ?`).get(secOutboxId) as any)
+        : null;
+      if (secMsgRow) {
+        const claimedSec = await new DurableCommunicationWorker({ workerId: 'p3-smart-w', batchSize: 5 }).claimNextBatch(5);
+        for (const m of claimedSec) {
+          await universalCommEngine.dispatchClaimedMessage(m, {
+            messagingSendImpl: async (payload: any) => {
+              if (m.id === secOutboxId) {
+                capturedFcmActionTitle = String(payload?.data?.actionTitle || '');
+              }
+              return `projects/p3/messages/${m.id}`;
+            },
+          });
+        }
+      }
+
+      assert(
+        prioCrit.smartPriority === 'CRITICAL' &&
+          prioCrit.mandatory === true &&
+          prioImp.smartPriority === 'IMPORTANT' &&
+          prioImp.actionLabel === 'View Document' &&
+          prioInfo.smartPriority === 'INFORMATIONAL' &&
+          prioInfo.allowDigest === true &&
+          prioOpt.smartPriority === 'OPTIONAL' &&
+          legacyNorm === 'INFORMATIONAL' &&
+          docCard.actionLabel === 'View Document' &&
+          docCard.validatedSection === 'documents' &&
+          docCard.timeBucket === 'TODAY' &&
+          secSuppressedCheck.suppressed === false &&
+          secSuppressedCheck.mandatory === true &&
+          projSuppressedCheck.suppressed === true &&
+          emitProjMuted.webPushQueued === false &&
+          emitMandatorySec.webPushQueued === true &&
+          emitMandatorySec.notification.intelligence?.smartPriority === 'CRITICAL' &&
+          emitMandatorySec.notification.intelligence?.mandatory === true &&
+          capturedFcmActionTitle === 'Review Security',
+        'Group 71.2: 4-tier Smart Priority Engine, context-aware cards, optional category opt-outs, mandatory security bypass, and contextual FCM action labels all work deterministically'
+      );
+
+      // 71.3 Deterministic Digest Grouping, Today/Yesterday/Earlier Sections & Multi-Tab Read Sync
+      const refNow = new Date('2026-12-31T14:00:00.000Z');
+      const sampleItems = [
+        { id: 'n_crit', eventType: 'SECURITY_ALERT', priority: 'CRITICAL', title: 'Security Notice', body: 'New session', isRead: false, createdAt: '2026-12-31T13:30:00.000Z' },
+        { id: 'n_imp', eventType: 'BOOKING_CONFIRMED', priority: 'IMPORTANT', title: 'Booking Confirmed', body: 'Plot 12 confirmed', isRead: false, createdAt: '2026-12-31T13:00:00.000Z' },
+        { id: 'n_p1', eventType: 'PROJECT_UPDATE', priority: 'INFORMATIONAL', title: 'Update 1', body: 'Road work done', isRead: false, createdAt: '2026-12-31T12:00:00.000Z' },
+        { id: 'n_p2', eventType: 'PROJECT_UPDATE', priority: 'INFORMATIONAL', title: 'Update 2', body: 'Park fencing done', isRead: false, createdAt: '2026-12-31T11:30:00.000Z' },
+        { id: 'n_p3', eventType: 'PROJECT_UPDATE', priority: 'INFORMATIONAL', title: 'Update 3', body: 'Street lights installed', isRead: true, createdAt: '2026-12-31T11:00:00.000Z' },
+        { id: 'n_p4', eventType: 'PROJECT_UPDATE', priority: 'INFORMATIONAL', title: 'Update 4', body: 'Arch painting complete', isRead: false, createdAt: '2026-12-31T10:30:00.000Z' },
+        { id: 'n_yest', eventType: 'PROMOTIONAL_APPROVED', priority: 'INFORMATIONAL', title: 'Year-end Offer', body: 'Optional announcement', isRead: false, createdAt: '2026-12-30T10:00:00.000Z' },
+        { id: 'n_old', eventType: 'DOCUMENT_UPLOADED', priority: 'IMPORTANT', title: 'Sale Agreement', body: 'PDF shared', isRead: true, createdAt: '2026-12-20T09:00:00.000Z' },
+      ];
+      const digestEntries1 = buildNotificationDigestEntries(sampleItems, { nowDate: refNow, minGroupSize: 2 });
+      const digestEntries2 = buildNotificationDigestEntries(sampleItems, { nowDate: refNow, minGroupSize: 2 });
+      const projDigest = digestEntries1.find(e => e.kind === 'DIGEST') as any;
+      const clientSections = buildClientNotificationSections(sampleItems, { nowMs: refNow.getTime(), enableDigest: true });
+      const filteredDocsOnly = filterCustomerNotifications(sampleItems, { category: 'DOCUMENT' });
+      const filteredCritOnly = filterCustomerNotifications(sampleItems, { priority: 'CRITICAL' });
+
+      // Multi-tab idempotent read sync check (same READ event from local action + BroadcastChannel + WS)
+      let tabState = customerNotificationReducer(INITIAL_CUSTOMER_NOTIFICATION_STATE, {
+        type: 'FETCH_SUCCESS',
+        items: sampleItems,
+        unreadCount: 6,
+        total: 8,
+        hasMore: false,
+      });
+      tabState = customerNotificationReducer(tabState, { type: 'MARK_READ_APPLIED', notificationId: 'n_crit', readAt: '2026-12-31T13:35:00.000Z' });
+      tabState = customerNotificationReducer(tabState, { type: 'MARK_READ_APPLIED', notificationId: 'n_crit', readAt: '2026-12-31T13:35:00.000Z' });
+      const unreadAfterDupRead = tabState.unreadCount;
+      tabState = customerNotificationReducer(tabState, { type: 'MARK_ALL_READ_APPLIED', readAt: '2026-12-31T13:40:00.000Z' });
+      tabState = customerNotificationReducer(tabState, { type: 'MARK_READ_APPLIED', notificationId: 'offpage_old', readAt: '2026-12-31T13:39:00.000Z' });
+
+      assert(
+        digestEntries1[0].kind === 'SINGLE' &&
+          digestEntries1[0].item.id === 'n_crit' &&
+          digestEntries1[1].kind === 'SINGLE' &&
+          digestEntries1[1].item.id === 'n_imp' &&
+          projDigest &&
+          projDigest.summaryTitle === 'Your project has 4 new updates' &&
+          projDigest.items.length === 4 &&
+          projDigest.unreadCount === 3 &&
+          projDigest.digestKey === (digestEntries2.find(e => e.kind === 'DIGEST') as any)?.digestKey &&
+          clientSections.map(s => s.bucket).join(',') === 'TODAY,YESTERDAY,EARLIER' &&
+          filteredDocsOnly.length === 1 &&
+          filteredDocsOnly[0].id === 'n_old' &&
+          filteredCritOnly.length === 1 &&
+          unreadAfterDupRead === 5 &&
+          tabState.unreadCount === 0,
+        'Group 71.3: Deterministic digest groups 4 informational project updates without delaying CRITICAL/IMPORTANT, preserves all items with stable digestKey, partitions Today/Yesterday/Earlier, and keeps multi-tab read sync idempotent'
+      );
+
+      // 71.4 Honest 7-State Delivery Lifecycle & Worker Crash Lease Recovery
+      const states7 = [
+        normalizeDeliveryLifecycleState({ outboxStatus: null }),
+        normalizeDeliveryLifecycleState({ outboxStatus: 'PENDING' }),
+        normalizeDeliveryLifecycleState({ outboxStatus: 'PROCESSING' }),
+        normalizeDeliveryLifecycleState({ outboxStatus: 'SENT', pushDeliveryStatus: 'ACCEPTED_BY_PUSH_SERVICE' }),
+        normalizeDeliveryLifecycleState({ outboxStatus: 'RETRY_WAIT', attemptCount: 2, maxAttempts: 5, errorCode: 'RATE_LIMITED' }),
+        normalizeDeliveryLifecycleState({ outboxStatus: 'FAILED', errorCode: 'PROVIDER_REJECTED' }),
+        normalizeDeliveryLifecycleState({ outboxStatus: 'FAILED', pushDeliveryStatus: 'EXPIRED', errorCode: 'FCM_TOKEN_UNREGISTERED' }),
+      ];
+
+      // Simulate crashed worker holding an expired lease -> must recover cleanly and dispatch!
+      const stuckMsgId = `out_stuck_${crypto.randomUUID().slice(0, 8)}`;
+      const expiredLeaseIso = new Date(Date.now() - 60_000).toISOString();
+      db.prepare(
+        `INSERT INTO comm_outbox_messages (
+           id, organization_id, customer_id, channel, provider_name, message_category, recipient_address,
+           subject, body_text, payload_json, idempotency_key, status, attempt_count, max_attempts,
+           lease_owner, lease_expires_at, created_by, created_at, updated_at
+         ) VALUES (?, ?, ?, 'WEB_PUSH', 'mock_web_push', 'NOTIFICATION', ?, 'Crash Recovery Test', 'Recovered message', ?, ?, 'PROCESSING', 0, 5, 'crashed-worker-1', ?, 'system', ?, ?)`
+      ).run(
+        stuckMsgId,
+        orgA71,
+        custNotif71,
+        'https://fcm.googleapis.com/fcm/send/crash_recovery_ep',
+        JSON.stringify({
+          pushProvider: 'VAPID',
+          audienceType: 'CUSTOMER',
+          section: 'updates',
+          mandatory: true,
+          p256dh: 'BEl62iUYgUivxIkv69yViEuiBIa-Ib9-SkvMeAtA3LFgDzkrxZJjSgSnfckjBJuBkr3qBUYIHBQFLXYp5Nksh8U',
+          authSecret: 'tBHItJI5svbpez7KI4CCXg',
+        }),
+        `idem_crash_${stuckMsgId}`,
+        expiredLeaseIso,
+        now71,
+        now71
+      );
+      const recoveryWorker = new DurableCommunicationWorker({ workerId: 'p3-recovery-worker', batchSize: 10, concurrency: 4 });
+      const recoveredCount = await recoveryWorker.recoverExpiredLeases();
+      const recClaimed = await recoveryWorker.claimNextBatch(10);
+      const recMatch = recClaimed.find(m => m.id === stuckMsgId);
+      const recDispatch = recMatch ? await universalCommEngine.dispatchClaimedMessage(recMatch) : null;
+
+      assert(
+        states7.map(s => s.state).join(',') === 'CREATED,QUEUED,PROCESSING,PROVIDER_ACCEPTED,RETRYING,FAILED,EXPIRED' &&
+          states7.every(s => s.displayConfirmedByOs === false) &&
+          states7[3].providerAccepted === true &&
+          recoveredCount >= 1 &&
+          Boolean(recMatch) &&
+          recDispatch?.finalStatus === 'SENT',
+        'Group 71.4: 7-state Delivery Lifecycle maps all states with honest displayConfirmedByOs=false, and expired worker leases recover & dispatch cleanly without message loss'
+      );
+
+      // 71.5 Controlled High-Traffic Concurrency Load Benchmarks: 50, 100, 250, 500, and 1,000 Concurrent Users
+      // Seed realistic workspace pool (20 distinct staff accounts + 20 customers + Relationship Space links)
+      const loadStaffTokens: Array<{ orgId: string; slug: string; jwt: string; customerId: string; spaceToken: string }> = [];
+      for (let i = 0; i < 20; i++) {
+        const useOrgA = i % 2 === 0;
+        const oid = useOrgA ? orgA71 : orgB71;
+        const oslug = useOrgA ? slugA71 : slugB71;
+        const uid = crypto.randomUUID();
+        const mid = crypto.randomUUID();
+        const uEmail = `loaduser_${i}_${oid.slice(0, 6)}@test.local`;
+        db.prepare(`INSERT INTO saas_users (id, auth_subject, email, display_name, password_hash, is_active, created_at, updated_at) VALUES (?, ?, ?, ?, 'hash', 1, ?, ?)`).run(uid, uid, uEmail, `Load Staff ${i}`, now71, now71);
+        db.prepare(`INSERT INTO saas_memberships (id, organization_id, user_id, status, role_keys, permissions, version, created_at, updated_at) VALUES (?, ?, ?, 'ACTIVE', '["OWNER"]', ?, 1, ?, ?)`).run(mid, oid, uid, ownerPermsJson, now71, now71);
+        const cid = `cust_load_${i}_${oid.slice(0, 6)}`;
+        db.prepare(`INSERT INTO customers (id, organization_id, customer_name, city, customer_status, verification_status, created_at, updated_at) VALUES (?, ?, ?, 'Chennai', 'ACTIVE', 'VERIFIED', ?, ?)`).run(cid, oid, `Load Customer ${i}`, now71, now71);
+        const loadCtx: any = {
+          source: 'staff',
+          organizationId: oid,
+          userId: uid,
+          membershipId: mid,
+          membershipVersion: 1,
+          roleKeys: ['OWNER'],
+          permissions: ['org:read', 'org:manage', 'projects:read', 'projects:write', 'properties:read'],
+          requestId: crypto.randomUUID(),
+        };
+        const issued = await relationshipSpaceService.ensureRelationshipSpace(loadCtx, { customerId: cid });
+        const spaceTok = String(issued.opaqueToken || issued.relationshipPath || '').replace(/^\/r\//, '');
+        loadStaffTokens.push({ orgId: oid, slug: oslug, jwt: signJwt71(uid, uEmail), customerId: cid, spaceToken: spaceTok });
+      }
+
+      const loadPercentile = (arr: number[], p: number) => {
+        if (arr.length === 0) return 0;
+        const s = [...arr].sort((a, b) => a - b);
+        return Number(s[Math.min(s.length - 1, Math.floor(s.length * p))].toFixed(2));
+      };
+
+      const concurrencyLevels = [50, 100, 250, 500, 1000] as const;
+      const loadBenchSummary: Array<{
+        concurrency: number;
+        totalRequests: number;
+        p50Ms: number;
+        p95Ms: number;
+        p99Ms: number;
+        avgMs: number;
+        throughputReqPerSec: number;
+        http2xx: number;
+        http429: number;
+        http5xx: number;
+        networkErrors: number;
+        cpuUserMs: number;
+        cpuSystemMs: number;
+        rssMb: number;
+        heapUsedMb: number;
+        notifQueueDelayMs: number;
+      }> = [];
+
+      // Keep-alive HTTP agent with generous sockets so Node client itself does not bottleneck 1,000 concurrent virtual users
+      const loadAgent = new http71.Agent({ keepAlive: true, maxSockets: 256 });
+      const httpGetJson = (reqPath: string, headers: Record<string, string>) =>
+        new Promise<{ status: number; durationMs: number }>((resolve, reject) => {
+          const t0 = performance.now();
+          const req = http71.request(
+            {
+              hostname: '127.0.0.1',
+              port: port71,
+              path: reqPath,
+              method: 'GET',
+              headers,
+              agent: loadAgent,
+            },
+            res => {
+              res.resume();
+              res.on('end', () => resolve({ status: res.statusCode || 0, durationMs: performance.now() - t0 }));
+            }
+          );
+          req.on('error', reject);
+          req.end();
+        });
+
+      for (const conc of concurrencyLevels) {
+        resetRateLimitsForTests();
+        const cpuStart = process.cpuUsage();
+        const wallStart = performance.now();
+        const latencies: number[] = [];
+        let http2xx = 0;
+        let http429 = 0;
+        let http5xx = 0;
+        let networkErrors = 0;
+
+        // Dispatch `conc` simultaneous realistic mixed workflow requests across distinct users & client IPs
+        await Promise.all(
+          Array.from({ length: conc }, async (_, idx) => {
+            const actor = loadStaffTokens[idx % loadStaffTokens.length];
+            const fakeClientIp = `10.${Math.floor(idx / 250) % 250}.${Math.floor(idx / 10) % 250}.${(idx % 250) + 1}`;
+            const workflowMod = idx % 7;
+            let reqPath = '/api/health';
+            const headers: Record<string, string> = { 'X-Forwarded-For': fakeClientIp };
+
+            if (workflowMod === 0) {
+              reqPath = '/api/saas/workspaces';
+              headers.Authorization = `Bearer ${actor.jwt}`;
+            } else if (workflowMod === 1) {
+              reqPath = `/api/saas/workspaces/${actor.orgId}/config`;
+              headers.Authorization = `Bearer ${actor.jwt}`;
+              headers['X-Organization-Id'] = actor.orgId;
+            } else if (workflowMod === 2) {
+              reqPath = '/api/crm/customers?limit=25';
+              headers.Authorization = `Bearer ${actor.jwt}`;
+              headers['X-Organization-Id'] = actor.orgId;
+            } else if (workflowMod === 3) {
+              reqPath = `/api/crm/customers/${actor.customerId}`;
+              headers.Authorization = `Bearer ${actor.jwt}`;
+              headers['X-Organization-Id'] = actor.orgId;
+            } else if (workflowMod === 4) {
+              reqPath = `/api/public/tenants/${actor.slug}/branding`;
+            } else if (workflowMod === 5) {
+              reqPath = `/api/r/${actor.spaceToken}`;
+            } else {
+              reqPath = `/api/r/${actor.spaceToken}/notifications?limit=20`;
+            }
+
+            try {
+              const r = await httpGetJson(reqPath, headers);
+              latencies.push(r.durationMs);
+              if (r.status >= 200 && r.status < 300) http2xx++;
+              else if (r.status === 429) http429++;
+              else if (r.status >= 500) http5xx++;
+            } catch {
+              networkErrors++;
+            }
+          })
+        );
+
+        // Measure notification creation + queue dispatch latency right after the HTTP burst
+        const nqStart = performance.now();
+        await notificationIntelligenceService.emitNotification(ctxA71, {
+          audienceType: 'CUSTOMER',
+          customerId: custNotif71,
+          eventType: 'SECURITY_ALERT',
+          title: `Load Tier ${conc} Notification`,
+          body: `Verifying queue responsiveness under ${conc} concurrent users.`,
+          dedupeKey: `load_tier_notif_${conc}_${Date.now()}`,
+        });
+        const loadWorker = new DurableCommunicationWorker({ workerId: `load-w-${conc}`, batchSize: 10, concurrency: 4 });
+        const qBatch = await loadWorker.claimNextBatch(10);
+        for (const qm of qBatch) {
+          await universalCommEngine.dispatchClaimedMessage(qm, {
+            messagingSendImpl: async () => `projects/load/messages/${qm.id}`,
+          });
+        }
+        const notifQueueDelayMs = Number((performance.now() - nqStart).toFixed(2));
+
+        const wallSec = Math.max(0.001, (performance.now() - wallStart) / 1000);
+        const cpuDelta = process.cpuUsage(cpuStart);
+        const mem = process.memoryUsage();
+        const avgMs = latencies.length > 0 ? Number((latencies.reduce((a, b) => a + b, 0) / latencies.length).toFixed(2)) : 0;
+
+        loadBenchSummary.push({
+          concurrency: conc,
+          totalRequests: conc,
+          p50Ms: loadPercentile(latencies, 0.5),
+          p95Ms: loadPercentile(latencies, 0.95),
+          p99Ms: loadPercentile(latencies, 0.99),
+          avgMs,
+          throughputReqPerSec: Number((http2xx / wallSec).toFixed(1)),
+          http2xx,
+          http429,
+          http5xx,
+          networkErrors,
+          cpuUserMs: Number((cpuDelta.user / 1000).toFixed(1)),
+          cpuSystemMs: Number((cpuDelta.system / 1000).toFixed(1)),
+          rssMb: Number((mem.rss / (1024 * 1024)).toFixed(1)),
+          heapUsedMb: Number((mem.heapUsed / (1024 * 1024)).toFixed(1)),
+          notifQueueDelayMs,
+        });
+      }
+
+      loadAgent.destroy();
+      console.log('  [Phase 3 Concurrency Load Benchmark 50/100/250/500/1000]', JSON.stringify(loadBenchSummary));
+
+      assert(
+        loadBenchSummary.length === 5 &&
+          loadBenchSummary.every(
+            r => r.http2xx === r.totalRequests && r.http429 === 0 && r.http5xx === 0 && r.networkErrors === 0
+          ),
+        'Group 71.5: Controlled high-traffic concurrency load tests (50, 100, 250, 500, 1,000 concurrent users) achieve 100% HTTP 2xx success with 0 HTTP 429s, 0 HTTP 5xxs, and 0 network errors'
+      );
+    } finally {
+      await new Promise<void>(resolve => server71.close(() => resolve()));
+      resetRateLimitsForTests();
+      invalidateTenantBrandingCache();
+      invalidateWorkspaceConfigCache();
+    }
+  }
+
+  // =========================================================================
+  // TEST GROUP 72: Phase 4 Enterprise Security & Adversarial Multi-Tenant Audit
+  // =========================================================================
+  console.log('\n--- TEST GROUP 72: Phase 4 Enterprise Security & Adversarial Multi-Tenant Verification ---');
+  {
+    const http72 = await import('http');
+    const jwt72 = await import('jsonwebtoken');
+    const { config: cfg72 } = await import('../server/config.ts');
+    const { default: app72 } = await import('../server/index.ts');
+    const {
+      clearAuthRevocationMemoryForTests,
+      revokeSessionTokenAsync,
+    } = await import('../server/middleware/auth.ts');
+    const { resetRateLimitsForTests } = await import('../server/middleware/security.ts');
+    const { issueRefreshSession, rotateRefreshSession } = await import('../server/services/tenant/sessionStore.ts');
+    const { relationshipSpaceService } = await import('../server/services/relationship/relationshipSpaceService.ts');
+    const { customerDocumentService } = await import('../server/services/relationship/customerDocumentService.ts');
+    const {
+      assertCustomerDocumentKeyBelongsToCustomer,
+      detectValidCustomerDocumentType,
+    } = await import('../server/services/storage/objectStorage.ts');
+    const { issueWsTicket, consumeWsTicket } = await import('../server/services/connect/realtimeGateway.ts');
+
+    const db = getDb();
+    const now72 = new Date().toISOString();
+    const orgA72 = crypto.randomUUID();
+    const orgB72 = crypto.randomUUID();
+    const slugA72 = `sec-org-a-${orgA72.slice(0, 6)}`;
+    const slugB72 = `sec-org-b-${orgB72.slice(0, 6)}`;
+
+    const ownerAId = crypto.randomUUID();
+    const ownerAMemId = crypto.randomUUID();
+    const adminAId = crypto.randomUUID();
+    const adminAMemId = crypto.randomUUID();
+    const viewerAId = crypto.randomUUID();
+    const viewerAMemId = crypto.randomUUID();
+    const suspendedAId = crypto.randomUUID();
+    const suspendedAMemId = crypto.randomUUID();
+    const ownerBId = crypto.randomUUID();
+    const ownerBMemId = crypto.randomUUID();
+
+    const ownerPerms72 = JSON.stringify([
+      'org:read', 'org:manage', 'members:manage', 'projects:read', 'projects:write',
+      'properties:read', 'properties:write', 'publish:manage', 'audit:read',
+    ]);
+    const adminPerms72 = JSON.stringify([
+      'org:read', 'org:manage', 'members:manage', 'projects:read', 'projects:write',
+      'properties:read', 'properties:write',
+    ]);
+    const viewerPerms72 = JSON.stringify(['org:read', 'projects:read', 'properties:read']);
+
+    db.prepare(`INSERT INTO saas_organizations (id, slug, display_name, status, created_at, updated_at) VALUES (?, ?, 'SecOrg Alpha', 'ACTIVE', ?, ?)`).run(orgA72, slugA72, now72, now72);
+    db.prepare(`INSERT INTO saas_organizations (id, slug, display_name, status, created_at, updated_at) VALUES (?, ?, 'SecOrg Beta', 'ACTIVE', ?, ?)`).run(orgB72, slugB72, now72, now72);
+
+    const seedUser = (uid: string, email: string, name: string, orgId: string, memId: string, status: string, roles: string, perms: string) => {
+      db.prepare(`INSERT INTO saas_users (id, auth_subject, email, display_name, password_hash, is_active, created_at, updated_at) VALUES (?, ?, ?, ?, 'hash', 1, ?, ?)`).run(uid, uid, email, name, now72, now72);
+      db.prepare(`INSERT INTO saas_memberships (id, organization_id, user_id, status, role_keys, permissions, version, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, 1, ?, ?)`).run(memId, orgId, uid, status, roles, perms, now72, now72);
+    };
+    seedUser(ownerAId, `ownerA_${orgA72.slice(0, 6)}@sec.test`, 'Owner A', orgA72, ownerAMemId, 'ACTIVE', '["OWNER"]', ownerPerms72);
+    seedUser(adminAId, `adminA_${orgA72.slice(0, 6)}@sec.test`, 'Admin A', orgA72, adminAMemId, 'ACTIVE', '["ADMIN"]', adminPerms72);
+    seedUser(viewerAId, `viewerA_${orgA72.slice(0, 6)}@sec.test`, 'Viewer A', orgA72, viewerAMemId, 'ACTIVE', '["VIEWER"]', viewerPerms72);
+    seedUser(suspendedAId, `suspA_${orgA72.slice(0, 6)}@sec.test`, 'Suspended A', orgA72, suspendedAMemId, 'SUSPENDED', '["SALES"]', adminPerms72);
+    seedUser(ownerBId, `ownerB_${orgB72.slice(0, 6)}@sec.test`, 'Owner B', orgB72, ownerBMemId, 'ACTIVE', '["OWNER"]', ownerPerms72);
+
+    const sign72 = (uid: string, email: string, expiresIn: string = '15m') =>
+      jwt72.default.sign(
+        { id: uid, username: email, email, role: 'ADMIN', fullName: email },
+        cfg72.jwtSecret,
+        { algorithm: 'HS256', expiresIn, jwtid: crypto.randomUUID() } as any
+      );
+
+    const tokOwnerA = sign72(ownerAId, `ownerA_${orgA72.slice(0, 6)}@sec.test`);
+    const tokAdminA = sign72(adminAId, `adminA_${orgA72.slice(0, 6)}@sec.test`);
+    const tokViewerA = sign72(viewerAId, `viewerA_${orgA72.slice(0, 6)}@sec.test`);
+    const tokSuspendedA = sign72(suspendedAId, `suspA_${orgA72.slice(0, 6)}@sec.test`);
+    const tokOwnerB = sign72(ownerBId, `ownerB_${orgB72.slice(0, 6)}@sec.test`);
+    const tokExpired = sign72(ownerAId, `ownerA_${orgA72.slice(0, 6)}@sec.test`, '-10s');
+
+    const custA1 = `cust_sec_a1_${crypto.randomUUID().slice(0, 8)}`;
+    const custA2 = `cust_sec_a2_${crypto.randomUUID().slice(0, 8)}`;
+    const custB1 = `cust_sec_b1_${crypto.randomUUID().slice(0, 8)}`;
+    db.prepare(`INSERT INTO customers (id, organization_id, customer_name, city, customer_status, created_at, updated_at) VALUES (?, ?, 'Customer A1', 'Chennai', 'ACTIVE', ?, ?)`).run(custA1, orgA72, now72, now72);
+    db.prepare(`INSERT INTO customers (id, organization_id, customer_name, city, customer_status, created_at, updated_at) VALUES (?, ?, 'Customer A2', 'Chennai', 'ACTIVE', ?, ?)`).run(custA2, orgA72, now72, now72);
+    db.prepare(`INSERT INTO customers (id, organization_id, customer_name, city, customer_status, created_at, updated_at) VALUES (?, ?, 'Customer B1 Secret', 'Mumbai', 'ACTIVE', ?, ?)`).run(custB1, orgB72, now72, now72);
+
+    const server72 = await new Promise<http.Server>(resolve => {
+      const s = http72.createServer(app72);
+      s.listen(0, '127.0.0.1', () => resolve(s));
+    });
+    const base72 = `http://127.0.0.1:${(server72.address() as any).port}`;
+
+    try {
+      resetRateLimitsForTests();
+      clearAuthRevocationMemoryForTests();
+
+      // 72.1 Authentication Security: missing/malformed/expired/revoked JWT, suspended user, orgId conflict & refresh token reuse detection
+      const noAuthRes = await fetch(`${base72}/api/crm/customers`);
+      const badJwtRes = await fetch(`${base72}/api/crm/customers`, { headers: { Authorization: 'Bearer not.a.valid.jwt' } });
+      const expJwtRes = await fetch(`${base72}/api/crm/customers`, { headers: { Authorization: `Bearer ${tokExpired}` } });
+
+      const revocableTok = sign72(ownerAId, `ownerA_${orgA72.slice(0, 6)}@sec.test`);
+      await revokeSessionTokenAsync(revocableTok, Date.now() + 60_000, ownerAId);
+      const revJwtRes = await fetch(`${base72}/api/crm/customers`, {
+        headers: { Authorization: `Bearer ${revocableTok}`, 'X-Organization-Id': orgA72 },
+      });
+      const revJwtJson = await revJwtRes.json();
+
+      const suspRes = await fetch(`${base72}/api/saas/workspaces/${orgA72}/config`, {
+        headers: { Authorization: `Bearer ${tokSuspendedA}`, 'X-Organization-Id': orgA72 },
+      });
+
+      const conflictOrgRes = await fetch(`${base72}/api/saas/workspaces/${orgA72}/config`, {
+        headers: { Authorization: `Bearer ${tokOwnerA}`, 'X-Organization-Id': orgB72 },
+      });
+      const conflictOrgJson = await conflictOrgRes.json();
+
+      const issuedRef = await issueRefreshSession(ownerAId, orgA72, { ip: '127.0.0.1', userAgent: 'SecTest' });
+      const rot1 = await rotateRefreshSession(issuedRef.refreshToken, { ip: '127.0.0.1' });
+      let reuseDetectedCode = '';
+      try {
+        await rotateRefreshSession(issuedRef.refreshToken, { ip: '127.0.0.1' });
+      } catch (e: any) {
+        reuseDetectedCode = String(e?.code || '');
+      }
+
+      assert(
+        noAuthRes.status === 401 &&
+          badJwtRes.status === 403 &&
+          expJwtRes.status === 403 &&
+          revJwtRes.status === 401 &&
+          revJwtJson.code === 'SESSION_REVOKED' &&
+          suspRes.status === 403 &&
+          conflictOrgRes.status === 400 &&
+          conflictOrgJson.code === 'ORGANIZATION_ID_CONFLICT' &&
+          Boolean(rot1.nextSession?.refreshToken) &&
+          rot1.nextSession.refreshToken !== issuedRef.refreshToken &&
+          reuseDetectedCode === 'REFRESH_TOKEN_REUSE_DETECTED',
+        'Group 72.1: Authentication rejects missing (401), malformed (403), expired (403), revoked (401 SESSION_REVOKED), suspended (403), conflicting orgId header/param (400), and detects refresh token replay'
+      );
+
+      // 72.2 RBAC, Privilege Escalation Resistance (S6 + S1) & Immediate Revocation
+      const viewerPauseRes = await fetch(`${base72}/api/crm/comm-center/batches/batch_x/pause`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${tokViewerA}`, 'X-Organization-Id': orgA72 },
+      });
+      const viewerResumeRes = await fetch(`${base72}/api/crm/comm-center/batches/batch_x/resume`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${tokViewerA}`, 'X-Organization-Id': orgA72 },
+      });
+      const viewerManualRes = await fetch(`${base72}/api/crm/comm-center/items/item_x/manual-action`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${tokViewerA}`, 'X-Organization-Id': orgA72, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ action: 'MARK_SENT' }),
+      });
+      const viewerCreateCustRes = await fetch(`${base72}/api/crm/customers`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${tokViewerA}`, 'X-Organization-Id': orgA72, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ customerName: 'Blocked Viewer Cust' }),
+      });
+      const viewerConfigPatchRes = await fetch(`${base72}/api/saas/workspaces/${orgA72}/config`, {
+        method: 'PATCH',
+        headers: { Authorization: `Bearer ${tokViewerA}`, 'X-Organization-Id': orgA72, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ displayName: 'Hijacked Name' }),
+      });
+
+      // Admin trying to escalate Viewer to OWNER -> 403
+      const escRes = await fetch(`${base72}/api/saas/workspaces/${orgA72}/members/${viewerAMemId}`, {
+        method: 'PATCH',
+        headers: { Authorization: `Bearer ${tokAdminA}`, 'X-Organization-Id': orgA72, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ roleKeys: ['OWNER'] }),
+      });
+      // Last active OWNER cannot be demoted or suspended -> 409
+      const lastOwnerDemoteRes = await fetch(`${base72}/api/saas/workspaces/${orgA72}/members/${ownerAMemId}`, {
+        method: 'PATCH',
+        headers: { Authorization: `Bearer ${tokOwnerA}`, 'X-Organization-Id': orgA72, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ roleKeys: ['ADMIN'] }),
+      });
+      // Owner suspends Admin A -> Admin A's existing JWT is IMMEDIATELY rejected on next call
+      const suspendAdminRes = await fetch(`${base72}/api/saas/workspaces/${orgA72}/members/${adminAMemId}`, {
+        method: 'PATCH',
+        headers: { Authorization: `Bearer ${tokOwnerA}`, 'X-Organization-Id': orgA72, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ status: 'SUSPENDED' }),
+      });
+      const adminAfterSuspendRes = await fetch(`${base72}/api/crm/customers`, {
+        headers: { Authorization: `Bearer ${tokAdminA}`, 'X-Organization-Id': orgA72 },
+      });
+
+      assert(
+        viewerPauseRes.status === 403 &&
+          viewerResumeRes.status === 403 &&
+          viewerManualRes.status === 403 &&
+          viewerCreateCustRes.status === 403 &&
+          viewerConfigPatchRes.status === 403 &&
+          escRes.status === 403 &&
+          lastOwnerDemoteRes.status === 409 &&
+          suspendAdminRes.status === 200 &&
+          adminAfterSuspendRes.status === 403,
+        'Group 72.2: RBAC blocks VIEWER from communication-center mutations (S6), customer/config writes; prevents ADMIN->OWNER escalation; protects last OWNER (409); and enforces immediate membership suspension'
+      );
+
+      // 72.3 Adversarial Multi-Tenant & Same-Tenant Cross-Customer IDOR Isolation (S2) + WS Ticket Security
+      const crossTenantReadCustRes = await fetch(`${base72}/api/crm/customers/${custB1}`, {
+        headers: { Authorization: `Bearer ${tokOwnerA}`, 'X-Organization-Id': orgA72 },
+      });
+      const crossTenantOrgHeaderRes = await fetch(`${base72}/api/crm/customers`, {
+        headers: { Authorization: `Bearer ${tokOwnerA}`, 'X-Organization-Id': orgB72 },
+      });
+
+      // Create Project P1 & Booking B1 owned by Customer A1
+      const createProjA1Res = await fetch(`${base72}/api/crm/customers/${custA1}/projects`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${tokOwnerA}`, 'X-Organization-Id': orgA72, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ title: 'Villa Phase 1', status: 'IN_PROGRESS', progressPercent: 40 }),
+      });
+      const createProjA1Json = await createProjA1Res.json();
+      const projA1Id = String(createProjA1Json.project?.id || '');
+
+      const createBookA1Res = await fetch(`${base72}/api/crm/customers/${custA1}/bookings`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${tokOwnerA}`, 'X-Organization-Id': orgA72, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ projectName: 'Villa Phase 1', unitLabel: 'V-09', amount: 5500000, transactionStatus: 'CONFIRMED' }),
+      });
+      const createBookA1Json = await createBookA1Res.json();
+      const bookA1Id = String(createBookA1Json.booking?.id || '');
+
+      // Attempt same-tenant cross-customer IDOR: update A1's project & booking via A2's URL!
+      const idorProjRes = await fetch(`${base72}/api/crm/customers/${custA2}/projects/${projA1Id}`, {
+        method: 'PATCH',
+        headers: { Authorization: `Bearer ${tokOwnerA}`, 'X-Organization-Id': orgA72, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ title: 'Tampered via A2' }),
+      });
+      const idorBookRes = await fetch(`${base72}/api/crm/customers/${custA2}/bookings/${bookA1Id}`, {
+        method: 'PATCH',
+        headers: { Authorization: `Bearer ${tokOwnerA}`, 'X-Organization-Id': orgA72, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ unitLabel: 'TAMPERED-99' }),
+      });
+      // Cross-tenant attempt by Org B owner to patch Org A's project
+      const crossTenantPatchProjRes = await fetch(`${base72}/api/crm/customers/${custA1}/projects/${projA1Id}`, {
+        method: 'PATCH',
+        headers: { Authorization: `Bearer ${tokOwnerB}`, 'X-Organization-Id': orgB72, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ title: 'Cross Tenant Tamper' }),
+      });
+
+      // Verify A1's project & booking are completely untouched
+      const projAfterRow = db.prepare(`SELECT title FROM customer_projects WHERE id = ?`).get(projA1Id) as any;
+      const bookAfterRow = db.prepare(`SELECT property_number_raw FROM customer_purchases WHERE id = ?`).get(bookA1Id) as any;
+
+      // Customer token cross-customer private document download isolation
+      const ctxA72: any = {
+        source: 'staff', organizationId: orgA72, userId: ownerAId, membershipId: ownerAMemId,
+        membershipVersion: 1, roleKeys: ['OWNER'], permissions: JSON.parse(ownerPerms72), requestId: 'req_sec72',
+      };
+      const spA1 = await relationshipSpaceService.ensureRelationshipSpace(ctxA72, { customerId: custA1 });
+      const spA2 = await relationshipSpaceService.ensureRelationshipSpace(ctxA72, { customerId: custA2 });
+      const rawSpTokA1 = String(spA1.opaqueToken || spA1.relationshipPath || '').replace(/^\/r\//, '');
+      const rawSpTokA2 = String(spA2.opaqueToken || spA2.relationshipPath || '').replace(/^\/r\//, '');
+      const pdfBytes = Buffer.from('%PDF-1.4\n1 0 obj <<>> endobj\n%%EOF\n', 'utf8');
+      const docA1 = await customerDocumentService.uploadDocument(ctxA72, {
+        customerId: custA1,
+        title: 'Private Allotment Letter',
+        category: 'AGREEMENT',
+        originalFilename: 'allotment.pdf',
+        buffer: pdfBytes,
+        notifyCustomer: false,
+      });
+      const custA2StealDocRes = await fetch(`${base72}/api/r/${encodeURIComponent(rawSpTokA2)}/documents/${encodeURIComponent(docA1.id)}/download`);
+      const custA1OwnDocRes = await fetch(`${base72}/api/r/${encodeURIComponent(rawSpTokA1)}/documents/${encodeURIComponent(docA1.id)}/download`);
+
+      // WebSocket single-use ticket consumption & replay rejection
+      const wsTkt = issueWsTicket({
+        organizationId: orgA72,
+        subjectType: 'STAFF',
+        subjectId: ownerAId,
+        displayName: 'Owner A',
+      });
+      const wsConsume1 = consumeWsTicket(wsTkt.ticket);
+      const wsConsume2 = consumeWsTicket(wsTkt.ticket); // replay MUST return null
+
+      assert(
+        crossTenantReadCustRes.status === 404 &&
+          crossTenantOrgHeaderRes.status === 403 &&
+          createProjA1Res.status === 201 &&
+          createBookA1Res.status === 201 &&
+          idorProjRes.status === 404 &&
+          idorBookRes.status === 404 &&
+          crossTenantPatchProjRes.status === 404 &&
+          projAfterRow?.title === 'Villa Phase 1' &&
+          bookAfterRow?.property_number_raw === 'V-09' &&
+          custA2StealDocRes.status === 404 &&
+          custA1OwnDocRes.status === 200 &&
+          wsConsume1 !== null &&
+          wsConsume1.organizationId === orgA72 &&
+          wsConsume2 === null,
+        'Group 72.3: Cross-tenant reads/writes, same-tenant cross-customer project/booking IDOR (S2), cross-customer document downloads, and WS ticket replays are all strictly blocked'
+      );
+
+      // 72.4 OWASP Validation (.strict() mass assignment), File Upload Magic-Byte/Traversal, SQLi/Pagination Clamping & Auth-Before-RateLimit (S3)
+      const massAssignProjRes = await fetch(`${base72}/api/crm/customers/${custA1}/projects`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${tokOwnerA}`, 'X-Organization-Id': orgA72, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ title: 'Strict Test', organizationId: orgB72, unexpectedAdminFlag: true }),
+      });
+      const massAssignBookRes = await fetch(`${base72}/api/crm/customers/${custA1}/bookings`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${tokOwnerA}`, 'X-Organization-Id': orgA72, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ projectName: 'Strict Book', injectedField: 'hack' }),
+      });
+
+      const fakeSvgAsPdf = detectValidCustomerDocumentType(Buffer.from('<svg onload="alert(1)"><script>x</script></svg>'), 'evil.pdf');
+      const fakeExeAsPdf = detectValidCustomerDocumentType(Buffer.from('MZ\x90\x00\x03\x00\x00\x00fake-pe-binary'), 'invoice.pdf');
+      const realPdfCheck = detectValidCustomerDocumentType(pdfBytes, 'valid.pdf');
+      let traversalBlocked = false;
+      try {
+        assertCustomerDocumentKeyBelongsToCustomer(orgA72, custA1, `org/${orgA72}/customers/${custA1}/../${custA2}/secret.pdf`);
+      } catch {
+        traversalBlocked = true;
+      }
+      let crossOrgKeyBlocked = false;
+      try {
+        assertCustomerDocumentKeyBelongsToCustomer(orgA72, custA1, `org/${orgB72}/customers/${custA1}/doc.pdf`);
+      } catch {
+        crossOrgKeyBlocked = true;
+      }
+
+      // SQLi & unbounded pagination safety
+      const sqliRes = await fetch(
+        `${base72}/api/crm/customers?q=${encodeURIComponent("' OR 1=1; DROP TABLE customers; --")}&limit=999999&offset=-50`,
+        { headers: { Authorization: `Bearer ${tokOwnerA}`, 'X-Organization-Id': orgA72 } }
+      );
+      const sqliJson = await sqliRes.json();
+      const customersTableStillIntact = (db.prepare(`SELECT COUNT(*) AS c FROM customers WHERE id = ?`).get(custB1) as any)?.c === 1;
+
+      // S3 Auth-Before-RateLimit: 35 unauthenticated requests from one IP MUST NOT throttle an authenticated user on /api/connect/ws-ticket!
+      resetRateLimitsForTests();
+      const sharedNatIp = '198.51.100.77';
+      let unauth401Count = 0;
+      for (let i = 0; i < 35; i++) {
+        const r = await fetch(`${base72}/api/connect/ws-ticket`, {
+          method: 'POST',
+          headers: { 'X-Forwarded-For': sharedNatIp },
+        });
+        if (r.status === 401) unauth401Count++;
+      }
+      const authedTicketAfterFlood = await fetch(`${base72}/api/connect/ws-ticket`, {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${tokOwnerA}`,
+          'X-Organization-Id': orgA72,
+          'X-Forwarded-For': sharedNatIp,
+        },
+      });
+
+      assert(
+        massAssignProjRes.status === 400 &&
+          massAssignBookRes.status === 400 &&
+          fakeSvgAsPdf === null &&
+          fakeExeAsPdf === null &&
+          realPdfCheck?.mimeType === 'application/pdf' &&
+          traversalBlocked === true &&
+          crossOrgKeyBlocked === true &&
+          sqliRes.status === 200 &&
+          Array.isArray(sqliJson.customers) &&
+          sqliJson.customers.every((c: any) => c.id !== custB1) &&
+          customersTableStillIntact === true &&
+          unauth401Count === 35 &&
+          authedTicketAfterFlood.status === 200,
+        'Group 72.4: Zod .strict() blocks mass assignment, magic-byte & path-traversal checks reject unsafe uploads, SQLi/pagination queries stay safe, and auth-before-rateLimit (S3) stops unauthenticated floods from throttling valid users'
+      );
+    } finally {
+      await new Promise<void>(resolve => server72.close(() => resolve()));
+      resetRateLimitsForTests();
+      clearAuthRevocationMemoryForTests();
+    }
+  }
+
+  // =========================================================================
+  // TEST GROUP 73: Phase 5 Operational Readiness, Observability, Resilience & E2E Journey
+  // =========================================================================
+  console.log('\n--- TEST GROUP 73: Phase 5 Operational Readiness, Observability, Resilience & E2E Validation ---');
+  {
+    const http73 = await import('http');
+    const jwt73 = await import('jsonwebtoken');
+    const { config: cfg73 } = await import('../server/config.ts');
+    const { default: app73 } = await import('../server/index.ts');
+    const {
+      classifyOperationalError,
+      formatOperationalLogEntry,
+      redactSensitiveForLog,
+      redactSensitiveString,
+      resetHttpObservabilityForTests,
+    } = await import('../server/utils/observability.ts');
+    const {
+      clearAuthRevocationMemoryForTests,
+      setRevocationCheckerForTests,
+    } = await import('../server/middleware/auth.ts');
+    const { resetRateLimitsForTests } = await import('../server/middleware/security.ts');
+    const { createPostgresListenBridge } = await import('../server/services/connect/realtimeGateway.ts');
+    const { relationshipSpaceService } = await import('../server/services/relationship/relationshipSpaceService.ts');
+    const { customerDocumentService } = await import('../server/services/relationship/customerDocumentService.ts');
+    const { universalCommEngine } = await import('../server/services/communications/universalCommEngine.ts');
+    const { DurableCommunicationWorker } = await import('../server/workers/commWorker.ts');
+    const { notificationIntelligenceService } = await import('../server/services/notifications/notificationIntelligenceService.ts');
+    const { validateNotificationDestination } = await import('../server/services/communications/notificationDestinationPolicy.ts');
+
+    // 73.1 Observability: Secret/Token Redaction & Canonical 10-Category Error Classification
+    const sampleJwt = 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpZCI6InUxMjM0NTY3ODkifQ.signaturePart1234567890';
+    const sensitivePayload = {
+      authorization: `Bearer ${sampleJwt}`,
+      cookie: 'viyaan_refresh=super_secret_cookie_val',
+      password: 'MySecretPassword!123',
+      refreshToken: 'ref_tok_secret_9876543210',
+      apiKey: 'vyk_live_secret_1234567890abcdef',
+      nested: {
+        url: 'https://viyaan.app/r/abcDEF1234567890xyz?t=signed_secret_token&section=documents',
+        dbUrl: 'postgresql://postgres:topsecretpass@db.example.com:5432/postgres',
+        pem: '-----BEGIN PRIVATE KEY-----\nMIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcw\n-----END PRIVATE KEY-----',
+        wsTicket: 'wst_1234567890abcdef',
+      },
+      tokenVersion: 3,
+      fcmReady: true,
+      vapidConfiguredViaEnv: true,
+    };
+    const redactedObj = redactSensitiveForLog(sensitivePayload) as any;
+    const redactedJson = JSON.stringify(redactedObj);
+    const logLine = formatOperationalLogEntry('error', 'test.redaction', {
+      requestId: 'req_obs_73_1',
+      detail: `Failed for ${sampleJwt} at /r/secretTokenValue12345678`,
+      secret: 'do-not-print-me',
+    });
+
+    const catAuth = classifyOperationalError({ code: 'SESSION_REVOKED' }, 401);
+    const catAuthz = classifyOperationalError({ code: 'PERMISSION_DENIED' }, 403);
+    const catVal = classifyOperationalError({ code: 'VALIDATION_ERROR', message: 'Invalid field' }, 400);
+    const catRate = classifyOperationalError({ code: 'RATE_LIMIT_EXCEEDED' }, 429);
+    const catDb = classifyOperationalError({ code: 'SQLITE_BUSY', message: 'database is locked' }, 503);
+    const catStor = classifyOperationalError({ code: 'STORAGE_UNAVAILABLE', message: 'Supabase storage down' }, 503);
+    const catExt = classifyOperationalError({ code: 'ECONNREFUSED', message: 'connect ECONNREFUSED' }, 502);
+    const catWork = classifyOperationalError({ code: 'WORKER_LEASE_EXPIRED' }, 500);
+    const catNotif = classifyOperationalError({ code: 'FCM_SEND_FAILED' }, 502);
+    const catInt = classifyOperationalError(new Error('unexpected failure'), 500);
+
+    assert(
+      !redactedJson.includes(sampleJwt) &&
+        !redactedJson.includes('super_secret_cookie_val') &&
+        !redactedJson.includes('MySecretPassword') &&
+        !redactedJson.includes('ref_tok_secret') &&
+        !redactedJson.includes('vyk_live_secret') &&
+        !redactedJson.includes('abcDEF1234567890xyz') &&
+        !redactedJson.includes('signed_secret_token') &&
+        !redactedJson.includes('topsecretpass') &&
+        !redactedJson.includes('MIIEvQIBADAN') &&
+        !redactedJson.includes('wst_1234567890abcdef') &&
+        redactedObj.tokenVersion === 3 &&
+        redactedObj.fcmReady === true &&
+        !JSON.stringify(logLine).includes('do-not-print-me') &&
+        !JSON.stringify(logLine).includes('secretTokenValue12345678') &&
+        redactSensitiveString('/r/customerSecretToken998877?section=documents').includes('/r/[REDACTED_TOKEN]') &&
+        catAuth.category === 'AUTHENTICATION_ERROR' &&
+        catAuthz.category === 'AUTHORIZATION_ERROR' &&
+        catVal.category === 'VALIDATION_ERROR' &&
+        catRate.category === 'RATE_LIMIT_EXCEEDED' &&
+        catDb.category === 'DATABASE_ERROR' &&
+        catStor.category === 'STORAGE_ERROR' &&
+        catExt.category === 'EXTERNAL_PROVIDER_ERROR' &&
+        catWork.category === 'WORKER_ERROR' &&
+        catNotif.category === 'NOTIFICATION_DELIVERY_ERROR' &&
+        catInt.category === 'INTERNAL_SERVER_ERROR',
+      'Group 73.1: Secret redactor strips JWTs, passwords, cookies, API keys, PEM keys, DB URLs, /r/:token, and signed query tokens while preserving safe metadata, and error classifier maps all 10 operational categories'
+    );
+
+    const db = getDb();
+    const now73 = new Date().toISOString();
+    const org73 = crypto.randomUUID();
+    const slug73 = `e2e-co-${org73.slice(0, 6)}`;
+    const staff73Id = crypto.randomUUID();
+    const staff73MemId = crypto.randomUUID();
+    const staff73Email = `staff73_${org73.slice(0, 6)}@e2e.test`;
+    const fullPerms73 = JSON.stringify([
+      'org:read', 'org:manage', 'members:manage', 'projects:read', 'projects:write',
+      'properties:read', 'properties:write', 'publish:manage', 'audit:read',
+    ]);
+    db.prepare(`INSERT INTO saas_organizations (id, slug, display_name, status, created_at, updated_at) VALUES (?, ?, 'Apex Horizon Homes', 'ACTIVE', ?, ?)`).run(org73, slug73, now73, now73);
+    db.prepare(`INSERT INTO saas_users (id, auth_subject, email, display_name, password_hash, is_active, created_at, updated_at) VALUES (?, ?, ?, 'Priya Staff', 'hash', 1, ?, ?)`).run(staff73Id, staff73Id, staff73Email, now73, now73);
+    db.prepare(`INSERT INTO saas_memberships (id, organization_id, user_id, status, role_keys, permissions, version, created_at, updated_at) VALUES (?, ?, ?, 'ACTIVE', '["OWNER"]', ?, 1, ?, ?)`).run(staff73MemId, org73, staff73Id, fullPerms73, now73, now73);
+
+    const staffJwt73 = jwt73.default.sign(
+      { id: staff73Id, username: staff73Email, email: staff73Email, role: 'ADMIN', fullName: 'Priya Staff' },
+      cfg73.jwtSecret,
+      { algorithm: 'HS256', expiresIn: '15m' } as any
+    );
+
+    const server73 = await new Promise<http.Server>(resolve => {
+      const s = http73.createServer(app73);
+      s.listen(0, '127.0.0.1', () => resolve(s));
+    });
+    const base73 = `http://127.0.0.1:${(server73.address() as any).port}`;
+
+    try {
+      resetRateLimitsForTests();
+      resetHttpObservabilityForTests();
+      clearAuthRevocationMemoryForTests();
+
+      // 73.2 Liveness vs Readiness vs Dependency Health + Request-ID Correlation
+      const customReqId = 'req_phase5_corr_73001';
+      const liveRes = await fetch(`${base73}/api/liveness`, { headers: { 'X-Request-Id': customReqId } });
+      const liveJson = await liveRes.json();
+
+      const readyRes = await fetch(`${base73}/api/ready`, { headers: { 'X-Request-Id': customReqId } });
+      const readyJson = await readyRes.json();
+
+      const healthRes = await fetch(`${base73}/api/health`, { headers: { 'X-Request-Id': customReqId } });
+      const healthText = await healthRes.text();
+      const healthJson = JSON.parse(healthText);
+
+      const opsStatusRes = await fetch(`${base73}/api/v1/operations/status`, {
+        headers: { Authorization: `Bearer ${staffJwt73}`, 'X-Organization-Id': org73, 'X-Request-Id': customReqId },
+      });
+      const opsStatusJson = await opsStatusRes.json();
+
+      assert(
+        liveRes.status === 200 &&
+          liveJson.status === 'alive' &&
+          liveJson.requestId === customReqId &&
+          liveRes.headers.get('x-request-id') === customReqId &&
+          readyRes.status === 200 &&
+          readyJson.status === 'ready' &&
+          readyJson.requestId === customReqId &&
+          healthRes.status === 200 &&
+          healthJson.requestId === customReqId &&
+          Boolean(healthJson.database?.provider) &&
+          Boolean(healthJson.storage) &&
+          Boolean(healthJson.communications) &&
+          typeof healthJson.notifications?.vapidProductionReady === 'boolean' &&
+          typeof healthJson.notifications?.fcmReady === 'boolean' &&
+          Boolean(healthJson.caches?.tenant_branding) &&
+          Boolean(healthJson.caches?.workspace_config) &&
+          typeof healthJson.runtime?.rssMb === 'number' &&
+          typeof healthJson.httpMetrics?.totalRequests === 'number' &&
+          !healthText.includes('BEGIN PRIVATE KEY') &&
+          !healthText.includes(cfg73.jwtSecret) &&
+          opsStatusRes.status === 200 &&
+          typeof opsStatusJson.operations?.httpMetrics?.totalRequests === 'number',
+        'Group 73.2: Liveness (/api/liveness), Readiness (/api/ready), Dependency Health (/api/health), and Operations Status propagate X-Request-Id and expose safe telemetry without leaking secrets'
+      );
+
+      // 73.3 Failure Recovery & Resilience: Auth DB Fail-Closed, Push Outage Retry Preservation, Duplicate Prevention & PG LISTEN Reconnect
+      // A. Simulated DB outage during token revocation check -> MUST fail closed with 503 AUTH_REVOCATION_UNAVAILABLE
+      setRevocationCheckerForTests(async () => {
+        throw new Error('ECONNREFUSED: simulated database outage');
+      });
+      let failClosedStatus = 0;
+      let failClosedCode = '';
+      try {
+        const fcRes = await fetch(`${base73}/api/crm/customers`, {
+          headers: { Authorization: `Bearer ${staffJwt73}`, 'X-Organization-Id': org73 },
+        });
+        failClosedStatus = fcRes.status;
+        failClosedCode = String((await fcRes.json()).code || '');
+      } finally {
+        setRevocationCheckerForTests(null);
+      }
+
+      // B. PG LISTEN/NOTIFY connection drop -> destroys broken client, reconnects, and resumes delivery
+      let connectCount = 0;
+      let destroyedCount = 0;
+      const receivedNotifies: number[] = [];
+      const makeFakePgClient = () => {
+        const evs = new Map<string, Array<(...args: any[]) => void>>();
+        return {
+          query: async () => ({ rows: [] }),
+          on: (event: string, fn: (...args: any[]) => void) => {
+            const arr = evs.get(event) || [];
+            arr.push(fn);
+            evs.set(event, arr);
+          },
+          off: (event: string, fn: (...args: any[]) => void) => {
+            const arr = (evs.get(event) || []).filter(f => f !== fn);
+            evs.set(event, arr);
+          },
+          release: (err?: boolean | Error) => {
+            if (err) destroyedCount++;
+          },
+          emit: (event: string, arg?: any) => {
+            for (const fn of evs.get(event) || []) fn(arg);
+          },
+        };
+      };
+      let activeFakeClient: ReturnType<typeof makeFakePgClient> | null = null;
+      const listenBridge = createPostgresListenBridge({
+        channel: 'viyaan_realtime_events',
+        initialDelayMs: 15,
+        maxDelayMs: 50,
+        jitterFn: () => 0,
+        logger: { log: () => {}, warn: () => {} },
+        connectClient: async () => {
+          connectCount++;
+          activeFakeClient = makeFakePgClient();
+          return activeFakeClient;
+        },
+        onEvent: ev => {
+          receivedNotifies.push(Number((ev.payload as any)?.seq || 0));
+        },
+      });
+      await listenBridge.start();
+      activeFakeClient!.emit('notification', {
+        channel: 'viyaan_realtime_events',
+        payload: JSON.stringify({ organizationId: org73, type: 'notification.created', audience: 'ALL', createdAt: now73, payload: { seq: 1 } }),
+      });
+      // Drop connection abruptly -> must destroy broken PoolClient and reconnect automatically!
+      activeFakeClient!.emit('error', new Error('terminating connection due to administrator command'));
+      await new Promise(resolve => setTimeout(resolve, 65));
+      activeFakeClient!.emit('notification', {
+        channel: 'viyaan_realtime_events',
+        payload: JSON.stringify({ organizationId: org73, type: 'notification.created', audience: 'ALL', createdAt: now73, payload: { seq: 2 } }),
+      });
+      await listenBridge.stop();
+
+      assert(
+        failClosedStatus === 503 &&
+          failClosedCode === 'AUTH_REVOCATION_UNAVAILABLE' &&
+          connectCount >= 2 &&
+          destroyedCount >= 1 &&
+          receivedNotifies.includes(1) &&
+          receivedNotifies.includes(2),
+        'Group 73.3: Auth revocation DB outage fails closed (503 AUTH_REVOCATION_UNAVAILABLE) and PG LISTEN/NOTIFY bridge destroys broken client, auto-reconnects, and resumes delivery'
+      );
+
+      // 73.4 Complete End-to-End Staff -> Outbox/Worker -> Customer Relationship Space Journey
+      // Step 1: Staff loads workspace config & creates Customer
+      const wsCfgRes = await fetch(`${base73}/api/saas/workspaces/${org73}/config`, {
+        headers: { Authorization: `Bearer ${staffJwt73}`, 'X-Organization-Id': org73, 'X-Request-Id': 'req_e2e_journey_1' },
+      });
+      const createCustRes = await fetch(`${base73}/api/crm/customers`, {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${staffJwt73}`,
+          'X-Organization-Id': org73,
+          'X-Request-Id': 'req_e2e_journey_2',
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          customerName: 'Deepak Nair',
+          city: 'Bengaluru',
+          contacts: [{ contactType: 'PHONE', value: '+919845011223', isPrimary: true }],
+        }),
+      });
+      const createCustJson = await createCustRes.json();
+      const e2eCustId = String(createCustJson.customer?.id || '');
+
+      // Step 2: Staff creates Customer Project & Customer Booking (with showAmountToCustomer: false!)
+      const e2eProjRes = await fetch(`${base73}/api/crm/customers/${e2eCustId}/projects`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${staffJwt73}`, 'X-Organization-Id': org73, 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          title: 'Horizon Villa Plot 42',
+          location: 'Whitefield',
+          status: 'IN_PROGRESS',
+          progressPercent: 65,
+          milestones: [{ title: 'Foundation Complete', status: 'COMPLETED' }],
+          notifyCustomer: false,
+        }),
+      });
+      const e2eBookRes = await fetch(`${base73}/api/crm/customers/${e2eCustId}/bookings`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${staffJwt73}`, 'X-Organization-Id': org73, 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          projectName: 'Horizon Villa Plot 42',
+          unitLabel: 'HV-42',
+          amount: 8500000,
+          showAmountToCustomer: false,
+          transactionStatus: 'CONFIRMED',
+          notifyCustomer: false,
+        }),
+      });
+
+      // Step 3: Issue Relationship Space, register an FCM token, upload private PDF, emit notification with correlationRequestId
+      const ctx73: any = {
+        source: 'staff', organizationId: org73, userId: staff73Id, membershipId: staff73MemId,
+        membershipVersion: 1, roleKeys: ['OWNER'], permissions: JSON.parse(fullPerms73), requestId: 'req_e2e_corr_7399',
+      };
+      const e2eSpace = await relationshipSpaceService.ensureRelationshipSpace(ctx73, { customerId: e2eCustId });
+      const e2eTok = String(e2eSpace.opaqueToken || e2eSpace.relationshipPath || '').replace(/^\/r\//, '');
+      const e2ePdfBuf = Buffer.from('%PDF-1.4\n%E2E Sale Agreement\n1 0 obj <<>> endobj\n%%EOF\n', 'utf8');
+      const e2eDoc = await customerDocumentService.uploadDocument(ctx73, {
+        customerId: e2eCustId,
+        title: 'Sale Agreement Draft',
+        category: 'AGREEMENT',
+        originalFilename: 'sale-agreement.pdf',
+        buffer: e2ePdfBuf,
+        notifyCustomer: false,
+      });
+
+      // Register a customer Web Push subscription via the real Customer Relationship Space HTTP endpoint!
+      const e2eEcdh = crypto.createECDH('prime256v1');
+      e2eEcdh.generateKeys();
+      const regPushE2eRes = await fetch(`${base73}/api/r/${encodeURIComponent(e2eTok)}/notifications/push-subscribe`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          endpoint: `https://fcm.googleapis.com/fcm/send/e2e_phase5_${crypto.randomUUID().slice(0, 8)}`,
+          p256dh: e2eEcdh.getPublicKey().toString('base64url'),
+          authSecret: crypto.randomBytes(16).toString('base64url'),
+          deviceLabel: 'Chrome on Android',
+        }),
+      });
+
+      const dedupe73 = `e2e_doc_notif_${crypto.randomUUID().slice(0, 8)}`;
+      const emit1 = await notificationIntelligenceService.emitNotification(ctx73, {
+        audienceType: 'CUSTOMER',
+        customerId: e2eCustId,
+        eventType: 'DOCUMENT_SHARED',
+        title: 'Sale Agreement Uploaded',
+        body: 'Your Sale Agreement Draft is ready to review in Documents.',
+        deepLink: `/r/${e2eTok}?section=documents`,
+        dedupeKey: dedupe73,
+      });
+      const emitDup = await notificationIntelligenceService.emitNotification(ctx73, {
+        audienceType: 'CUSTOMER',
+        customerId: e2eCustId,
+        eventType: 'DOCUMENT_SHARED',
+        title: 'Sale Agreement Uploaded',
+        body: 'Your Sale Agreement Draft is ready to review in Documents.',
+        deepLink: `/r/${e2eTok}?section=documents`,
+        dedupeKey: dedupe73,
+      });
+
+      const outbox73 = db
+        .prepare(`SELECT * FROM comm_outbox_messages WHERE organization_id = ? AND customer_id = ? AND payload_json LIKE ?`)
+        .all(org73, e2eCustId, `%"notificationId":"${emit1.notification.id}"%`) as any[];
+      const outboxPayload73 = outbox73[0] ? JSON.parse(String(outbox73[0].payload_json || '{}')) : {};
+
+      // Worker simulates transient push outage (503 -> RETRY_WAIT) while preserving durable in-app notification!
+      const worker73 = new DurableCommunicationWorker({ workerId: 'e2e-worker-73', batchSize: 10, concurrency: 2 });
+      const claimed73 = await worker73.claimNextBatch(10);
+      const targetJob73 = claimed73.find(m => m.id === outbox73[0]?.id);
+      const outboxFailRes = targetJob73
+        ? await universalCommEngine.dispatchClaimedMessage(targetJob73, {
+            fetchImpl: (async () => new Response('Unavailable', { status: 503, headers: { 'Retry-After': '10' } })) as any,
+          })
+        : null;
+
+      // Step 4: Customer opens Relationship Space while push is retrying — in-app notification MUST ALREADY be visible!
+      const spaceRes = await fetch(`${base73}/api/r/${encodeURIComponent(e2eTok)}`);
+      const spaceJson = await spaceRes.json();
+
+      const staffProjsRes = await fetch(`${base73}/api/crm/customers/${e2eCustId}/projects`, {
+        headers: { Authorization: `Bearer ${staffJwt73}`, 'X-Organization-Id': org73 },
+      });
+      const staffProjsJson = await staffProjsRes.json();
+
+      const custDocsRes = await fetch(`${base73}/api/r/${encodeURIComponent(e2eTok)}/documents`);
+      const custDocsJson = await custDocsRes.json();
+
+      const custDocDlRes = await fetch(`${base73}/api/r/${encodeURIComponent(e2eTok)}/documents/${encodeURIComponent(e2eDoc.id)}/download`);
+      const custDocDlBytes = Buffer.from(await custDocDlRes.arrayBuffer());
+
+      const custNotifsRes = await fetch(`${base73}/api/r/${encodeURIComponent(e2eTok)}/notifications`);
+      const custNotifsJson = await custNotifsRes.json();
+      const firstNotif = (custNotifsJson.notifications || []).find((n: any) => n.id === emit1.notification.id);
+
+      const safeDest = validateNotificationDestination({
+        rawUrl: firstNotif?.deepLink || `/r/${e2eTok}?section=documents`,
+        audience: 'CUSTOMER',
+        allowRawRelationshipToken: true,
+      });
+
+      // Customer marks notification read & fetches personal QR metadata
+      const markReadRes = await fetch(
+        `${base73}/api/r/${encodeURIComponent(e2eTok)}/notifications/${encodeURIComponent(emit1.notification.id)}/read`,
+        { method: 'POST' }
+      );
+      const custNotifsAfterRead = await (await fetch(`${base73}/api/r/${encodeURIComponent(e2eTok)}/notifications`)).json();
+
+      const custQrMetaRes = await fetch(`${base73}/api/r/${encodeURIComponent(e2eTok)}/qr/meta`);
+      const custQrMetaJson = await custQrMetaRes.json();
+
+      const spaceBooking = (spaceJson.overview?.dashboard?.purchasesAndBookings || [])[0];
+      const spaceOrgName = String(spaceJson.overview?.organization?.displayName || '');
+
+      assert(
+        wsCfgRes.status === 200 &&
+          createCustRes.status === 201 &&
+          e2eProjRes.status === 201 &&
+          e2eBookRes.status === 201 &&
+          regPushE2eRes.status === 201 &&
+          emit1.deduplicated === false &&
+          emitDup.deduplicated === true &&
+          outbox73.length === 1 &&
+          outboxPayload73.correlationRequestId === 'req_e2e_corr_7399' &&
+          outboxPayload73.smartPriority === 'IMPORTANT' &&
+          outboxPayload73.actionLabel === 'View Document' &&
+          outboxFailRes?.finalStatus === 'RETRY_WAIT' &&
+          spaceRes.status === 200 &&
+          spaceOrgName.includes('Apex Horizon Homes') &&
+          staffProjsRes.status === 200 &&
+          staffProjsJson.projects?.length === 1 &&
+          Boolean(spaceBooking) &&
+          spaceBooking.amount === undefined &&
+          custDocsRes.status === 200 &&
+          custDocsJson.documents?.length === 1 &&
+          custDocDlRes.status === 200 &&
+          Boolean(custDocDlRes.headers.get('content-type')?.includes('application/pdf')) &&
+          custDocDlBytes.equals(e2ePdfBuf) &&
+          Boolean(firstNotif) &&
+          safeDest.valid === true &&
+          safeDest.safePath.includes(`/r/${e2eTok}`) &&
+          safeDest.safePath.includes('section=documents') &&
+          markReadRes.status === 200 &&
+          custNotifsAfterRead.unreadCount === 0 &&
+          custQrMetaRes.status === 200 &&
+          Boolean(custQrMetaJson.qr),
+        'Group 73.4: Complete E2E Staff -> Outbox/Worker -> Customer Relationship Space journey passes with branding, project, hidden booking amount, authorized PDF download, correlationRequestId, resilient retry, smart notification, read sync & personal QR'
+      );
+    } finally {
+      await new Promise<void>(resolve => server73.close(() => resolve()));
+      resetRateLimitsForTests();
+      clearAuthRevocationMemoryForTests();
+    }
+  }
 }

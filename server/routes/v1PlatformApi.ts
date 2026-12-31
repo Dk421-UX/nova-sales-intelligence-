@@ -116,12 +116,12 @@ export const v1PlatformRouter = express.Router();
 // 1. Customers (paginated, tenant-scoped)
 v1PlatformRouter.get(
   '/customers',
-  rateLimit('v1-customers', 120, 60_000),
   authenticatePlatformAccess('customers:read', 'org:read'),
+  rateLimit('v1-customers', 120, 60_000, { keyStrategy: 'user_or_tenant' }),
   async (req: AuthRequest, res: Response) => {
     try {
       const { limit, offset } = parsePagination(req.query);
-      const search = typeof req.query.search === 'string' ? req.query.search.trim().toLowerCase() : '';
+      const search = typeof req.query.search === 'string' ? req.query.search.trim().toLowerCase().slice(0, 120) : '';
       const orgId = req.tenantContext!.organizationId;
 
       let total = 0;
@@ -180,8 +180,8 @@ v1PlatformRouter.get(
 // 2. Universal Catalog (Products / Projects / Properties)
 v1PlatformRouter.get(
   '/catalog',
-  rateLimit('v1-catalog', 120, 60_000),
   authenticatePlatformAccess('catalog:read', 'org:read'),
+  rateLimit('v1-catalog', 120, 60_000, { keyStrategy: 'user_or_tenant' }),
   async (req: AuthRequest, res: Response) => {
     try {
       const { limit, offset } = parsePagination(req.query);
@@ -266,8 +266,8 @@ v1PlatformRouter.get(
 // 3. Purchases (paginated, tenant-scoped)
 v1PlatformRouter.get(
   '/purchases',
-  rateLimit('v1-purchases', 120, 60_000),
   authenticatePlatformAccess('customers:read', 'org:read'),
+  rateLimit('v1-purchases', 120, 60_000, { keyStrategy: 'user_or_tenant' }),
   async (req: AuthRequest, res: Response) => {
     try {
       const { limit, offset } = parsePagination(req.query);
@@ -332,8 +332,8 @@ v1PlatformRouter.get(
 // 4. Relationship Spaces metadata (NEVER exposes raw opaque tokens or token hashes)
 v1PlatformRouter.get(
   '/relationship-spaces',
-  rateLimit('v1-relspaces', 120, 60_000),
   authenticatePlatformAccess('customers:read', 'org:read'),
+  rateLimit('v1-relspaces', 120, 60_000, { keyStrategy: 'user_or_tenant' }),
   async (req: AuthRequest, res: Response) => {
     try {
       const { limit, offset } = parsePagination(req.query);
@@ -395,16 +395,17 @@ v1PlatformRouter.get(
 // 5. Campaigns (managed list + performance)
 v1PlatformRouter.get(
   '/campaigns',
-  rateLimit('v1-campaigns', 120, 60_000),
   authenticatePlatformAccess('campaigns:read', 'org:read'),
+  rateLimit('v1-campaigns', 120, 60_000, { keyStrategy: 'user_or_tenant' }),
   async (req: AuthRequest, res: Response) => {
     try {
+      const clampedLimit = Math.max(1, Math.min(100, Number(req.query.limit) || 50));
       const campaigns = await campaignLifecycleService.listManagedCampaigns(req.tenantContext!, {
-        search: typeof req.query.search === 'string' ? req.query.search : undefined,
+        search: typeof req.query.search === 'string' ? req.query.search.slice(0, 120) : undefined,
         status: typeof req.query.status === 'string' ? req.query.status : undefined,
         includeArchived: req.query.includeArchived === 'true',
         includeDeleted: false,
-        limit: req.query.limit ? Number(req.query.limit) : 50,
+        limit: clampedLimit,
       });
       res.json({ apiVersion: 'v1', data: campaigns });
     } catch (err) {
@@ -416,8 +417,8 @@ v1PlatformRouter.get(
 // 6. Business Insights Pulse
 v1PlatformRouter.get(
   '/insights/pulse',
-  rateLimit('v1-insights', 60, 60_000),
   authenticatePlatformAccess('analytics:read', 'org:read'),
+  rateLimit('v1-insights', 60, 60_000, { keyStrategy: 'user_or_tenant' }),
   async (req: AuthRequest, res: Response) => {
     try {
       const pulse = await universalBusinessInsightsService.getBusinessPulse(req.tenantContext!, {
@@ -490,8 +491,8 @@ v1PlatformRouter.get(
 
 v1PlatformRouter.post(
   '/webhooks',
-  rateLimit('v1-webhooks-write', 30, 60_000),
   authenticatePlatformAccess('webhooks:manage', 'org:manage'),
+  rateLimit('v1-webhooks-write', 30, 60_000, { keyStrategy: 'user_or_tenant' }),
   validateBody(createWebhookSchema),
   async (req: AuthRequest, res: Response) => {
     try {
@@ -552,10 +553,11 @@ v1PlatformRouter.get(
   authenticatePlatformAccess('webhooks:manage', 'org:manage'),
   async (req: AuthRequest, res: Response) => {
     try {
+      const clampedLimit = Math.max(1, Math.min(100, Number(req.query.limit) || 30));
       const deliveries = await outboundWebhookService.listDeliveries(
         req.tenantContext!,
         String(req.params.endpointId),
-        req.query.limit ? Number(req.query.limit) : 30
+        clampedLimit
       );
       res.json({ apiVersion: 'v1', deliveries });
     } catch (err) {
@@ -566,8 +568,8 @@ v1PlatformRouter.get(
 
 v1PlatformRouter.post(
   '/webhooks/:endpointId/test',
-  rateLimit('v1-webhooks-test', 20, 60_000),
   authenticatePlatformAccess('webhooks:manage', 'org:manage'),
+  rateLimit('v1-webhooks-test', 20, 60_000, { keyStrategy: 'user_or_tenant' }),
   async (req: AuthRequest, res: Response) => {
     try {
       const result = await outboundWebhookService.dispatchEvent(req.tenantContext!, {

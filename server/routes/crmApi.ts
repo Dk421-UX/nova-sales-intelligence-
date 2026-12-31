@@ -148,7 +148,7 @@ function withCrmTenant(
         roleKeys: Object.freeze(roleKeys),
         permissions: Object.freeze(permissions as PermissionKey[]),
         source: 'staff',
-        requestId: `req_${Date.now().toString(36)}`,
+        requestId: String((req as any).requestId || `req_${Date.now().toString(36)}`),
       });
       return next();
     }
@@ -185,7 +185,7 @@ function withCrmTenant(
         roleKeys: Object.freeze([legacyUser.role === 'ADMIN' ? 'ADMIN' : 'INVENTORY_EDITOR']),
         permissions: Object.freeze([permission]),
         source: 'staff',
-        requestId: `req_${Date.now().toString(36)}`,
+        requestId: String((req as any).requestId || `req_${Date.now().toString(36)}`),
       });
       return next();
     }
@@ -202,8 +202,19 @@ function handleCrmError(res: Response, err: any, fallbackMessage: string, defaul
   if (err instanceof TenantDomainError) {
     return res.status(err.statusCode).json({ error: err.message, code: err.code });
   }
-  const status = typeof err?.statusCode === 'number' ? err.statusCode : defaultStatus;
-  return res.status(status).json({ error: err?.message || fallbackMessage });
+  const status = typeof err?.statusCode === 'number' && err.statusCode >= 400 && err.statusCode < 600
+    ? err.statusCode
+    : defaultStatus;
+  const rawMessage = typeof err?.message === 'string' ? err.message : '';
+  const looksInternal =
+    /sqlite|postgres|syntax error|no such table|column|relation|constraint|stack|econnrefused|enotfound|enoent|eacces|\/server\/|\\server\\/i.test(
+      rawMessage
+    );
+  if (status >= 500 || looksInternal) {
+    console.error('[CRM API Error]', { status, code: err?.code, message: rawMessage.slice(0, 200) });
+    return res.status(status).json({ error: fallbackMessage, code: status >= 500 ? 'INTERNAL_SERVER_ERROR' : 'REQUEST_ERROR' });
+  }
+  return res.status(status).json({ error: rawMessage || fallbackMessage });
 }
 
 export const crmRouter = Router();
@@ -212,7 +223,18 @@ export const crmRouter = Router();
 // AUTHENTICATION
 // ==========================================
 
-crmRouter.post('/auth/login', rateLimit('login', Number(process.env.LOGIN_RATE_LIMIT || 10), 15 * 60_000), validateBody(loginSchema), async (req: Request, res: Response) => {
+crmRouter.post(
+  '/auth/login',
+  rateLimit('crm_auth_login_ip', Number(process.env.LOGIN_IP_RATE_LIMIT || 120), 15 * 60_000, {
+    keyStrategy: 'ip',
+  }),
+  validateBody(loginSchema),
+  rateLimit('crm_auth_login_failures', Number(process.env.LOGIN_RATE_LIMIT || 10), 15 * 60_000, {
+    keyStrategy: 'login_account',
+    skipSuccessfulRequests: true,
+    message: 'Too many failed sign-in attempts. Please wait a few minutes and try again.',
+  }),
+  async (req: Request, res: Response) => {
   try {
     const { username, password } = req.body;
     if (!username || !password) {
@@ -549,7 +571,7 @@ crmRouter.get('/projects/:id/layouts/:layoutId/file', authenticateToken, withCrm
   }
 });
 
-crmRouter.post('/projects/:id/layout', rateLimit('upload', Number(process.env.UPLOAD_RATE_LIMIT || 20), 60_000), authenticateToken, withCrmTenant('projects:write'), layoutUpload.single('file'), async (req: AuthRequest, res: Response) => {
+crmRouter.post('/projects/:id/layout', authenticateToken, withCrmTenant('projects:write'), rateLimit('upload', Number(process.env.UPLOAD_RATE_LIMIT || 30), 60_000, { keyStrategy: 'user_or_tenant' }), layoutUpload.single('file'), async (req: AuthRequest, res: Response) => {
   try {
     const projectId = req.params.id as string;
     const { name, layoutType, status, isDraft } = req.body;
@@ -1010,7 +1032,7 @@ crmRouter.get('/excel/imports/:importId/errors.csv', authenticateToken, withCrmT
   }
 });
 
-crmRouter.post('/excel/sheets', rateLimit('upload', Number(process.env.UPLOAD_RATE_LIMIT || 20), 60_000), authenticateToken, withCrmTenant('imports:apply'), excelUpload.single('file'), (req: AuthRequest, res: Response) => {
+crmRouter.post('/excel/sheets', authenticateToken, withCrmTenant('imports:apply'), rateLimit('upload', Number(process.env.UPLOAD_RATE_LIMIT || 30), 60_000, { keyStrategy: 'user_or_tenant' }), excelUpload.single('file'), (req: AuthRequest, res: Response) => {
   try {
     if (!req.file) return res.status(400).json({ error: 'No Excel or CSV file uploaded.' });
     const sheets = parseExcelSheets(req.file.buffer, req.file.originalname);
@@ -1020,7 +1042,7 @@ crmRouter.post('/excel/sheets', rateLimit('upload', Number(process.env.UPLOAD_RA
   }
 });
 
-crmRouter.post('/excel/preview', rateLimit('upload', Number(process.env.UPLOAD_RATE_LIMIT || 20), 60_000), authenticateToken, withCrmTenant('imports:apply'), excelUpload.single('file'), async (req: AuthRequest, res: Response) => {
+crmRouter.post('/excel/preview', authenticateToken, withCrmTenant('imports:apply'), rateLimit('upload', Number(process.env.UPLOAD_RATE_LIMIT || 30), 60_000, { keyStrategy: 'user_or_tenant' }), excelUpload.single('file'), async (req: AuthRequest, res: Response) => {
   try {
     if (!req.file) return res.status(400).json({ error: 'No Excel file uploaded.' });
     const { projectId, sheetName, customMapping } = req.body;

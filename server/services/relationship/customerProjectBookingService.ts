@@ -624,10 +624,11 @@ export const customerProjectBookingService = {
       media?: unknown;
       archive?: boolean;
       notifyCustomer?: boolean;
-    }
+    },
+    expectedCustomerId?: string
   ): Promise<StaffCustomerProjectDto> {
     const existing = await this.getCustomerProjectById(ctx, projectId);
-    if (!existing) {
+    if (!existing || (expectedCustomerId && existing.customerId !== expectedCustomerId)) {
       throw new TenantDomainError(404, 'CUSTOMER_PROJECT_NOT_FOUND', 'Customer project not found in this company workspace.');
     }
 
@@ -920,10 +921,11 @@ export const customerProjectBookingService = {
       internalNotes?: string | null;
       archive?: boolean;
       notifyCustomer?: boolean;
-    }
+    },
+    expectedCustomerId?: string
   ): Promise<StaffCustomerBookingDto> {
     const existing = await this.getBookingById(ctx, bookingId);
-    if (!existing) {
+    if (!existing || (expectedCustomerId && existing.customerId !== expectedCustomerId)) {
       throw new TenantDomainError(404, 'BOOKING_NOT_FOUND', 'Booking/purchase record not found in this company workspace.');
     }
 

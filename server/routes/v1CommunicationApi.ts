@@ -121,8 +121,8 @@ export const v1CommunicationRouter = express.Router();
 // 1. Primary unified send endpoint
 v1CommunicationRouter.post(
   '/send',
-  rateLimit('v1-comm-send', 120, 60_000),
   authenticateCommAccess('comm:send', 'projects:write'),
+  rateLimit('v1-comm-send', 120, 60_000, { keyStrategy: 'user_or_tenant' }),
   validateBody(sendSchema),
   async (req: AuthRequest, res: Response) => {
     try {
@@ -144,7 +144,7 @@ v1CommunicationRouter.get(
         customerId: typeof req.query.customerId === 'string' ? req.query.customerId : undefined,
         channel: typeof req.query.channel === 'string' ? req.query.channel : undefined,
         status: typeof req.query.status === 'string' ? req.query.status : undefined,
-        limit: req.query.limit ? Number(req.query.limit) : undefined,
+        limit: req.query.limit ? Math.max(1, Math.min(200, Number(req.query.limit) || 50)) : undefined,
       });
       res.json({ success: true, messages });
     } catch (err) {

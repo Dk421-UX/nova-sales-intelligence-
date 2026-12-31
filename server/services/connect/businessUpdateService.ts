@@ -3401,13 +3401,15 @@ export const businessUpdateService = {
     }
 
     let triggered = 0;
+    const schedulerSystemUid = '00000000-0000-4000-8000-000000000004';
     for (const item of claimed) {
+      const validUserUuid = isValidUuid(item.createdBy) ? item.createdBy : schedulerSystemUid;
       const sysCtx: ScopeContext = {
         organizationId: item.organizationId,
-        userId: item.createdBy || 'system_scheduler',
-        membershipId: 'system_scheduler',
+        userId: validUserUuid,
+        membershipId: schedulerSystemUid,
         membershipVersion: 1,
-        requestId: `sched_${item.id}`,
+        requestId: crypto.randomUUID(),
         roleKeys: ['SYSTEM'],
         permissions: ['org:manage', 'projects:write'],
         source: 'system',

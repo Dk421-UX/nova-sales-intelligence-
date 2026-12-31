@@ -5,16 +5,46 @@ import './index.css';
 
 const CHUNK_RELOAD_GUARD_KEY = 'viyaan_chunk_reload_once';
 
-// Recover gracefully (at most once per session) if a deployment replaced hashed JS/CSS chunks
-window.addEventListener('vite:preloadError', event => {
+function triggerOnceChunkRecovery(prevent?: () => void) {
   try {
     if (!sessionStorage.getItem(CHUNK_RELOAD_GUARD_KEY)) {
       sessionStorage.setItem(CHUNK_RELOAD_GUARD_KEY, String(Date.now()));
-      event.preventDefault();
+      prevent?.();
       window.location.reload();
     }
   } catch {
     // Ignore storage access errors in restricted private browsing modes
+  }
+}
+
+function sanitizeUiErrorMessage(rawMessage: unknown): string {
+  const text = typeof rawMessage === 'string' ? rawMessage.trim() : '';
+  if (!text) return 'An unexpected application error occurred. Please reload to continue.';
+  const looksInternal =
+    /sqlite|postgres|syntax error|undefined is not|cannot read properties|chunkloaderror|loading chunk|failed to fetch dynamically imported module|\/api\/|bearer\s+/i.test(
+      text
+    );
+  if (looksInternal || text.length > 220) {
+    return 'Something went wrong while rendering this view. Please reload the page to recover.';
+  }
+  return text;
+}
+
+// Recover gracefully (at most once per session) if a deployment replaced hashed JS/CSS chunks
+window.addEventListener('vite:preloadError', event => {
+  triggerOnceChunkRecovery(() => event.preventDefault());
+});
+
+// Safe global unhandled promise rejection handler (auto-recovers chunk drift once; never leaks secrets)
+window.addEventListener('unhandledrejection', event => {
+  const reasonMsg =
+    event.reason instanceof Error
+      ? event.reason.message
+      : typeof event.reason === 'string'
+        ? event.reason
+        : '';
+  if (/failed to fetch dynamically imported module|importing a module script failed|chunkloaderror/i.test(reasonMsg)) {
+    triggerOnceChunkRecovery(() => event.preventDefault());
   }
 });
 
@@ -30,7 +60,7 @@ class RootErrorBoundary extends React.Component<
   static getDerivedStateFromError(error: Error) {
     return {
       hasError: true,
-      message: error?.message || 'An unexpected application error occurred.',
+      message: sanitizeUiErrorMessage(error?.message),
     };
   }
 

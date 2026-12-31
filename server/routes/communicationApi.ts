@@ -211,9 +211,9 @@ communicationRouter.post('/campaigns/:campaignId/approve', authenticateToken, wi
 
 communicationRouter.post(
   '/campaigns/:campaignId/execute',
-  rateLimit('comm_execute', 15, 60_000),
   authenticateToken,
   withSaasTenant('org:manage'),
+  rateLimit('comm_execute', 15, 60_000, { keyStrategy: 'user_or_tenant' }),
   validateBody(executeSchema),
   async (req: AuthRequest, res: Response) => {
     try {

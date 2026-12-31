@@ -138,7 +138,7 @@ communicationCenterRouter.post(
 communicationCenterRouter.post(
   '/batches/:batchId/pause',
   authenticateToken,
-  withSaasTenant('org:read'),
+  withSaasTenant('projects:write'),
   async (req: AuthRequest, res: Response) => {
     try {
       const batch = await communicationOrchestrator.pauseBatch(req.tenantContext!, String(req.params.batchId));
@@ -152,7 +152,7 @@ communicationCenterRouter.post(
 communicationCenterRouter.post(
   '/batches/:batchId/resume',
   authenticateToken,
-  withSaasTenant('org:read'),
+  withSaasTenant('projects:write'),
   async (req: AuthRequest, res: Response) => {
     try {
       const batch = await communicationOrchestrator.resumeBatch(req.tenantContext!, String(req.params.batchId));
@@ -180,7 +180,7 @@ communicationCenterRouter.post(
 communicationCenterRouter.post(
   '/items/:itemId/manual-action',
   authenticateToken,
-  withSaasTenant('org:read'),
+  withSaasTenant('properties:write'),
   validateBody(manualActionSchema),
   async (req: AuthRequest, res: Response) => {
     try {

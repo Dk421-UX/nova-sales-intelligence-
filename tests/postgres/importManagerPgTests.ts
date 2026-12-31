@@ -106,16 +106,25 @@ export async function runImportManagerPgTests(): Promise<void> {
     });
     await approveAndExecuteIngestion(ctxA, impB.importId, { batchSize: 10 });
 
-    // Locate customer IDs and add explicit provenance + Connect conversation
+    // Locate Import A's customer IDs deterministically and add explicit provenance from Import B + Connect conversation
     let exclId = '';
     let sharedId = '';
     let connId = '';
+    let preCleanupCount = 0;
     await withPostgresTransaction({}, async db => {
-      const rows = (await db.query<{ id: string; customer_name: string }>(`SELECT id, customer_name FROM customers WHERE organization_id = $1`, [orgA])).rows;
-      exclId = rows.find(r => r.customer_name.includes('PG Exclusive Buyer A'))?.id || '';
-      sharedId = rows.find(r => r.customer_name.includes('PG Shared Buyer'))?.id || '';
-      connId = rows.find(r => r.customer_name.includes('PG Connect Buyer'))?.id || '';
+      const impARows = (
+        await db.query<{ id: string; customer_name: string }>(
+          `SELECT id, customer_name FROM customers WHERE organization_id = $1 AND source_import_id = $2`,
+          [orgA, impA.importId]
+        )
+      ).rows;
+      exclId = impARows.find(r => r.customer_name.includes('PG Exclusive Buyer A'))?.id || '';
+      sharedId = impARows.find(r => r.customer_name.includes('PG Shared Buyer'))?.id || '';
+      connId = impARows.find(r => r.customer_name.includes('PG Connect Buyer'))?.id || '';
       assert(Boolean(exclId && sharedId && connId), 'PG imports created exclusive, shared, and Connect customers');
+      preCleanupCount = Number(
+        (await db.query<{ c: string }>(`SELECT COUNT(*)::text AS c FROM customers WHERE organization_id = $1`, [orgA])).rows[0]?.c || 0
+      );
       await db.query(
         `INSERT INTO source_provenance (id, organization_id, entity_type, entity_id, import_id, source_filename, source_row, raw_values)
          VALUES ($1, $2, 'CUSTOMER', $3, $4, 'pg_production_b.csv', 2, '{}'::jsonb)`,
@@ -154,8 +163,10 @@ export async function runImportManagerPgTests(): Promise<void> {
     });
     assert(bulkPg.deletedCount === 1 && bulkPg.skippedCount === 1 && bulkPg.failedCount === 0, `PG bulk cleanup deleted 1 & skipped 1 protected (del=${bulkPg.deletedCount}, skip=${bulkPg.skippedCount})`);
 
+    const expectedPostCleanupCount = preCleanupCount - 1;
     await withPostgresTransaction({ readOnly: true }, async db => {
       const remaining = (await db.query<{ id: string }>(`SELECT id FROM customers WHERE organization_id = $1`, [orgA])).rows.map(r => r.id);
+      assert(remaining.length === expectedPostCleanupCount, `PG: exactly 1 exclusive customer removed (expected=${expectedPostCleanupCount}, actual=${remaining.length})`);
       assert(!remaining.includes(exclId), 'PG: Exclusive Import A customer removed');
       assert(remaining.includes(sharedId), 'PG: Shared customer preserved');
       assert(remaining.includes(connId), 'PG: Connect-referenced customer preserved');
@@ -164,9 +175,9 @@ export async function runImportManagerPgTests(): Promise<void> {
     const pgAnalyticsAfterCleanup = await customerRepository.getWorkspaceAnalytics(ctxA);
     const pgIntelligenceAfterCleanup = await customerRepository.getCustomerIntelligenceSummary(ctxA);
     const pgDirectoryAfterCleanup = await customerRepository.listCustomers(ctxA, { limit: 200 });
-    assert(Number(pgAnalyticsAfterCleanup.total_customers) === 3, 'PG: workspace analytics refresh source reports the post-cleanup customer total');
-    assert(pgIntelligenceAfterCleanup.metrics.totalCustomers === 3, 'PG: customer intelligence refresh source reports the same post-cleanup total');
-    assert(pgDirectoryAfterCleanup.length === 3 && !pgDirectoryAfterCleanup.some(c => c.id === exclId), 'PG: directory refresh source excludes deleted import customers');
+    assert(Number(pgAnalyticsAfterCleanup.total_customers) === expectedPostCleanupCount, 'PG: workspace analytics refresh source reports the post-cleanup customer total');
+    assert(pgIntelligenceAfterCleanup.metrics.totalCustomers === expectedPostCleanupCount, 'PG: customer intelligence refresh source reports the same post-cleanup total');
+    assert(pgDirectoryAfterCleanup.length === expectedPostCleanupCount && !pgDirectoryAfterCleanup.some(c => c.id === exclId), 'PG: directory refresh source excludes deleted import customers');
 
     // 4b. Legacy normalized data may have a provenance link but no
     // source_import_id. Ownership must come from the immutable ledger, never

@@ -87,6 +87,7 @@ const customerPrefSchema = z.object({
     companyUpdates: z.boolean().optional(),
     projectUpdates: z.boolean().optional(),
     bookingUpdates: z.boolean().optional(),
+    documentUpdates: z.boolean().optional(),
     appointmentReminders: z.boolean().optional(),
     announcements: z.boolean().optional(),
   }).strict().optional(),
@@ -311,7 +312,7 @@ export const publicRelationshipRouter = express.Router();
 
 publicRelationshipRouter.get(
   '/:token',
-  rateLimit('relationship-public', 60, 60_000),
+  rateLimit('relationship-public', 90, 60_000, { keyStrategy: 'space_session' }),
   async (req: Request, res: Response) => {
     try {
       const overview = await relationshipSpaceService.resolvePublicSpaceByToken(String(req.params.token || ''), {
@@ -328,7 +329,7 @@ publicRelationshipRouter.get(
 
 publicRelationshipRouter.get(
   '/:token/workspace',
-  rateLimit('relationship-verified', 90, 60_000),
+  rateLimit('relationship-verified', 90, 60_000, { keyStrategy: 'space_session' }),
   async (req: Request, res: Response) => {
     try {
       const authHeader = String(req.headers.authorization || '');
@@ -437,7 +438,7 @@ publicRelationshipRouter.post(
 
 publicRelationshipRouter.get(
   '/:token/notifications',
-  rateLimit('relationship-notifs', 60, 60_000),
+  rateLimit('relationship-notifs', 60, 60_000, { keyStrategy: 'space_session' }),
   async (req: Request, res: Response) => {
     try {
       const ident = await resolveBearerOrVerifiedCustomerIdentity(String(req.params.token || ''), String(req.headers.authorization || ''));
@@ -841,7 +842,7 @@ publicRelationshipRouter.post(
 // Customer Private Documents & Personal QR routes on `/api/r/:token`
 publicRelationshipRouter.get(
   '/:token/documents',
-  rateLimit('relationship-docs-list', 60, 60_000),
+  rateLimit('relationship-docs-list', 60, 60_000, { keyStrategy: 'space_session' }),
   async (req: Request, res: Response) => {
     try {
       const ident = await resolveBearerOrVerifiedCustomerIdentity(String(req.params.token || ''), String(req.headers.authorization || ''));
@@ -897,7 +898,7 @@ publicRelationshipRouter.get(
 
 publicRelationshipRouter.get(
   '/:token/qr/meta',
-  rateLimit('relationship-qr-meta', 60, 60_000),
+  rateLimit('relationship-qr-meta', 60, 60_000, { keyStrategy: 'space_session' }),
   async (req: Request, res: Response) => {
     try {
       const ident = await resolveBearerOrVerifiedCustomerIdentity(String(req.params.token || ''), String(req.headers.authorization || ''));

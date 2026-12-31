@@ -26,11 +26,371 @@ export interface CustomerNotificationItem {
   title: string;
   body: string;
   deepLink?: string | null;
+  groupKey?: string | null;
   isRead: boolean;
   readAt?: string | null;
   metadata?: Record<string, unknown>;
   createdAt?: string;
+  intelligence?: {
+    smartPriority?: SmartNotificationPriority;
+    mandatory?: boolean;
+    categoryKey?: ClientNotificationCategory;
+    actionLabel?: string;
+    whyItMatters?: string;
+    validatedSection?: string;
+    allowDigest?: boolean;
+    timeBucket?: NotificationTimeBucket;
+  };
   [key: string]: unknown;
+}
+
+export type SmartNotificationPriority = 'CRITICAL' | 'IMPORTANT' | 'INFORMATIONAL' | 'OPTIONAL';
+export type ClientNotificationCategory =
+  | 'SECURITY'
+  | 'PAYMENT'
+  | 'BOOKING'
+  | 'DOCUMENT'
+  | 'PROJECT'
+  | 'UPDATE'
+  | 'GENERAL';
+export type NotificationTimeBucket = 'TODAY' | 'YESTERDAY' | 'EARLIER';
+
+export interface ResolvedClientNotificationMeta {
+  smartPriority: SmartNotificationPriority;
+  mandatory: boolean;
+  categoryKey: ClientNotificationCategory;
+  actionLabel: string;
+  whyItMatters: string;
+  allowDigest: boolean;
+}
+
+export interface ClientDigestCard {
+  kind: 'DIGEST';
+  digestKey: string;
+  categoryKey: ClientNotificationCategory;
+  timeBucket: NotificationTimeBucket;
+  summaryTitle: string;
+  summaryBody: string;
+  actionLabel: string;
+  count: number;
+  unreadCount: number;
+  latestCreatedAt: string;
+  items: CustomerNotificationItem[];
+}
+
+export interface ClientSingleNotificationEntry {
+  kind: 'SINGLE';
+  item: CustomerNotificationItem;
+  meta: ResolvedClientNotificationMeta;
+  timeBucket: NotificationTimeBucket;
+}
+
+export type ClientNotificationDisplayEntry = ClientSingleNotificationEntry | ClientDigestCard;
+
+export interface ClientNotificationTimeSection {
+  bucket: NotificationTimeBucket;
+  label: string;
+  entries: ClientNotificationDisplayEntry[];
+}
+
+export function resolveClientNotificationMeta(item: CustomerNotificationItem): ResolvedClientNotificationMeta {
+  const srv = item.intelligence;
+  const evt = String(item.eventType || '').trim().toUpperCase();
+  const rawPrio = String(srv?.smartPriority || item.priority || '').trim().toUpperCase();
+
+  let smartPriority: SmartNotificationPriority = 'INFORMATIONAL';
+  if (rawPrio === 'CRITICAL' || rawPrio === 'URGENT') smartPriority = 'CRITICAL';
+  else if (rawPrio === 'IMPORTANT' || rawPrio === 'HIGH') smartPriority = 'IMPORTANT';
+  else if (rawPrio === 'OPTIONAL' || rawPrio === 'LOW' || /(PROMOTIONAL|OFFER|NEWSLETTER|MARKETING)/.test(evt)) {
+    smartPriority = 'OPTIONAL';
+  } else if (/(SECURITY_ALERT|PAYMENT_FAILED|PAYMENT_OVERDUE|BOOKING_CANCELLED)/.test(evt)) {
+    smartPriority = 'CRITICAL';
+  } else if (/(BOOKING_CONFIRMED|BOOKING_UPDATE|DOCUMENT_UPLOADED|DOCUMENT_SHARED|DOCUMENT_REPLACED|PROJECT_MILESTONE|APPOINTMENT_REMINDER)/.test(evt)) {
+    smartPriority = 'IMPORTANT';
+  }
+
+  let categoryKey: ClientNotificationCategory = srv?.categoryKey || 'UPDATE';
+  if (!srv?.categoryKey) {
+    if (/(SECURITY|SESSION|TOKEN)/.test(evt)) categoryKey = 'SECURITY';
+    else if (/PAYMENT/.test(evt)) categoryKey = 'PAYMENT';
+    else if (/DOCUMENT/.test(evt)) categoryKey = 'DOCUMENT';
+    else if (/(BOOKING|PURCHASE)/.test(evt)) categoryKey = 'BOOKING';
+    else if (/(PROJECT|PROPERTY|LAYOUT)/.test(evt)) categoryKey = 'PROJECT';
+    else categoryKey = 'UPDATE';
+  }
+
+  const mandatory = Boolean(srv?.mandatory) || smartPriority === 'CRITICAL';
+  const actionLabel =
+    srv?.actionLabel ||
+    (categoryKey === 'SECURITY'
+      ? 'Review Security'
+      : categoryKey === 'PAYMENT'
+        ? 'View Payment'
+        : categoryKey === 'DOCUMENT'
+          ? 'View Document'
+          : categoryKey === 'BOOKING'
+            ? 'View Booking'
+            : categoryKey === 'PROJECT'
+              ? 'View Project'
+              : 'View Update');
+
+  const whyItMatters =
+    srv?.whyItMatters ||
+    (categoryKey === 'DOCUMENT'
+      ? 'Available in your private Documents folder.'
+      : categoryKey === 'BOOKING'
+        ? 'Related to your booking or unit record.'
+        : categoryKey === 'PROJECT'
+          ? 'Progress or status information on your project.'
+          : 'Update from your company team.');
+
+  const allowDigest =
+    srv?.allowDigest !== undefined
+      ? Boolean(srv.allowDigest) && !mandatory && smartPriority !== 'CRITICAL' && smartPriority !== 'IMPORTANT'
+      : !mandatory && smartPriority !== 'CRITICAL' && smartPriority !== 'IMPORTANT';
+
+  return { smartPriority, mandatory, categoryKey, actionLabel, whyItMatters, allowDigest };
+}
+
+export function resolveClientTimeBucket(createdAt?: string | null, nowMs: number = Date.now()): NotificationTimeBucket {
+  const ts = createdAt ? Date.parse(createdAt) : NaN;
+  if (!Number.isFinite(ts)) return 'EARLIER';
+  const nowDate = new Date(nowMs);
+  const startOfToday = new Date(nowDate.getFullYear(), nowDate.getMonth(), nowDate.getDate()).getTime();
+  const startOfYesterday = startOfToday - 86_400_000;
+  if (ts >= startOfToday) return 'TODAY';
+  if (ts >= startOfYesterday) return 'YESTERDAY';
+  return 'EARLIER';
+}
+
+export function filterCustomerNotifications(
+  items: CustomerNotificationItem[],
+  filters: {
+    category?: 'ALL' | 'PROJECT' | 'BOOKING' | 'DOCUMENT' | 'UPDATE' | 'SECURITY';
+    priority?: 'ALL' | SmartNotificationPriority;
+    unreadOnly?: boolean;
+  }
+): CustomerNotificationItem[] {
+  return items.filter(item => {
+    if (filters.unreadOnly && item.isRead) return false;
+    const meta = resolveClientNotificationMeta(item);
+    if (filters.priority && filters.priority !== 'ALL' && meta.smartPriority !== filters.priority) {
+      return false;
+    }
+    if (filters.category && filters.category !== 'ALL') {
+      if (filters.category === 'BOOKING') {
+        if (meta.categoryKey !== 'BOOKING' && meta.categoryKey !== 'PAYMENT') return false;
+      } else if (meta.categoryKey !== filters.category) {
+        return false;
+      }
+    }
+    return true;
+  });
+}
+
+function clientDigestTitle(categoryKey: ClientNotificationCategory, count: number): string {
+  switch (categoryKey) {
+    case 'PROJECT':
+      return `Your project has ${count} new updates`;
+    case 'DOCUMENT':
+      return `${count} document updates available`;
+    case 'BOOKING':
+      return `${count} booking activity updates`;
+    case 'UPDATE':
+      return `${count} new company updates`;
+    default:
+      return `${count} related notifications`;
+  }
+}
+
+/**
+ * Groups filtered notifications into Today / Yesterday / Earlier sections (view-layer only, zero duplicate DB rows)
+ * and optionally collapses >= 2 compatible INFORMATIONAL/OPTIONAL notifications into expandable digest cards.
+ * CRITICAL and IMPORTANT notifications are NEVER delayed or grouped.
+ */
+export function buildClientNotificationSections(
+  items: CustomerNotificationItem[],
+  options?: { enableDigest?: boolean; nowMs?: number; minGroupSize?: number }
+): ClientNotificationTimeSection[] {
+  const enableDigest = options?.enableDigest !== false;
+  const nowMs = options?.nowMs ?? Date.now();
+  const minGroupSize = Math.max(2, options?.minGroupSize ?? 2);
+
+  const enriched = items.map(item => ({
+    item,
+    meta: resolveClientNotificationMeta(item),
+    bucket: resolveClientTimeBucket(item.createdAt, nowMs),
+  }));
+
+  const digestBuckets = new Map<
+    string,
+    { firstIdx: number; categoryKey: ClientNotificationCategory; bucket: NotificationTimeBucket; items: CustomerNotificationItem[]; actionLabel: string }
+  >();
+
+  if (enableDigest) {
+    enriched.forEach((e, idx) => {
+      if (!e.meta.allowDigest) return;
+      const key = e.item.groupKey
+        ? `grp:${e.item.groupKey}:${e.bucket}`
+        : `cat:${e.meta.categoryKey}:${e.bucket}`;
+      const cur = digestBuckets.get(key);
+      if (cur) {
+        cur.items.push(e.item);
+      } else {
+        digestBuckets.set(key, {
+          firstIdx: idx,
+          categoryKey: e.meta.categoryKey,
+          bucket: e.bucket,
+          items: [e.item],
+          actionLabel: e.meta.actionLabel,
+        });
+      }
+    });
+  }
+
+  const consumedIds = new Set<string>();
+  const digestAtIndex = new Map<number, ClientDigestCard>();
+  for (const [bKey, grp] of digestBuckets.entries()) {
+    if (grp.items.length < minGroupSize) continue;
+    for (const it of grp.items) consumedIds.add(it.id);
+    const leadId = [...grp.items.map(i => i.id)].sort()[0] || grp.items[0].id;
+    digestAtIndex.set(grp.firstIdx, {
+      kind: 'DIGEST',
+      digestKey: `digest:${bKey}:${leadId}:${grp.items.length}`,
+      categoryKey: grp.categoryKey,
+      timeBucket: grp.bucket,
+      summaryTitle: clientDigestTitle(grp.categoryKey, grp.items.length),
+      summaryBody: `Expand to view all ${grp.items.length} individual updates without losing any details.`,
+      actionLabel: grp.actionLabel,
+      count: grp.items.length,
+      unreadCount: grp.items.filter(i => !i.isRead).length,
+      latestCreatedAt: String(grp.items[0].createdAt || ''),
+      items: grp.items,
+    });
+  }
+
+  const byBucket: Record<NotificationTimeBucket, ClientNotificationDisplayEntry[]> = {
+    TODAY: [],
+    YESTERDAY: [],
+    EARLIER: [],
+  };
+
+  enriched.forEach((e, idx) => {
+    const digest = digestAtIndex.get(idx);
+    if (digest) {
+      byBucket[digest.timeBucket].push(digest);
+      return;
+    }
+    if (consumedIds.has(e.item.id)) return;
+    byBucket[e.bucket].push({
+      kind: 'SINGLE',
+      item: e.item,
+      meta: e.meta,
+      timeBucket: e.bucket,
+    });
+  });
+
+  const sections: ClientNotificationTimeSection[] = [];
+  if (byBucket.TODAY.length > 0) sections.push({ bucket: 'TODAY', label: 'Today', entries: byBucket.TODAY });
+  if (byBucket.YESTERDAY.length > 0) sections.push({ bucket: 'YESTERDAY', label: 'Yesterday', entries: byBucket.YESTERDAY });
+  if (byBucket.EARLIER.length > 0) sections.push({ bucket: 'EARLIER', label: 'Earlier', entries: byBucket.EARLIER });
+  return sections;
+}
+
+export type NotificationTabSyncMessage =
+  | { type: 'MARK_READ'; notificationId: string; readAt: string; senderId: string }
+  | { type: 'MARK_ALL_READ'; readAt: string; senderId: string };
+
+/**
+ * Multi-tab read/unread synchronization via BroadcastChannel with localStorage `storage` event fallback.
+ * Scoped strictly to `scopeKey` (never shares state across different customers or organizations).
+ */
+export function createNotificationTabSyncChannel(
+  scopeKey: string,
+  onSync: (msg: NotificationTabSyncMessage) => void
+): {
+  broadcastRead: (notificationId: string, readAt?: string) => void;
+  broadcastReadAll: (readAt?: string) => void;
+  close: () => void;
+} {
+  const senderId = `tab_${Math.random().toString(36).slice(2, 10)}`;
+  const channelName = `viyaan_notif_sync_v1:${scopeKey}`;
+  let bc: BroadcastChannel | null = null;
+  let closed = false;
+
+  const handlePayload = (raw: any) => {
+    if (closed || !raw || typeof raw !== 'object' || raw.senderId === senderId) return;
+    if (raw.type === 'MARK_READ' && typeof raw.notificationId === 'string') {
+      onSync({
+        type: 'MARK_READ',
+        notificationId: raw.notificationId,
+        readAt: typeof raw.readAt === 'string' ? raw.readAt : new Date().toISOString(),
+        senderId: String(raw.senderId || ''),
+      });
+    } else if (raw.type === 'MARK_ALL_READ') {
+      onSync({
+        type: 'MARK_ALL_READ',
+        readAt: typeof raw.readAt === 'string' ? raw.readAt : new Date().toISOString(),
+        senderId: String(raw.senderId || ''),
+      });
+    }
+  };
+
+  if (typeof BroadcastChannel !== 'undefined') {
+    try {
+      bc = new BroadcastChannel(channelName);
+      bc.onmessage = ev => handlePayload(ev.data);
+    } catch {
+      bc = null;
+    }
+  }
+
+  const onStorage = (ev: StorageEvent) => {
+    if (ev.key !== channelName || !ev.newValue) return;
+    try {
+      handlePayload(JSON.parse(ev.newValue));
+    } catch {}
+  };
+
+  if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+    window.addEventListener('storage', onStorage);
+  }
+
+  const post = (msg: NotificationTabSyncMessage) => {
+    if (closed) return;
+    if (bc) {
+      try {
+        bc.postMessage(msg);
+      } catch {}
+    }
+    try {
+      if (typeof window !== 'undefined' && window.localStorage) {
+        window.localStorage.setItem(channelName, JSON.stringify(msg));
+        window.localStorage.removeItem(channelName);
+      }
+    } catch {}
+  };
+
+  return {
+    broadcastRead(notificationId: string, readAt = new Date().toISOString()) {
+      post({ type: 'MARK_READ', notificationId, readAt, senderId });
+    },
+    broadcastReadAll(readAt = new Date().toISOString()) {
+      post({ type: 'MARK_ALL_READ', readAt, senderId });
+    },
+    close() {
+      closed = true;
+      if (bc) {
+        try {
+          bc.close();
+        } catch {}
+        bc = null;
+      }
+      if (typeof window !== 'undefined' && typeof window.removeEventListener === 'function') {
+        window.removeEventListener('storage', onStorage);
+      }
+    },
+  };
 }
 
 export interface CustomerNotificationState {

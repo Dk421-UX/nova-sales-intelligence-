@@ -581,7 +581,7 @@ export const executionRepository = {
         priority: 'IMPORTANT',
         title: `${channelType.replace(/_/g, ' ')} Integration Disconnected`,
         body: `An administrator disconnected ${existing.displayLabel} and wiped stored credentials.`,
-        deepLink: '/integrations',
+        deepLink: `/workspaces/${ctx.organizationId}/integrations`,
       });
     } catch {}
     return { disconnected: true, channelType };

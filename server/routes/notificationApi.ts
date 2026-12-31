@@ -8,6 +8,7 @@ import { rateLimit, validateBody } from '../middleware/security.ts';
 import { getRuntimeVapidKeys, webPushService } from '../services/communications/webPushService.ts';
 import { getFcmRuntimeStatus } from '../services/communications/fcmPushService.ts';
 import { notificationIntelligenceService } from '../services/notifications/notificationIntelligenceService.ts';
+import { normalizeDeliveryLifecycleState } from '../services/notifications/notificationIntelligenceEngine.ts';
 import { TenantDomainError } from '../services/tenant/types.ts';
 import { withSaasTenant } from './saasApi.ts';
 
@@ -114,8 +115,29 @@ notificationRouter.get(
         req.tenantContext!,
         String(req.params.id || '').trim()
       );
+      const deliveryLifecycle = Array.isArray((diagnostics as any)?.outboxDeliveries) && (diagnostics as any).outboxDeliveries.length > 0
+        ? (diagnostics as any).outboxDeliveries.map((d: any) => ({
+            outboxMessageId: d.id || null,
+            provider: d.providerName || null,
+            ...normalizeDeliveryLifecycleState({
+              outboxStatus: d.status,
+              errorCode: d.errorCode,
+              attemptCount: d.attemptCount,
+              maxAttempts: d.maxAttempts,
+            }),
+          }))
+        : [
+            {
+              outboxMessageId: null,
+              provider: null,
+              ...normalizeDeliveryLifecycleState({
+                outboxStatus: (diagnostics as any)?.latestDeliveryStatus || null,
+                errorCode: (diagnostics as any)?.lastErrorCode || null,
+              }),
+            },
+          ];
       res.setHeader('Cache-Control', 'no-store');
-      res.json({ success: true, diagnostics });
+      res.json({ success: true, diagnostics: { ...diagnostics, deliveryLifecycle } });
     } catch (err) {
       handleNotifError(res, err, 'Failed to load notification delivery diagnostics.');
     }
@@ -167,9 +189,9 @@ notificationRouter.get('/push/status', authenticateToken, withSaasTenant('org:re
 
 notificationRouter.post(
   '/push/subscribe',
-  rateLimit('staff_push_sub', 30, 60_000),
   authenticateToken,
   withSaasTenant('org:read'),
+  rateLimit('staff_push_sub', 30, 60_000, { keyStrategy: 'user_or_tenant' }),
   validateBody(staffPushSubscribeSchema),
   async (req: AuthRequest, res: Response) => {
     try {
@@ -212,9 +234,9 @@ notificationRouter.post(
 
 notificationRouter.post(
   '/push/test',
-  rateLimit('staff_push_test', 10, 60_000),
   authenticateToken,
   withSaasTenant('org:read'),
+  rateLimit('staff_push_test', 10, 60_000, { keyStrategy: 'user_or_tenant' }),
   async (req: AuthRequest, res: Response) => {
     try {
       const result = await notificationIntelligenceService.sendTestPushForStaff(req.tenantContext!);

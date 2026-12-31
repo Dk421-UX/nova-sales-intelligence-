@@ -1,12 +1,24 @@
-import React, { useEffect, useState } from 'react';
+import React, { lazy, useEffect, useState } from 'react';
 import { BookOpen, Building2, History, MessageSquare, ShieldCheck, Sparkles, Users } from 'lucide-react';
 import { api } from '../../services/api.ts';
 import { WorkspaceSectionKey } from '../../utils/appRouter.ts';
-import { AuditLogViewer } from './AuditLogViewer.tsx';
-import { ApiWebhooksAndHealthPanel } from './ApiWebhooksAndHealthPanel.tsx';
-import { CommunicationSettingsPanel } from './CommunicationSettingsPanel.tsx';
-import { OnboardingGuidanceCenter } from './OnboardingGuidanceCenter.tsx';
-import { TeamSettingsWorkspace } from './TeamSettingsWorkspace.tsx';
+import { LazyBoundary } from './LazyBoundary.tsx';
+
+const AuditLogViewer = lazy(() =>
+  import('./AuditLogViewer.tsx').then(m => ({ default: m.AuditLogViewer }))
+);
+const ApiWebhooksAndHealthPanel = lazy(() =>
+  import('./ApiWebhooksAndHealthPanel.tsx').then(m => ({ default: m.ApiWebhooksAndHealthPanel }))
+);
+const CommunicationSettingsPanel = lazy(() =>
+  import('./CommunicationSettingsPanel.tsx').then(m => ({ default: m.CommunicationSettingsPanel }))
+);
+const OnboardingGuidanceCenter = lazy(() =>
+  import('./OnboardingGuidanceCenter.tsx').then(m => ({ default: m.OnboardingGuidanceCenter }))
+);
+const TeamSettingsWorkspace = lazy(() =>
+  import('./TeamSettingsWorkspace.tsx').then(m => ({ default: m.TeamSettingsWorkspace }))
+);
 
 export type SettingsHubTab = 'PROFILE' | 'TEAM' | 'AI_PRIVACY' | 'CHANNELS' | 'GUIDANCE' | 'ACTIVITY';
 
@@ -141,21 +153,25 @@ export const SettingsHubWorkspace: React.FC<SettingsHubWorkspaceProps> = ({
       )}
 
       {effectiveTab === 'PROFILE' && (
-        <TeamSettingsWorkspace
-          key={`set-profile-${organizationId}`}
-          organizationId={organizationId}
-          initialView="SETTINGS"
-          onConfigUpdated={onConfigUpdated}
-        />
+        <LazyBoundary label="Company Profile" resetKey={`set-profile-${organizationId}`}>
+          <TeamSettingsWorkspace
+            key={`set-profile-${organizationId}`}
+            organizationId={organizationId}
+            initialView="SETTINGS"
+            onConfigUpdated={onConfigUpdated}
+          />
+        </LazyBoundary>
       )}
 
       {effectiveTab === 'TEAM' && isAdmin && (
-        <TeamSettingsWorkspace
-          key={`set-team-${organizationId}`}
-          organizationId={organizationId}
-          initialView="TEAM"
-          onConfigUpdated={onConfigUpdated}
-        />
+        <LazyBoundary label="Team Settings" resetKey={`set-team-${organizationId}`}>
+          <TeamSettingsWorkspace
+            key={`set-team-${organizationId}`}
+            organizationId={organizationId}
+            initialView="TEAM"
+            onConfigUpdated={onConfigUpdated}
+          />
+        </LazyBoundary>
       )}
 
       {effectiveTab === 'AI_PRIVACY' && isAdmin && (
@@ -263,16 +279,24 @@ export const SettingsHubWorkspace: React.FC<SettingsHubWorkspaceProps> = ({
       )}
 
       {effectiveTab === 'CHANNELS' && isAdmin && (
-        <CommunicationSettingsPanel onOpenFullCommunicationsWorkspace={onOpenCommunicationsChannels} />
+        <LazyBoundary label="Communication Channels" resetKey={`set-channels-${organizationId}`}>
+          <CommunicationSettingsPanel onOpenFullCommunicationsWorkspace={onOpenCommunicationsChannels} />
+        </LazyBoundary>
       )}
 
-      {effectiveTab === 'GUIDANCE' && <OnboardingGuidanceCenter onNavigate={onNavigate} />}
+      {effectiveTab === 'GUIDANCE' && (
+        <LazyBoundary label="Onboarding Guidance" resetKey={`set-guidance-${organizationId}`}>
+          <OnboardingGuidanceCenter onNavigate={onNavigate} />
+        </LazyBoundary>
+      )}
 
       {effectiveTab === 'ACTIVITY' && canViewAudit && (
-        <div style={{ display: 'flex', flexDirection: 'column', gap: '1.1rem' }}>
-          {isAdmin && <ApiWebhooksAndHealthPanel organizationId={organizationId} />}
-          <AuditLogViewer key={`set-audit-${organizationId}`} />
-        </div>
+        <LazyBoundary label="Activity & System Health" resetKey={`set-activity-${organizationId}`}>
+          <div style={{ display: 'flex', flexDirection: 'column', gap: '1.1rem' }}>
+            {isAdmin && <ApiWebhooksAndHealthPanel organizationId={organizationId} />}
+            <AuditLogViewer key={`set-audit-${organizationId}`} />
+          </div>
+        </LazyBoundary>
       )}
     </div>
   );

@@ -15,14 +15,7 @@
  *   ACTIVE is reached strictly after backend token confirmation succeeds.
  */
 import { getApps, initializeApp, type FirebaseApp } from 'firebase/app';
-import {
-  deleteToken,
-  getMessaging,
-  getToken,
-  isSupported as isFirebaseMessagingSdkSupported,
-  onMessage,
-  type Messaging,
-} from 'firebase/messaging';
+import type { Messaging } from 'firebase/messaging';
 import {
   detectDeviceLabel,
   doesSubscriptionMatchVapidKey,
@@ -31,6 +24,16 @@ import {
   isWebPushSupported,
   registerNotificationServiceWorker,
 } from './webPushClient';
+
+type FirebaseMessagingSdk = typeof import('firebase/messaging');
+let firebaseMessagingSdkPromise: Promise<FirebaseMessagingSdk> | null = null;
+
+function loadFirebaseMessagingSdk(): Promise<FirebaseMessagingSdk> {
+  if (!firebaseMessagingSdkPromise) {
+    firebaseMessagingSdkPromise = import('firebase/messaging');
+  }
+  return firebaseMessagingSdkPromise;
+}
 
 export type CustomerNotificationActivationState =
   | 'NOT_ENABLED'
@@ -194,7 +197,9 @@ export async function checkFirebaseMessagingBrowserSupport(
         : false;
   if (!secureOk) return false;
   try {
-    return deps?.sdkIsSupported ? await deps.sdkIsSupported() : await isFirebaseMessagingSdkSupported();
+    if (deps?.sdkIsSupported) return await deps.sdkIsSupported();
+    const sdk = await loadFirebaseMessagingSdk();
+    return await sdk.isSupported();
   } catch {
     return false;
   }
@@ -204,8 +209,9 @@ async function getFirebaseMessagingSafe(cfg: FirebaseClientConfig): Promise<Mess
   const supported = await checkFirebaseMessagingBrowserSupport();
   if (!supported) return null;
   if (cachedMessaging) return cachedMessaging;
+  const sdk = await loadFirebaseMessagingSdk();
   const app = getOrInitFirebaseClientApp(cfg);
-  cachedMessaging = getMessaging(app);
+  cachedMessaging = sdk.getMessaging(app);
   return cachedMessaging;
 }
 
@@ -486,7 +492,8 @@ export async function activateFcmOnCurrentBrowser(deps: FcmActivationDeps): Prom
             : 'Firebase Messaging is unavailable in this browser.',
         };
       }
-      fcmToken = await getToken(messaging, {
+      const sdk = await loadFirebaseMessagingSdk();
+      fcmToken = await sdk.getToken(messaging, {
         vapidKey: cfg.vapidKey,
         serviceWorkerRegistration: swReg,
       });
@@ -625,7 +632,8 @@ export async function restoreFcmActivationOnRefresh(deps: FcmActivationDeps): Pr
         emit('UNSUPPORTED');
         return { state: 'UNSUPPORTED', token: null, replacedVapidEndpoint: null, errorMessage: null };
       }
-      fcmToken = await getToken(messaging, {
+      const sdk = await loadFirebaseMessagingSdk();
+      fcmToken = await sdk.getToken(messaging, {
         vapidKey: cfg.vapidKey,
         serviceWorkerRegistration: swReg,
       });
@@ -705,7 +713,8 @@ export async function deactivateFcmOnCurrentBrowser(deps: {
       if (resolved.isConfigured && resolved.config) {
         const messaging = await getFirebaseMessagingSafe(resolved.config);
         if (messaging) {
-          await deleteToken(messaging).catch(() => false);
+          const sdk = await loadFirebaseMessagingSdk();
+          await sdk.deleteToken(messaging).catch(() => false);
         }
       }
     }
@@ -752,8 +761,9 @@ export async function subscribeForegroundFcmMessages(
   if (!resolved.isConfigured || !resolved.config) return () => {};
   const messaging = await getFirebaseMessagingSafe(resolved.config);
   if (!messaging) return () => {};
+  const sdk = await loadFirebaseMessagingSdk();
 
-  return onMessage(messaging, msg => {
+  return sdk.onMessage(messaging, msg => {
     const data = msg?.data || {};
     const notif = msg?.notification || {};
     const title = String(data.title || notif.title || 'New Notification').trim();

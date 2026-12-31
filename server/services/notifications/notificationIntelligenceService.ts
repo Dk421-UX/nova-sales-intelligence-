@@ -29,6 +29,12 @@ import {
 import { fcmPushService } from '../communications/fcmPushService.ts';
 import { publishConnectEvent } from '../connect/realtimeGateway.ts';
 import { TenantDomainError } from '../tenant/types.ts';
+import {
+  classifySmartNotificationPriority,
+  enrichNotificationCard,
+  isEventSuppressedByCategoryPreferences,
+  NotificationCardIntelligence,
+} from './notificationIntelligenceEngine.ts';
 
 export type NotificationPriority = 'CRITICAL' | 'IMPORTANT' | 'RELEVANT' | 'INFORMATIONAL';
 export type NotificationAudience = 'CUSTOMER' | 'STAFF';
@@ -52,33 +58,51 @@ export interface NotificationRecord {
   outboxMessageId: string | null;
   metadata: Record<string, unknown>;
   createdAt: string;
+  intelligence?: NotificationCardIntelligence;
 }
 
 function mapNotifRow(r: any): NotificationRecord {
+  const metadata =
+    r.metadata_json && typeof r.metadata_json === 'object'
+      ? r.metadata_json
+      : typeof r.metadata_json === 'string'
+      ? JSON.parse(r.metadata_json || '{}')
+      : {};
+  const audienceType = r.audience_type as NotificationAudience;
+  const eventType = String(r.event_type);
+  const priority = r.priority as NotificationPriority;
+  const deepLink = r.deep_link ?? null;
+  const createdAt = String(r.created_at);
+  const organizationId = String(r.organization_id);
+
   return {
     id: String(r.id),
-    organizationId: String(r.organization_id),
-    audienceType: r.audience_type as NotificationAudience,
+    organizationId,
+    audienceType,
     customerId: r.customer_id ? String(r.customer_id) : null,
     userId: r.user_id ? String(r.user_id) : null,
-    eventType: String(r.event_type),
-    priority: r.priority as NotificationPriority,
+    eventType,
+    priority,
     title: String(r.title),
     body: String(r.body),
-    deepLink: r.deep_link ?? null,
+    deepLink,
     groupKey: r.group_key ?? null,
     dedupeKey: r.dedupe_key ?? null,
     isRead: Boolean(r.is_read),
     readAt: r.read_at ? String(r.read_at) : null,
     deliveryChannel: r.delivery_channel,
     outboxMessageId: r.outbox_message_id ?? null,
-    metadata:
-      r.metadata_json && typeof r.metadata_json === 'object'
-        ? r.metadata_json
-        : typeof r.metadata_json === 'string'
-        ? JSON.parse(r.metadata_json || '{}')
-        : {},
-    createdAt: String(r.created_at),
+    metadata,
+    createdAt,
+    intelligence: enrichNotificationCard({
+      eventType,
+      priority,
+      deepLink,
+      audienceType,
+      organizationId,
+      createdAt,
+      metadata,
+    }),
   };
 }
 
@@ -155,7 +179,8 @@ export const notificationIntelligenceService = {
       }
     }
 
-    const priority = input.priority || classifyNotificationPriority(input.eventType);
+    const smartDecision = classifySmartNotificationPriority(input.eventType, input.metadata);
+    const priority = input.priority || smartDecision.storagePriority || classifyNotificationPriority(input.eventType);
     const id = `vntf_${crypto.randomUUID().slice(0, 12)}`;
     const now = (input.nowDate || new Date()).toISOString();
     const normalizedEventType = input.eventType.trim().toUpperCase();
@@ -179,11 +204,21 @@ export const notificationIntelligenceService = {
 
     if (input.audienceType === 'CUSTOMER' && input.customerId) {
       const prefs = await universalCommEngine.getNotificationPreferences(ctx, input.customerId);
-      if (prefs.optedOutAll) {
+      const catSuppression = isEventSuppressedByCategoryPreferences({
+        eventType: normalizedEventType,
+        metadata: input.metadata,
+        categoryPreferences: prefs.categoryPreferences as unknown as Record<string, boolean>,
+      });
+      if (prefs.optedOutAll && !smartDecision.mandatory) {
         fallbackReason = 'Customer opted out of all push notifications; stored in-app only.';
       } else if (!prefs.webPushEnabled) {
         fallbackReason = 'Browser notifications not enabled by customer; stored as in-app fallback.';
-      } else if (isWithinQuietHours(prefs.quietHoursStart, prefs.quietHoursEnd, input.nowDate || new Date())) {
+      } else if (catSuppression.suppressed) {
+        fallbackReason = `Customer disabled optional notification category (${catSuppression.preferenceKey}); stored in-app only.`;
+      } else if (
+        !smartDecision.mandatory &&
+        isWithinQuietHours(prefs.quietHoursStart, prefs.quietHoursEnd, input.nowDate || new Date())
+      ) {
         fallbackReason = 'Customer quiet hours active; deferred push and stored in-app.';
       } else {
         const [subs, fcmTokens] = await Promise.all([
@@ -200,6 +235,7 @@ export const notificationIntelligenceService = {
             : `notif:${id}`;
           const customerRequireInteraction =
             priority === 'CRITICAL' ||
+            smartDecision.requireInteraction ||
             ['APPOINTMENT_REMINDER', 'BOOKING_CONFIRMED', 'BOOKING_UPDATE'].includes(normalizedEventType);
           const createdEpochMs = Date.parse(now) || Date.now();
           const linkedUpdateId =
@@ -210,7 +246,7 @@ export const notificationIntelligenceService = {
             input.imageUrl ??
               (input.metadata && typeof input.metadata.imageUrl === 'string' ? input.metadata.imageUrl : null)
           );
-          const safeSection = extractSafeRelationshipSection(input.deepLink);
+          const safeSection = extractSafeRelationshipSection(input.deepLink) || smartDecision.defaultSection;
           // Never store raw `/r/<token>` customer credentials inside outbox JSON; worker signs an opaque launch URL at dispatch time.
           const outboxSafeDeepLink =
             input.deepLink && !containsRawRelationshipSpaceToken(input.deepLink) ? input.deepLink : null;
@@ -231,6 +267,9 @@ export const notificationIntelligenceService = {
                 notificationId: id,
                 ...(linkedUpdateId ? { updateId: linkedUpdateId } : {}),
                 priority,
+                smartPriority: smartDecision.smartPriority,
+                mandatory: smartDecision.mandatory,
+                ...(!linkedUpdateId ? { actionLabel: smartDecision.actionLabel } : {}),
                 category: normalizedEventType,
                 tag: customerTag,
                 timestamp: createdEpochMs,
@@ -258,6 +297,9 @@ export const notificationIntelligenceService = {
                 notificationId: id,
                 ...(linkedUpdateId ? { updateId: linkedUpdateId } : {}),
                 priority,
+                smartPriority: smartDecision.smartPriority,
+                mandatory: smartDecision.mandatory,
+                ...(!linkedUpdateId ? { actionLabel: smartDecision.actionLabel } : {}),
                 category: normalizedEventType,
                 tag: customerTag,
                 timestamp: createdEpochMs,
@@ -293,7 +335,7 @@ export const notificationIntelligenceService = {
             messageCategory: 'STAFF_NOTIFICATION',
             recipientAddress: sub.endpoint,
             payload: {
-              deepLink: input.deepLink || '/notifications',
+              deepLink: input.deepLink || `/workspaces/${ctx.organizationId}/notifications`,
               notificationId: id,
               priority,
               category: categoryKey,
@@ -439,6 +481,7 @@ export const notificationIntelligenceService = {
           recipientAddress: target.recipientAddress,
           messageCategory: target.messageCategory,
           nowDate: input.nowDate,
+          isMandatory: Boolean(target.payload?.mandatory),
         });
         sqliteTargetsWithPolicies.push({ target, policy });
       }

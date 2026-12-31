@@ -26,7 +26,8 @@ import {
   universalCommEngine,
 } from '../communications/universalCommEngine.ts';
 import { webPushService } from '../communications/webPushService.ts';
-import { buildCustomerRelationshipUrl } from '../relationship/publicUrlPolicy.ts';
+import { buildCustomerRelationshipUrl, isBackendServiceOrigin } from '../relationship/publicUrlPolicy.ts';
+import { isBlockedNotificationPathname } from '../communications/notificationDestinationPolicy.ts';
 import { relationshipSpaceService } from '../relationship/relationshipSpaceService.ts';
 import { isValidUuid, TenantDomainError } from '../tenant/types.ts';
 
@@ -190,13 +191,27 @@ const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/;
 export function sanitizeCampaignDestinationUrl(rawUrl?: string | null): string | null {
   const raw = String(rawUrl || '').trim();
   if (!raw || /[\r\n\0]/.test(raw) || raw.length > 500) return null;
+  if (/^(?:javascript|data|vbscript):/i.test(raw) || raw.includes('\\')) return null;
   if (raw.startsWith('/')) {
-    if (raw.startsWith('//')) return null;
-    return raw;
+    if (raw.startsWith('//') || raw.includes('..')) return null;
+    try {
+      const parsedRel = new URL(raw, 'https://placeholder.viyaan.local');
+      if (parsedRel.origin !== 'https://placeholder.viyaan.local') return null;
+      if (isBlockedNotificationPathname(parsedRel.pathname, { allowSignedCustomerPushLauncher: false })) {
+        return null;
+      }
+      return raw;
+    } catch {
+      return null;
+    }
   }
   try {
     const parsed = new URL(raw);
     if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') return null;
+    if (isBackendServiceOrigin(parsed.origin)) return null;
+    if (isBlockedNotificationPathname(parsed.pathname, { allowSignedCustomerPushLauncher: false })) {
+      return null;
+    }
     return parsed.toString();
   } catch {
     return null;

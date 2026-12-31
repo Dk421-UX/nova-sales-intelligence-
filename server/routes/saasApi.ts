@@ -48,6 +48,12 @@ import {
   validateAndMergeBrandingUpdate,
 } from '../services/branding/tenantBrandingService.ts';
 import {
+  invalidateAllOrganizationCaches,
+  registerOrganizationCacheInvalidator,
+  registerTenantCacheStatsProvider,
+  TenantScopedLruCache,
+} from '../utils/tenantCache.ts';
+import {
   assertNoPrivilegeEscalation,
   invalidateTenantContextCache,
   listOrganizationMembers,
@@ -81,7 +87,9 @@ export function withSaasTenant(permission?: PermissionKey) {
       if (!req.user?.id) {
         return res.status(401).json({ error: 'Authentication required. Please log in.' });
       }
-      const orgId = String(req.params?.organizationId || req.headers['x-organization-id'] || '').trim();
+      const paramOrgId = typeof req.params?.organizationId === 'string' ? req.params.organizationId.trim() : '';
+      const headerOrgId = typeof req.headers['x-organization-id'] === 'string' ? req.headers['x-organization-id'].trim() : '';
+      const orgId = paramOrgId || headerOrgId;
       if (!orgId) {
         return res.status(400).json({ error: 'Organization selection is required.' });
       }
@@ -100,6 +108,10 @@ export function withSaasTenant(permission?: PermissionKey) {
 
       if (!mem || mem.status !== 'ACTIVE' || mem.org_status !== 'ACTIVE' || mem.user_active === 0) {
         return res.status(403).json({ error: 'Access to this organization workspace is denied.', code: 'ORGANIZATION_ACCESS_DENIED' });
+      }
+
+      if (paramOrgId && headerOrgId && paramOrgId.toLowerCase() !== headerOrgId.toLowerCase()) {
+        return res.status(400).json({ error: 'Conflicting organization identifiers in route and header.', code: 'ORGANIZATION_ID_CONFLICT' });
       }
 
       if (!isValidUuid(orgId) || !isValidUuid(mem.id) || !isValidUuid(mem.user_id)) {
@@ -122,7 +134,9 @@ export function withSaasTenant(permission?: PermissionKey) {
         roleKeys: Object.freeze(roleKeys),
         permissions: Object.freeze(permissions as PermissionKey[]),
         membershipVersion: Number(mem.version || 1),
-        requestId: crypto.randomUUID(),
+        requestId: typeof (req as any).requestId === 'string' && (req as any).requestId.trim()
+          ? (req as any).requestId.trim()
+          : crypto.randomUUID(),
         source: 'staff' as const,
       }) as TenantContext;
       next();
@@ -242,8 +256,18 @@ saasRouter.post('/auth/logout-all', authenticateToken, async (req: AuthRequest, 
   res.json({ success: true, message: 'Signed out across all devices.' });
 });
 
-// Rotate persistent refresh session and mint fresh short-lived access JWT (15m)
-saasRouter.post('/auth/refresh', rateLimit('refresh', 60, 15 * 60_000), async (req: Request, res: Response) => {
+// Rotate persistent refresh session and mint fresh short-lived access JWT (15m).
+// Dual-layer protection: per-session limit prevents infinite refresh loops while the higher
+// office-IP ceiling allows 100+ concurrent authenticated users behind shared NAT/CGNAT IPs.
+saasRouter.post(
+  '/auth/refresh',
+  rateLimit('auth_refresh_session', Number(process.env.REFRESH_SESSION_RATE_LIMIT || 30), 15 * 60_000, {
+    keyStrategy: 'refresh_session',
+  }),
+  rateLimit('auth_refresh_ip', Number(process.env.REFRESH_IP_RATE_LIMIT || 300), 15 * 60_000, {
+    keyStrategy: 'ip',
+  }),
+  async (req: Request, res: Response) => {
   try {
     const rawRefresh = extractCookieValue(req.headers.cookie, 'viyaan_refresh_token') || (typeof req.body?.refreshToken === 'string' ? req.body.refreshToken : '');
     const rotated = await rotateRefreshSession(rawRefresh, {
@@ -268,7 +292,12 @@ saasRouter.post('/auth/refresh', rateLimit('refresh', 60, 15 * 60_000), async (r
 });
 
 // First-login or voluntary authenticated password change (revokes prior token & all refresh sessions, issues fresh session)
-saasRouter.post('/auth/change-password', rateLimit('change_password', 15, 15 * 60_000), authenticateToken, validateBody(changePasswordSchema), async (req: AuthRequest, res: Response) => {
+saasRouter.post(
+  '/auth/change-password',
+  authenticateToken,
+  rateLimit('change_password', 15, 15 * 60_000, { keyStrategy: 'user' }),
+  validateBody(changePasswordSchema),
+  async (req: AuthRequest, res: Response) => {
   try {
     const result = await changeUserPassword({
       authSubject: req.user!.id,
@@ -302,7 +331,18 @@ saasRouter.post('/auth/register', rateLimit('register', 20, 15 * 60_000), valida
   }
 });
 
-saasRouter.post('/auth/login', rateLimit('login', Number(process.env.LOGIN_RATE_LIMIT || 15), 15 * 60_000), validateBody(loginSchema), async (req: Request, res: Response) => {
+saasRouter.post(
+  '/auth/login',
+  rateLimit('auth_login_ip', Number(process.env.LOGIN_IP_RATE_LIMIT || 120), 15 * 60_000, {
+    keyStrategy: 'ip',
+  }),
+  validateBody(loginSchema),
+  rateLimit('auth_login_failures', Number(process.env.LOGIN_RATE_LIMIT || 10), 15 * 60_000, {
+    keyStrategy: 'login_account',
+    skipSuccessfulRequests: true,
+    message: 'Too many failed sign-in attempts. Please wait a few minutes and try again.',
+  }),
+  async (req: Request, res: Response) => {
   try {
     const result = await authenticateIndividualUser(req.body);
     const refresh = await issueRefreshSession(result.user.authSubject, result.organizations?.[0]?.organizationId || null, { userAgent: req.headers['user-agent'], ip: req.ip });
@@ -313,7 +353,11 @@ saasRouter.post('/auth/login', rateLimit('login', Number(process.env.LOGIN_RATE_
   }
 });
 
-saasRouter.get('/auth/me', authenticateToken, async (req: AuthRequest, res: Response) => {
+saasRouter.get(
+  '/auth/me',
+  authenticateToken,
+  rateLimit('workspace_init', Number(process.env.WORKSPACE_INIT_RATE_LIMIT || 180), 60_000, { keyStrategy: 'user' }),
+  async (req: AuthRequest, res: Response) => {
   try {
     const organizations = await listWorkspacesForSubject(req.user!.id);
     res.json({
@@ -379,7 +423,11 @@ saasRouter.post('/onboarding', rateLimit('onboard', 15, 15 * 60_000), optionalAu
 });
 
 // User Workspace Selection
-saasRouter.get('/workspaces', authenticateToken, async (req: AuthRequest, res: Response) => {
+saasRouter.get(
+  '/workspaces',
+  authenticateToken,
+  rateLimit('workspace_init', Number(process.env.WORKSPACE_INIT_RATE_LIMIT || 180), 60_000, { keyStrategy: 'user' }),
+  async (req: AuthRequest, res: Response) => {
   try {
     const organizations = await listWorkspacesForSubject(req.user!.id);
     res.json({ success: true, organizations });
@@ -413,62 +461,166 @@ function buildApplicationProfile(org: { slug: string; display_name: string }, se
   };
 }
 
+interface CachedWorkspaceConfigPayload {
+  organization: { id: string; slug: string; displayName: string; status: string };
+  settings: {
+    branding: Record<string, unknown>;
+    publicCatalogEnabled: boolean;
+    locale: string;
+    timezone: string;
+    businessCategory: string;
+    businessEmail: string;
+    contactPhone: string;
+    hasLogo: boolean;
+    country: string;
+    enabledModules: string[];
+  };
+  applicationProfile: ReturnType<typeof buildApplicationProfile>;
+}
+
+const WORKSPACE_CONFIG_CACHE_TTL_MS = Math.max(
+  5_000,
+  Number(process.env.WORKSPACE_CONFIG_CACHE_TTL_MS || 30_000)
+);
+
+// Strictly tenant-scoped non-secret workspace metadata cache (NEVER caches auth/permissions/tenantContext).
+const workspaceConfigCache = new TenantScopedLruCache<CachedWorkspaceConfigPayload>({
+  namespace: 'workspace_config',
+  maxEntries: 500,
+  ttlMs: WORKSPACE_CONFIG_CACHE_TTL_MS,
+  cloneOnRead: val => ({
+    organization: { ...val.organization },
+    settings: {
+      ...val.settings,
+      branding: { ...(val.settings.branding || {}) },
+      enabledModules: [...(val.settings.enabledModules || [])],
+    },
+    applicationProfile: { ...val.applicationProfile },
+  }),
+});
+
+registerOrganizationCacheInvalidator(orgId => {
+  workspaceConfigCache.invalidateOrganization(orgId);
+});
+registerTenantCacheStatsProvider('workspace_config', () => workspaceConfigCache.getStats());
+
+export function invalidateWorkspaceConfigCache(organizationId?: string): void {
+  if (!organizationId) {
+    workspaceConfigCache.clear();
+    return;
+  }
+  workspaceConfigCache.invalidateOrganization(organizationId);
+}
+
+export function getWorkspaceConfigCacheStats() {
+  return workspaceConfigCache.getStats();
+}
+
 // Layer B Organization Configuration Read/Update
-saasRouter.get('/workspaces/:organizationId/config', authenticateToken, withSaasTenant('org:read'), async (req: AuthRequest, res: Response) => {
+saasRouter.get(
+  '/workspaces/:organizationId/config',
+  authenticateToken,
+  withSaasTenant('org:read'),
+  rateLimit('workspace_init', Number(process.env.WORKSPACE_INIT_RATE_LIMIT || 180), 60_000, { keyStrategy: 'user_or_tenant' }),
+  async (req: AuthRequest, res: Response) => {
   try {
     const orgId = req.tenantContext!.organizationId;
-    if (isPostgresEnabled()) {
-      const data = await withPostgresTransaction({ readOnly: true }, async db => {
-        const oRes = await db.query<any>(`SELECT * FROM organizations WHERE id = $1`, [orgId]);
-        const sRes = await db.query<any>(`SELECT * FROM organization_settings WHERE organization_id = $1`, [orgId]);
-        return { org: oRes.rows[0], settings: sRes.rows[0] };
-      });
-      const resolvedSettings = {
-        branding: data.settings?.branding || {},
-        publicCatalogEnabled: Boolean(data.settings?.public_catalog_enabled),
-        locale: data.settings?.locale || 'en-IN',
-        timezone: data.settings?.timezone || 'Asia/Kolkata',
-        businessCategory: data.settings?.business_category || 'real_estate',
-        businessEmail: data.settings?.business_email || '',
-        contactPhone: data.settings?.contact_phone || '',
-        hasLogo: Boolean(data.settings?.logo_storage_key),
-        country: data.settings?.country || 'India',
-        enabledModules: data.settings?.enabled_modules || DEFAULT_ENABLED_MODULES,
-      };
+    res.setHeader('Cache-Control', 'private, no-cache');
+
+    const cachedPayload = workspaceConfigCache.get(`org:${orgId.toLowerCase()}`);
+    if (cachedPayload) {
       return res.json({
         success: true,
+        ...cachedPayload,
+        tenantContext: req.tenantContext,
+      });
+    }
+
+    if (isPostgresEnabled()) {
+      const row = await withPostgresTransaction({ readOnly: true }, async db => {
+        const resQ = await db.query<any>(
+          `SELECT o.id, o.slug, o.display_name, o.status,
+                  s.branding, s.public_catalog_enabled, s.locale, s.timezone,
+                  s.business_category, s.business_email, s.contact_phone,
+                  s.logo_storage_key, s.country, s.enabled_modules
+           FROM organizations o
+           LEFT JOIN organization_settings s ON s.organization_id = o.id
+           WHERE o.id = $1::uuid
+           LIMIT 1`,
+          [orgId]
+        );
+        return resQ.rows[0] || null;
+      });
+      if (!row) {
+        return res.status(404).json({ error: 'Workspace not found.', code: 'ORGANIZATION_NOT_FOUND' });
+      }
+      const resolvedSettings = {
+        branding: row.branding || {},
+        publicCatalogEnabled: Boolean(row.public_catalog_enabled),
+        locale: row.locale || 'en-IN',
+        timezone: row.timezone || 'Asia/Kolkata',
+        businessCategory: row.business_category || 'real_estate',
+        businessEmail: row.business_email || '',
+        contactPhone: row.contact_phone || '',
+        hasLogo: Boolean(row.logo_storage_key),
+        country: row.country || 'India',
+        enabledModules: Array.isArray(row.enabled_modules) ? row.enabled_modules : DEFAULT_ENABLED_MODULES,
+      };
+      const payload: CachedWorkspaceConfigPayload = {
         organization: {
-          id: data.org.id,
-          slug: data.org.slug,
-          displayName: data.org.display_name,
-          status: data.org.status,
+          id: row.id,
+          slug: row.slug,
+          displayName: row.display_name,
+          status: row.status,
         },
         settings: resolvedSettings,
-        applicationProfile: buildApplicationProfile(data.org, resolvedSettings),
+        applicationProfile: buildApplicationProfile(row, resolvedSettings),
+      };
+      workspaceConfigCache.set(`org:${orgId.toLowerCase()}`, orgId, payload);
+      return res.json({
+        success: true,
+        ...payload,
         tenantContext: req.tenantContext,
       });
     }
 
     const db = getDb();
-    const org = db.prepare(`SELECT * FROM saas_organizations WHERE id = ?`).get(orgId) as any;
-    const settings = db.prepare(`SELECT * FROM saas_organization_settings WHERE organization_id = ?`).get(orgId) as any;
+    const row = db
+      .prepare(
+        `SELECT o.id, o.slug, o.display_name, o.status,
+                s.branding, s.public_catalog_enabled, s.locale, s.timezone,
+                s.business_category, s.business_email, s.contact_phone,
+                s.logo_storage_key, s.country, s.enabled_modules
+         FROM saas_organizations o
+         LEFT JOIN saas_organization_settings s ON s.organization_id = o.id
+         WHERE o.id = ?
+         LIMIT 1`
+      )
+      .get(orgId) as any;
+    if (!row) {
+      return res.status(404).json({ error: 'Workspace not found.', code: 'ORGANIZATION_NOT_FOUND' });
+    }
     const resolvedSettings = {
-      branding: JSON.parse(settings?.branding || '{}'),
-      publicCatalogEnabled: Boolean(settings?.public_catalog_enabled),
-      locale: settings?.locale || 'en-IN',
-      timezone: settings?.timezone || 'Asia/Kolkata',
-      businessCategory: settings?.business_category || 'real_estate',
-      businessEmail: settings?.business_email || '',
-      contactPhone: settings?.contact_phone || '',
-      hasLogo: Boolean(settings?.logo_storage_key),
-      country: settings?.country || 'India',
-      enabledModules: JSON.parse(settings?.enabled_modules || JSON.stringify(DEFAULT_ENABLED_MODULES)),
+      branding: JSON.parse(row.branding || '{}'),
+      publicCatalogEnabled: Boolean(row.public_catalog_enabled),
+      locale: row.locale || 'en-IN',
+      timezone: row.timezone || 'Asia/Kolkata',
+      businessCategory: row.business_category || 'real_estate',
+      businessEmail: row.business_email || '',
+      contactPhone: row.contact_phone || '',
+      hasLogo: Boolean(row.logo_storage_key),
+      country: row.country || 'India',
+      enabledModules: JSON.parse(row.enabled_modules || JSON.stringify(DEFAULT_ENABLED_MODULES)),
     };
+    const payload: CachedWorkspaceConfigPayload = {
+      organization: { id: row.id, slug: row.slug, displayName: row.display_name, status: row.status },
+      settings: resolvedSettings,
+      applicationProfile: buildApplicationProfile(row, resolvedSettings),
+    };
+    workspaceConfigCache.set(`org:${orgId.toLowerCase()}`, orgId, payload);
     res.json({
       success: true,
-      organization: { id: org.id, slug: org.slug, displayName: org.display_name, status: org.status },
-      settings: resolvedSettings,
-      applicationProfile: buildApplicationProfile(org, resolvedSettings),
+      ...payload,
       tenantContext: req.tenantContext,
     });
   } catch (err) {
@@ -523,6 +675,7 @@ saasRouter.patch('/workspaces/:organizationId/config', authenticateToken, withSa
           );
         });
       }
+      invalidateAllOrganizationCaches(orgId);
       return res.json({ success: true, branding: mergedBranding });
     }
 
@@ -547,6 +700,7 @@ saasRouter.patch('/workspaces/:organizationId/config', authenticateToken, withSa
        SET branding = ?, public_catalog_enabled = ?, business_category = ?, business_email = ?, contact_phone = ?, country = ?, enabled_modules = ?, updated_at = ?
        WHERE organization_id = ?`
     ).run(JSON.stringify(nextBranding), nextPublic, nextCat, nextBusinessEmail, nextContactPhone, nextCountry, JSON.stringify(nextModules), now, orgId);
+    invalidateAllOrganizationCaches(orgId);
     return res.json({ success: true, branding: nextBranding });
   } catch (err) {
     handleSaasError(res, err, 'Failed to update workspace configuration.');
@@ -576,6 +730,7 @@ saasRouter.post(
       const previousKey = await getWorkspaceLogoKey(orgId);
       const durableLogoKey = publicBrandAssets.logoStorageKey || null;
       await setWorkspaceLogoKey(orgId, durableLogoKey);
+      invalidateAllOrganizationCaches(orgId);
       if (previousKey && previousKey !== durableLogoKey && previousKey.startsWith(`org/`)) {
         // Best-effort cleanup of any legacy local-private logo key
         if (previousKey.includes('/logos/')) {
@@ -647,6 +802,7 @@ saasRouter.delete(
       }
       await clearTenantBrandLogo(orgId).catch(() => {});
       await setWorkspaceLogoKey(orgId, null);
+      invalidateAllOrganizationCaches(orgId);
       res.json({ success: true, hasLogo: false });
     } catch (err) {
       handleSaasError(res, err, 'Failed to remove company logo.');
@@ -792,25 +948,61 @@ saasRouter.patch(
       if (isPostgresEnabled()) {
         if (nextRoleKeys) {
           await withPostgresTransaction(
-            { tenantContext: { organizationId: orgId, userId: req.tenantContext!.userId, source: 'staff' } },
+            { tenantContext: req.tenantContext! },
             async pg => {
+              // Verify target membership belongs to this organization and enforce last-active-OWNER protection
+              const curMemRes = await pg.query<{ status: string; is_owner: boolean }>(
+                `SELECT m.status,
+                        EXISTS(
+                          SELECT 1 FROM membership_roles mr
+                          JOIN organization_roles r ON r.organization_id = mr.organization_id AND r.id = mr.role_id
+                          WHERE mr.organization_id = m.organization_id AND mr.membership_id = m.id AND r.key = 'OWNER'
+                        ) AS is_owner
+                 FROM organization_memberships m
+                 WHERE m.organization_id = $1::uuid AND m.id = $2::uuid
+                 LIMIT 1`,
+                [orgId, membershipId]
+              );
+              const curMem = curMemRes.rows[0];
+              if (!curMem) {
+                throw new TenantDomainError(404, 'MEMBERSHIP_NOT_FOUND', 'Membership not found in this organization.');
+              }
+              if (curMem.is_owner && curMem.status === 'ACTIVE' && !nextRoleKeys.includes('OWNER')) {
+                const ownerCntRes = await pg.query<{ c: string }>(
+                  `SELECT COUNT(DISTINCT m.id)::text AS c
+                   FROM organization_memberships m
+                   JOIN membership_roles mr ON mr.organization_id = m.organization_id AND mr.membership_id = m.id
+                   JOIN organization_roles r ON r.organization_id = mr.organization_id AND r.id = mr.role_id
+                   WHERE m.organization_id = $1::uuid AND m.status = 'ACTIVE' AND r.key = 'OWNER'`,
+                  [orgId]
+                );
+                if (Number(ownerCntRes.rows[0]?.c || 0) <= 1) {
+                  throw new TenantDomainError(
+                    409,
+                    'LAST_OWNER_PROTECTED',
+                    'Cannot suspend, revoke, or demote the last active organization owner. Assign another owner first.'
+                  );
+                }
+              }
+
               const roleRows = await pg.query<{ id: string; key: string }>(
-                `SELECT id, key FROM roles WHERE organization_id = $1 AND key = ANY($2::text[])`,
+                `SELECT id, key FROM organization_roles WHERE organization_id = $1::uuid AND key = ANY($2::text[])`,
                 [orgId, nextRoleKeys]
               );
               if (roleRows.rows.length === 0) {
                 throw new TenantDomainError(400, 'INVALID_ROLES', 'No matching organization roles found.');
               }
-              await pg.query(`DELETE FROM membership_roles WHERE organization_id = $1 AND membership_id = $2`, [orgId, membershipId]);
+              await pg.query(`DELETE FROM membership_roles WHERE organization_id = $1::uuid AND membership_id = $2::uuid`, [orgId, membershipId]);
               for (const r of roleRows.rows) {
                 await pg.query(
-                  `INSERT INTO membership_roles (organization_id, membership_id, role_id, assigned_by) VALUES ($1, $2, $3, $4)`,
+                  `INSERT INTO membership_roles (organization_id, membership_id, role_id, assigned_by) VALUES ($1::uuid, $2::uuid, $3::uuid, $4::uuid)`,
                   [orgId, membershipId, r.id, req.tenantContext!.userId]
                 );
               }
-              await pg.query(`UPDATE organization_memberships SET version = version + 1, updated_at = now() WHERE organization_id = $1 AND id = $2`, [orgId, membershipId]);
+              await pg.query(`UPDATE organization_memberships SET version = version + 1, updated_at = now() WHERE organization_id = $1::uuid AND id = $2::uuid`, [orgId, membershipId]);
             }
           );
+          invalidateTenantContextCache(orgId);
         }
         let membership: any = undefined;
         if (nextStatus) {
@@ -819,6 +1011,7 @@ saasRouter.patch(
             : nextStatus === 'SUSPENDED'
               ? await suspendMembership(orgId, membershipId, undefined, req.tenantContext!.roleKeys)
               : await revokeMembership(orgId, membershipId, undefined, req.tenantContext!.roleKeys);
+          invalidateTenantContextCache(orgId);
         }
         return res.json({ success: true, membership, roleKeys: nextRoleKeys });
       }
@@ -826,7 +1019,7 @@ saasRouter.patch(
       const db = getDb();
       const now = new Date().toISOString();
       const targetMem = db
-        .prepare(`SELECT id, role_keys, status FROM saas_memberships WHERE organization_id = ? AND id = ? LIMIT 1`)
+        .prepare(`SELECT id, role_keys, permissions, status FROM saas_memberships WHERE organization_id = ? AND id = ? LIMIT 1`)
         .get(orgId, membershipId) as any;
       if (!targetMem) {
         return res.status(404).json({ error: 'Membership not found in this organization.', code: 'MEMBERSHIP_NOT_FOUND' });
@@ -884,6 +1077,7 @@ saasRouter.patch(
         user_role: req.tenantContext!.roleKeys[0] || 'OWNER',
       });
 
+      invalidateTenantContextCache(orgId);
       res.json({ success: true, status: finalStatus, roleKeys: finalRoleKeys });
     } catch (err) {
       handleSaasError(res, err, 'Failed to update membership.');

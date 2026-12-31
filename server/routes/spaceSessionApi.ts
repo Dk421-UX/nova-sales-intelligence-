@@ -216,7 +216,7 @@ tenantPwaPublicRouter.get(
 // 2. Public Tenant Branding Metadata (strictly non-confidential brand fields; zero PII)
 tenantPwaPublicRouter.get(
   '/tenants/:orgSlug/branding',
-  rateLimit('public_tenant_branding', 180, 60_000),
+  rateLimit('public_tenant_branding', 600, 60_000),
   async (req: Request, res: Response) => {
     try {
       const branding = await resolvePublicTenantBrandingBySlug(String(req.params.orgSlug || ''));
@@ -234,7 +234,7 @@ tenantPwaPublicRouter.get(
 // 3. Dynamic Multi-Tenant Web App Manifest (ZERO customer tokens or PII)
 tenantPwaPublicRouter.get(
   '/tenants/:orgSlug/manifest.webmanifest',
-  rateLimit('public_tenant_manifest', 180, 60_000),
+  rateLimit('public_tenant_manifest', 600, 60_000),
   async (req: Request, res: Response) => {
     try {
       const branding = await resolvePublicTenantBrandingBySlug(String(req.params.orgSlug || ''));
@@ -255,7 +255,7 @@ tenantPwaPublicRouter.get(
 // 4. Server-Rendered Initial HTML Shell for `/s/:orgSlug` (injects tenant manifest, title, theme-color, apple-touch-icon before JS boots)
 tenantPwaPublicRouter.get(
   '/app-shell/:orgSlug',
-  rateLimit('public_tenant_app_shell', 180, 60_000),
+  rateLimit('public_tenant_app_shell', 600, 60_000),
   async (req: Request, res: Response) => {
     try {
       const branding = await resolvePublicTenantBrandingBySlug(String(req.params.orgSlug || ''));
@@ -351,7 +351,7 @@ async function requireActiveSession(req: Request, res: Response, requireCsrf: bo
 // 6. Load Active Device Session Overview (`GET /api/public/space-session/:orgSlug`)
 tenantPwaPublicRouter.get(
   '/space-session/:orgSlug',
-  rateLimit('space_session_read', 90, 60_000),
+  rateLimit('space_session_read', 90, 60_000, { keyStrategy: 'space_session' }),
   async (req: Request, res: Response) => {
     try {
       const session = await requireActiveSession(req, res, false);
@@ -447,7 +447,7 @@ tenantPwaPublicRouter.post(
 // 8. Cookie-Session WS Ticket, Notifications, Preferences, Push/FCM, Requests & Engagement
 tenantPwaPublicRouter.post(
   '/space-session/:orgSlug/ws-ticket',
-  rateLimit('space_session_ws', 30, 60_000),
+  rateLimit('space_session_ws', 30, 60_000, { keyStrategy: 'space_session' }),
   async (req: Request, res: Response) => {
     try {
       const session = await requireActiveSession(req, res, true);
@@ -468,7 +468,7 @@ tenantPwaPublicRouter.post(
 
 tenantPwaPublicRouter.get(
   '/space-session/:orgSlug/notifications',
-  rateLimit('space_session_notifs', 60, 60_000),
+  rateLimit('space_session_notifs', 60, 60_000, { keyStrategy: 'space_session' }),
   async (req: Request, res: Response) => {
     try {
       const session = await requireActiveSession(req, res, false);
@@ -561,6 +561,7 @@ const sessionPrefSchema = z.object({
     companyUpdates: z.boolean().optional(),
     projectUpdates: z.boolean().optional(),
     bookingUpdates: z.boolean().optional(),
+    documentUpdates: z.boolean().optional(),
     appointmentReminders: z.boolean().optional(),
     announcements: z.boolean().optional(),
   }).strict().optional(),
@@ -838,7 +839,7 @@ for (const [suffix, action] of [
 // Session-Authenticated Customer Private Documents & Personal QR routes (`/api/public/space-session/:orgSlug/*`)
 tenantPwaPublicRouter.get(
   '/space-session/:orgSlug/documents',
-  rateLimit('space_session_docs_list', 60, 60_000),
+  rateLimit('space_session_docs_list', 60, 60_000, { keyStrategy: 'space_session' }),
   async (req: Request, res: Response) => {
     try {
       const session = await requireActiveSession(req, res, false);
@@ -855,7 +856,7 @@ tenantPwaPublicRouter.get(
 
 tenantPwaPublicRouter.get(
   '/space-session/:orgSlug/documents/:documentId/download',
-  rateLimit('space_session_docs_dl', 60, 60_000),
+  rateLimit('space_session_docs_dl', 60, 60_000, { keyStrategy: 'space_session' }),
   async (req: Request, res: Response) => {
     try {
       const session = await requireActiveSession(req, res, false);
@@ -896,7 +897,7 @@ tenantPwaPublicRouter.get(
 
 tenantPwaPublicRouter.get(
   '/space-session/:orgSlug/qr/meta',
-  rateLimit('space_session_qr_meta', 60, 60_000),
+  rateLimit('space_session_qr_meta', 60, 60_000, { keyStrategy: 'space_session' }),
   async (req: Request, res: Response) => {
     try {
       const session = await requireActiveSession(req, res, false);
