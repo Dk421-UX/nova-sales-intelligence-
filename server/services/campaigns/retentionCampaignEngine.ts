@@ -40,10 +40,14 @@ export type RetentionAudienceType =
   | 'INACTIVE'
   | 'EXISTING_BUYERS'
   | 'REPEAT_BUYERS'
+  | 'LONG_TERM_BUYERS'
+  | 'IMPORTANT_RELATIONS'
   | 'ACTIVE_BOOKINGS'
   | 'PROJECT_INTEREST'
   | 'LOCATION'
   | 'OVERDUE_FOLLOWUPS'
+  | 'FOLLOWUPS_DUE'
+  | 'NO_INTERACTION'
   | 'UPCOMING_APPOINTMENTS'
   | 'PUSH_SUBSCRIBED'
   | 'PUSH_NOT_SUBSCRIBED'
@@ -173,6 +177,7 @@ export interface UnifiedCampaignAnalyticsFunnel {
     failed: number;
     expired: number;
     suppressed: number;
+    withoutActivePush: number;
     skipped: number;
     paused: number;
     cancelled: number;
@@ -633,6 +638,7 @@ export async function resolveRetentionAudiencePg(
         `SELECT DISTINCT c.id, c.customer_name, c.city
          FROM customers c
          JOIN customer_purchases p ON p.organization_id = c.organization_id AND p.customer_id = c.id
+           AND p.deleted_at IS NULL AND p.archived_at IS NULL
          WHERE c.organization_id = $1::uuid AND ${activeClause}
          ORDER BY c.customer_name ASC LIMIT $2`,
         [organizationId, limit]
@@ -644,8 +650,44 @@ export async function resolveRetentionAudiencePg(
         `SELECT c.id, c.customer_name, c.city
          FROM customers c
          JOIN customer_purchases p ON p.organization_id = c.organization_id AND p.customer_id = c.id
+           AND p.deleted_at IS NULL AND p.archived_at IS NULL
          WHERE c.organization_id = $1::uuid AND ${activeClause}
          GROUP BY c.id, c.customer_name, c.city HAVING COUNT(p.id) >= 2
+         ORDER BY c.customer_name ASC LIMIT $2`,
+        [organizationId, limit]
+      );
+      return r.rows;
+    }
+    case 'LONG_TERM_BUYERS': {
+      const cutoffDate = new Date(Date.now() - 365 * 86_400_000).toISOString();
+      const r = await db.query<AudienceCustomerRow>(
+        `SELECT DISTINCT c.id, c.customer_name, c.city
+         FROM customers c
+         JOIN customer_purchases p ON p.organization_id = c.organization_id AND p.customer_id = c.id
+           AND p.deleted_at IS NULL AND p.archived_at IS NULL
+         WHERE c.organization_id = $1::uuid AND ${activeClause}
+           AND COALESCE(p.purchase_date::timestamptz, p.created_at) <= $2::timestamptz
+         ORDER BY c.customer_name ASC LIMIT $3`,
+        [organizationId, cutoffDate, limit]
+      );
+      return r.rows;
+    }
+    case 'IMPORTANT_RELATIONS': {
+      const r = await db.query<AudienceCustomerRow>(
+        `SELECT DISTINCT c.id, c.customer_name, c.city
+         FROM customers c
+         LEFT JOIN (
+           SELECT customer_id, COUNT(*)::int AS pcnt, COALESCE(SUM(amount), 0)::float8 AS psum
+           FROM customer_purchases
+           WHERE organization_id = $1::uuid AND deleted_at IS NULL AND archived_at IS NULL
+           GROUP BY customer_id
+         ) ps ON ps.customer_id = c.id
+         WHERE c.organization_id = $1::uuid AND ${activeClause}
+           AND (
+             COALESCE(ps.pcnt, 0) >= 2
+             OR COALESCE(ps.psum, 0) >= 2500000
+             OR UPPER(COALESCE(c.verification_status, '')) = 'VERIFIED' AND COALESCE(ps.pcnt, 0) >= 1
+           )
          ORDER BY c.customer_name ASC LIMIT $2`,
         [organizationId, limit]
       );
@@ -672,6 +714,37 @@ export async function resolveRetentionAudiencePg(
            AND UPPER(f.status) IN ('OPEN', 'PENDING') AND f.due_at < $2::timestamptz
          ORDER BY c.customer_name ASC LIMIT $3`,
         [organizationId, nowIso, limit]
+      );
+      return r.rows;
+    }
+    case 'FOLLOWUPS_DUE': {
+      const dueEndIso = new Date(Date.now() + 86_400_000).toISOString();
+      const r = await db.query<AudienceCustomerRow>(
+        `SELECT DISTINCT c.id, c.customer_name, c.city
+         FROM customers c
+         JOIN customer_followups f ON f.organization_id = c.organization_id AND f.customer_id = c.id
+         WHERE c.organization_id = $1::uuid AND ${activeClause}
+           AND UPPER(f.status) IN ('OPEN', 'PENDING') AND f.due_at <= $2::timestamptz
+         ORDER BY c.customer_name ASC LIMIT $3`,
+        [organizationId, dueEndIso, limit]
+      );
+      return r.rows;
+    }
+    case 'NO_INTERACTION': {
+      const r = await db.query<AudienceCustomerRow>(
+        `SELECT c.id, c.customer_name, c.city
+         FROM customers c
+         WHERE c.organization_id = $1::uuid AND ${activeClause}
+           AND NOT EXISTS (
+             SELECT 1 FROM customer_activities a
+             WHERE a.organization_id = c.organization_id AND a.customer_id = c.id
+           )
+           AND NOT EXISTS (
+             SELECT 1 FROM comm_outbox_messages m
+             WHERE m.organization_id = c.organization_id AND m.customer_id = c.id
+           )
+         ORDER BY c.customer_name ASC LIMIT $2`,
+        [organizationId, limit]
       );
       return r.rows;
     }
@@ -1001,6 +1074,7 @@ export function resolveRetentionAudienceSqlite(
           `SELECT DISTINCT c.id, c.customer_name, c.city
            FROM customers c
            JOIN customer_purchases p ON p.organization_id = c.organization_id AND p.customer_id = c.id
+             AND p.deleted_at IS NULL AND p.archived_at IS NULL
            WHERE c.organization_id = ? AND ${activeClause}
            ORDER BY c.customer_name ASC LIMIT ?`
         )
@@ -1011,11 +1085,46 @@ export function resolveRetentionAudienceSqlite(
           `SELECT c.id, c.customer_name, c.city
            FROM customers c
            JOIN customer_purchases p ON p.organization_id = c.organization_id AND p.customer_id = c.id
+             AND p.deleted_at IS NULL AND p.archived_at IS NULL
            WHERE c.organization_id = ? AND ${activeClause}
            GROUP BY c.id, c.customer_name, c.city HAVING COUNT(p.id) >= 2
            ORDER BY c.customer_name ASC LIMIT ?`
         )
         .all(organizationId, limit) as AudienceCustomerRow[];
+    case 'LONG_TERM_BUYERS': {
+      const cutoffDate = new Date(Date.now() - 365 * 86_400_000).toISOString();
+      return db
+        .prepare(
+          `SELECT DISTINCT c.id, c.customer_name, c.city
+           FROM customers c
+           JOIN customer_purchases p ON p.organization_id = c.organization_id AND p.customer_id = c.id
+             AND p.deleted_at IS NULL AND p.archived_at IS NULL
+           WHERE c.organization_id = ? AND ${activeClause}
+             AND COALESCE(p.purchase_date, p.created_at) <= ?
+           ORDER BY c.customer_name ASC LIMIT ?`
+        )
+        .all(organizationId, cutoffDate, limit) as AudienceCustomerRow[];
+    }
+    case 'IMPORTANT_RELATIONS':
+      return db
+        .prepare(
+          `SELECT DISTINCT c.id, c.customer_name, c.city
+           FROM customers c
+           LEFT JOIN (
+             SELECT customer_id, COUNT(*) AS pcnt, COALESCE(SUM(amount), 0) AS psum
+             FROM customer_purchases
+             WHERE organization_id = ? AND deleted_at IS NULL AND archived_at IS NULL
+             GROUP BY customer_id
+           ) ps ON ps.customer_id = c.id
+           WHERE c.organization_id = ? AND ${activeClause}
+             AND (
+               COALESCE(ps.pcnt, 0) >= 2
+               OR COALESCE(ps.psum, 0) >= 2500000
+               OR (UPPER(COALESCE(c.verification_status, '')) = 'VERIFIED' AND COALESCE(ps.pcnt, 0) >= 1)
+             )
+           ORDER BY c.customer_name ASC LIMIT ?`
+        )
+        .all(organizationId, organizationId, limit) as AudienceCustomerRow[];
     case 'LOCATION': {
       const loc = String(input.targetLocation || '').trim();
       if (!loc) return [];
@@ -1039,6 +1148,36 @@ export function resolveRetentionAudienceSqlite(
            ORDER BY c.customer_name ASC LIMIT ?`
         )
         .all(organizationId, nowIso, limit) as AudienceCustomerRow[];
+    case 'FOLLOWUPS_DUE': {
+      const dueEndIso = new Date(Date.now() + 86_400_000).toISOString();
+      return db
+        .prepare(
+          `SELECT DISTINCT c.id, c.customer_name, c.city
+           FROM customers c
+           JOIN customer_followups f ON f.organization_id = c.organization_id AND f.customer_id = c.id
+           WHERE c.organization_id = ? AND ${activeClause}
+             AND UPPER(f.status) IN ('OPEN', 'PENDING') AND f.due_at <= ?
+           ORDER BY c.customer_name ASC LIMIT ?`
+        )
+        .all(organizationId, dueEndIso, limit) as AudienceCustomerRow[];
+    }
+    case 'NO_INTERACTION':
+      return db
+        .prepare(
+          `SELECT c.id, c.customer_name, c.city
+           FROM customers c
+           WHERE c.organization_id = ? AND ${activeClause}
+             AND NOT EXISTS (
+               SELECT 1 FROM customer_activities a
+               WHERE a.organization_id = c.organization_id AND a.customer_id = c.id
+             )
+             AND NOT EXISTS (
+               SELECT 1 FROM comm_outbox_messages m
+               WHERE m.organization_id = c.organization_id AND m.customer_id = c.id
+             )
+           ORDER BY c.customer_name ASC LIMIT ?`
+        )
+        .all(organizationId, limit) as AudienceCustomerRow[];
     case 'UPCOMING_APPOINTMENTS':
       return db
         .prepare(
@@ -1400,6 +1539,7 @@ export async function getUnifiedCampaignAnalytics(
   let eligibleCustomers = 0;
   let excludedCustomers = 0;
   let relationshipSpaceViewed = 0;
+  let withoutActivePush = 0;
   let postCampaignPurchases30d = 0;
 
   const outboxRows: Array<{
@@ -1462,6 +1602,14 @@ export async function getUnifiedCampaignAnalytics(
         [ctx.organizationId, campaignId]
       );
       relationshipSpaceViewed = Number(viewRes.rows[0]?.c || 0);
+
+      const noPushRes = await pg.query<{ c: string }>(
+        `SELECT COUNT(*)::text AS c FROM business_update_deliveries
+         WHERE organization_id = $1::uuid AND update_id = $2 AND channel = 'WEB_PUSH' AND delivery_status = 'SUPPRESSED'
+           AND (LOWER(COALESCE(error_message, '')) LIKE '%subscription%' OR LOWER(COALESCE(error_message, '')) LIKE '%no active%')`,
+        [ctx.organizationId, campaignId]
+      );
+      withoutActivePush = Number(noPushRes.rows[0]?.c || 0);
 
       if (publishedAt) {
         const recipientIds = Array.from(new Set(outboxRows.map(r => r.customer_id).filter(Boolean) as string[]));
@@ -1532,6 +1680,15 @@ export async function getUnifiedCampaignAnalytics(
       )
       .get(ctx.organizationId, campaignId) as any;
     relationshipSpaceViewed = Number(vRow?.c || 0);
+
+    const noPushRow = db
+      .prepare(
+        `SELECT COUNT(*) AS c FROM business_update_deliveries
+         WHERE organization_id = ? AND update_id = ? AND channel = 'WEB_PUSH' AND delivery_status = 'SUPPRESSED'
+           AND (LOWER(COALESCE(error_message, '')) LIKE '%subscription%' OR LOWER(COALESCE(error_message, '')) LIKE '%no active%')`
+      )
+      .get(ctx.organizationId, campaignId) as any;
+    withoutActivePush = Number(noPushRow?.c || 0);
 
     if (publishedAt) {
       const recipientIds = Array.from(new Set(outboxRows.map(r => r.customer_id).filter(Boolean) as string[]));
@@ -1667,6 +1824,7 @@ export async function getUnifiedCampaignAnalytics(
       failed,
       expired,
       suppressed,
+      withoutActivePush,
       skipped: suppressed + excludedCustomers,
       paused,
       cancelled,

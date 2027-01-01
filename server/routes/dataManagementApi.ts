@@ -52,7 +52,7 @@ const operationSchema = z
   .object({
     category: categoryEnum,
     operationType: operationTypeEnum,
-    ids: z.array(z.string().trim().min(1).max(160)).max(500).optional(),
+    ids: z.array(z.string().trim().min(1).max(160)).max(2000).optional(),
     search: z.string().trim().max(160).optional(),
     statusFilter: z.string().trim().max(40).optional(),
     olderThanDays: z.number().int().min(1).max(3650).optional(),
@@ -60,6 +60,7 @@ const operationSchema = z
     confirmPermanent: z.boolean().optional(),
     confirmationPhrase: z.string().trim().max(120).optional(),
     idempotencyKey: z.string().trim().max(120).optional(),
+    asyncIfLarge: z.boolean().optional(),
   })
   .strict();
 
@@ -246,6 +247,23 @@ dataManagementRouter.get(
       res.json({ success: true, jobs });
     } catch (err) {
       handleError(res, err, 'Failed to load data management jobs.');
+    }
+  }
+);
+
+dataManagementRouter.get(
+  '/jobs/:jobId',
+  authenticateToken,
+  withSaasTenant('org:read'),
+  async (req: AuthRequest, res: Response) => {
+    try {
+      const job = await dataManagementService.getJobById(req.tenantContext!, String(req.params.jobId));
+      if (!job) {
+        return res.status(404).json({ error: 'Data management job not found.', code: 'JOB_NOT_FOUND' });
+      }
+      res.json({ success: true, job });
+    } catch (err) {
+      handleError(res, err, 'Failed to load data management job status.');
     }
   }
 );

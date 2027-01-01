@@ -17,6 +17,7 @@ import crypto from 'crypto';
 import { withPostgresTransaction } from '../../server/db/postgres/transaction.ts';
 import { dataManagementService } from '../../server/services/dataManagement/dataManagementService.ts';
 import { businessUpdateService } from '../../server/services/connect/businessUpdateService.ts';
+import { customerRepository } from '../../server/repositories/customerRepository.ts';
 import { relationshipSpaceService } from '../../server/services/relationship/relationshipSpaceService.ts';
 import { customerDocumentService } from '../../server/services/relationship/customerDocumentService.ts';
 import { ScopeContext } from '../../server/repositories/types.ts';
@@ -71,6 +72,16 @@ export async function runPhase7DataManagementPgTests(): Promise<void> {
          )`
     );
     assert(Number(colRes.rows[0]?.c || 0) === 12, `Migration 0048 created all 12 additive columns (found ${colRes.rows[0]?.c})`);
+
+    const col49Res = await db.query<{ c: number }>(
+      `SELECT COUNT(*)::int AS c FROM information_schema.columns
+       WHERE table_schema = 'public'
+         AND (
+           (table_name = 'business_updates' AND column_name = 'update_source')
+           OR (table_name = 'customer_purchases' AND column_name IN ('deleted_at','deleted_by'))
+         )`
+    );
+    assert(Number(col49Res.rows[0]?.c || 0) === 3, `Migration 0049 created all 3 Phase 7.1 additive columns (found ${col49Res.rows[0]?.c})`);
 
     const fnRes = await db.query<{ c: number }>(
       `SELECT COUNT(*)::int AS c FROM pg_proc p
@@ -252,5 +263,66 @@ export async function runPhase7DataManagementPgTests(): Promise<void> {
   assert(
     pgCsv.matchedCustomerIds.length === 2 && pgCsv.pushSubscribedCount === 1 && pgCsv.pushNotSubscribedCount === 1,
     'PG16 CSV audience resolver matches tenant IDs and counts push-subscribed vs unsubscribed accurately'
+  );
+
+  // 7. Phase 7.1 PG16 — Purchase History Control, Instant Dynamic Segment Update & Admin Delete All under FORCE RLS
+  const custOrgB71 = `pg71_orgb_${runTag}`;
+  const purchOrgB71 = `pg71_pb_${runTag}`;
+  await withPostgresTransaction({ tenantContext: ctxB }, async db => {
+    await db.query(
+      `INSERT INTO customers (id, organization_id, customer_name, city, customer_status, created_at, updated_at)
+       VALUES ($1, $2::uuid, 'PG Org B Buyer', 'Mumbai', 'ACTIVE', $3::timestamptz, $3::timestamptz)`,
+      [custOrgB71, orgB, now]
+    );
+    await db.query(
+      `INSERT INTO customer_purchases (id, organization_id, customer_id, project_name_raw, amount, purchase_date, transaction_status, verification_status, created_at, updated_at)
+       VALUES ($1, $2::uuid, $3, 'Org B Enclave', 4000000, '2026-07-01', 'RECORDED', 'UNVERIFIED', $4::timestamptz, $4::timestamptz)`,
+      [purchOrgB71, orgB, custOrgB71, now]
+    );
+  });
+
+  // Add an extra purchase on custProt and verify edit, single-customer clear, and org-wide clear keep customers & Org B intact
+  const extraPgPurch = await customerRepository.createPurchase(ctxA, {
+    customerId: custProt,
+    projectNameRaw: 'PG Phase 7.1 Villa',
+    amount: 2100000,
+    purchaseDate: '2026-08-10',
+  });
+  const editedPgPurch = await customerRepository.updatePurchase(ctxA, extraPgPurch.id, { amount: 2250000 });
+  assert(Number(editedPgPurch.amount) === 2250000, 'PG16 updatePurchase updates purchase amount under FORCE RLS');
+
+  const pgClrCust = await customerRepository.clearPurchases(ctxA, { customerId: custProt });
+  const pgSumAfterCust = await customerRepository.getPurchaseLedgerSummary(ctxA);
+  const pgSumOrgB = await customerRepository.getPurchaseLedgerSummary(ctxB);
+  const pgCustProtAfter = await customerRepository.getCustomer360(ctxA, custProt);
+  assert(
+    pgClrCust.clearedCount === 2 && pgSumAfterCust.totalCount === 0 && pgSumOrgB.totalCount === 1 && Boolean(pgCustProtAfter?.customer),
+    'PG16 clearPurchases cleared Org A customer purchases without deleting customer or affecting Org B'
+  );
+
+  // Instant dynamic segment update (NO_INTERACTION) under FORCE RLS
+  const pgInstSeg = await businessUpdateService.sendInstantUpdate(ctxA, {
+    title: 'PG Instant Segment {{customer_name}}',
+    message: 'Check {{relationship_url}}',
+    audienceRule: 'NO_INTERACTION',
+    channels: ['PERSONAL_SPACE', 'WEB_PUSH'],
+  });
+  assert(
+    pgInstSeg.updateSource === 'INSTANT_UPDATE' && pgInstSeg.recipientsSelected >= 100,
+    `PG16 sendInstantUpdate resolved NO_INTERACTION segment under FORCE RLS (selected=${pgInstSeg.recipientsSelected})`
+  );
+
+  // Admin Delete All Customers on Org A leaves Org B completely isolated
+  const pgDelAll = await dataManagementService.executeOperation(ctxA, {
+    category: 'customers',
+    operationType: 'CLEAR_ALL_ELIGIBLE',
+    confirmationPhrase: 'DELETE ALL CUSTOMERS',
+    reason: 'PG16 Phase 7.1 Delete All test',
+  });
+  const pgOrgACountAfter = await customerRepository.countCustomers(ctxA, {});
+  const pgOrgBCountAfter = await customerRepository.countCustomers(ctxB, {});
+  assert(
+    pgDelAll.affectedCount >= 250 && pgOrgACountAfter === 0 && pgOrgBCountAfter === 1,
+    `PG16 Admin Delete All Customers removed all ${pgDelAll.affectedCount} Org A customers and preserved Org B under FORCE RLS`
   );
 }

@@ -3399,4 +3399,30 @@ export function runMigrations(db: DatabaseType = getDb()) {
     applyM51();
     console.log('[Migration] Applied: 051_phase7_data_management');
   }
+
+  // Migration 052: Phase 7.1 — Direct Purchase History Control & Instant Segment Updates
+  const m52Exists = db.prepare('SELECT 1 FROM schema_migrations WHERE version = 52').get();
+  if (!m52Exists) {
+    const safeExec52 = (sql: string) => {
+      try {
+        db.exec(sql);
+      } catch {
+        // Legacy partial SQLite test schemas or already-present columns
+      }
+    };
+    const applyM52 = db.transaction(() => {
+      safeExec52(`ALTER TABLE business_updates ADD COLUMN update_source TEXT NOT NULL DEFAULT 'CAMPAIGN';`);
+      safeExec52(`ALTER TABLE customer_purchases ADD COLUMN deleted_at TEXT;`);
+      safeExec52(`ALTER TABLE customer_purchases ADD COLUMN deleted_by TEXT;`);
+      safeExec52(`CREATE INDEX IF NOT EXISTS idx_sq_bupd_org_source ON business_updates (organization_id, update_source, created_at);`);
+      safeExec52(`CREATE INDEX IF NOT EXISTS idx_sq_cust_purchases_org_deleted ON customer_purchases (organization_id, deleted_at);`);
+      db.prepare('INSERT INTO schema_migrations (version, name, applied_at) VALUES (?, ?, ?)').run(
+        52,
+        '052_phase71_direct_customer_purchases_instant',
+        new Date().toISOString()
+      );
+    });
+    applyM52();
+    console.log('[Migration] Applied: 052_phase71_direct_customer_purchases_instant');
+  }
 }

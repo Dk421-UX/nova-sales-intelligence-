@@ -296,6 +296,10 @@ export interface Customer360PanelProps {
   onAddContact: (e: React.FormEvent) => Promise<void>;
   onSaveContactEdit: (contactId: string) => Promise<void>;
   onRecordPurchase: (e: React.FormEvent) => Promise<void>;
+  onEditPurchase?: (purchase: any) => void;
+  onDeletePurchase?: (purchase: any) => Promise<void>;
+  onClearCustomerPurchases?: (customerId: string, customerName: string) => Promise<void>;
+  onOpenInstantUpdate?: (customerId: string, customerName: string) => void;
   onSavePreferences: (e: React.FormEvent) => Promise<void>;
   onAddIdentifier: (e: React.FormEvent) => Promise<void>;
 }
@@ -1952,24 +1956,62 @@ export const Customer360Panel = React.memo<Customer360PanelProps>(props => {
               catalogProjects={projects}
             />
             <section className="c360-section" aria-label="Projects and Purchases">
-              <div className="c360-section-head">
+              <div className="c360-section-head" style={{ flexWrap: 'wrap', gap: '0.45rem' }}>
                 <h5 className="c360-section-title"><ShoppingBag size={14} color="#38bdf8" /> Projects &amp; Purchases ({selectedProfile.purchases?.length || 0})</h5>
-                <button type="button" className="btn btn-secondary btn-sm" onClick={() => setShowRecordPurchaseForm(v => !v)}>
-                  <Plus size={12} /> {showRecordPurchaseForm ? 'Close' : 'Record Purchase'}
-                </button>
+                <div style={{ display: 'flex', gap: '0.4rem', flexWrap: 'wrap' }}>
+                  <button type="button" className="btn btn-secondary btn-sm" onClick={() => setShowRecordPurchaseForm(v => !v)}>
+                    <Plus size={12} /> {showRecordPurchaseForm ? 'Close' : 'Record Purchase'}
+                  </button>
+                  {props.onClearCustomerPurchases && (selectedProfile.purchases?.length || 0) > 0 && (
+                    <button
+                      type="button"
+                      className="btn btn-secondary btn-sm"
+                      style={{ color: '#fca5a5', borderColor: 'rgba(248,113,113,0.4)' }}
+                      onClick={() => void props.onClearCustomerPurchases!(customer.id, customer.customer_name || 'Customer')}
+                    >
+                      <Trash2 size={12} /> Clear This Customer&apos;s Purchase History
+                    </button>
+                  )}
+                </div>
               </div>
               {(!selectedProfile.purchases || selectedProfile.purchases.length === 0) ? (
                 <div style={{ fontSize: '0.78rem', color: '#94a3b8' }}>No purchases have been recorded for this customer yet.</div>
               ) : (
                 selectedProfile.purchases.map((p: any) => (
-                  <div key={p.id} style={{ padding: '0.65rem 0.75rem', background: '#070b14', border: '1px solid var(--border-subtle)', borderRadius: 8, fontSize: '0.79rem' }}>
-                    <div style={{ fontWeight: 700, color: '#fff' }}>
-                      {p.project_name || p.project_name_raw || 'Unlinked Project'}
-                      {p.property_number || p.property_number_raw ? ` · Unit ${p.property_number || p.property_number_raw}` : ''}
+                  <div key={p.id} style={{ padding: '0.65rem 0.75rem', background: '#070b14', border: '1px solid var(--border-subtle)', borderRadius: 8, fontSize: '0.79rem', display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', flexWrap: 'wrap', gap: '0.55rem' }}>
+                    <div style={{ minWidth: 0, flex: '1 1 200px' }}>
+                      <div style={{ fontWeight: 700, color: '#fff', wordBreak: 'break-word' }}>
+                        {p.project_name || p.project_name_raw || 'Unlinked Project'}
+                        {p.property_number || p.property_number_raw ? ` · Unit ${p.property_number || p.property_number_raw}` : ''}
+                      </div>
+                      <div style={{ color: '#94a3b8', marginTop: 3 }}>
+                        Amount: <strong style={{ color: '#e2e8f0' }}>{p.amount !== null ? `${p.currency} ${Number(p.amount).toLocaleString()}` : '—'}</strong> · Date: {p.purchase_date || '—'} · {p.transaction_status} ({humanizeVerificationLabel(p.verification_status)})
+                      </div>
                     </div>
-                    <div style={{ color: '#94a3b8', marginTop: 3 }}>
-                      Amount: <strong style={{ color: '#e2e8f0' }}>{p.amount !== null ? `${p.currency} ${Number(p.amount).toLocaleString()}` : '—'}</strong> · Date: {p.purchase_date || '—'} · {p.transaction_status} ({humanizeVerificationLabel(p.verification_status)})
-                    </div>
+                    {(props.onEditPurchase || props.onDeletePurchase) && (
+                      <div style={{ display: 'flex', gap: '0.35rem', flexShrink: 0 }}>
+                        {props.onEditPurchase && (
+                          <button
+                            type="button"
+                            className="btn btn-secondary btn-sm"
+                            style={{ fontSize: '0.72rem', padding: '0.2rem 0.5rem' }}
+                            onClick={() => props.onEditPurchase!(p)}
+                          >
+                            Edit
+                          </button>
+                        )}
+                        {props.onDeletePurchase && (
+                          <button
+                            type="button"
+                            className="btn btn-secondary btn-sm"
+                            style={{ fontSize: '0.72rem', padding: '0.2rem 0.5rem', color: '#fca5a5', borderColor: 'rgba(248,113,113,0.35)' }}
+                            onClick={() => void props.onDeletePurchase!(p)}
+                          >
+                            <Trash2 size={11} /> Delete
+                          </button>
+                        )}
+                      </div>
+                    )}
                   </div>
                 ))
               )}

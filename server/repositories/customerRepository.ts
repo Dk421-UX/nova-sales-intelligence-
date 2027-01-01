@@ -19,6 +19,7 @@ import {
   parsePurchaseDate,
 } from '../services/customer/purchaseAndCohortEngine.ts';
 import { evaluateExplainableRetention } from '../services/intelligence/explainableRetentionEngine.ts';
+import { invalidateBusinessPulseCache } from '../services/intelligence/universalBusinessInsightsService.ts';
 import { isValidUuid, TenantDomainError } from '../services/tenant/types.ts';
 import { auditRepository } from './auditRepository.ts';
 import { assertStaffContext, runScopedRead, runScopedWrite, ScopeContext } from './types.ts';
@@ -105,6 +106,7 @@ SELECT
       LEFT JOIN projects p ON p.organization_id = cp.organization_id AND p.id = cp.project_id
       LEFT JOIN properties pr ON pr.organization_id = cp.organization_id AND pr.id = cp.property_id
       WHERE cp.organization_id = $1 AND cp.customer_id = $2
+        AND cp.deleted_at IS NULL AND cp.archived_at IS NULL
       ORDER BY cp.purchase_date DESC NULLS LAST, cp.created_at DESC
     ) t
   ), '[]'::json) AS purchases,
@@ -584,6 +586,7 @@ export async function executeCustomer360Pg(
          LEFT JOIN projects p ON p.organization_id = cp.organization_id AND p.id = cp.project_id
          LEFT JOIN properties pr ON pr.organization_id = cp.organization_id AND pr.id = cp.property_id
          WHERE cp.organization_id = $1 AND cp.customer_id = $2
+           AND cp.deleted_at IS NULL AND cp.archived_at IS NULL
          ORDER BY cp.purchase_date DESC NULLS LAST, cp.created_at DESC`,
         [ctx.organizationId, customerId]
       );
@@ -1003,7 +1006,7 @@ export const customerRepository = {
                LEFT JOIN (
                  SELECT customer_id, COUNT(*)::int AS cnt, COALESCE(SUM(amount), 0)::float8 AS total
                  FROM customer_purchases
-                 WHERE organization_id = $1
+                 WHERE organization_id = $1 AND deleted_at IS NULL AND archived_at IS NULL
                  GROUP BY customer_id
                ) pa ON pa.customer_id = c.id
                WHERE ${whereSql}
@@ -1070,6 +1073,7 @@ export const customerRepository = {
                     COALESCE(SUM(cp.amount), 0)::float8 AS total_purchase_amount
              FROM customer_purchases cp
              WHERE cp.organization_id = $1 AND cp.customer_id IN (SELECT id FROM paged)
+               AND cp.deleted_at IS NULL AND cp.archived_at IS NULL
              GROUP BY cp.customer_id
            )
            SELECT p.*,
@@ -1097,7 +1101,7 @@ export const customerRepository = {
       sortBy === 'NAME_ASC'
         ? `LOWER(c.customer_name) ASC, c.created_at DESC`
         : sortBy === 'PURCHASES_DESC'
-        ? `(SELECT COUNT(*) FROM customer_purchases cp WHERE cp.organization_id = c.organization_id AND cp.customer_id = c.id) DESC, c.created_at DESC`
+        ? `(SELECT COUNT(*) FROM customer_purchases cp WHERE cp.organization_id = c.organization_id AND cp.customer_id = c.id AND cp.deleted_at IS NULL AND cp.archived_at IS NULL) DESC, c.created_at DESC`
         : `c.created_at DESC`;
 
     const rows = db
@@ -1120,7 +1124,7 @@ export const customerRepository = {
       .prepare(
         `SELECT customer_id, COUNT(*) AS cnt, COALESCE(SUM(amount), 0) AS total
          FROM customer_purchases
-         WHERE organization_id = ? AND customer_id IN (${ph})
+         WHERE organization_id = ? AND customer_id IN (${ph}) AND deleted_at IS NULL AND archived_at IS NULL
          GROUP BY customer_id`
       )
       .all(ctx.organizationId, ...custIds) as any[];
@@ -1176,7 +1180,7 @@ export const customerRepository = {
          FROM customer_purchases cp
          LEFT JOIN projects p ON p.id = cp.project_id
          LEFT JOIN properties pr ON pr.id = cp.property_id
-         WHERE cp.organization_id = ? AND cp.customer_id = ?
+         WHERE cp.organization_id = ? AND cp.customer_id = ? AND cp.deleted_at IS NULL AND cp.archived_at IS NULL
          ORDER BY cp.purchase_date DESC, cp.created_at DESC`
       )
       .all(ctx.organizationId, customerId) as any[];
@@ -2816,17 +2820,30 @@ export const customerRepository = {
     return db.prepare(`SELECT * FROM customers WHERE organization_id = ? AND id = ?`).get(ctx.organizationId, customerId) as any;
   },
 
-  async listPurchases(ctx: ScopeContext, filters: { customerId?: string; projectId?: string; limit?: number; offset?: number } = {}) {
+  async listPurchases(
+    ctx: ScopeContext,
+    filters: { customerId?: string; projectId?: string; search?: string; includeArchived?: boolean; limit?: number; offset?: number } = {}
+  ) {
     assertStaffContext(ctx);
     const limit = Math.max(1, Math.min(200, filters.limit || 50));
     const offset = Math.max(0, filters.offset || 0);
+    const cleanSearch = filters.search ? `%${filters.search.trim().toLowerCase()}%` : null;
 
     if (isPostgresEnabled()) {
       return runScopedRead(ctx, async db => {
         const clauses = ['cp.organization_id = $1'];
+        if (!filters.includeArchived) {
+          clauses.push('cp.deleted_at IS NULL', 'cp.archived_at IS NULL');
+        }
         const params: unknown[] = [ctx.organizationId];
         if (filters.customerId) { params.push(filters.customerId); clauses.push(`cp.customer_id = $${params.length}`); }
         if (filters.projectId) { params.push(filters.projectId); clauses.push(`cp.project_id = $${params.length}`); }
+        if (cleanSearch) {
+          params.push(cleanSearch);
+          clauses.push(
+            `(LOWER(COALESCE(c.customer_name,'')) LIKE $${params.length} OR LOWER(COALESCE(p.name, cp.project_name_raw, '')) LIKE $${params.length} OR LOWER(COALESCE(cp.purchase_reference,'')) LIKE $${params.length} OR LOWER(COALESCE(pr.property_number, cp.property_number_raw, '')) LIKE $${params.length})`
+          );
+        }
         params.push(limit, offset);
         const res = await db.query<any>(
           `SELECT cp.*, c.customer_name, p.name AS project_name, pr.property_number
@@ -2845,9 +2862,18 @@ export const customerRepository = {
 
     const db = getDb();
     const clauses = ['cp.organization_id = ?'];
+    if (!filters.includeArchived) {
+      clauses.push('cp.deleted_at IS NULL', 'cp.archived_at IS NULL');
+    }
     const params: unknown[] = [ctx.organizationId];
     if (filters.customerId) { clauses.push('cp.customer_id = ?'); params.push(filters.customerId); }
     if (filters.projectId) { clauses.push('cp.project_id = ?'); params.push(filters.projectId); }
+    if (cleanSearch) {
+      clauses.push(
+        `(LOWER(COALESCE(c.customer_name,'')) LIKE ? OR LOWER(COALESCE(p.name, cp.project_name_raw, '')) LIKE ? OR LOWER(COALESCE(cp.purchase_reference,'')) LIKE ? OR LOWER(COALESCE(pr.property_number, cp.property_number_raw, '')) LIKE ?)`
+      );
+      params.push(cleanSearch, cleanSearch, cleanSearch, cleanSearch);
+    }
     params.push(limit, offset);
     return db
       .prepare(
@@ -2861,6 +2887,754 @@ export const customerRepository = {
          LIMIT ? OFFSET ?`
       )
       .all(...params);
+  },
+
+  async getPurchaseLedgerSummary(
+    ctx: ScopeContext,
+    filters: { customerId?: string; projectId?: string; search?: string } = {}
+  ): Promise<{ totalCount: number; totalAmount: number; verifiedCount: number; archivedCount: number }> {
+    assertStaffContext(ctx);
+    const cleanSearch = filters.search ? `%${filters.search.trim().toLowerCase()}%` : null;
+    if (isPostgresEnabled()) {
+      return runScopedRead(ctx, async db => {
+        const clauses = ['cp.organization_id = $1'];
+        const params: unknown[] = [ctx.organizationId];
+        if (filters.customerId) { params.push(filters.customerId); clauses.push(`cp.customer_id = $${params.length}`); }
+        if (filters.projectId) { params.push(filters.projectId); clauses.push(`cp.project_id = $${params.length}`); }
+        if (cleanSearch) {
+          params.push(cleanSearch);
+          clauses.push(
+            `(LOWER(COALESCE(c.customer_name,'')) LIKE $${params.length} OR LOWER(COALESCE(p.name, cp.project_name_raw, '')) LIKE $${params.length} OR LOWER(COALESCE(cp.purchase_reference,'')) LIKE $${params.length})`
+          );
+        }
+        const r = await db.query<any>(
+          `SELECT
+             COUNT(*) FILTER (WHERE cp.deleted_at IS NULL AND cp.archived_at IS NULL)::int AS total_count,
+             COALESCE(SUM(cp.amount) FILTER (WHERE cp.deleted_at IS NULL AND cp.archived_at IS NULL), 0)::float8 AS total_amount,
+             COUNT(*) FILTER (WHERE cp.deleted_at IS NULL AND cp.archived_at IS NULL AND cp.verification_status = 'VERIFIED')::int AS verified_count,
+             COUNT(*) FILTER (WHERE cp.deleted_at IS NOT NULL OR cp.archived_at IS NOT NULL)::int AS archived_count
+           FROM customer_purchases cp
+           JOIN customers c ON c.organization_id = cp.organization_id AND c.id = cp.customer_id
+           LEFT JOIN projects p ON p.organization_id = cp.organization_id AND p.id = cp.project_id
+           WHERE ${clauses.join(' AND ')}`,
+          params
+        );
+        const row = r.rows[0] || {};
+        return {
+          totalCount: Number(row.total_count || 0),
+          totalAmount: Number(row.total_amount || 0),
+          verifiedCount: Number(row.verified_count || 0),
+          archivedCount: Number(row.archived_count || 0),
+        };
+      });
+    }
+    const db = getDb();
+    const clauses = ['cp.organization_id = ?'];
+    const params: unknown[] = [ctx.organizationId];
+    if (filters.customerId) { clauses.push('cp.customer_id = ?'); params.push(filters.customerId); }
+    if (filters.projectId) { clauses.push('cp.project_id = ?'); params.push(filters.projectId); }
+    if (cleanSearch) {
+      clauses.push(
+        `(LOWER(COALESCE(c.customer_name,'')) LIKE ? OR LOWER(COALESCE(p.name, cp.project_name_raw, '')) LIKE ? OR LOWER(COALESCE(cp.purchase_reference,'')) LIKE ?)`
+      );
+      params.push(cleanSearch, cleanSearch, cleanSearch);
+    }
+    const row = db
+      .prepare(
+        `SELECT
+           SUM(CASE WHEN cp.deleted_at IS NULL AND cp.archived_at IS NULL THEN 1 ELSE 0 END) AS total_count,
+           COALESCE(SUM(CASE WHEN cp.deleted_at IS NULL AND cp.archived_at IS NULL THEN COALESCE(cp.amount, 0) ELSE 0 END), 0) AS total_amount,
+           SUM(CASE WHEN cp.deleted_at IS NULL AND cp.archived_at IS NULL AND cp.verification_status = 'VERIFIED' THEN 1 ELSE 0 END) AS verified_count,
+           SUM(CASE WHEN cp.deleted_at IS NOT NULL OR cp.archived_at IS NOT NULL THEN 1 ELSE 0 END) AS archived_count
+         FROM customer_purchases cp
+         JOIN customers c ON c.id = cp.customer_id
+         LEFT JOIN projects p ON p.id = cp.project_id
+         WHERE ${clauses.join(' AND ')}`
+      )
+      .get(...params) as any;
+    return {
+      totalCount: Number(row?.total_count || 0),
+      totalAmount: Number(row?.total_amount || 0),
+      verifiedCount: Number(row?.verified_count || 0),
+      archivedCount: Number(row?.archived_count || 0),
+    };
+  },
+
+  async updatePurchase(
+    ctx: ScopeContext,
+    purchaseId: string,
+    patch: {
+      purchaseReference?: string | null;
+      projectId?: string | null;
+      projectNameRaw?: string | null;
+      propertyNumberRaw?: string | null;
+      purchaseDate?: string | null;
+      amount?: number | null;
+      currency?: string;
+      transactionStatus?: 'RECORDED' | 'BOOKED' | 'AGREEMENT_SIGNED' | 'COMPLETED' | 'CANCELLED' | 'PENDING' | 'INITIATED' | 'PENDING_CONFIRMATION' | 'CONFIRMED' | 'PROCESSING';
+      verificationStatus?: 'UNVERIFIED' | 'PENDING_REVIEW' | 'VERIFIED' | 'DISPUTED';
+      notes?: string | null;
+    }
+  ) {
+    assertStaffContext(ctx);
+    const now = new Date().toISOString();
+    const hasDate = patch.purchaseDate !== undefined;
+    const parsedDate = hasDate ? parsePurchaseDate(patch.purchaseDate) : null;
+    const pgExactDate = parsedDate && parsedDate.precision === 'DAY' ? parsedDate.normalized : null;
+
+    if (isPostgresEnabled()) {
+      const updated = await runScopedWrite(ctx, async db => {
+        const cur = await db.query<any>(
+          `SELECT * FROM customer_purchases WHERE organization_id = $1::uuid AND id = $2 AND deleted_at IS NULL LIMIT 1`,
+          [ctx.organizationId, purchaseId]
+        );
+        if (!cur.rows[0]) {
+          throw new TenantDomainError(404, 'PURCHASE_NOT_FOUND', 'Purchase record was not found in this organization.');
+        }
+        const sets: string[] = ['updated_at = $1::timestamptz'];
+        const params: unknown[] = [now];
+        const push = (col: string, val: unknown, cast = '') => {
+          params.push(val);
+          sets.push(`${col} = $${params.length}${cast}`);
+        };
+        if (patch.purchaseReference !== undefined) push('purchase_reference', patch.purchaseReference);
+        if (patch.projectId !== undefined) push('project_id', patch.projectId);
+        if (patch.projectNameRaw !== undefined) push('project_name_raw', patch.projectNameRaw);
+        if (patch.propertyNumberRaw !== undefined) push('property_number_raw', patch.propertyNumberRaw);
+        if (hasDate && parsedDate) {
+          push('purchase_date', pgExactDate, '::date');
+          push('purchase_date_raw', parsedDate.raw);
+          push('purchase_date_precision', parsedDate.precision);
+          push('purchase_year', parsedDate.year);
+          push('purchase_month', parsedDate.month);
+        }
+        if (patch.amount !== undefined) push('amount', patch.amount);
+        if (patch.currency !== undefined) push('currency', patch.currency);
+        if (patch.transactionStatus !== undefined) push('transaction_status', patch.transactionStatus);
+        if (patch.verificationStatus !== undefined) push('verification_status', patch.verificationStatus);
+        if (patch.notes !== undefined) push('notes', patch.notes);
+        params.push(ctx.organizationId, purchaseId);
+        const r = await db.query<any>(
+          `UPDATE customer_purchases SET ${sets.join(', ')}
+           WHERE organization_id = $${params.length - 1}::uuid AND id = $${params.length}
+           RETURNING *`,
+          params
+        );
+        return r.rows[0];
+      });
+      invalidateBusinessPulseCache(ctx.organizationId);
+      return updated;
+    }
+
+    const db = getDb();
+    const cur = db
+      .prepare(`SELECT * FROM customer_purchases WHERE organization_id = ? AND id = ? AND deleted_at IS NULL LIMIT 1`)
+      .get(ctx.organizationId, purchaseId) as any;
+    if (!cur) {
+      throw new TenantDomainError(404, 'PURCHASE_NOT_FOUND', 'Purchase record was not found in this organization.');
+    }
+    const sets: string[] = ['updated_at = ?'];
+    const params: unknown[] = [now];
+    if (patch.purchaseReference !== undefined) { sets.push('purchase_reference = ?'); params.push(patch.purchaseReference); }
+    if (patch.projectId !== undefined) { sets.push('project_id = ?'); params.push(patch.projectId); }
+    if (patch.projectNameRaw !== undefined) { sets.push('project_name_raw = ?'); params.push(patch.projectNameRaw); }
+    if (patch.propertyNumberRaw !== undefined) { sets.push('property_number_raw = ?'); params.push(patch.propertyNumberRaw); }
+    if (hasDate && parsedDate) {
+      sets.push('purchase_date = ?', 'purchase_date_raw = ?', 'purchase_date_precision = ?', 'purchase_year = ?', 'purchase_month = ?');
+      params.push(parsedDate.normalized, parsedDate.raw, parsedDate.precision, parsedDate.year, parsedDate.month);
+    }
+    if (patch.amount !== undefined) { sets.push('amount = ?'); params.push(patch.amount); }
+    if (patch.currency !== undefined) { sets.push('currency = ?'); params.push(patch.currency); }
+    if (patch.transactionStatus !== undefined) { sets.push('transaction_status = ?'); params.push(patch.transactionStatus); }
+    if (patch.verificationStatus !== undefined) { sets.push('verification_status = ?'); params.push(patch.verificationStatus); }
+    if (patch.notes !== undefined) { sets.push('notes = ?'); params.push(patch.notes); }
+    params.push(ctx.organizationId, purchaseId);
+    db.prepare(`UPDATE customer_purchases SET ${sets.join(', ')} WHERE organization_id = ? AND id = ?`).run(...params);
+    invalidateBusinessPulseCache(ctx.organizationId);
+    return db.prepare(`SELECT * FROM customer_purchases WHERE organization_id = ? AND id = ?`).get(ctx.organizationId, purchaseId);
+  },
+
+  async deletePurchase(
+    ctx: ScopeContext,
+    purchaseId: string,
+    options: { permanent?: boolean; reason?: string | null } = {}
+  ): Promise<{
+    purchaseId: string;
+    customerId: string;
+    mode: 'ARCHIVED_SOFT_DELETE' | 'PERMANENT_DELETE';
+    restorable: boolean;
+    recoveryWindowDays: number;
+    auditLogId: string;
+  }> {
+    assertStaffContext(ctx);
+    const actor = ctx.userId || ctx.membershipId || 'staff';
+    const isAdminUser =
+      ctx.permissions.includes('org:manage') &&
+      (ctx.roleKeys.includes('OWNER') || ctx.roleKeys.includes('ADMIN'));
+    if (options.permanent && !isAdminUser) {
+      throw new TenantDomainError(403, 'ADMIN_REQUIRED', 'Only organization Owners or Admins can permanently delete purchase records.');
+    }
+    const now = new Date().toISOString();
+    const auditLogId = `dmaud_${crypto.randomUUID().slice(0, 12)}`;
+
+    const isProtectedFinancial = (row: any) => {
+      const txStatus = String(row.transaction_status || '').toUpperCase();
+      const verStatus = String(row.verification_status || '').toUpperCase();
+      return txStatus === 'COMPLETED' || txStatus === 'AGREEMENT_SIGNED' || verStatus === 'VERIFIED';
+    };
+
+    if (isPostgresEnabled()) {
+      const res = await runScopedWrite(ctx, async db => {
+        const cur = await db.query<any>(
+          `SELECT * FROM customer_purchases WHERE organization_id = $1::uuid AND id = $2 LIMIT 1`,
+          [ctx.organizationId, purchaseId]
+        );
+        const row = cur.rows[0];
+        if (!row) {
+          throw new TenantDomainError(404, 'PURCHASE_NOT_FOUND', 'Purchase record was not found in this organization.');
+        }
+        let recoveryWindowDays = 30;
+        let protectFinancial = true;
+        try {
+          await db.query(`SAVEPOINT sp_purch_del_pol`);
+          const polR = await db.query<any>(
+            `SELECT recovery_window_days, protect_financial_records FROM organization_data_retention_policies WHERE organization_id = $1::uuid LIMIT 1`,
+            [ctx.organizationId]
+          );
+          if (polR.rows[0]) {
+            recoveryWindowDays = Number(polR.rows[0].recovery_window_days || 30);
+            protectFinancial = Boolean(polR.rows[0].protect_financial_records);
+          }
+          await db.query(`RELEASE SAVEPOINT sp_purch_del_pol`);
+        } catch {
+          try { await db.query(`ROLLBACK TO SAVEPOINT sp_purch_del_pol`); } catch {}
+        }
+
+        if (options.permanent && protectFinancial && isProtectedFinancial(row)) {
+          throw new TenantDomainError(
+            409,
+            'FINANCIAL_RECORD_PROTECTED',
+            'This verified/contractual purchase record is protected by financial retention policy and cannot be permanently deleted. Archive or soft-delete it instead.'
+          );
+        }
+
+        const mode: 'ARCHIVED_SOFT_DELETE' | 'PERMANENT_DELETE' = options.permanent ? 'PERMANENT_DELETE' : 'ARCHIVED_SOFT_DELETE';
+        const recoveryExpiresAt = mode === 'ARCHIVED_SOFT_DELETE' ? new Date(Date.now() + recoveryWindowDays * 86_400_000).toISOString() : null;
+
+        if (mode === 'PERMANENT_DELETE') {
+          await db.query(`DELETE FROM customer_purchases WHERE organization_id = $1::uuid AND id = $2`, [ctx.organizationId, purchaseId]);
+        } else {
+          await db.query(
+            `UPDATE customer_purchases
+             SET deleted_at = $1::timestamptz, deleted_by = $2, archived_at = COALESCE(archived_at, $1::timestamptz), updated_at = $1::timestamptz
+             WHERE organization_id = $3::uuid AND id = $4`,
+            [now, actor, ctx.organizationId, purchaseId]
+          );
+        }
+
+        try {
+          await db.query(`SAVEPOINT sp_purch_del_aud`);
+          await db.query(
+            `INSERT INTO data_deletion_audit_logs (
+               id, organization_id, operation_type, category, action_mode,
+               affected_count, related_affected_count, files_affected_count,
+               restorable, recovery_expires_at, actor_user_id, reason, filter_summary, metadata_json, created_at
+             ) VALUES ($1, $2::uuid, $3, 'purchase_history', $4, 1, 0, 0, $5, $6::timestamptz, $7, $8, $9, $10::jsonb, $11::timestamptz)`,
+            [
+              auditLogId,
+              ctx.organizationId,
+              mode === 'PERMANENT_DELETE' ? 'PERMANENT_DELETE' : 'DELETE_ONE',
+              mode === 'PERMANENT_DELETE' ? 'PERMANENT_DELETE' : 'SOFT_DELETE',
+              mode === 'ARCHIVED_SOFT_DELETE',
+              recoveryExpiresAt,
+              actor,
+              options.reason || null,
+              `purchaseId=${purchaseId}`,
+              JSON.stringify({ purchaseId, customerId: row.customer_id, amount: row.amount, transactionStatus: row.transaction_status }),
+              now,
+            ]
+          );
+          await db.query(`RELEASE SAVEPOINT sp_purch_del_aud`);
+        } catch {
+          try { await db.query(`ROLLBACK TO SAVEPOINT sp_purch_del_aud`); } catch {}
+        }
+
+        return {
+          purchaseId,
+          customerId: String(row.customer_id),
+          mode,
+          restorable: mode === 'ARCHIVED_SOFT_DELETE',
+          recoveryWindowDays,
+          auditLogId,
+        };
+      });
+      invalidateBusinessPulseCache(ctx.organizationId);
+      return res;
+    }
+
+    const db = getDb();
+    const row = db
+      .prepare(`SELECT * FROM customer_purchases WHERE organization_id = ? AND id = ? LIMIT 1`)
+      .get(ctx.organizationId, purchaseId) as any;
+    if (!row) {
+      throw new TenantDomainError(404, 'PURCHASE_NOT_FOUND', 'Purchase record was not found in this organization.');
+    }
+    let recoveryWindowDays = 30;
+    let protectFinancial = true;
+    try {
+      const pol = db
+        .prepare(`SELECT recovery_window_days, protect_financial_records FROM organization_data_retention_policies WHERE organization_id = ? LIMIT 1`)
+        .get(ctx.organizationId) as any;
+      if (pol) {
+        recoveryWindowDays = Number(pol.recovery_window_days || 30);
+        protectFinancial = Boolean(pol.protect_financial_records);
+      }
+    } catch {}
+
+    if (options.permanent && protectFinancial && isProtectedFinancial(row)) {
+      throw new TenantDomainError(
+        409,
+        'FINANCIAL_RECORD_PROTECTED',
+        'This verified/contractual purchase record is protected by financial retention policy and cannot be permanently deleted. Archive or soft-delete it instead.'
+      );
+    }
+
+    const mode: 'ARCHIVED_SOFT_DELETE' | 'PERMANENT_DELETE' = options.permanent ? 'PERMANENT_DELETE' : 'ARCHIVED_SOFT_DELETE';
+    const recoveryExpiresAt = mode === 'ARCHIVED_SOFT_DELETE' ? new Date(Date.now() + recoveryWindowDays * 86_400_000).toISOString() : null;
+
+    db.transaction(() => {
+      if (mode === 'PERMANENT_DELETE') {
+        db.prepare(`DELETE FROM customer_purchases WHERE organization_id = ? AND id = ?`).run(ctx.organizationId, purchaseId);
+      } else {
+        db.prepare(
+          `UPDATE customer_purchases
+           SET deleted_at = ?, deleted_by = ?, archived_at = COALESCE(archived_at, ?), updated_at = ?
+           WHERE organization_id = ? AND id = ?`
+        ).run(now, actor, now, now, ctx.organizationId, purchaseId);
+      }
+      try {
+        db.prepare(
+          `INSERT INTO data_deletion_audit_logs (
+             id, organization_id, operation_type, category, action_mode,
+             affected_count, related_affected_count, files_affected_count,
+             restorable, recovery_expires_at, actor_user_id, reason, filter_summary, metadata_json, created_at
+           ) VALUES (?, ?, ?, 'purchase_history', ?, 1, 0, 0, ?, ?, ?, ?, ?, ?, ?)`
+        ).run(
+          auditLogId,
+          ctx.organizationId,
+          mode === 'PERMANENT_DELETE' ? 'PERMANENT_DELETE' : 'DELETE_ONE',
+          mode === 'PERMANENT_DELETE' ? 'PERMANENT_DELETE' : 'SOFT_DELETE',
+          mode === 'ARCHIVED_SOFT_DELETE' ? 1 : 0,
+          recoveryExpiresAt,
+          actor,
+          options.reason || null,
+          `purchaseId=${purchaseId}`,
+          JSON.stringify({ purchaseId, customerId: row.customer_id, amount: row.amount, transactionStatus: row.transaction_status }),
+          now
+        );
+      } catch {}
+    })();
+
+    invalidateBusinessPulseCache(ctx.organizationId);
+    return {
+      purchaseId,
+      customerId: String(row.customer_id),
+      mode,
+      restorable: mode === 'ARCHIVED_SOFT_DELETE',
+      recoveryWindowDays,
+      auditLogId,
+    };
+  },
+
+  async previewClearPurchases(
+    ctx: ScopeContext,
+    options: { customerId?: string | null; permanent?: boolean } = {}
+  ): Promise<{
+    scope: 'CUSTOMER' | 'ORGANIZATION';
+    customerId: string | null;
+    totalMatched: number;
+    eligibleCount: number;
+    protectedFinancialCount: number;
+    totalAmount: number;
+    customersAffectedCount: number;
+    restorable: boolean;
+    recoveryWindowDays: number;
+    confirmationPhrase: string | null;
+    zeroCustomerImpactNote: string;
+    warnings: string[];
+  }> {
+    assertStaffContext(ctx);
+    const scope = options.customerId ? 'CUSTOMER' : 'ORGANIZATION';
+    let rows: Array<{ id: string; customer_id: string; amount: number | null; transaction_status: string; verification_status: string }> = [];
+    let recoveryWindowDays = 30;
+    let protectFinancial = true;
+
+    if (isPostgresEnabled()) {
+      await runScopedRead(ctx, async db => {
+        try {
+          await db.query(`SAVEPOINT sp_pc_pol`);
+          const polR = await db.query<any>(
+            `SELECT recovery_window_days, protect_financial_records FROM organization_data_retention_policies WHERE organization_id = $1::uuid LIMIT 1`,
+            [ctx.organizationId]
+          );
+          if (polR.rows[0]) {
+            recoveryWindowDays = Number(polR.rows[0].recovery_window_days || 30);
+            protectFinancial = Boolean(polR.rows[0].protect_financial_records);
+          }
+          await db.query(`RELEASE SAVEPOINT sp_pc_pol`);
+        } catch {
+          try { await db.query(`ROLLBACK TO SAVEPOINT sp_pc_pol`); } catch {}
+        }
+        const params: unknown[] = [ctx.organizationId];
+        const where = ['organization_id = $1::uuid', 'deleted_at IS NULL', 'archived_at IS NULL'];
+        if (options.customerId) {
+          params.push(options.customerId);
+          where.push(`customer_id = $${params.length}`);
+        }
+        const r = await db.query<any>(
+          `SELECT id, customer_id, amount, transaction_status, verification_status FROM customer_purchases WHERE ${where.join(' AND ')}`,
+          params
+        );
+        rows = r.rows;
+      });
+    } else {
+      const db = getDb();
+      try {
+        const pol = db
+          .prepare(`SELECT recovery_window_days, protect_financial_records FROM organization_data_retention_policies WHERE organization_id = ? LIMIT 1`)
+          .get(ctx.organizationId) as any;
+        if (pol) {
+          recoveryWindowDays = Number(pol.recovery_window_days || 30);
+          protectFinancial = Boolean(pol.protect_financial_records);
+        }
+      } catch {}
+      const params: unknown[] = [ctx.organizationId];
+      const where = ['organization_id = ?', 'deleted_at IS NULL', 'archived_at IS NULL'];
+      if (options.customerId) {
+        where.push('customer_id = ?');
+        params.push(options.customerId);
+      }
+      rows = db
+        .prepare(`SELECT id, customer_id, amount, transaction_status, verification_status FROM customer_purchases WHERE ${where.join(' AND ')}`)
+        .all(...params) as any[];
+    }
+
+    const isProtected = (r: { transaction_status: string; verification_status: string }) => {
+      const tx = String(r.transaction_status || '').toUpperCase();
+      const vs = String(r.verification_status || '').toUpperCase();
+      return tx === 'COMPLETED' || tx === 'AGREEMENT_SIGNED' || vs === 'VERIFIED';
+    };
+
+    const protectedFinancialCount = protectFinancial ? rows.filter(isProtected).length : 0;
+    const eligibleCount = options.permanent ? rows.length - protectedFinancialCount : rows.length;
+    const totalAmount = rows.reduce((sum, r) => sum + Number(r.amount || 0), 0);
+    const customersAffectedCount = new Set(rows.map(r => r.customer_id)).size;
+    const warnings: string[] = [];
+    if (protectedFinancialCount > 0) {
+      warnings.push(
+        options.permanent
+          ? `${protectedFinancialCount} verified or contractual purchase record(s) are protected by financial retention rules and will be archived/retained rather than permanently erased.`
+          : `${protectedFinancialCount} verified or contractual purchase record(s) will be safely archived (recoverable for ${recoveryWindowDays} days) to satisfy financial retention safeguards.`
+      );
+    }
+    const confirmationPhrase = scope === 'ORGANIZATION' ? (options.permanent ? 'PERMANENTLY DELETE' : 'CLEAR PURCHASE HISTORY') : null;
+
+    return {
+      scope,
+      customerId: options.customerId || null,
+      totalMatched: rows.length,
+      eligibleCount,
+      protectedFinancialCount,
+      totalAmount,
+      customersAffectedCount,
+      restorable: !options.permanent,
+      recoveryWindowDays,
+      confirmationPhrase,
+      zeroCustomerImpactNote: 'Customer profiles, projects, bookings, and communication history will NOT be deleted.',
+      warnings,
+    };
+  },
+
+  async clearPurchases(
+    ctx: ScopeContext,
+    options: {
+      customerId?: string | null;
+      permanent?: boolean;
+      confirmPermanent?: boolean;
+      confirmationPhrase?: string | null;
+      reason?: string | null;
+      idempotencyKey?: string | null;
+    } = {}
+  ): Promise<{
+    scope: 'CUSTOMER' | 'ORGANIZATION';
+    customerId: string | null;
+    clearedCount: number;
+    archivedForComplianceCount: number;
+    restorable: boolean;
+    recoveryWindowDays: number;
+    jobId: string;
+    auditLogId: string;
+  }> {
+    assertStaffContext(ctx);
+    const scope = options.customerId ? 'CUSTOMER' : 'ORGANIZATION';
+    const actor = ctx.userId || ctx.membershipId || 'staff';
+    const isAdminUser =
+      ctx.permissions.includes('org:manage') &&
+      (ctx.roleKeys.includes('OWNER') || ctx.roleKeys.includes('ADMIN'));
+
+    if ((scope === 'ORGANIZATION' || options.permanent) && !isAdminUser) {
+      throw new TenantDomainError(
+        403,
+        'ADMIN_REQUIRED',
+        'Only organization Owners or Admins can clear organization-wide purchase history or permanently delete purchase records.'
+      );
+    }
+
+    if (scope === 'ORGANIZATION') {
+      const expected = options.permanent ? 'PERMANENTLY DELETE' : 'CLEAR PURCHASE HISTORY';
+      const provided = String(options.confirmationPhrase || '').trim().toUpperCase();
+      if (provided !== expected && provided !== 'CLEAR PURCHASE HISTORY') {
+        throw new TenantDomainError(
+          400,
+          'CONFIRMATION_PHRASE_MISMATCH',
+          `Please type "${expected}" to confirm clearing organization purchase history.`
+        );
+      }
+      if (options.permanent && !options.confirmPermanent) {
+        throw new TenantDomainError(400, 'EXPLICIT_CONFIRMATION_REQUIRED', 'Explicit permanent confirmation is required.');
+      }
+    }
+
+    const preview = await this.previewClearPurchases(ctx, { customerId: options.customerId, permanent: options.permanent });
+    const now = new Date().toISOString();
+    const jobId = `dmjob_${crypto.randomUUID().slice(0, 12)}`;
+    const auditLogId = `dmaud_${crypto.randomUUID().slice(0, 12)}`;
+    const recoveryExpiresAt = !options.permanent
+      ? new Date(Date.now() + preview.recoveryWindowDays * 86_400_000).toISOString()
+      : null;
+
+    let clearedCount = 0;
+    let archivedForComplianceCount = 0;
+
+    if (isPostgresEnabled()) {
+      await runScopedWrite(ctx, async db => {
+        if (options.customerId) {
+          const exists = await db.query(
+            `SELECT 1 FROM customers WHERE organization_id = $1::uuid AND id = $2 LIMIT 1`,
+            [ctx.organizationId, options.customerId]
+          );
+          if (!exists.rows[0]) {
+            throw new TenantDomainError(404, 'CUSTOMER_NOT_FOUND', 'Customer not found in this organization.');
+          }
+        }
+        const whereBase = options.customerId
+          ? `organization_id = $1::uuid AND customer_id = $2 AND deleted_at IS NULL AND archived_at IS NULL`
+          : `organization_id = $1::uuid AND deleted_at IS NULL AND archived_at IS NULL`;
+        const baseParams = options.customerId ? [ctx.organizationId, options.customerId] : [ctx.organizationId];
+
+        if (options.permanent) {
+          if (preview.protectedFinancialCount > 0) {
+            const archRes = await db.query(
+              `UPDATE customer_purchases
+               SET archived_at = $1::timestamptz, updated_at = $1::timestamptz
+               WHERE ${options.customerId ? `organization_id = $2::uuid AND customer_id = $3` : `organization_id = $2::uuid`}
+                 AND deleted_at IS NULL AND archived_at IS NULL
+                 AND (UPPER(transaction_status) IN ('COMPLETED', 'AGREEMENT_SIGNED') OR UPPER(verification_status) = 'VERIFIED')`,
+              options.customerId ? [now, ctx.organizationId, options.customerId] : [now, ctx.organizationId]
+            );
+            archivedForComplianceCount = archRes.rowCount || 0;
+          }
+          const delRes = await db.query(
+            `DELETE FROM customer_purchases
+             WHERE ${whereBase}
+               AND NOT (UPPER(transaction_status) IN ('COMPLETED', 'AGREEMENT_SIGNED') OR UPPER(verification_status) = 'VERIFIED')`,
+            baseParams
+          );
+          clearedCount = delRes.rowCount || 0;
+        } else {
+          const updRes = await db.query(
+            `UPDATE customer_purchases
+             SET deleted_at = $1::timestamptz, deleted_by = $2, archived_at = COALESCE(archived_at, $1::timestamptz), updated_at = $1::timestamptz
+             WHERE ${options.customerId ? `organization_id = $3::uuid AND customer_id = $4` : `organization_id = $3::uuid`}
+               AND deleted_at IS NULL AND archived_at IS NULL`,
+            options.customerId ? [now, actor, ctx.organizationId, options.customerId] : [now, actor, ctx.organizationId]
+          );
+          clearedCount = updRes.rowCount || 0;
+          archivedForComplianceCount = preview.protectedFinancialCount;
+        }
+
+        try {
+          await db.query(`SAVEPOINT sp_clr_purch_job`);
+          await db.query(
+            `INSERT INTO data_management_jobs (
+               id, organization_id, operation_type, category, status,
+               total_items, processed_items, failed_items, idempotency_key,
+               filter_json, summary_json, requested_by, started_at, completed_at, created_at, updated_at
+             ) VALUES ($1, $2::uuid, $3, 'purchase_history', 'COMPLETED', $4, $5, 0, $6, $7::jsonb, $8::jsonb, $9, $10::timestamptz, $10::timestamptz, $10::timestamptz, $10::timestamptz)`,
+            [
+              jobId,
+              ctx.organizationId,
+              scope === 'ORGANIZATION' ? 'CLEAR_ALL_ELIGIBLE' : 'CLEAR_SECTION',
+              preview.totalMatched,
+              clearedCount,
+              options.idempotencyKey || null,
+              JSON.stringify({ customerId: options.customerId || null, permanent: Boolean(options.permanent) }),
+              JSON.stringify({ auditLogId, clearedCount, archivedForComplianceCount, restorable: !options.permanent }),
+              actor,
+              now,
+            ]
+          );
+          await db.query(
+            `INSERT INTO data_deletion_audit_logs (
+               id, organization_id, job_id, operation_type, category, action_mode,
+               affected_count, related_affected_count, files_affected_count,
+               restorable, recovery_expires_at, actor_user_id, reason, filter_summary, metadata_json, created_at
+             ) VALUES ($1, $2::uuid, $3, $4, 'purchase_history', $5, $6, 0, 0, $7, $8::timestamptz, $9, $10, $11, $12::jsonb, $13::timestamptz)`,
+            [
+              auditLogId,
+              ctx.organizationId,
+              jobId,
+              scope === 'ORGANIZATION' ? 'CLEAR_ALL_ELIGIBLE' : 'CLEAR_SECTION',
+              options.permanent ? 'PERMANENT_DELETE' : 'CLEAR_HISTORY',
+              clearedCount,
+              !options.permanent,
+              recoveryExpiresAt,
+              actor,
+              options.reason || null,
+              options.customerId ? `customerId=${options.customerId}` : 'organization=all_eligible',
+              JSON.stringify({ scope, customerId: options.customerId || null, clearedCount, archivedForComplianceCount }),
+              now,
+            ]
+          );
+          await db.query(`RELEASE SAVEPOINT sp_clr_purch_job`);
+        } catch {
+          try { await db.query(`ROLLBACK TO SAVEPOINT sp_clr_purch_job`); } catch {}
+        }
+      });
+    } else {
+      const db = getDb();
+      if (options.customerId) {
+        const exists = db.prepare(`SELECT 1 FROM customers WHERE organization_id = ? AND id = ? LIMIT 1`).get(ctx.organizationId, options.customerId);
+        if (!exists) {
+          throw new TenantDomainError(404, 'CUSTOMER_NOT_FOUND', 'Customer not found in this organization.');
+        }
+      }
+      db.transaction(() => {
+        if (options.permanent) {
+          if (preview.protectedFinancialCount > 0) {
+            const archInfo = options.customerId
+              ? db
+                  .prepare(
+                    `UPDATE customer_purchases
+                     SET archived_at = ?, updated_at = ?
+                     WHERE organization_id = ? AND customer_id = ? AND deleted_at IS NULL AND archived_at IS NULL
+                       AND (UPPER(transaction_status) IN ('COMPLETED', 'AGREEMENT_SIGNED') OR UPPER(verification_status) = 'VERIFIED')`
+                  )
+                  .run(now, now, ctx.organizationId, options.customerId)
+              : db
+                  .prepare(
+                    `UPDATE customer_purchases
+                     SET archived_at = ?, updated_at = ?
+                     WHERE organization_id = ? AND deleted_at IS NULL AND archived_at IS NULL
+                       AND (UPPER(transaction_status) IN ('COMPLETED', 'AGREEMENT_SIGNED') OR UPPER(verification_status) = 'VERIFIED')`
+                  )
+                  .run(now, now, ctx.organizationId);
+            archivedForComplianceCount = archInfo.changes;
+          }
+          const delInfo = options.customerId
+            ? db
+                .prepare(
+                  `DELETE FROM customer_purchases
+                   WHERE organization_id = ? AND customer_id = ? AND deleted_at IS NULL AND archived_at IS NULL
+                     AND NOT (UPPER(transaction_status) IN ('COMPLETED', 'AGREEMENT_SIGNED') OR UPPER(verification_status) = 'VERIFIED')`
+                )
+                .run(ctx.organizationId, options.customerId)
+            : db
+                .prepare(
+                  `DELETE FROM customer_purchases
+                   WHERE organization_id = ? AND deleted_at IS NULL AND archived_at IS NULL
+                     AND NOT (UPPER(transaction_status) IN ('COMPLETED', 'AGREEMENT_SIGNED') OR UPPER(verification_status) = 'VERIFIED')`
+                )
+                .run(ctx.organizationId);
+          clearedCount = delInfo.changes;
+        } else {
+          const updInfo = options.customerId
+            ? db
+                .prepare(
+                  `UPDATE customer_purchases
+                   SET deleted_at = ?, deleted_by = ?, archived_at = COALESCE(archived_at, ?), updated_at = ?
+                   WHERE organization_id = ? AND customer_id = ? AND deleted_at IS NULL AND archived_at IS NULL`
+                )
+                .run(now, actor, now, now, ctx.organizationId, options.customerId)
+            : db
+                .prepare(
+                  `UPDATE customer_purchases
+                   SET deleted_at = ?, deleted_by = ?, archived_at = COALESCE(archived_at, ?), updated_at = ?
+                   WHERE organization_id = ? AND deleted_at IS NULL AND archived_at IS NULL`
+                )
+                .run(now, actor, now, now, ctx.organizationId);
+          clearedCount = updInfo.changes;
+          archivedForComplianceCount = preview.protectedFinancialCount;
+        }
+
+        try {
+          db.prepare(
+            `INSERT INTO data_management_jobs (
+               id, organization_id, operation_type, category, status,
+               total_items, processed_items, failed_items, idempotency_key,
+               filter_json, summary_json, requested_by, started_at, completed_at, created_at, updated_at
+             ) VALUES (?, ?, ?, 'purchase_history', 'COMPLETED', ?, ?, 0, ?, ?, ?, ?, ?, ?, ?, ?)`
+          ).run(
+            jobId,
+            ctx.organizationId,
+            scope === 'ORGANIZATION' ? 'CLEAR_ALL_ELIGIBLE' : 'CLEAR_SECTION',
+            preview.totalMatched,
+            clearedCount,
+            options.idempotencyKey || null,
+            JSON.stringify({ customerId: options.customerId || null, permanent: Boolean(options.permanent) }),
+            JSON.stringify({ auditLogId, clearedCount, archivedForComplianceCount, restorable: !options.permanent }),
+            actor,
+            now,
+            now,
+            now,
+            now
+          );
+          db.prepare(
+            `INSERT INTO data_deletion_audit_logs (
+               id, organization_id, job_id, operation_type, category, action_mode,
+               affected_count, related_affected_count, files_affected_count,
+               restorable, recovery_expires_at, actor_user_id, reason, filter_summary, metadata_json, created_at
+             ) VALUES (?, ?, ?, ?, 'purchase_history', ?, ?, 0, 0, ?, ?, ?, ?, ?, ?, ?)`
+          ).run(
+            auditLogId,
+            ctx.organizationId,
+            jobId,
+            scope === 'ORGANIZATION' ? 'CLEAR_ALL_ELIGIBLE' : 'CLEAR_SECTION',
+            options.permanent ? 'PERMANENT_DELETE' : 'CLEAR_HISTORY',
+            clearedCount,
+            !options.permanent ? 1 : 0,
+            recoveryExpiresAt,
+            actor,
+            options.reason || null,
+            options.customerId ? `customerId=${options.customerId}` : 'organization=all_eligible',
+            JSON.stringify({ scope, customerId: options.customerId || null, clearedCount, archivedForComplianceCount }),
+            now
+          );
+        } catch {}
+      })();
+    }
+
+    invalidateBusinessPulseCache(ctx.organizationId);
+    return {
+      scope,
+      customerId: options.customerId || null,
+      clearedCount,
+      archivedForComplianceCount,
+      restorable: !options.permanent,
+      recoveryWindowDays: preview.recoveryWindowDays,
+      jobId,
+      auditLogId,
+    };
   },
 
   async createPurchase(
@@ -3083,7 +3857,7 @@ export const customerRepository = {
     if (isPostgresEnabled()) {
       await runScopedRead(ctx, async db => {
         const cR = await db.query<any>(`SELECT id, customer_name, external_customer_code, city, customer_status, verification_status, created_at FROM customers WHERE organization_id = $1 AND customer_status NOT IN ('MERGED', 'DELETED') AND deleted_at IS NULL ORDER BY created_at DESC`, [ctx.organizationId]);
-        const pR = await db.query<any>(`SELECT id, customer_id, project_id, project_name_raw, property_id, property_number_raw, purchase_date, purchase_date_raw, purchase_date_precision, purchase_year, purchase_month, amount, transaction_status FROM customer_purchases WHERE organization_id = $1`, [ctx.organizationId]);
+        const pR = await db.query<any>(`SELECT id, customer_id, project_id, project_name_raw, property_id, property_number_raw, purchase_date, purchase_date_raw, purchase_date_precision, purchase_year, purchase_month, amount, transaction_status FROM customer_purchases WHERE organization_id = $1 AND deleted_at IS NULL AND archived_at IS NULL`, [ctx.organizationId]);
         const aR = await queryOptionalPg(db, 'sp_isum_act', `SELECT customer_id, MAX(occurred_at) AS last_at, COUNT(*)::int AS cnt FROM customer_activities WHERE organization_id = $1 GROUP BY customer_id`, [ctx.organizationId]);
         const fR = await queryOptionalPg(db, 'sp_isum_fup', `SELECT customer_id, COUNT(*)::int AS total_cnt, SUM(CASE WHEN status = 'PENDING' THEN 1 ELSE 0 END)::int AS open_cnt FROM customer_followups WHERE organization_id = $1 GROUP BY customer_id`, [ctx.organizationId]);
         const prefR = await queryOptionalPg(db, 'sp_isum_pref', `SELECT customer_id FROM customer_preferences WHERE organization_id = $1`, [ctx.organizationId]);
@@ -3098,7 +3872,7 @@ export const customerRepository = {
     } else {
       const db = getDb();
       customers = db.prepare(`SELECT id, customer_name, external_customer_code, city, customer_status, verification_status, created_at FROM customers WHERE organization_id = ? AND customer_status NOT IN ('MERGED', 'DELETED') AND deleted_at IS NULL ORDER BY created_at DESC`).all(ctx.organizationId) as any[];
-      purchases = db.prepare(`SELECT id, customer_id, project_id, project_name_raw, property_id, property_number_raw, purchase_date, purchase_date_raw, purchase_date_precision, purchase_year, purchase_month, amount, transaction_status FROM customer_purchases WHERE organization_id = ?`).all(ctx.organizationId) as any[];
+      purchases = db.prepare(`SELECT id, customer_id, project_id, project_name_raw, property_id, property_number_raw, purchase_date, purchase_date_raw, purchase_date_precision, purchase_year, purchase_month, amount, transaction_status FROM customer_purchases WHERE organization_id = ? AND deleted_at IS NULL AND archived_at IS NULL`).all(ctx.organizationId) as any[];
       activities = db.prepare(`SELECT customer_id, MAX(occurred_at) AS last_at, COUNT(*) AS cnt FROM customer_activities WHERE organization_id = ? GROUP BY customer_id`).all(ctx.organizationId) as any[];
       followups = db.prepare(`SELECT customer_id, COUNT(*) AS total_cnt, SUM(CASE WHEN status = 'PENDING' THEN 1 ELSE 0 END) AS open_cnt FROM customer_followups WHERE organization_id = ? GROUP BY customer_id`).all(ctx.organizationId) as any[];
       try { preferences = db.prepare(`SELECT customer_id FROM customer_preferences WHERE organization_id = ?`).all(ctx.organizationId) as any[]; } catch {}
@@ -3248,8 +4022,8 @@ export const customerRepository = {
              (SELECT COUNT(*)::int FROM customers WHERE organization_id = $1 AND customer_status NOT IN ('MERGED', 'DELETED') AND deleted_at IS NULL) AS total_customers,
              (SELECT COUNT(*)::int FROM customers WHERE organization_id = $1 AND customer_status NOT IN ('MERGED', 'DELETED') AND deleted_at IS NULL AND verification_status = 'VERIFIED') AS verified_customers,
              (SELECT COUNT(*)::int FROM customer_contacts WHERE organization_id = $1) AS total_contacts,
-             (SELECT COUNT(*)::int FROM customer_purchases WHERE organization_id = $1) AS total_purchases,
-             (SELECT COALESCE(SUM(amount), 0)::float8 FROM customer_purchases WHERE organization_id = $1) AS total_purchase_value,
+             (SELECT COUNT(*)::int FROM customer_purchases WHERE organization_id = $1 AND deleted_at IS NULL AND archived_at IS NULL) AS total_purchases,
+             (SELECT COALESCE(SUM(amount), 0)::float8 FROM customer_purchases WHERE organization_id = $1 AND deleted_at IS NULL AND archived_at IS NULL) AS total_purchase_value,
              (SELECT COUNT(*)::int FROM projects WHERE organization_id = $1) AS total_projects,
              (SELECT COUNT(*)::int FROM properties WHERE organization_id = $1 AND is_archived = false AND is_superseded = false) AS total_properties,
              (SELECT COUNT(*)::int FROM properties WHERE organization_id = $1 AND status = 'AVAILABLE' AND is_archived = false AND is_superseded = false) AS available_properties,
@@ -3268,8 +4042,8 @@ export const customerRepository = {
       total_customers: qCount(`SELECT COUNT(*) AS c FROM customers WHERE organization_id = ? AND customer_status NOT IN ('MERGED', 'DELETED') AND deleted_at IS NULL`, ctx.organizationId),
       verified_customers: qCount(`SELECT COUNT(*) AS c FROM customers WHERE organization_id = ? AND customer_status NOT IN ('MERGED', 'DELETED') AND deleted_at IS NULL AND verification_status = 'VERIFIED'`, ctx.organizationId),
       total_contacts: qCount(`SELECT COUNT(*) AS c FROM customer_contacts WHERE organization_id = ?`, ctx.organizationId),
-      total_purchases: qCount(`SELECT COUNT(*) AS c FROM customer_purchases WHERE organization_id = ?`, ctx.organizationId),
-      total_purchase_value: Number((db.prepare(`SELECT COALESCE(SUM(amount), 0) AS s FROM customer_purchases WHERE organization_id = ?`).get(ctx.organizationId) as any)?.s || 0),
+      total_purchases: qCount(`SELECT COUNT(*) AS c FROM customer_purchases WHERE organization_id = ? AND deleted_at IS NULL AND archived_at IS NULL`, ctx.organizationId),
+      total_purchase_value: Number((db.prepare(`SELECT COALESCE(SUM(amount), 0) AS s FROM customer_purchases WHERE organization_id = ? AND deleted_at IS NULL AND archived_at IS NULL`).get(ctx.organizationId) as any)?.s || 0),
       total_projects: qCount(`SELECT COUNT(*) AS c FROM projects WHERE organization_id = ?`, ctx.organizationId),
       total_properties: qCount(`SELECT COUNT(*) AS c FROM properties WHERE organization_id = ? AND is_archived = 0 AND is_superseded = 0`, ctx.organizationId),
       available_properties: qCount(`SELECT COUNT(*) AS c FROM properties WHERE organization_id = ? AND status = 'AVAILABLE' AND is_archived = 0 AND is_superseded = 0`, ctx.organizationId),

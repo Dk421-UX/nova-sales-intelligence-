@@ -1,12 +1,21 @@
 import React, { lazy, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  AlertTriangle,
+  Bell,
+  Clock,
+  Download,
+  Edit3,
+  Eye,
+  MoreHorizontal,
   Plus,
   RefreshCw,
   Search,
   Send,
   ShoppingBag,
   Sparkles,
+  Trash2,
   User,
+  X,
 } from 'lucide-react';
 import { api } from '../../services/api.ts';
 import {
@@ -21,6 +30,10 @@ import {
 } from '../../utils/whatsappHelper.ts';
 import { Project } from '../../types/models.ts';
 import { LazyBoundary } from './LazyBoundary.tsx';
+import {
+  InstantSendUpdateInitialTarget,
+  InstantSendUpdateModal,
+} from './InstantSendUpdateModal.tsx';
 
 const Customer360Panel = lazy(() =>
   import('./Customer360Panel.tsx').then(m => ({ default: m.Customer360Panel }))
@@ -43,6 +56,7 @@ interface CustomerMasterWorkspaceProps {
   initialSubTab?: 'CUSTOMERS' | 'PURCHASES';
   embeddedInHub?: boolean;
   propertiesEnabled?: boolean;
+  isAdmin?: boolean;
   initialCustomerId?: string | null;
   onInitialCustomerConsumed?: () => void;
   onFindMatchingProperties?: (customerId: string) => void;
@@ -65,6 +79,7 @@ export const CustomerMasterWorkspace: React.FC<CustomerMasterWorkspaceProps> = (
   initialSubTab = 'CUSTOMERS',
   embeddedInHub = false,
   propertiesEnabled = false,
+  isAdmin = false,
   initialCustomerId = null,
   onInitialCustomerConsumed,
   onFindMatchingProperties,
@@ -82,11 +97,123 @@ export const CustomerMasterWorkspace: React.FC<CustomerMasterWorkspaceProps> = (
   const [page, setPage] = useState<number>(0);
   const pageSize = 50;
   const [purchases, setPurchases] = useState<any[]>([]);
+  const [purchaseSummary, setPurchaseSummary] = useState<{
+    totalCount: number;
+    totalAmount: number;
+    verifiedCount: number;
+    archivedCount: number;
+  } | null>(null);
+  const [purchaseSearchQ, setPurchaseSearchQ] = useState('');
   const [searchQ, setSearchQ] = useState('');
   const [statusFilter, setStatusFilter] = useState('');
   const [segmentFilter, setSegmentFilter] = useState('');
   const [segments, setSegments] = useState<any[]>([]);
   const [selectingFiltered, setSelectingFiltered] = useState(false);
+  const [selectionScope, setSelectionScope] = useState<'CUSTOM' | 'CURRENT_PAGE' | 'ALL_MATCHING'>('CUSTOM');
+  const [dirMoreMenuOpen, setDirMoreMenuOpen] = useState(false);
+  const [mobileCardMenuId, setMobileCardMenuId] = useState<string | null>(null);
+
+  // Instant Send Update modal (direct operational sending — no Campaigns workflow)
+  const [instantUpdateModal, setInstantUpdateModal] = useState<{
+    open: boolean;
+    target: InstantSendUpdateInitialTarget;
+  }>({
+    open: false,
+    target: { mode: 'ALL_ELIGIBLE' },
+  });
+
+  // Direct Directory Single/Bulk/All Customer Deletion modal
+  const [dirDeleteModal, setDirDeleteModal] = useState<{
+    open: boolean;
+    mode: 'ONE' | 'SELECTED' | 'ALL_ORG';
+    targetCustomer?: { id: string; name: string } | null;
+    loading: boolean;
+    preview: any | null;
+    confirmText: string;
+    reason: string;
+    permanent: boolean;
+    submitting: boolean;
+    activeJob: any | null;
+    error: string | null;
+  }>({
+    open: false,
+    mode: 'ONE',
+    targetCustomer: null,
+    loading: false,
+    preview: null,
+    confirmText: '',
+    reason: '',
+    permanent: false,
+    submitting: false,
+    activeJob: null,
+    error: null,
+  });
+
+  // Purchase View / Edit / Delete / Clear modals
+  const [viewPurchase, setViewPurchase] = useState<any | null>(null);
+  const [editPurchaseModal, setEditPurchaseModal] = useState<{
+    open: boolean;
+    purchase: any | null;
+    amount: string;
+    purchaseDate: string;
+    purchaseReference: string;
+    transactionStatus: string;
+    verificationStatus: string;
+    notes: string;
+    submitting: boolean;
+    error: string | null;
+  }>({
+    open: false,
+    purchase: null,
+    amount: '',
+    purchaseDate: '',
+    purchaseReference: '',
+    transactionStatus: 'RECORDED',
+    verificationStatus: 'UNVERIFIED',
+    notes: '',
+    submitting: false,
+    error: null,
+  });
+  const [deletePurchaseModal, setDeletePurchaseModal] = useState<{
+    open: boolean;
+    purchase: any | null;
+    permanent: boolean;
+    reason: string;
+    submitting: boolean;
+    error: string | null;
+  }>({
+    open: false,
+    purchase: null,
+    permanent: false,
+    reason: '',
+    submitting: false,
+    error: null,
+  });
+  const [clearPurchasesModal, setClearPurchasesModal] = useState<{
+    open: boolean;
+    scope: 'CUSTOMER' | 'ORGANIZATION';
+    customerId: string | null;
+    customerName: string | null;
+    loading: boolean;
+    preview: any | null;
+    permanent: boolean;
+    confirmPhrase: string;
+    reason: string;
+    submitting: boolean;
+    error: string | null;
+  }>({
+    open: false,
+    scope: 'ORGANIZATION',
+    customerId: null,
+    customerName: null,
+    loading: false,
+    preview: null,
+    permanent: false,
+    confirmPhrase: '',
+    reason: '',
+    submitting: false,
+    error: null,
+  });
   const [sortBy, setSortBy] = useState<'NAME_ASC' | 'PURCHASES_DESC' | 'RECENT'>('RECENT');
   const [isLoading, setIsLoading] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
@@ -240,9 +367,13 @@ export const CustomerMasterWorkspace: React.FC<CustomerMasterWorkspaceProps> = (
     const activeSubTab = overrides?.targetSubTab ?? subTab;
     try {
       if (activeSubTab === 'PURCHASES') {
-        const pRes = await api.listPurchases();
+        const pRes = await api.listPurchases({
+          search: purchaseSearchQ.trim() || undefined,
+          limit: 150,
+        });
         if (epoch !== loadEpochRef.current) return;
         setPurchases(pRes.purchases || []);
+        setPurchaseSummary(pRes.summary || null);
       } else {
         const cRes = await api.listCustomers({
           q: activeQ || undefined,
@@ -569,24 +700,352 @@ export const CustomerMasterWorkspace: React.FC<CustomerMasterWorkspaceProps> = (
 
   const handleSelectAllFiltered = async () => {
     setSelectingFiltered(true);
+    setDirMoreMenuOpen(false);
     setErrorMsg(null);
     try {
       const res = await api.listCustomerIds({
         q: searchQ || undefined,
         status: statusFilter || undefined,
         segmentId: segmentFilter || undefined,
-        limit: 500,
+        limit: 10000,
       });
       setSelectedCustomerIds(res.ids || []);
+      setSelectionScope('ALL_MATCHING');
       setNoticeMsg(
         res.truncated
-          ? `Selected first ${res.ids.length} of ${res.totalCount} matching customers (batch limit 500).`
-          : `Selected all ${res.ids.length} matching customer(s) from current filter.`
+          ? `Selected first ${res.ids.length.toLocaleString()} of ${res.totalCount.toLocaleString()} matching customers across the organisation.`
+          : `Selected all ${res.ids.length.toLocaleString()} matching customer(s) across every page in this organisation.`
       );
     } catch (err: any) {
-      setErrorMsg(err?.message || 'Unable to select all filtered customers.');
+      setErrorMsg(err?.message || 'Unable to select all matching customers.');
     } finally {
       setSelectingFiltered(false);
+    }
+  };
+
+  const openDirDeleteOne = async (cust: { id: string; customer_name: string }) => {
+    setMobileCardMenuId(null);
+    setDirMoreMenuOpen(false);
+    setDirDeleteModal({
+      open: true,
+      mode: 'ONE',
+      targetCustomer: { id: cust.id, name: cust.customer_name },
+      loading: true,
+      preview: null,
+      confirmText: '',
+      reason: '',
+      permanent: false,
+      submitting: false,
+      activeJob: null,
+      error: null,
+    });
+    try {
+      const res = await api.getCustomerDeletionImpact(cust.id);
+      setDirDeleteModal(prev => ({ ...prev, loading: false, preview: res.impact }));
+    } catch (err: any) {
+      setDirDeleteModal(prev => ({ ...prev, loading: false, error: err?.message || 'Unable to inspect customer dependencies.' }));
+    }
+  };
+
+  const openDirDeleteSelected = async () => {
+    if (selectedCustomerIds.length === 0) return;
+    setDirMoreMenuOpen(false);
+    if (selectedCustomerIds.length === 1) {
+      const found = customers.find(c => c.id === selectedCustomerIds[0]);
+      if (found) {
+        await openDirDeleteOne(found);
+        return;
+      }
+    }
+    setDirDeleteModal({
+      open: true,
+      mode: 'SELECTED',
+      targetCustomer: null,
+      loading: true,
+      preview: null,
+      confirmText: '',
+      reason: '',
+      permanent: false,
+      submitting: false,
+      activeJob: null,
+      error: null,
+    });
+    try {
+      const res = await api.previewDataOperation({
+        category: 'customers',
+        operationType: 'DELETE_SELECTED',
+        ids: selectedCustomerIds.slice(0, 2000),
+      });
+      setDirDeleteModal(prev => ({ ...prev, loading: false, preview: res.preview }));
+    } catch (err: any) {
+      setDirDeleteModal(prev => ({ ...prev, loading: false, error: err?.message || 'Unable to calculate selected customer impact.' }));
+    }
+  };
+
+  const openDirDeleteAllOrg = async () => {
+    setDirMoreMenuOpen(false);
+    setDirDeleteModal({
+      open: true,
+      mode: 'ALL_ORG',
+      targetCustomer: null,
+      loading: true,
+      preview: null,
+      confirmText: '',
+      reason: '',
+      permanent: false,
+      submitting: false,
+      activeJob: null,
+      error: null,
+    });
+    try {
+      const res = await api.previewDataOperation({
+        category: 'customers',
+        operationType: 'CLEAR_ALL_ELIGIBLE',
+      });
+      setDirDeleteModal(prev => ({ ...prev, loading: false, preview: res.preview }));
+    } catch (err: any) {
+      setDirDeleteModal(prev => ({ ...prev, loading: false, error: err?.message || 'Only workspace administrators can preview Delete All Customers.' }));
+    }
+  };
+
+  const handleSubmitDirDelete = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setDirDeleteModal(prev => ({ ...prev, submitting: true, error: null }));
+    try {
+      if (dirDeleteModal.mode === 'ONE' && dirDeleteModal.targetCustomer) {
+        const res = await api.deleteCustomer(dirDeleteModal.targetCustomer.id, {
+          confirmName: dirDeleteModal.confirmText.trim() || dirDeleteModal.targetCustomer.name,
+          reason: dirDeleteModal.reason.trim() || null,
+          permanent: dirDeleteModal.permanent,
+        });
+        const removedId = dirDeleteModal.targetCustomer.id;
+        setDirDeleteModal(prev => ({ ...prev, open: false, submitting: false }));
+        setSelectedCustomerIds(prev => prev.filter(id => id !== removedId));
+        if (selectedProfile?.customer?.id === removedId) setSelectedProfile(null);
+        setNoticeMsg(
+          res.mode === 'PERMANENT_DELETE'
+            ? `Customer "${res.customerName}" was permanently deleted and recorded in deletion history.`
+            : `Customer "${res.customerName}" was removed from active lists, Relationship Space access revoked, and moved to Trash for recovery.`
+        );
+        await loadData();
+        onCustomersMutated?.();
+        return;
+      }
+
+      if (dirDeleteModal.mode === 'SELECTED') {
+        const res = await api.executeDataOperation({
+          category: 'customers',
+          operationType: 'DELETE_SELECTED',
+          ids: selectedCustomerIds.slice(0, 2000),
+          reason: dirDeleteModal.reason.trim() || 'Directory bulk delete',
+          asyncIfLarge: true,
+        });
+        if (res.job?.status === 'RUNNING' || res.job?.status === 'QUEUED') {
+          setDirDeleteModal(prev => ({ ...prev, submitting: false, activeJob: res.job }));
+          const poll = window.setInterval(async () => {
+            try {
+              const jr = await api.getDataManagementJob(res.job.id);
+              setDirDeleteModal(prev => ({ ...prev, activeJob: jr.job }));
+              if (['COMPLETED', 'PARTIAL', 'FAILED', 'CANCELLED'].includes(jr.job.status)) {
+                window.clearInterval(poll);
+                setSelectedCustomerIds([]);
+                setSelectionScope('CUSTOM');
+                setSelectedProfile(null);
+                setNoticeMsg(`Deleted ${jr.job.processedItems} selected customer(s). Relationship Space access and push subscriptions were revoked.`);
+                await loadData();
+                onCustomersMutated?.();
+              }
+            } catch {
+              window.clearInterval(poll);
+            }
+          }, 1200);
+          return;
+        }
+        setDirDeleteModal(prev => ({ ...prev, open: false, submitting: false }));
+        setSelectedCustomerIds([]);
+        setSelectionScope('CUSTOM');
+        setSelectedProfile(null);
+        setNoticeMsg(`Deleted ${res.affectedCount} selected customer(s). Relationship Space links & push subscriptions were revoked.`);
+        await loadData();
+        onCustomersMutated?.();
+        return;
+      }
+
+      // ALL_ORG (Admin-only Delete All Customers)
+      const res = await api.executeDataOperation({
+        category: 'customers',
+        operationType: 'CLEAR_ALL_ELIGIBLE',
+        confirmationPhrase: dirDeleteModal.confirmText.trim(),
+        reason: dirDeleteModal.reason.trim() || 'Administrator Delete All Customers',
+        asyncIfLarge: true,
+      });
+      if (res.job?.status === 'RUNNING' || res.job?.status === 'QUEUED') {
+        setDirDeleteModal(prev => ({ ...prev, submitting: false, activeJob: res.job }));
+        const poll = window.setInterval(async () => {
+          try {
+            const jr = await api.getDataManagementJob(res.job.id);
+            setDirDeleteModal(prev => ({ ...prev, activeJob: jr.job }));
+            if (['COMPLETED', 'PARTIAL', 'FAILED', 'CANCELLED'].includes(jr.job.status)) {
+              window.clearInterval(poll);
+              setSelectedCustomerIds([]);
+              setSelectionScope('CUSTOM');
+              setSelectedProfile(null);
+              setNoticeMsg(
+                `Organization customer cleanup completed: ${jr.job.processedItems} customer(s) removed from active lists and access revoked.`
+              );
+              await loadData();
+              onCustomersMutated?.();
+            }
+          } catch {
+            window.clearInterval(poll);
+          }
+        }, 1200);
+        return;
+      }
+      setDirDeleteModal(prev => ({ ...prev, open: false, submitting: false }));
+      setSelectedCustomerIds([]);
+      setSelectionScope('CUSTOM');
+      setSelectedProfile(null);
+      setNoticeMsg(
+        `Removed ${res.affectedCount} customer(s) in this organization from active lists (recoverable in Trash; customer access & push subscriptions revoked).`
+      );
+      await loadData();
+      onCustomersMutated?.();
+    } catch (err: any) {
+      setDirDeleteModal(prev => ({ ...prev, submitting: false, error: err?.message || 'Unable to complete customer deletion.' }));
+    }
+  };
+
+  // Purchase Edit, Delete & Clear Handlers
+  const openEditPurchase = (p: any) => {
+    setEditPurchaseModal({
+      open: true,
+      purchase: p,
+      amount: p.amount !== null && p.amount !== undefined ? String(p.amount) : '',
+      purchaseDate: p.purchase_date ? String(p.purchase_date).slice(0, 10) : '',
+      purchaseReference: p.purchase_reference || '',
+      transactionStatus: p.transaction_status || 'RECORDED',
+      verificationStatus: p.verification_status || 'UNVERIFIED',
+      notes: p.notes || '',
+      submitting: false,
+      error: null,
+    });
+  };
+
+  const handleSaveEditPurchase = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!editPurchaseModal.purchase?.id) return;
+    setEditPurchaseModal(prev => ({ ...prev, submitting: true, error: null }));
+    try {
+      await api.updatePurchase(editPurchaseModal.purchase.id, {
+        amount: editPurchaseModal.amount.trim() !== '' ? Number(editPurchaseModal.amount) : null,
+        purchaseDate: editPurchaseModal.purchaseDate.trim() || null,
+        purchaseReference: editPurchaseModal.purchaseReference.trim() || null,
+        transactionStatus: editPurchaseModal.transactionStatus,
+        verificationStatus: editPurchaseModal.verificationStatus,
+        notes: editPurchaseModal.notes.trim() || null,
+      });
+      setEditPurchaseModal(prev => ({ ...prev, open: false, submitting: false }));
+      setNoticeMsg('Purchase record updated and totals refreshed.');
+      if (selectedProfile?.customer?.id) {
+        await handleOpenProfile(selectedProfile.customer.id, { forceRefresh: true });
+      }
+      await loadData();
+      onCustomersMutated?.();
+    } catch (err: any) {
+      setEditPurchaseModal(prev => ({ ...prev, submitting: false, error: err?.message || 'Failed to update purchase.' }));
+    }
+  };
+
+  const openDeletePurchase = async (p: any) => {
+    setDeletePurchaseModal({
+      open: true,
+      purchase: p,
+      permanent: false,
+      reason: '',
+      submitting: false,
+      error: null,
+    });
+  };
+
+  const handleConfirmDeletePurchase = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!deletePurchaseModal.purchase?.id) return;
+    setDeletePurchaseModal(prev => ({ ...prev, submitting: true, error: null }));
+    try {
+      const res = await api.deletePurchase(deletePurchaseModal.purchase.id, {
+        permanent: deletePurchaseModal.permanent,
+        reason: deletePurchaseModal.reason.trim() || null,
+      });
+      setDeletePurchaseModal(prev => ({ ...prev, open: false, submitting: false }));
+      setNoticeMsg(
+        res.mode === 'PERMANENT_DELETE'
+          ? 'Purchase record permanently deleted. Customer profile and unrelated history were preserved.'
+          : `Purchase record removed from active ledger (recoverable for ${res.recoveryWindowDays} days). Customer profile was preserved.`
+      );
+      if (selectedProfile?.customer?.id) {
+        await handleOpenProfile(selectedProfile.customer.id, { forceRefresh: true });
+      }
+      await loadData();
+      onCustomersMutated?.();
+    } catch (err: any) {
+      setDeletePurchaseModal(prev => ({ ...prev, submitting: false, error: err?.message || 'Unable to delete purchase record.' }));
+    }
+  };
+
+  const openClearPurchases = async (scope: 'CUSTOMER' | 'ORGANIZATION', customerId?: string | null, customerName?: string | null) => {
+    setClearPurchasesModal({
+      open: true,
+      scope,
+      customerId: customerId || null,
+      customerName: customerName || null,
+      loading: true,
+      preview: null,
+      permanent: false,
+      confirmPhrase: '',
+      reason: '',
+      submitting: false,
+      error: null,
+    });
+    try {
+      const res =
+        scope === 'CUSTOMER' && customerId
+          ? await api.previewClearCustomerPurchases(customerId, false)
+          : await api.previewClearOrganizationPurchases(false);
+      setClearPurchasesModal(prev => ({ ...prev, loading: false, preview: res.preview }));
+    } catch (err: any) {
+      setClearPurchasesModal(prev => ({ ...prev, loading: false, error: err?.message || 'Unable to preview purchase history impact.' }));
+    }
+  };
+
+  const handleConfirmClearPurchases = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setClearPurchasesModal(prev => ({ ...prev, submitting: true, error: null }));
+    try {
+      const res =
+        clearPurchasesModal.scope === 'CUSTOMER' && clearPurchasesModal.customerId
+          ? await api.clearCustomerPurchases(clearPurchasesModal.customerId, {
+              permanent: clearPurchasesModal.permanent,
+              confirmPermanent: clearPurchasesModal.permanent,
+              reason: clearPurchasesModal.reason.trim() || undefined,
+            })
+          : await api.clearOrganizationPurchases({
+              permanent: clearPurchasesModal.permanent,
+              confirmPermanent: clearPurchasesModal.permanent,
+              confirmationPhrase: clearPurchasesModal.confirmPhrase.trim(),
+              reason: clearPurchasesModal.reason.trim() || undefined,
+            });
+      setClearPurchasesModal(prev => ({ ...prev, open: false, submitting: false }));
+      setNoticeMsg(
+        `Cleared ${res.clearedCount} purchase record(s)${res.archivedForComplianceCount > 0 ? ` (${res.archivedForComplianceCount} verified/contractual record(s) archived per retention safeguards)` : ''}. All customer profiles remain intact.`
+      );
+      if (selectedProfile?.customer?.id) {
+        await handleOpenProfile(selectedProfile.customer.id, { forceRefresh: true });
+      }
+      await loadData();
+      onCustomersMutated?.();
+    } catch (err: any) {
+      setClearPurchasesModal(prev => ({ ...prev, submitting: false, error: err?.message || 'Unable to clear purchase history.' }));
     }
   };
 
@@ -776,6 +1235,7 @@ export const CustomerMasterWorkspace: React.FC<CustomerMasterWorkspaceProps> = (
   };
 
   const toggleSelectCustomer = (id: string) => {
+    setSelectionScope('CUSTOM');
     setSelectedCustomerIds(prev => (prev.includes(id) ? prev.filter(x => x !== id) : [...prev, id]));
   };
 
@@ -783,8 +1243,10 @@ export const CustomerMasterWorkspace: React.FC<CustomerMasterWorkspaceProps> = (
     const visibleIds = sortedCustomers.map(c => c.id);
     const allSelected = visibleIds.length > 0 && visibleIds.every(id => selectedCustomerIds.includes(id));
     if (allSelected) {
+      setSelectionScope('CUSTOM');
       setSelectedCustomerIds(prev => prev.filter(id => !visibleIds.includes(id)));
     } else {
+      setSelectionScope('CURRENT_PAGE');
       setSelectedCustomerIds(prev => Array.from(new Set([...prev, ...visibleIds])));
     }
   };
@@ -1063,6 +1525,7 @@ export const CustomerMasterWorkspace: React.FC<CustomerMasterWorkspaceProps> = (
       setNoticeMsg('Purchase recorded.');
       await handleOpenProfile(selectedProfile.customer.id, { forceRefresh: true });
       await loadData();
+      onCustomersMutated?.();
     } catch (err: any) {
       setErrorMsg(err?.message || 'Failed to record purchase.');
     }
@@ -1161,6 +1624,9 @@ export const CustomerMasterWorkspace: React.FC<CustomerMasterWorkspaceProps> = (
     handleAddContact,
     handleSaveContactEdit,
     handleRecordPurchase,
+    openEditPurchase,
+    openDeletePurchase,
+    openClearPurchases,
     handleSavePreferences,
     handleAddIdentifier,
   });
@@ -1190,6 +1656,9 @@ export const CustomerMasterWorkspace: React.FC<CustomerMasterWorkspaceProps> = (
     handleAddContact,
     handleSaveContactEdit,
     handleRecordPurchase,
+    openEditPurchase,
+    openDeletePurchase,
+    openClearPurchases,
     handleSavePreferences,
     handleAddIdentifier,
   };
@@ -1219,6 +1688,9 @@ export const CustomerMasterWorkspace: React.FC<CustomerMasterWorkspaceProps> = (
       onAddContact: (e: React.FormEvent) => panelHandlersRef.current.handleAddContact(e),
       onSaveContactEdit: (contactId: string) => panelHandlersRef.current.handleSaveContactEdit(contactId),
       onRecordPurchase: (e: React.FormEvent) => panelHandlersRef.current.handleRecordPurchase(e),
+      onEditPurchase: (purchase: any) => panelHandlersRef.current.openEditPurchase(purchase),
+      onDeletePurchase: (purchase: any) => panelHandlersRef.current.openDeletePurchase(purchase),
+      onClearCustomerPurchases: (cid: string, name: string) => panelHandlersRef.current.openClearPurchases('CUSTOMER', cid, name),
       onSavePreferences: (e: React.FormEvent) => panelHandlersRef.current.handleSavePreferences(e),
       onAddIdentifier: (e: React.FormEvent) => panelHandlersRef.current.handleAddIdentifier(e),
     }),
@@ -1253,34 +1725,138 @@ export const CustomerMasterWorkspace: React.FC<CustomerMasterWorkspaceProps> = (
         </div>
       ) : (
         subTab === 'CUSTOMERS' && (
-          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '0.65rem' }}>
-            <div style={{ fontSize: '0.84rem', color: 'var(--text-muted)' }}>
+          <div className="viyaan-dir-toolbar" role="toolbar" aria-label="Customer directory management actions">
+            <div style={{ fontSize: '0.84rem', color: 'var(--text-muted)', minWidth: 0, flex: '1 1 260px' }}>
               {totalCount === 0 ? (
                 <>Showing <strong style={{ color: '#fff' }}>0</strong> customer record(s) in this workspace.</>
               ) : (
                 <>
                   Showing <strong style={{ color: '#fff' }}>{page * pageSize + 1}–{Math.min(totalCount, page * pageSize + sortedCustomers.length)}</strong> of{' '}
-                  <strong style={{ color: '#fff' }}>{totalCount}</strong> customer record(s). Select any customer to open Customer 360, or select multiple to send Relationship Links.
+                  <strong style={{ color: '#fff' }}>{totalCount.toLocaleString()}</strong> customer record(s).
+                  {selectedCustomerIds.length > 0 && (
+                    <span style={{ color: '#38bdf8', fontWeight: 700, marginLeft: '0.45rem' }}>
+                      ({selectedCustomerIds.length.toLocaleString()} selected)
+                    </span>
+                  )}
                 </>
               )}
             </div>
-            <div style={{ display: 'flex', gap: '0.5rem', flexWrap: 'wrap' }}>
-              {onAskAi && (
-                <button
-                  type="button"
-                  className="btn btn-outline-gold btn-sm"
-                  onClick={() =>
-                    onAskAi('Which customers have overdue follow-ups or have not had a recent recorded interaction?', {
-                      contextLabel: 'Customer Directory',
-                    })
-                  }
-                >
-                  <Sparkles size={14} /> Ask AI
-                </button>
-              )}
+            <div className="viyaan-dir-toolbar-actions">
               <button type="button" className="btn btn-primary btn-sm" onClick={() => setShowNewCustomer(!showNewCustomer)}>
                 <Plus size={14} /> Add Customer
               </button>
+              <button
+                type="button"
+                className="btn btn-secondary btn-sm"
+                style={{ borderColor: 'rgba(56,189,248,0.45)', color: '#7dd3fc' }}
+                onClick={() => {
+                  setInstantUpdateModal({
+                    open: true,
+                    target:
+                      selectedCustomerIds.length > 0
+                        ? { mode: 'SELECTED_CUSTOMERS', selectedCustomerIds }
+                        : segmentFilter
+                          ? { mode: 'SEGMENT', savedSegmentId: segmentFilter }
+                          : { mode: 'ALL_ELIGIBLE' },
+                  });
+                }}
+              >
+                <Bell size={14} /> Send Update{selectedCustomerIds.length > 0 ? ` (${selectedCustomerIds.length})` : ''}
+              </button>
+              <button
+                type="button"
+                className="btn btn-secondary btn-sm"
+                disabled={selectedCustomerIds.length === 0}
+                style={selectedCustomerIds.length > 0 ? { borderColor: 'rgba(248,113,113,0.48)', color: '#fca5a5' } : undefined}
+                onClick={() => void openDirDeleteSelected()}
+              >
+                <Trash2 size={14} /> Delete Selected{selectedCustomerIds.length > 0 ? ` (${selectedCustomerIds.length})` : ''}
+              </button>
+              <div style={{ position: 'relative' }}>
+                <button
+                  type="button"
+                  className="btn btn-secondary btn-sm"
+                  aria-haspopup="menu"
+                  aria-expanded={dirMoreMenuOpen}
+                  onClick={() => setDirMoreMenuOpen(v => !v)}
+                >
+                  <MoreHorizontal size={14} /> More Actions
+                </button>
+                {dirMoreMenuOpen && (
+                  <div className="viyaan-dropdown-menu" role="menu">
+                    <button
+                      type="button"
+                      className="viyaan-dropdown-item"
+                      disabled={sortedCustomers.length === 0}
+                      onClick={() => {
+                        setDirMoreMenuOpen(false);
+                        setSelectionScope('CURRENT_PAGE');
+                        setSelectedCustomerIds(sortedCustomers.map(c => c.id));
+                      }}
+                    >
+                      <User size={13} /> Select All on This Page ({sortedCustomers.length})
+                    </button>
+                    <button
+                      type="button"
+                      className="viyaan-dropdown-item"
+                      disabled={totalCount === 0 || selectingFiltered}
+                      onClick={() => void handleSelectAllFiltered()}
+                    >
+                      <User size={13} /> Select All Matching Across Every Page ({totalCount.toLocaleString()})
+                    </button>
+                    <button
+                      type="button"
+                      className="viyaan-dropdown-item"
+                      onClick={() => {
+                        setDirMoreMenuOpen(false);
+                        setInstantUpdateModal({
+                          open: true,
+                          target: { mode: 'ALL_ELIGIBLE', openHistoryTab: true },
+                        });
+                      }}
+                    >
+                      <Clock size={13} /> Recent Sent Updates
+                    </button>
+                    <button
+                      type="button"
+                      className="viyaan-dropdown-item"
+                      onClick={() => {
+                        setDirMoreMenuOpen(false);
+                        void api.downloadDataCategoryCsv('customers', selectedCustomerIds.length > 0 ? { ids: selectedCustomerIds } : {});
+                      }}
+                    >
+                      <Download size={13} /> Export Customers CSV
+                    </button>
+                    {onAskAi && (
+                      <button
+                        type="button"
+                        className="viyaan-dropdown-item"
+                        onClick={() => {
+                          setDirMoreMenuOpen(false);
+                          onAskAi('Which customers have overdue follow-ups or have not had a recent recorded interaction?', {
+                            contextLabel: 'Customer Directory',
+                          });
+                        }}
+                      >
+                        <Sparkles size={13} /> Ask AI About Customers
+                      </button>
+                    )}
+                    {isAdmin && (
+                      <>
+                        <div style={{ height: 1, background: 'rgba(148,163,184,0.18)', margin: '0.25rem 0' }} />
+                        <button
+                          type="button"
+                          className="viyaan-dropdown-item danger"
+                          disabled={totalCount === 0}
+                          onClick={() => void openDirDeleteAllOrg()}
+                        >
+                          <Trash2 size={13} /> Delete All Customers
+                        </button>
+                      </>
+                    )}
+                  </div>
+                )}
+              </div>
             </div>
           </div>
         )
@@ -1397,10 +1973,22 @@ export const CustomerMasterWorkspace: React.FC<CustomerMasterWorkspaceProps> = (
             </div>
 
             {selectedCustomerIds.length > 0 && (
-              <div style={{ marginBottom: '0.75rem', padding: '0.7rem 0.9rem', borderRadius: 10, background: 'rgba(56,189,248,0.10)', border: '1px solid rgba(56,189,248,0.42)', display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '0.55rem' }}>
+              <div style={{ marginBottom: '0.8rem', padding: '0.75rem 0.95rem', borderRadius: 10, background: 'rgba(56,189,248,0.10)', border: '1px solid rgba(56,189,248,0.42)', display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '0.6rem' }}>
                 <div style={{ display: 'flex', alignItems: 'center', gap: '0.6rem', flexWrap: 'wrap', fontSize: '0.82rem', color: '#e2e8f0' }}>
                   <span>
-                    <strong style={{ color: '#fff' }}>{selectedCustomerIds.length}</strong> customer(s) selected
+                    {selectionScope === 'ALL_MATCHING' ? (
+                      <>
+                        All <strong style={{ color: '#fff' }}>{selectedCustomerIds.length.toLocaleString()}</strong> matching customer(s) across every page in this organisation selected
+                      </>
+                    ) : selectionScope === 'CURRENT_PAGE' ? (
+                      <>
+                        All <strong style={{ color: '#fff' }}>{selectedCustomerIds.length}</strong> customer(s) on this page selected
+                      </>
+                    ) : (
+                      <>
+                        <strong style={{ color: '#fff' }}>{selectedCustomerIds.length}</strong> customer(s) selected
+                      </>
+                    )}
                   </span>
                   {totalCount > selectedCustomerIds.length && (
                     <button
@@ -1410,37 +1998,48 @@ export const CustomerMasterWorkspace: React.FC<CustomerMasterWorkspaceProps> = (
                       style={{ fontSize: '0.73rem', padding: '0.2rem 0.55rem' }}
                       onClick={() => void handleSelectAllFiltered()}
                     >
-                      {selectingFiltered ? 'Selecting…' : `Select all ${Math.min(500, totalCount)} filtered`}
+                      {selectingFiltered ? 'Selecting…' : `Select all ${totalCount.toLocaleString()} matching across every page`}
                     </button>
                   )}
                 </div>
                 <div style={{ display: 'flex', gap: '0.45rem', flexWrap: 'wrap' }}>
+                  <button
+                    type="button"
+                    className="btn btn-primary btn-sm"
+                    onClick={() =>
+                      setInstantUpdateModal({
+                        open: true,
+                        target: { mode: 'SELECTED_CUSTOMERS', selectedCustomerIds },
+                      })
+                    }
+                  >
+                    <Bell size={13} /> Send Update ({selectedCustomerIds.length})
+                  </button>
+                  <button
+                    type="button"
+                    className="btn btn-secondary btn-sm"
+                    style={{ borderColor: 'rgba(248,113,113,0.48)', color: '#fca5a5' }}
+                    onClick={() => void openDirDeleteSelected()}
+                  >
+                    <Trash2 size={13} /> Delete Selected
+                  </button>
                   {onOpenCommunicationCenter && (
-                    <>
-                      <button
-                        type="button"
-                        className="btn btn-primary btn-sm"
-                        onClick={() => onOpenCommunicationCenter(selectedCustomerIds, 'WHATSAPP_MESSENGER')}
-                      >
-                        <Send size={13} /> Send Relationship Links ({selectedCustomerIds.length})
-                      </button>
-                      <button
-                        type="button"
-                        className="btn btn-secondary btn-sm"
-                        onClick={() => onOpenCommunicationCenter(selectedCustomerIds, 'SMS')}
-                      >
-                        SMS
-                      </button>
-                      <button
-                        type="button"
-                        className="btn btn-secondary btn-sm"
-                        onClick={() => onOpenCommunicationCenter(selectedCustomerIds, 'EMAIL')}
-                      >
-                        Email
-                      </button>
-                    </>
+                    <button
+                      type="button"
+                      className="btn btn-secondary btn-sm"
+                      onClick={() => onOpenCommunicationCenter(selectedCustomerIds, 'WHATSAPP_MESSENGER')}
+                    >
+                      <Send size={13} /> WhatsApp Links
+                    </button>
                   )}
-                  <button type="button" className="btn btn-secondary btn-sm" onClick={() => setSelectedCustomerIds([])}>
+                  <button
+                    type="button"
+                    className="btn btn-secondary btn-sm"
+                    onClick={() => {
+                      setSelectedCustomerIds([]);
+                      setSelectionScope('CUSTOM');
+                    }}
+                  >
                     Clear Selection
                   </button>
                 </div>
@@ -1455,7 +2054,34 @@ export const CustomerMasterWorkspace: React.FC<CustomerMasterWorkspaceProps> = (
               </p>
             ) : (
               <>
-                <div className="saas-table-wrap">
+                {/* Mobile Select-All Helper Row (visible on <= 860px) */}
+                <div className="viyaan-dir-mobile-cards" style={{ marginBottom: '0.55rem' }}>
+                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', padding: '0.5rem 0.7rem', borderRadius: 8, background: 'rgba(15,23,42,0.55)', border: '1px solid var(--border-subtle)', fontSize: '0.8rem' }}>
+                    <label style={{ display: 'inline-flex', alignItems: 'center', gap: '0.5rem', cursor: 'pointer', color: '#e2e8f0', fontWeight: 600 }}>
+                      <input
+                        type="checkbox"
+                        aria-label="Select all customers on this page"
+                        checked={sortedCustomers.length > 0 && sortedCustomers.every(c => selectedCustomerIds.includes(c.id))}
+                        onChange={toggleSelectAllVisible}
+                      />
+                      Select page ({sortedCustomers.length})
+                    </label>
+                    {totalCount > sortedCustomers.length && (
+                      <button
+                        type="button"
+                        className="btn btn-secondary btn-sm"
+                        style={{ fontSize: '0.72rem', padding: '0.2rem 0.5rem' }}
+                        disabled={selectingFiltered}
+                        onClick={() => void handleSelectAllFiltered()}
+                      >
+                        Select all {totalCount.toLocaleString()}
+                      </button>
+                    )}
+                  </div>
+                </div>
+
+                {/* Desktop Table (hidden on <= 860px where mobile cards take over) */}
+                <div className="viyaan-dir-desktop-table">
                   <table className="inventory-table" style={{ width: '100%' }}>
                     <thead>
                       <tr>
@@ -1472,7 +2098,7 @@ export const CustomerMasterWorkspace: React.FC<CustomerMasterWorkspaceProps> = (
                         <th>Status &amp; Stage</th>
                         <th>Information</th>
                         <th>Purchases</th>
-                        <th>Action</th>
+                        <th>Actions</th>
                       </tr>
                     </thead>
                     <tbody>
@@ -1547,15 +2173,180 @@ export const CustomerMasterWorkspace: React.FC<CustomerMasterWorkspaceProps> = (
                             </td>
                             <td style={{ fontWeight: 600, color: '#fff' }}>{c.purchase_count || 0}</td>
                             <td>
-                              <button type="button" className="btn btn-secondary btn-sm" onClick={() => void handleOpenProfile(c.id)}>
-                                Customer 360
-                              </button>
+                              <div style={{ display: 'flex', gap: '0.35rem', flexWrap: 'wrap' }}>
+                                <button type="button" className="btn btn-secondary btn-sm" onClick={() => void handleOpenProfile(c.id)}>
+                                  360°
+                                </button>
+                                <button
+                                  type="button"
+                                  className="btn btn-secondary btn-sm"
+                                  title={`Send instant update to ${c.customer_name}`}
+                                  style={{ color: '#7dd3fc', borderColor: 'rgba(56,189,248,0.35)' }}
+                                  onClick={() =>
+                                    setInstantUpdateModal({
+                                      open: true,
+                                      target: { mode: 'THIS_CUSTOMER', customerId: c.id, customerName: c.customer_name },
+                                    })
+                                  }
+                                >
+                                  <Bell size={12} /> Update
+                                </button>
+                                {c.customer_status !== 'DELETED' && (
+                                  <button
+                                    type="button"
+                                    className="btn btn-secondary btn-sm"
+                                    title={`Delete ${c.customer_name}`}
+                                    aria-label={`Delete ${c.customer_name}`}
+                                    style={{ color: '#fca5a5', borderColor: 'rgba(248,113,113,0.35)' }}
+                                    onClick={() => void openDirDeleteOne(c)}
+                                  >
+                                    <Trash2 size={12} />
+                                  </button>
+                                )}
+                              </div>
                             </td>
                           </tr>
                         );
                       })}
                     </tbody>
                   </table>
+                </div>
+
+                {/* Responsive Mobile Customer Cards (visible on <= 860px) */}
+                <div className="viyaan-dir-mobile-cards" aria-label="Mobile customer cards">
+                  {sortedCustomers.map(c => {
+                    const isSelected = selectedCustomerIds.includes(c.id);
+                    const phoneContact = (c.contacts || []).find((ct: any) =>
+                      String(ct.contactType || '').toUpperCase().includes('PHONE')
+                    );
+                    const emailContact = (c.contacts || []).find((ct: any) =>
+                      String(ct.contactType || '').toUpperCase().includes('EMAIL')
+                    );
+                    const phoneNorm = phoneContact
+                      ? normalizePhoneForWhatsApp(phoneContact.normalizedValue || phoneContact.rawValue)
+                      : null;
+                    return (
+                      <div key={`mcard-${c.id}`} className={`viyaan-mobile-card ${isSelected ? 'is-selected' : ''}`}>
+                        <div className="viyaan-mobile-card-head">
+                          <label style={{ display: 'flex', alignItems: 'flex-start', gap: '0.55rem', minWidth: 0, flex: 1, cursor: 'pointer' }}>
+                            <input
+                              type="checkbox"
+                              aria-label={`Select ${c.customer_name}`}
+                              checked={isSelected}
+                              onChange={() => toggleSelectCustomer(c.id)}
+                              style={{ marginTop: 3, flexShrink: 0 }}
+                            />
+                            <div style={{ minWidth: 0, flex: 1 }}>
+                              <div className="viyaan-mobile-card-title">{c.customer_name}</div>
+                              <div style={{ fontSize: '0.74rem', color: '#94a3b8', marginTop: 2 }}>
+                                {c.external_customer_code ? `Code: ${c.external_customer_code}` : 'Customer Profile'}
+                                {c.city ? ` · ${c.city}` : ''}
+                              </div>
+                            </div>
+                          </label>
+                          <span
+                            style={{
+                              fontSize: '0.69rem',
+                              fontWeight: 700,
+                              padding: '0.18rem 0.5rem',
+                              borderRadius: 999,
+                              flexShrink: 0,
+                              color: c.customer_status === 'DELETED' ? '#fca5a5' : '#34d399',
+                              background: c.customer_status === 'DELETED' ? 'rgba(239,68,68,0.16)' : 'rgba(16,185,129,0.14)',
+                            }}
+                          >
+                            {c.customer_status || 'ACTIVE'}
+                          </span>
+                        </div>
+
+                        <div className="viyaan-mobile-card-meta">
+                          {phoneContact && (
+                            <div>
+                              <span style={{ color: '#94a3b8' }}>Phone: </span>
+                              <strong style={{ color: '#f1f5f9' }}>
+                                {phoneNorm?.valid ? phoneNorm.displayE164 : phoneContact.normalizedValue || phoneContact.rawValue}
+                              </strong>
+                            </div>
+                          )}
+                          {emailContact && (
+                            <div>
+                              <span style={{ color: '#94a3b8' }}>Email: </span>
+                              <span>{emailContact.normalizedValue || emailContact.rawValue}</span>
+                            </div>
+                          )}
+                          <div style={{ fontSize: '0.76rem', color: '#94a3b8' }}>
+                            Purchases: <strong style={{ color: '#fff' }}>{c.purchase_count || 0}</strong> ·{' '}
+                            {String(c.lifecycle_stage || 'NEW_CUSTOMER').replace(/_/g, ' ')}
+                          </div>
+                        </div>
+
+                        <div className="viyaan-mobile-card-actions">
+                          <button type="button" className="btn btn-primary btn-sm" style={{ flex: '1 1 auto' }} onClick={() => void handleOpenProfile(c.id)}>
+                            Customer 360
+                          </button>
+                          <button
+                            type="button"
+                            className="btn btn-secondary btn-sm"
+                            style={{ flex: '1 1 auto', color: '#7dd3fc', borderColor: 'rgba(56,189,248,0.35)' }}
+                            onClick={() =>
+                              setInstantUpdateModal({
+                                open: true,
+                                target: { mode: 'THIS_CUSTOMER', customerId: c.id, customerName: c.customer_name },
+                              })
+                            }
+                          >
+                            <Bell size={13} /> Send Update
+                          </button>
+                          <div style={{ position: 'relative' }}>
+                            <button
+                              type="button"
+                              className="btn btn-secondary btn-sm"
+                              aria-label={`More actions for ${c.customer_name}`}
+                              onClick={() => setMobileCardMenuId(prev => (prev === c.id ? null : c.id))}
+                            >
+                              <MoreHorizontal size={14} />
+                            </button>
+                            {mobileCardMenuId === c.id && (
+                              <div className="viyaan-dropdown-menu" style={{ right: 0, left: 'auto', minWidth: 190 }} role="menu">
+                                {phoneNorm?.valid && (
+                                  <button
+                                    type="button"
+                                    className="viyaan-dropdown-item"
+                                    onClick={() => {
+                                      setMobileCardMenuId(null);
+                                      void handleOpenProfile(c.id, {
+                                        initialWaComposer: {
+                                          customerId: c.id,
+                                          customerName: c.customer_name,
+                                          rawPhone: phoneContact.normalizedValue || phoneContact.rawValue,
+                                          displayE164: phoneNorm.displayE164!,
+                                          message: buildRelationshipSpaceWhatsAppMessage({ customerName: c.customer_name }),
+                                          shortUrl: null,
+                                          optedOut: false,
+                                          loadingLink: false,
+                                        },
+                                      });
+                                    }}
+                                  >
+                                    <Send size={13} /> WhatsApp Chat
+                                  </button>
+                                )}
+                                {c.customer_status !== 'DELETED' && (
+                                  <button
+                                    type="button"
+                                    className="viyaan-dropdown-item danger"
+                                    onClick={() => void openDirDeleteOne(c)}
+                                  >
+                                    <Trash2 size={13} /> Delete Customer
+                                  </button>
+                                )}
+                              </div>
+                            )}
+                          </div>
+                        </div>
+                      </div>
+                    );
+                  })}
                 </div>
                 {totalCount > pageSize && (
                   <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginTop: '0.85rem', paddingTop: '0.75rem', borderTop: '1px solid var(--border-subtle)', fontSize: '0.8rem', color: 'var(--text-muted)' }}>
@@ -1726,6 +2517,9 @@ export const CustomerMasterWorkspace: React.FC<CustomerMasterWorkspaceProps> = (
               onAddContact={stablePanelHandlers.onAddContact}
               onSaveContactEdit={stablePanelHandlers.onSaveContactEdit}
               onRecordPurchase={stablePanelHandlers.onRecordPurchase}
+              onEditPurchase={stablePanelHandlers.onEditPurchase}
+              onDeletePurchase={stablePanelHandlers.onDeletePurchase}
+              onClearCustomerPurchases={stablePanelHandlers.onClearCustomerPurchases}
               onSavePreferences={stablePanelHandlers.onSavePreferences}
               onAddIdentifier={stablePanelHandlers.onAddIdentifier}
               />
@@ -1733,38 +2527,559 @@ export const CustomerMasterWorkspace: React.FC<CustomerMasterWorkspaceProps> = (
           )}
         </div>
       ) : (
-        <div style={{ background: 'var(--bg-surface)', border: '1px solid var(--border-medium)', borderRadius: 'var(--radius-md)', padding: '1.25rem' }}>
-          <h4 style={{ margin: '0 0 1rem', color: '#fff' }}>Organization Purchase History Ledger</h4>
-          {purchases.length === 0 ? (
-            <p style={{ color: 'var(--text-muted)', margin: 0 }}>No purchase records yet. Upload a Purchase dataset in Data Intelligence or record one on a Customer 360 profile.</p>
-          ) : (
-            <div style={{ overflowX: 'auto' }}>
-              <table className="inventory-table" style={{ width: '100%' }}>
-                <thead>
-                  <tr>
-                    <th>Customer</th>
-                    <th>Project / Unit</th>
-                    <th>Date</th>
-                    <th>Amount</th>
-                    <th>Transaction Status</th>
-                    <th>Verification</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {purchases.map(p => (
-                    <tr key={p.id}>
-                      <td style={{ fontWeight: 600, color: '#fff' }}>{p.customer_name}</td>
-                      <td>{p.project_name || p.project_name_raw || '—'} {p.property_number || p.property_number_raw ? `• ${p.property_number || p.property_number_raw}` : ''}</td>
-                      <td>{p.purchase_date || '—'}</td>
-                      <td>{p.amount !== null ? `${p.currency} ${Number(p.amount).toLocaleString()}` : '—'}</td>
-                      <td><span className="badge badge-available">{p.transaction_status}</span></td>
-                      <td><span className="badge badge-draft">{p.verification_status}</span></td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
+        <div style={{ background: 'var(--bg-surface)', border: '1px solid var(--border-medium)', borderRadius: 'var(--radius-md)', padding: '1.15rem', display: 'flex', flexDirection: 'column', gap: '0.9rem' }}>
+          {/* Purchase History Ledger Header + Clear All Control */}
+          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '0.65rem' }}>
+            <div>
+              <h4 style={{ margin: 0, color: '#fff', fontSize: '1.05rem' }}>Organization Purchase History Ledger</h4>
+              <p style={{ margin: '0.2rem 0 0', fontSize: '0.78rem', color: 'var(--text-muted)' }}>
+                View, edit, or safely clear purchase records. Clearing purchases never deletes customer profiles, projects, or communications.
+              </p>
             </div>
+            <div style={{ display: 'flex', gap: '0.45rem', flexWrap: 'wrap' }}>
+              <button type="button" className="btn btn-secondary btn-sm" onClick={() => void loadData(loadEpochRef.current, { targetSubTab: 'PURCHASES' })}>
+                <RefreshCw size={13} /> Refresh
+              </button>
+              {isAdmin && (
+                <button
+                  type="button"
+                  className="btn btn-secondary btn-sm"
+                  disabled={(purchaseSummary?.totalCount ?? purchases.length) === 0}
+                  style={{ color: '#fca5a5', borderColor: 'rgba(248,113,113,0.45)' }}
+                  onClick={() => void openClearPurchases('ORGANIZATION')}
+                >
+                  <Trash2 size={13} /> Clear All Purchase History
+                </button>
+              )}
+            </div>
+          </div>
+
+          {/* Live Purchase Ledger Totals Strip */}
+          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(145px, 1fr))', gap: '0.55rem' }}>
+            {[
+              { label: 'Active Purchases', value: (purchaseSummary?.totalCount ?? purchases.length).toLocaleString(), color: '#fff' },
+              {
+                label: 'Total Recorded Value',
+                value: `INR ${Number(purchaseSummary?.totalAmount ?? purchases.reduce((s, p) => s + Number(p.amount || 0), 0)).toLocaleString()}`,
+                color: '#34d399',
+              },
+              { label: 'Verified Records', value: (purchaseSummary?.verifiedCount ?? purchases.filter(p => p.verification_status === 'VERIFIED').length).toLocaleString(), color: '#38bdf8' },
+              { label: 'Archived / Retained', value: (purchaseSummary?.archivedCount ?? 0).toLocaleString(), color: '#94a3b8' },
+            ].map(stat => (
+              <div key={stat.label} style={{ padding: '0.6rem 0.75rem', borderRadius: 8, background: 'var(--bg-surface-raised)', border: '1px solid var(--border-subtle)' }}>
+                <div style={{ fontSize: '0.7rem', color: 'var(--text-muted)' }}>{stat.label}</div>
+                <div style={{ fontSize: '1rem', fontWeight: 700, color: stat.color, marginTop: 2 }}>{stat.value}</div>
+              </div>
+            ))}
+          </div>
+
+          {/* Ledger Search */}
+          <div style={{ display: 'flex', gap: '0.5rem', flexWrap: 'wrap' }}>
+            <div style={{ position: 'relative', flex: '1 1 220px', minWidth: 0 }}>
+              <Search size={14} style={{ position: 'absolute', left: '0.75rem', top: '50%', transform: 'translateY(-50%)', color: 'var(--text-muted)' }} />
+              <input
+                type="text"
+                aria-label="Search purchase ledger"
+                value={purchaseSearchQ}
+                onChange={e => setPurchaseSearchQ(e.target.value)}
+                onKeyDown={e => {
+                  if (e.key === 'Enter') void loadData(loadEpochRef.current, { targetSubTab: 'PURCHASES' });
+                }}
+                placeholder="Search by customer name, project, unit, or reference..."
+                style={{ width: '100%', paddingLeft: '2.2rem' }}
+              />
+            </div>
+            <button type="button" className="btn btn-secondary btn-sm" onClick={() => void loadData(loadEpochRef.current, { targetSubTab: 'PURCHASES' })}>
+              Filter
+            </button>
+          </div>
+
+          {purchases.length === 0 ? (
+            <p style={{ color: 'var(--text-muted)', margin: 0, fontSize: '0.86rem' }}>
+              No active purchase records found. Upload a Purchase dataset in Data Intelligence or record one on a Customer 360 profile.
+            </p>
+          ) : (
+            <>
+              {/* Desktop Purchase Ledger Table */}
+              <div className="viyaan-ledger-desktop-table">
+                <table className="inventory-table" style={{ width: '100%' }}>
+                  <thead>
+                    <tr>
+                      <th>Customer</th>
+                      <th>Project / Unit</th>
+                      <th>Date</th>
+                      <th>Amount</th>
+                      <th>Status</th>
+                      <th>Verification</th>
+                      <th>Actions</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {purchases.map(p => (
+                      <tr key={p.id}>
+                        <td style={{ fontWeight: 600, color: '#fff' }}>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setSubTab('CUSTOMERS');
+                              void handleOpenProfile(p.customer_id);
+                            }}
+                            style={{ background: 'none', border: 'none', padding: 0, color: '#7dd3fc', fontWeight: 600, cursor: 'pointer', textDecoration: 'underline', textAlign: 'left' }}
+                          >
+                            {p.customer_name}
+                          </button>
+                        </td>
+                        <td>
+                          {p.project_name || p.project_name_raw || '—'}
+                          {p.property_number || p.property_number_raw ? ` • ${p.property_number || p.property_number_raw}` : ''}
+                        </td>
+                        <td>{p.purchase_date || '—'}</td>
+                        <td style={{ fontWeight: 600, color: '#fff' }}>
+                          {p.amount !== null && p.amount !== undefined ? `${p.currency || 'INR'} ${Number(p.amount).toLocaleString()}` : '—'}
+                        </td>
+                        <td><span className="badge badge-available">{p.transaction_status}</span></td>
+                        <td><span className="badge badge-draft">{p.verification_status}</span></td>
+                        <td>
+                          <div style={{ display: 'flex', gap: '0.35rem', flexWrap: 'wrap' }}>
+                            <button type="button" className="btn btn-secondary btn-sm" title="View purchase" onClick={() => setViewPurchase(p)}>
+                              <Eye size={12} /> View
+                            </button>
+                            <button type="button" className="btn btn-secondary btn-sm" title="Edit purchase" onClick={() => openEditPurchase(p)}>
+                              <Edit3 size={12} /> Edit
+                            </button>
+                            <button
+                              type="button"
+                              className="btn btn-secondary btn-sm"
+                              title="Delete purchase"
+                              style={{ color: '#fca5a5', borderColor: 'rgba(248,113,113,0.38)' }}
+                              onClick={() => void openDeletePurchase(p)}
+                            >
+                              <Trash2 size={12} /> Delete
+                            </button>
+                          </div>
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+
+              {/* Mobile Purchase Ledger Cards (<= 860px) */}
+              <div className="viyaan-ledger-mobile-cards" aria-label="Mobile purchase history cards">
+                {purchases.map(p => (
+                  <div key={`mpurch-${p.id}`} className="viyaan-mobile-card">
+                    <div className="viyaan-mobile-card-head">
+                      <div style={{ minWidth: 0, flex: 1 }}>
+                        <div className="viyaan-mobile-card-title">{p.customer_name}</div>
+                        <div style={{ fontSize: '0.78rem', color: '#94a3b8', marginTop: 2, wordBreak: 'break-word' }}>
+                          {p.project_name || p.project_name_raw || 'Unlinked Project'}
+                          {p.property_number || p.property_number_raw ? ` • Unit ${p.property_number || p.property_number_raw}` : ''}
+                        </div>
+                      </div>
+                      <span className="badge badge-available" style={{ flexShrink: 0 }}>{p.transaction_status}</span>
+                    </div>
+
+                    <div className="viyaan-mobile-card-meta">
+                      <div>
+                        <span style={{ color: '#94a3b8' }}>Amount: </span>
+                        <strong style={{ color: '#34d399' }}>
+                          {p.amount !== null && p.amount !== undefined ? `${p.currency || 'INR'} ${Number(p.amount).toLocaleString()}` : '—'}
+                        </strong>
+                      </div>
+                      <div>
+                        <span style={{ color: '#94a3b8' }}>Date: </span>
+                        <span>{p.purchase_date || '—'}</span> · <span style={{ color: '#94a3b8' }}>{p.verification_status}</span>
+                      </div>
+                      {p.purchase_reference && (
+                        <div>
+                          <span style={{ color: '#94a3b8' }}>Ref: </span>
+                          <span>{p.purchase_reference}</span>
+                        </div>
+                      )}
+                    </div>
+
+                    <div className="viyaan-mobile-card-actions">
+                      <button
+                        type="button"
+                        className="btn btn-secondary btn-sm"
+                        style={{ flex: '1 1 auto' }}
+                        onClick={() => {
+                          setSubTab('CUSTOMERS');
+                          void handleOpenProfile(p.customer_id);
+                        }}
+                      >
+                        <User size={12} /> Customer
+                      </button>
+                      <button type="button" className="btn btn-secondary btn-sm" onClick={() => setViewPurchase(p)}>
+                        <Eye size={12} /> View
+                      </button>
+                      <button type="button" className="btn btn-secondary btn-sm" onClick={() => openEditPurchase(p)}>
+                        <Edit3 size={12} /> Edit
+                      </button>
+                      <button
+                        type="button"
+                        className="btn btn-secondary btn-sm"
+                        style={{ color: '#fca5a5', borderColor: 'rgba(248,113,113,0.38)' }}
+                        onClick={() => void openDeletePurchase(p)}
+                      >
+                        <Trash2 size={12} /> Delete
+                      </button>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            </>
           )}
+        </div>
+      )}
+
+      {/* ==================== INSTANT SEND UPDATE MODAL ==================== */}
+      <InstantSendUpdateModal
+        open={instantUpdateModal.open}
+        onClose={() => setInstantUpdateModal(prev => ({ ...prev, open: false }))}
+        initialTarget={instantUpdateModal.target}
+        savedSegments={segments}
+        onSent={res => {
+          setNoticeMsg(`Instant update queued for ${res.recipientsSelected.toLocaleString()} recipient(s) (ID: ${res.updateId}).`);
+        }}
+      />
+
+      {/* ==================== DIRECT CUSTOMER DELETE MODAL (ONE / SELECTED / ALL ORG) ==================== */}
+      {dirDeleteModal.open && (
+        <div
+          className="c360-modal-backdrop"
+          role="dialog"
+          aria-modal="true"
+          aria-label="Confirm Customer Deletion"
+          onClick={e => {
+            if (e.target === e.currentTarget && !dirDeleteModal.submitting) {
+              setDirDeleteModal(prev => ({ ...prev, open: false }));
+            }
+          }}
+        >
+          <form className="c360-modal" onSubmit={handleSubmitDirDelete}>
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '0.5rem' }}>
+              <h4 style={{ margin: 0, color: '#fca5a5', display: 'flex', alignItems: 'center', gap: '0.45rem' }}>
+                <AlertTriangle size={18} />
+                {dirDeleteModal.mode === 'ONE'
+                  ? `Delete Customer: ${dirDeleteModal.targetCustomer?.name || ''}`
+                  : dirDeleteModal.mode === 'SELECTED'
+                    ? `Delete ${selectedCustomerIds.length} Selected Customer(s)`
+                    : 'Delete All Customers in This Organization'}
+              </h4>
+              <button type="button" className="btn btn-secondary btn-sm" onClick={() => setDirDeleteModal(prev => ({ ...prev, open: false }))}>
+                <X size={14} />
+              </button>
+            </div>
+
+            {dirDeleteModal.loading ? (
+              <div style={{ fontSize: '0.84rem', color: '#94a3b8' }}>Checking associated records, retention rules, and active customer access…</div>
+            ) : dirDeleteModal.activeJob ? (
+              <div style={{ display: 'flex', flexDirection: 'column', gap: '0.65rem', fontSize: '0.84rem', color: '#e2e8f0' }}>
+                <div style={{ fontWeight: 700 }}>
+                  Background Deletion Job: <span style={{ color: '#38bdf8' }}>{dirDeleteModal.activeJob.status}</span>
+                </div>
+                <div>
+                  Progress: <strong>{dirDeleteModal.activeJob.processedItems}</strong> / <strong>{dirDeleteModal.activeJob.totalItems}</strong> customer(s) processed
+                  {dirDeleteModal.activeJob.failedItems > 0 ? ` (${dirDeleteModal.activeJob.failedItems} failed)` : ''}.
+                </div>
+                {['COMPLETED', 'PARTIAL', 'FAILED', 'CANCELLED'].includes(dirDeleteModal.activeJob.status) && (
+                  <button type="button" className="btn btn-primary btn-sm" onClick={() => setDirDeleteModal(prev => ({ ...prev, open: false, activeJob: null }))}>
+                    Close
+                  </button>
+                )}
+              </div>
+            ) : (
+              <>
+                {dirDeleteModal.error && (
+                  <div role="alert" style={{ padding: '0.65rem 0.8rem', borderRadius: 8, background: 'rgba(239,68,68,0.14)', border: '1px solid rgba(239,68,68,0.35)', color: '#fca5a5', fontSize: '0.82rem' }}>
+                    {dirDeleteModal.error}
+                  </div>
+                )}
+
+                {dirDeleteModal.mode === 'ONE' && dirDeleteModal.preview?.dependencies && (
+                  <div style={{ display: 'grid', gridTemplateColumns: 'repeat(2, minmax(0, 1fr))', gap: '0.45rem', fontSize: '0.8rem', color: '#cbd5e1' }}>
+                    <div style={{ padding: '0.45rem 0.65rem', borderRadius: 8, background: '#0f172a' }}>Purchases: <strong>{dirDeleteModal.preview.dependencies.purchasesCount}</strong></div>
+                    <div style={{ padding: '0.45rem 0.65rem', borderRadius: 8, background: '#0f172a' }}>Communications: <strong>{dirDeleteModal.preview.dependencies.communicationsCount}</strong></div>
+                    <div style={{ padding: '0.45rem 0.65rem', borderRadius: 8, background: '#0f172a' }}>Follow-ups: <strong>{dirDeleteModal.preview.dependencies.followupsCount}</strong></div>
+                    <div style={{ padding: '0.45rem 0.65rem', borderRadius: 8, background: '#0f172a' }}>Active Space / Push: <strong>{dirDeleteModal.preview.dependencies.hasRelationshipSpace ? 'Will be revoked' : 'None'}</strong></div>
+                  </div>
+                )}
+
+                {dirDeleteModal.mode !== 'ONE' && dirDeleteModal.preview && (
+                  <div style={{ display: 'grid', gridTemplateColumns: 'repeat(2, minmax(0, 1fr))', gap: '0.45rem', fontSize: '0.8rem', color: '#cbd5e1' }}>
+                    <div style={{ padding: '0.45rem 0.65rem', borderRadius: 8, background: '#0f172a' }}>Customers Affected: <strong>{dirDeleteModal.preview.affectedCount}</strong></div>
+                    <div style={{ padding: '0.45rem 0.65rem', borderRadius: 8, background: '#0f172a' }}>Associated Records: <strong>{dirDeleteModal.preview.relatedAffectedCount}</strong></div>
+                    <div style={{ padding: '0.45rem 0.65rem', borderRadius: 8, background: '#0f172a' }}>Retained for Compliance: <strong>{dirDeleteModal.preview.protectedBlockedCount || 0}</strong></div>
+                    <div style={{ padding: '0.45rem 0.65rem', borderRadius: 8, background: '#0f172a' }}>Recoverable: <strong>{dirDeleteModal.preview.restorable ? `Yes (${dirDeleteModal.preview.recoveryWindowDays}d in Trash)` : 'No'}</strong></div>
+                  </div>
+                )}
+
+                <div style={{ fontSize: '0.8rem', color: '#cbd5e1', lineHeight: 1.5, padding: '0.65rem 0.8rem', borderRadius: 8, background: 'rgba(15,23,42,0.75)', border: '1px solid var(--border-subtle)' }}>
+                  <strong>What happens immediately:</strong> Affected customers are removed from active CRM lists and campaigns, their Relationship Space links &amp; tokens are revoked, and browser push / FCM subscriptions are deactivated. Financial records and audit logs remain protected per your retention policy.
+                </div>
+
+                {dirDeleteModal.mode === 'ONE' && isAdmin && dirDeleteModal.preview?.canPermanentlyDelete && (
+                  <label style={{ display: 'flex', alignItems: 'center', gap: '0.45rem', fontSize: '0.8rem', color: '#fca5a5', cursor: 'pointer' }}>
+                    <input
+                      type="checkbox"
+                      checked={dirDeleteModal.permanent}
+                      onChange={e => setDirDeleteModal(prev => ({ ...prev, permanent: e.target.checked }))}
+                    />
+                    Permanently delete instead of moving to recoverable Trash
+                  </label>
+                )}
+
+                {(dirDeleteModal.mode === 'ALL_ORG' || (dirDeleteModal.mode === 'ONE' && dirDeleteModal.permanent)) && (
+                  <div>
+                    <label style={{ display: 'block', fontSize: '0.78rem', fontWeight: 600, color: '#fca5a5', marginBottom: '0.25rem' }}>
+                      {dirDeleteModal.mode === 'ALL_ORG'
+                        ? 'Type DELETE ALL CUSTOMERS to confirm:'
+                        : `Type "${dirDeleteModal.targetCustomer?.name}" to confirm permanent deletion:`}
+                    </label>
+                    <input
+                      type="text"
+                      required
+                      value={dirDeleteModal.confirmText}
+                      onChange={e => setDirDeleteModal(prev => ({ ...prev, confirmText: e.target.value }))}
+                      placeholder={dirDeleteModal.mode === 'ALL_ORG' ? 'DELETE ALL CUSTOMERS' : dirDeleteModal.targetCustomer?.name}
+                    />
+                  </div>
+                )}
+
+                <div>
+                  <label style={{ display: 'block', fontSize: '0.76rem', color: '#94a3b8', marginBottom: '0.25rem' }}>
+                    Reason (recorded in immutable audit history — optional)
+                  </label>
+                  <input
+                    type="text"
+                    value={dirDeleteModal.reason}
+                    onChange={e => setDirDeleteModal(prev => ({ ...prev, reason: e.target.value }))}
+                    placeholder="e.g., Duplicate cleanup or customer request"
+                  />
+                </div>
+
+                <div style={{ display: 'flex', justifyContent: 'flex-end', gap: '0.5rem' }}>
+                  <button type="button" className="btn btn-secondary btn-sm" onClick={() => setDirDeleteModal(prev => ({ ...prev, open: false }))}>
+                    Cancel
+                  </button>
+                  <button
+                    type="submit"
+                    className="btn btn-sm"
+                    disabled={
+                      dirDeleteModal.submitting ||
+                      (dirDeleteModal.mode === 'ALL_ORG' && dirDeleteModal.confirmText.trim().toUpperCase() !== 'DELETE ALL CUSTOMERS')
+                    }
+                    style={{ background: '#dc2626', color: '#fff', border: 'none' }}
+                  >
+                    <Trash2 size={13} /> {dirDeleteModal.submitting ? 'Deleting…' : dirDeleteModal.mode === 'ALL_ORG' ? 'Delete All Customers' : 'Confirm Delete'}
+                  </button>
+                </div>
+              </>
+            )}
+          </form>
+        </div>
+      )}
+
+      {/* ==================== VIEW PURCHASE DETAIL MODAL ==================== */}
+      {viewPurchase && (
+        <div className="c360-modal-backdrop" role="dialog" aria-modal="true" aria-label="Purchase Details" onClick={e => { if (e.target === e.currentTarget) setViewPurchase(null); }}>
+          <div className="c360-modal" style={{ borderColor: 'rgba(56,189,248,0.4)' }}>
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+              <h4 style={{ margin: 0, color: '#fff' }}>Purchase Record Details</h4>
+              <button type="button" className="btn btn-secondary btn-sm" onClick={() => setViewPurchase(null)}><X size={14} /></button>
+            </div>
+            <div style={{ display: 'grid', gridTemplateColumns: 'repeat(2, minmax(0, 1fr))', gap: '0.55rem', fontSize: '0.82rem', color: '#cbd5e1' }}>
+              <div><span style={{ color: '#94a3b8' }}>Customer:</span><br /><strong style={{ color: '#fff' }}>{viewPurchase.customer_name}</strong></div>
+              <div><span style={{ color: '#94a3b8' }}>Amount:</span><br /><strong style={{ color: '#34d399' }}>{viewPurchase.amount !== null ? `${viewPurchase.currency || 'INR'} ${Number(viewPurchase.amount).toLocaleString()}` : '—'}</strong></div>
+              <div><span style={{ color: '#94a3b8' }}>Project / Unit:</span><br /><strong>{viewPurchase.project_name || viewPurchase.project_name_raw || '—'} {viewPurchase.property_number || viewPurchase.property_number_raw ? `· ${viewPurchase.property_number || viewPurchase.property_number_raw}` : ''}</strong></div>
+              <div><span style={{ color: '#94a3b8' }}>Purchase Date:</span><br /><strong>{viewPurchase.purchase_date || '—'}</strong></div>
+              <div><span style={{ color: '#94a3b8' }}>Transaction Status:</span><br /><strong>{viewPurchase.transaction_status}</strong></div>
+              <div><span style={{ color: '#94a3b8' }}>Verification:</span><br /><strong>{viewPurchase.verification_status}</strong></div>
+              <div style={{ gridColumn: '1 / -1' }}><span style={{ color: '#94a3b8' }}>Reference:</span> <strong>{viewPurchase.purchase_reference || '—'}</strong></div>
+              {viewPurchase.notes && <div style={{ gridColumn: '1 / -1' }}><span style={{ color: '#94a3b8' }}>Notes:</span> {viewPurchase.notes}</div>}
+            </div>
+            <div style={{ display: 'flex', justifyContent: 'space-between', flexWrap: 'wrap', gap: '0.5rem' }}>
+              <button
+                type="button"
+                className="btn btn-secondary btn-sm"
+                onClick={() => {
+                  const cid = viewPurchase.customer_id;
+                  setViewPurchase(null);
+                  setSubTab('CUSTOMERS');
+                  void handleOpenProfile(cid);
+                }}
+              >
+                <User size={13} /> View Associated Customer
+              </button>
+              <button type="button" className="btn btn-primary btn-sm" onClick={() => setViewPurchase(null)}>Close</button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* ==================== EDIT PURCHASE MODAL ==================== */}
+      {editPurchaseModal.open && (
+        <div className="c360-modal-backdrop" role="dialog" aria-modal="true" aria-label="Edit Purchase" onClick={e => { if (e.target === e.currentTarget && !editPurchaseModal.submitting) setEditPurchaseModal(prev => ({ ...prev, open: false })); }}>
+          <form className="c360-modal" style={{ borderColor: 'rgba(56,189,248,0.4)' }} onSubmit={handleSaveEditPurchase}>
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+              <h4 style={{ margin: 0, color: '#fff' }}>Edit Purchase Record</h4>
+              <button type="button" className="btn btn-secondary btn-sm" onClick={() => setEditPurchaseModal(prev => ({ ...prev, open: false }))}><X size={14} /></button>
+            </div>
+            {editPurchaseModal.error && <div role="alert" style={{ color: '#fca5a5', fontSize: '0.82rem' }}>{editPurchaseModal.error}</div>}
+            <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(170px, 1fr))', gap: '0.55rem' }}>
+              <div>
+                <label style={{ display: 'block', fontSize: '0.74rem', color: '#94a3b8', marginBottom: 4 }}>Amount (INR)</label>
+                <input type="number" step="0.01" min="0" value={editPurchaseModal.amount} onChange={e => setEditPurchaseModal(prev => ({ ...prev, amount: e.target.value }))} />
+              </div>
+              <div>
+                <label style={{ display: 'block', fontSize: '0.74rem', color: '#94a3b8', marginBottom: 4 }}>Purchase Date</label>
+                <input type="date" value={editPurchaseModal.purchaseDate} onChange={e => setEditPurchaseModal(prev => ({ ...prev, purchaseDate: e.target.value }))} />
+              </div>
+              <div>
+                <label style={{ display: 'block', fontSize: '0.74rem', color: '#94a3b8', marginBottom: 4 }}>Reference #</label>
+                <input type="text" value={editPurchaseModal.purchaseReference} onChange={e => setEditPurchaseModal(prev => ({ ...prev, purchaseReference: e.target.value }))} />
+              </div>
+              <div>
+                <label style={{ display: 'block', fontSize: '0.74rem', color: '#94a3b8', marginBottom: 4 }}>Transaction Status</label>
+                <select value={editPurchaseModal.transactionStatus} onChange={e => setEditPurchaseModal(prev => ({ ...prev, transactionStatus: e.target.value }))}>
+                  {['RECORDED', 'BOOKED', 'AGREEMENT_SIGNED', 'COMPLETED', 'PENDING', 'CONFIRMED', 'CANCELLED'].map(st => (
+                    <option key={st} value={st}>{st}</option>
+                  ))}
+                </select>
+              </div>
+              <div>
+                <label style={{ display: 'block', fontSize: '0.74rem', color: '#94a3b8', marginBottom: 4 }}>Verification Status</label>
+                <select value={editPurchaseModal.verificationStatus} onChange={e => setEditPurchaseModal(prev => ({ ...prev, verificationStatus: e.target.value }))}>
+                  {['UNVERIFIED', 'PENDING_REVIEW', 'VERIFIED', 'DISPUTED'].map(st => (
+                    <option key={st} value={st}>{st}</option>
+                  ))}
+                </select>
+              </div>
+            </div>
+            <div>
+              <label style={{ display: 'block', fontSize: '0.74rem', color: '#94a3b8', marginBottom: 4 }}>Notes</label>
+              <textarea rows={2} value={editPurchaseModal.notes} onChange={e => setEditPurchaseModal(prev => ({ ...prev, notes: e.target.value }))} />
+            </div>
+            <div style={{ display: 'flex', justifyContent: 'flex-end', gap: '0.5rem' }}>
+              <button type="button" className="btn btn-secondary btn-sm" onClick={() => setEditPurchaseModal(prev => ({ ...prev, open: false }))}>Cancel</button>
+              <button type="submit" className="btn btn-primary btn-sm" disabled={editPurchaseModal.submitting}>
+                {editPurchaseModal.submitting ? 'Saving…' : 'Save Changes'}
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
+
+      {/* ==================== DELETE SINGLE PURCHASE MODAL ==================== */}
+      {deletePurchaseModal.open && deletePurchaseModal.purchase && (
+        <div className="c360-modal-backdrop" role="dialog" aria-modal="true" aria-label="Delete Purchase Record" onClick={e => { if (e.target === e.currentTarget && !deletePurchaseModal.submitting) setDeletePurchaseModal(prev => ({ ...prev, open: false })); }}>
+          <form className="c360-modal" onSubmit={handleConfirmDeletePurchase}>
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+              <h4 style={{ margin: 0, color: '#fca5a5', display: 'flex', alignItems: 'center', gap: '0.45rem' }}>
+                <Trash2 size={16} /> Delete Purchase Record
+              </h4>
+              <button type="button" className="btn btn-secondary btn-sm" onClick={() => setDeletePurchaseModal(prev => ({ ...prev, open: false }))}><X size={14} /></button>
+            </div>
+            {deletePurchaseModal.error && <div role="alert" style={{ color: '#fca5a5', fontSize: '0.82rem' }}>{deletePurchaseModal.error}</div>}
+            <div style={{ fontSize: '0.82rem', color: '#cbd5e1', lineHeight: 1.5 }}>
+              Removing purchase for <strong>{deletePurchaseModal.purchase.customer_name || 'this customer'}</strong> (
+              {deletePurchaseModal.purchase.amount !== null ? `${deletePurchaseModal.purchase.currency || 'INR'} ${Number(deletePurchaseModal.purchase.amount).toLocaleString()}` : 'No amount'}).
+              <br />
+              <strong>Customer profiles, projects, bookings, and communication history will remain completely intact.</strong>
+            </div>
+            {isAdmin && (
+              <label style={{ display: 'flex', alignItems: 'center', gap: '0.45rem', fontSize: '0.8rem', color: '#fca5a5', cursor: 'pointer' }}>
+                <input type="checkbox" checked={deletePurchaseModal.permanent} onChange={e => setDeletePurchaseModal(prev => ({ ...prev, permanent: e.target.checked }))} />
+                Permanently delete (blocked automatically if verified/contractual financial retention applies)
+              </label>
+            )}
+            <input
+              type="text"
+              value={deletePurchaseModal.reason}
+              onChange={e => setDeletePurchaseModal(prev => ({ ...prev, reason: e.target.value }))}
+              placeholder="Reason for deletion (optional, audited)"
+            />
+            <div style={{ display: 'flex', justifyContent: 'flex-end', gap: '0.5rem' }}>
+              <button type="button" className="btn btn-secondary btn-sm" onClick={() => setDeletePurchaseModal(prev => ({ ...prev, open: false }))}>Cancel</button>
+              <button type="submit" className="btn btn-sm" disabled={deletePurchaseModal.submitting} style={{ background: '#dc2626', color: '#fff', border: 'none' }}>
+                {deletePurchaseModal.submitting ? 'Removing…' : 'Delete Purchase'}
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
+
+      {/* ==================== CLEAR CUSTOMER / ORG PURCHASE HISTORY MODAL ==================== */}
+      {clearPurchasesModal.open && (
+        <div className="c360-modal-backdrop" role="dialog" aria-modal="true" aria-label="Clear Purchase History" onClick={e => { if (e.target === e.currentTarget && !clearPurchasesModal.submitting) setClearPurchasesModal(prev => ({ ...prev, open: false })); }}>
+          <form className="c360-modal" onSubmit={handleConfirmClearPurchases}>
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+              <h4 style={{ margin: 0, color: '#fca5a5', display: 'flex', alignItems: 'center', gap: '0.45rem' }}>
+                <AlertTriangle size={17} />
+                {clearPurchasesModal.scope === 'CUSTOMER'
+                  ? `Clear Purchase History — ${clearPurchasesModal.customerName || 'Customer'}`
+                  : 'Clear All Organization Purchase History'}
+              </h4>
+              <button type="button" className="btn btn-secondary btn-sm" onClick={() => setClearPurchasesModal(prev => ({ ...prev, open: false }))}><X size={14} /></button>
+            </div>
+            {clearPurchasesModal.loading ? (
+              <div style={{ fontSize: '0.84rem', color: '#94a3b8' }}>Checking purchase records and financial retention safeguards…</div>
+            ) : (
+              <>
+                {clearPurchasesModal.error && <div role="alert" style={{ color: '#fca5a5', fontSize: '0.82rem' }}>{clearPurchasesModal.error}</div>}
+                {clearPurchasesModal.preview && (
+                  <div style={{ display: 'grid', gridTemplateColumns: 'repeat(2, minmax(0, 1fr))', gap: '0.45rem', fontSize: '0.8rem', color: '#cbd5e1' }}>
+                    <div style={{ padding: '0.45rem 0.65rem', borderRadius: 8, background: '#0f172a' }}>Purchases Affected: <strong>{clearPurchasesModal.preview.totalMatched}</strong></div>
+                    <div style={{ padding: '0.45rem 0.65rem', borderRadius: 8, background: '#0f172a' }}>Total Value: <strong>INR {Number(clearPurchasesModal.preview.totalAmount || 0).toLocaleString()}</strong></div>
+                    <div style={{ padding: '0.45rem 0.65rem', borderRadius: 8, background: '#0f172a' }}>Retention Protected: <strong>{clearPurchasesModal.preview.protectedFinancialCount}</strong></div>
+                    <div style={{ padding: '0.45rem 0.65rem', borderRadius: 8, background: '#0f172a' }}>Recoverable: <strong>{clearPurchasesModal.preview.restorable ? `Yes (${clearPurchasesModal.preview.recoveryWindowDays}d)` : 'No'}</strong></div>
+                  </div>
+                )}
+                <div style={{ fontSize: '0.8rem', color: '#86efac', padding: '0.6rem 0.75rem', borderRadius: 8, background: 'rgba(16,185,129,0.10)', border: '1px solid rgba(16,185,129,0.32)' }}>
+                  {clearPurchasesModal.preview?.zeroCustomerImpactNote || 'Customer profiles, projects, bookings, and communication history will NOT be deleted.'}
+                </div>
+                {(clearPurchasesModal.preview?.warnings || []).map((w: string, i: number) => (
+                  <div key={i} style={{ fontSize: '0.78rem', color: '#fde68a' }}>• {w}</div>
+                ))}
+                {clearPurchasesModal.scope === 'ORGANIZATION' && (
+                  <div>
+                    <label style={{ display: 'block', fontSize: '0.78rem', fontWeight: 600, color: '#fca5a5', marginBottom: '0.25rem' }}>
+                      Type CLEAR PURCHASE HISTORY to confirm:
+                    </label>
+                    <input
+                      type="text"
+                      required
+                      value={clearPurchasesModal.confirmPhrase}
+                      onChange={e => setClearPurchasesModal(prev => ({ ...prev, confirmPhrase: e.target.value }))}
+                      placeholder="CLEAR PURCHASE HISTORY"
+                    />
+                  </div>
+                )}
+                <input
+                  type="text"
+                  value={clearPurchasesModal.reason}
+                  onChange={e => setClearPurchasesModal(prev => ({ ...prev, reason: e.target.value }))}
+                  placeholder="Reason (recorded in immutable audit history — optional)"
+                />
+                <div style={{ display: 'flex', justifyContent: 'flex-end', gap: '0.5rem' }}>
+                  <button type="button" className="btn btn-secondary btn-sm" onClick={() => setClearPurchasesModal(prev => ({ ...prev, open: false }))}>Cancel</button>
+                  <button
+                    type="submit"
+                    className="btn btn-sm"
+                    disabled={
+                      clearPurchasesModal.submitting ||
+                      (clearPurchasesModal.preview?.totalMatched || 0) === 0 ||
+                      (clearPurchasesModal.scope === 'ORGANIZATION' && clearPurchasesModal.confirmPhrase.trim().toUpperCase() !== 'CLEAR PURCHASE HISTORY')
+                    }
+                    style={{ background: '#dc2626', color: '#fff', border: 'none' }}
+                  >
+                    <Trash2 size={13} /> {clearPurchasesModal.submitting ? 'Clearing…' : 'Confirm Clear Purchase History'}
+                  </button>
+                </div>
+              </>
+            )}
+          </form>
         </div>
       )}
     </div>

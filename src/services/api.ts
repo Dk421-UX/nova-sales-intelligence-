@@ -1554,15 +1554,134 @@ export const api = {
     );
   },
 
-  async listPurchases(filters?: { customerId?: string; projectId?: string }) {
+  async listPurchases(filters?: { customerId?: string; projectId?: string; search?: string; includeArchived?: boolean; limit?: number; offset?: number }) {
     const params = new URLSearchParams();
     if (filters?.customerId) params.set('customerId', filters.customerId);
     if (filters?.projectId) params.set('projectId', filters.projectId);
+    if (filters?.search) params.set('search', filters.search);
+    if (filters?.includeArchived) params.set('includeArchived', 'true');
+    if (typeof filters?.limit === 'number') params.set('limit', String(filters.limit));
+    if (typeof filters?.offset === 'number') params.set('offset', String(filters.offset));
     const qs = params.toString();
-    return request<{ success: boolean; purchases: any[] }>(
+    return request<{
+      success: boolean;
+      purchases: any[];
+      summary?: { totalCount: number; totalAmount: number; verifiedCount: number; archivedCount: number };
+    }>(
       `/crm/customers/purchases/ledger${qs ? `?${qs}` : ''}`,
       { headers: getCrmHeaders() },
       'Failed to load purchase ledger'
+    );
+  },
+
+  async updatePurchase(purchaseId: string, payload: Record<string, unknown>) {
+    return request<{ success: boolean; purchase: any }>(
+      `/crm/customers/purchases/${encodeURIComponent(purchaseId)}`,
+      {
+        method: 'PATCH',
+        headers: getCrmHeaders({ 'Content-Type': 'application/json' }),
+        body: JSON.stringify(payload),
+      },
+      'Failed to update purchase record'
+    );
+  },
+
+  async deletePurchase(purchaseId: string, payload: { permanent?: boolean; reason?: string | null } = {}) {
+    return request<{
+      success: boolean;
+      purchaseId: string;
+      customerId: string;
+      mode: 'ARCHIVED_SOFT_DELETE' | 'PERMANENT_DELETE';
+      restorable: boolean;
+      recoveryWindowDays: number;
+      auditLogId: string;
+    }>(
+      `/crm/customers/purchases/${encodeURIComponent(purchaseId)}`,
+      {
+        method: 'DELETE',
+        headers: getCrmHeaders({ 'Content-Type': 'application/json' }),
+        body: JSON.stringify(payload),
+      },
+      'Failed to delete purchase record'
+    );
+  },
+
+  async previewClearOrganizationPurchases(permanent = false) {
+    return request<{ success: boolean; preview: any }>(
+      '/crm/customers/purchases/clear-preview',
+      {
+        method: 'POST',
+        headers: getCrmHeaders({ 'Content-Type': 'application/json' }),
+        body: JSON.stringify({ permanent }),
+      },
+      'Failed to preview organization purchase history clearing'
+    );
+  },
+
+  async clearOrganizationPurchases(payload: {
+    permanent?: boolean;
+    confirmPermanent?: boolean;
+    confirmationPhrase?: string;
+    reason?: string;
+    idempotencyKey?: string;
+  }) {
+    return request<{
+      success: boolean;
+      clearedCount: number;
+      archivedForComplianceCount: number;
+      restorable: boolean;
+      recoveryWindowDays: number;
+      jobId: string;
+      auditLogId: string;
+    }>(
+      '/crm/customers/purchases/clear',
+      {
+        method: 'POST',
+        headers: getCrmHeaders({
+          'Content-Type': 'application/json',
+          ...(payload.idempotencyKey ? { 'X-Idempotency-Key': payload.idempotencyKey } : {}),
+        }),
+        body: JSON.stringify(payload),
+      },
+      'Failed to clear organization purchase history'
+    );
+  },
+
+  async previewClearCustomerPurchases(customerId: string, permanent = false) {
+    return request<{ success: boolean; preview: any }>(
+      `/crm/customers/${encodeURIComponent(customerId)}/purchases/clear-preview`,
+      {
+        method: 'POST',
+        headers: getCrmHeaders({ 'Content-Type': 'application/json' }),
+        body: JSON.stringify({ permanent }),
+      },
+      'Failed to preview customer purchase history clearing'
+    );
+  },
+
+  async clearCustomerPurchases(
+    customerId: string,
+    payload: { permanent?: boolean; confirmPermanent?: boolean; reason?: string; idempotencyKey?: string } = {}
+  ) {
+    return request<{
+      success: boolean;
+      clearedCount: number;
+      archivedForComplianceCount: number;
+      restorable: boolean;
+      recoveryWindowDays: number;
+      jobId: string;
+      auditLogId: string;
+    }>(
+      `/crm/customers/${encodeURIComponent(customerId)}/purchases/clear`,
+      {
+        method: 'POST',
+        headers: getCrmHeaders({
+          'Content-Type': 'application/json',
+          ...(payload.idempotencyKey ? { 'X-Idempotency-Key': payload.idempotencyKey } : {}),
+        }),
+        body: JSON.stringify(payload),
+      },
+      'Failed to clear customer purchase history'
     );
   },
 
@@ -5090,6 +5209,7 @@ export const api = {
     confirmPermanent?: boolean;
     confirmationPhrase?: string;
     idempotencyKey?: string;
+    asyncIfLarge?: boolean;
   }) {
     return request<{
       success: boolean;
@@ -5106,6 +5226,76 @@ export const api = {
       '/crm/data-management/execute',
       { method: 'POST', headers: getCrmHeaders({ 'Content-Type': 'application/json' }), body: JSON.stringify(payload) },
       'Unable to execute data management action.'
+    );
+  },
+  async getDataManagementJob(jobId: string) {
+    return request<{ success: boolean; job: any }>(
+      `/crm/data-management/jobs/${encodeURIComponent(jobId)}`,
+      { headers: getCrmHeaders() },
+      'Unable to load data management job progress.'
+    );
+  },
+  async previewInstantCustomerUpdate(payload: {
+    title: string;
+    message: string;
+    category?: string;
+    imageUrl?: string | null;
+    audienceRule: string;
+    targetCustomerId?: string | null;
+    targetCustomerIds?: string[];
+    targetSegmentId?: string | null;
+    targetProjectId?: string | null;
+    destinationUrl?: string | null;
+    channels?: string[];
+  }) {
+    return request<{ success: boolean; preview: any }>(
+      '/crm/updates/instant-preview',
+      { method: 'POST', headers: getCrmHeaders({ 'Content-Type': 'application/json' }), body: JSON.stringify(payload) },
+      'Unable to preview recipients.'
+    );
+  },
+  async sendInstantCustomerUpdate(payload: {
+    title: string;
+    message: string;
+    category?: string;
+    priority?: 'NORMAL' | 'HIGH' | 'URGENT';
+    imageUrl?: string | null;
+    destinationUrl?: string | null;
+    audienceRule: string;
+    targetCustomerId?: string | null;
+    targetCustomerIds?: string[];
+    targetSegmentId?: string | null;
+    targetProjectId?: string | null;
+    channels?: string[];
+    idempotencyKey?: string;
+  }) {
+    return request<{
+      success: boolean;
+      deliveryId: string;
+      updateId: string;
+      status: string;
+      materializationStatus: string;
+      recipientsSelected: number;
+      webPushQueued?: number;
+      queuedForBackgroundProcessing: boolean;
+    }>(
+      '/crm/updates/instant-send',
+      {
+        method: 'POST',
+        headers: getCrmHeaders({
+          'Content-Type': 'application/json',
+          ...(payload.idempotencyKey ? { 'X-Idempotency-Key': payload.idempotencyKey } : {}),
+        }),
+        body: JSON.stringify(payload),
+      },
+      'Unable to send customer update.'
+    );
+  },
+  async listInstantCustomerUpdates(limit = 20) {
+    return request<{ success: boolean; updates: any[] }>(
+      `/crm/updates/instant-history?limit=${limit}`,
+      { headers: getCrmHeaders() },
+      'Unable to load recent sent updates.'
     );
   },
   async listDataManagementJobs(limit = 30) {

@@ -1,9 +1,10 @@
 import React, { lazy, useEffect, useState } from 'react';
-import { CalendarClock, Receipt, Send, TrendingUp, Users } from 'lucide-react';
+import { Bell, CalendarClock, Receipt, Send, TrendingUp, Users } from 'lucide-react';
 import { Project } from '../../types/models.ts';
 import { api } from '../../services/api.ts';
 import { LazyBoundary } from './LazyBoundary.tsx';
 import { CustomerMasterWorkspace } from './CustomerMasterWorkspace.tsx';
+import { InstantSendUpdateInitialTarget, InstantSendUpdateModal } from './InstantSendUpdateModal.tsx';
 
 const CustomerFollowupsPanel = lazy(() =>
   import('./CustomerFollowupsPanel.tsx').then(m => ({ default: m.CustomerFollowupsPanel }))
@@ -24,6 +25,8 @@ interface CustomersHubWorkspaceProps {
   projects: Project[];
   initialTab?: CustomersHubTab;
   propertiesEnabled?: boolean;
+  isAdmin?: boolean;
+  onDataMutated?: () => void;
   onFindMatchingProperties?: (customerId: string) => void;
   onOpenCampaigns?: () => void;
   onAskAi?: (
@@ -38,6 +41,8 @@ export const CustomersHubWorkspace: React.FC<CustomersHubWorkspaceProps> = ({
   projects,
   initialTab = 'DIRECTORY',
   propertiesEnabled = false,
+  isAdmin = false,
+  onDataMutated,
   onFindMatchingProperties,
   onOpenCampaigns,
   onAskAi,
@@ -48,6 +53,23 @@ export const CustomersHubWorkspace: React.FC<CustomersHubWorkspaceProps> = ({
   const [commChannel, setCommChannel] = useState<'WHATSAPP_MESSENGER' | 'WHATSAPP_CLOUD_API' | 'SMS' | 'EMAIL'>('WHATSAPP_MESSENGER');
   const [hubMutationVersion, setHubMutationVersion] = useState(0);
   const [intelMetrics, setIntelMetrics] = useState<any | null>(null);
+  const [hubSavedSegments, setHubSavedSegments] = useState<any[]>([]);
+  const [cohortInstantModal, setCohortInstantModal] = useState<{
+    open: boolean;
+    target: InstantSendUpdateInitialTarget;
+  }>({ open: false, target: { mode: 'ALL_ELIGIBLE' } });
+
+  const handleWorkspaceMutated = () => {
+    setHubMutationVersion(v => v + 1);
+    onDataMutated?.();
+  };
+
+  useEffect(() => {
+    api
+      .listCustomerSegments()
+      .then(r => setHubSavedSegments(r.segments || []))
+      .catch(() => setHubSavedSegments([]));
+  }, [organizationId, dataVersion, hubMutationVersion]);
 
   useEffect(() => {
     setTab(initialTab);
@@ -84,14 +106,14 @@ export const CustomersHubWorkspace: React.FC<CustomersHubWorkspaceProps> = ({
             }}
           >
           {[
-            { label: 'Total Customers', value: intelMetrics.totalCustomers },
-            { label: 'Recent Buyers', value: intelMetrics.recentBuyers },
-            { label: 'Existing Buyers', value: intelMetrics.existingBuyers },
-            { label: 'Long-Term Buyers', value: intelMetrics.longTermBuyers },
-            { label: 'Repeat Buyers', value: intelMetrics.repeatBuyers },
-            { label: 'Important Relations', value: intelMetrics.importantRelationships },
-            { label: 'Follow-ups Due', value: intelMetrics.requiringFollowup },
-            { label: 'No Interaction', value: intelMetrics.noRecordedInteraction },
+            { label: 'Total Customers', value: intelMetrics.totalCustomers, segmentRule: 'ALL_ELIGIBLE' as string | null },
+            { label: 'Recent Buyers', value: intelMetrics.recentBuyers, segmentRule: 'EXISTING_BUYERS' as string | null },
+            { label: 'Existing Buyers', value: intelMetrics.existingBuyers, segmentRule: 'EXISTING_BUYERS' as string | null },
+            { label: 'Long-Term Buyers', value: intelMetrics.longTermBuyers, segmentRule: 'LONG_TERM_BUYERS' as string | null },
+            { label: 'Repeat Buyers', value: intelMetrics.repeatBuyers, segmentRule: 'REPEAT_BUYERS' as string | null },
+            { label: 'Important Relations', value: intelMetrics.importantRelationships, segmentRule: 'IMPORTANT_RELATIONS' as string | null },
+            { label: 'Follow-ups Due', value: intelMetrics.requiringFollowup, segmentRule: 'FOLLOWUPS_DUE' as string | null },
+            { label: 'No Interaction', value: intelMetrics.noRecordedInteraction, segmentRule: 'NO_INTERACTION' as string | null },
             ].map(card => (
             <div
               key={card.label}
@@ -101,13 +123,50 @@ export const CustomersHubWorkspace: React.FC<CustomersHubWorkspaceProps> = ({
                 borderRadius: 'var(--radius-sm)',
                 padding: '0.45rem 0.6rem',
                 minWidth: 0,
+                display: 'flex',
+                flexDirection: 'column',
+                justifyContent: 'space-between',
+                gap: '0.25rem',
               }}
             >
               <div style={{ fontSize: '0.68rem', color: 'var(--text-muted)', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>
                 {card.label}
               </div>
-              <div style={{ fontSize: '1.05rem', fontWeight: 700, color: '#fff', marginTop: '0.1rem' }}>
-                {card.value}
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '0.35rem' }}>
+                <div style={{ fontSize: '1.05rem', fontWeight: 700, color: '#fff' }}>
+                  {card.value}
+                </div>
+                {card.segmentRule && Number(card.value || 0) > 0 && (
+                  <button
+                    type="button"
+                    title={`Send instant update to ${card.label}`}
+                    onClick={() =>
+                      setCohortInstantModal({
+                        open: true,
+                        target:
+                          card.segmentRule === 'ALL_ELIGIBLE'
+                            ? { mode: 'ALL_ELIGIBLE' }
+                            : { mode: 'SEGMENT', dynamicSegmentRule: card.segmentRule, segmentLabel: card.label },
+                      })
+                    }
+                    style={{
+                      background: 'rgba(56,189,248,0.12)',
+                      border: '1px solid rgba(56,189,248,0.32)',
+                      color: '#7dd3fc',
+                      borderRadius: 6,
+                      padding: '0.14rem 0.35rem',
+                      fontSize: '0.66rem',
+                      fontWeight: 600,
+                      cursor: 'pointer',
+                      display: 'inline-flex',
+                      alignItems: 'center',
+                      gap: '0.2rem',
+                      flexShrink: 0,
+                    }}
+                  >
+                    <Bell size={10} /> Notify
+                  </button>
+                )}
               </div>
             </div>
             ))}
@@ -153,6 +212,7 @@ export const CustomersHubWorkspace: React.FC<CustomersHubWorkspaceProps> = ({
           initialSubTab="CUSTOMERS"
           embeddedInHub
           propertiesEnabled={propertiesEnabled}
+          isAdmin={isAdmin}
           initialCustomerId={pendingCustomerId}
           onInitialCustomerConsumed={() => setPendingCustomerId(null)}
           onFindMatchingProperties={onFindMatchingProperties}
@@ -162,7 +222,7 @@ export const CustomersHubWorkspace: React.FC<CustomersHubWorkspaceProps> = ({
             if (ch) setCommChannel(ch);
             setTab('COMMUNICATION_CENTER');
           }}
-          onCustomersMutated={() => setHubMutationVersion(v => v + 1)}
+          onCustomersMutated={handleWorkspaceMutated}
           onAskAi={onAskAi}
         />
       )}
@@ -204,6 +264,8 @@ export const CustomersHubWorkspace: React.FC<CustomersHubWorkspaceProps> = ({
           initialSubTab="PURCHASES"
           embeddedInHub
           propertiesEnabled={propertiesEnabled}
+          isAdmin={isAdmin}
+          onCustomersMutated={handleWorkspaceMutated}
         />
       )}
 
@@ -216,6 +278,13 @@ export const CustomersHubWorkspace: React.FC<CustomersHubWorkspaceProps> = ({
           />
         </LazyBoundary>
       )}
+
+      <InstantSendUpdateModal
+        open={cohortInstantModal.open}
+        onClose={() => setCohortInstantModal(prev => ({ ...prev, open: false }))}
+        initialTarget={cohortInstantModal.target}
+        savedSegments={hubSavedSegments}
+      />
     </div>
   );
 };

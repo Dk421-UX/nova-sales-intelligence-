@@ -1,6 +1,7 @@
 import React, { useEffect, useRef, useState } from 'react';
 import {
   Activity,
+  Bell,
   CalendarClock,
   CheckCircle2,
   Filter,
@@ -14,6 +15,11 @@ import {
 } from 'lucide-react';
 import { api } from '../../services/api.ts';
 import { QuantityStepper } from '../common/QuantityStepper.tsx';
+import {
+  BUILTIN_DYNAMIC_SEGMENTS,
+  InstantSendUpdateInitialTarget,
+  InstantSendUpdateModal,
+} from './InstantSendUpdateModal.tsx';
 
 type RetentionSubTab = 'overview' | 'attention' | 'explainable' | 'automations' | 'insights' | 'segments' | 'followups' | 'activities';
 
@@ -62,7 +68,12 @@ export const CustomerRetentionWorkspace: React.FC<{ organizationId: string; data
   const [segValue, setSegValue] = useState('');
   const [segConditions, setSegConditions] = useState<any[]>([]);
   const [segPreview, setSegPreview] = useState<any | null>(null);
-  const [activeSegmentMembers, setActiveSegmentMembers] = useState<{ name: string; members: any[] } | null>(null);
+  const [activeSegmentMembers, setActiveSegmentMembers] = useState<{ id: string; name: string; members: any[] } | null>(null);
+  const [intelCohortCounts, setIntelCohortCounts] = useState<any | null>(null);
+  const [segmentUpdateModal, setSegmentUpdateModal] = useState<{
+    open: boolean;
+    target: InstantSendUpdateInitialTarget;
+  }>({ open: false, target: { mode: 'SEGMENT', dynamicSegmentRule: 'EXISTING_BUYERS' } });
 
   // Follow-up form state
   const [fupCustomerId, setFupCustomerId] = useState('');
@@ -111,6 +122,10 @@ export const CustomerRetentionWorkspace: React.FC<{ organizationId: string; data
         api.getEngagementSummary({ limit: 25 }).catch(() => ({ summary: null })),
         api.listRetentionAutomations().catch(() => ({ automations: [] })),
       ]);
+      api
+        .getCustomerIntelligenceSummary()
+        .then(r => setIntelCohortCounts(r?.metrics || null))
+        .catch(() => setIntelCohortCounts(null));
       if (requestVersion !== loadRequestRef.current) return;
       setDashboard(dashRes.dashboard);
       setPhase2Summary(p2SumRes.summary || null);
@@ -221,7 +236,7 @@ export const CustomerRetentionWorkspace: React.FC<{ organizationId: string; data
     setError(null);
     try {
       const res = await api.getSegmentMembers(seg.id);
-      setActiveSegmentMembers({ name: seg.name, members: res.members || [] });
+      setActiveSegmentMembers({ id: seg.id, name: seg.name, members: res.members || [] });
     } catch (err: any) {
       setError(err?.message || 'Unable to load segment members.');
     }
@@ -752,6 +767,57 @@ export const CustomerRetentionWorkspace: React.FC<{ organizationId: string; data
                 )}
               </form>
 
+              {/* Built-in Dynamic Customer Segments — Direct Instant Update */}
+              <div className="card" style={{ padding: '1.1rem 1.25rem', display: 'flex', flexDirection: 'column', gap: '0.75rem' }}>
+                <div>
+                  <h3 style={{ margin: 0, fontSize: '1rem', color: '#f8fafc', display: 'flex', alignItems: 'center', gap: '0.45rem' }}>
+                    <Bell size={16} color="#38bdf8" /> Smart Dynamic Segments — Send Update Directly
+                  </h3>
+                  <p style={{ margin: '0.2rem 0 0', fontSize: '0.8rem', color: '#94a3b8' }}>
+                    Pick any live customer segment to send an instant personalized update without opening Campaign Management.
+                  </p>
+                </div>
+                <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(220px, 1fr))', gap: '0.65rem' }}>
+                  {BUILTIN_DYNAMIC_SEGMENTS.map(seg => {
+                    const countMap: Record<string, number | undefined> = {
+                      EXISTING_BUYERS: intelCohortCounts?.existingBuyers,
+                      REPEAT_BUYERS: intelCohortCounts?.repeatBuyers,
+                      LONG_TERM_BUYERS: intelCohortCounts?.longTermBuyers,
+                      IMPORTANT_RELATIONS: intelCohortCounts?.importantRelationships,
+                      FOLLOWUPS_DUE: intelCohortCounts?.requiringFollowup,
+                      NO_INTERACTION: intelCohortCounts?.noRecordedInteraction,
+                    };
+                    const liveCount = countMap[seg.rule];
+                    return (
+                      <div key={seg.rule} style={{ padding: '0.85rem 0.95rem', borderRadius: 10, background: 'rgba(15,23,42,0.58)', border: '1px solid var(--border-subtle)', display: 'flex', flexDirection: 'column', justifyContent: 'space-between', gap: '0.5rem' }}>
+                        <div>
+                          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '0.45rem' }}>
+                            <strong style={{ color: '#f8fafc', fontSize: '0.9rem' }}>{seg.label}</strong>
+                            {typeof liveCount === 'number' && (
+                              <span style={{ fontSize: '0.75rem', fontWeight: 700, color: '#38bdf8' }}>{liveCount} customer(s)</span>
+                            )}
+                          </div>
+                          <div style={{ fontSize: '0.76rem', color: '#94a3b8', marginTop: 3 }}>{seg.description}</div>
+                        </div>
+                        <button
+                          type="button"
+                          className="btn btn-primary btn-sm"
+                          style={{ alignSelf: 'flex-start' }}
+                          onClick={() =>
+                            setSegmentUpdateModal({
+                              open: true,
+                              target: { mode: 'SEGMENT', dynamicSegmentRule: seg.rule, segmentLabel: seg.label },
+                            })
+                          }
+                        >
+                          <Bell size={13} /> Send Update
+                        </button>
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
+
               {/* Saved Segments List */}
               <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(260px, 1fr))', gap: '0.85rem' }}>
                 {segments.map(seg => (
@@ -761,11 +827,23 @@ export const CustomerRetentionWorkspace: React.FC<{ organizationId: string; data
                       <span style={{ fontSize: '0.78rem', color: '#38bdf8', fontWeight: 600 }}>{seg.last_member_count} customer(s)</span>
                     </div>
                     {seg.description && <div style={{ fontSize: '0.8rem', color: '#94a3b8' }}>{seg.description}</div>}
-                    <div style={{ display: 'flex', gap: '0.45rem', marginTop: '0.35rem' }}>
-                      <button className="btn btn-secondary btn-sm" onClick={() => handleViewSegmentMembers(seg)}>
+                    <div style={{ display: 'flex', gap: '0.45rem', marginTop: '0.35rem', flexWrap: 'wrap' }}>
+                      <button
+                        type="button"
+                        className="btn btn-primary btn-sm"
+                        onClick={() =>
+                          setSegmentUpdateModal({
+                            open: true,
+                            target: { mode: 'SEGMENT', savedSegmentId: seg.id, segmentLabel: seg.name },
+                          })
+                        }
+                      >
+                        <Bell size={13} /> Send Update
+                      </button>
+                      <button type="button" className="btn btn-secondary btn-sm" onClick={() => handleViewSegmentMembers(seg)}>
                         <Users size={13} /> View Members
                       </button>
-                      <button className="btn btn-secondary btn-sm" onClick={() => api.deleteCustomerSegment(seg.id).then(() => loadAll())}>
+                      <button type="button" className="btn btn-secondary btn-sm" onClick={() => api.deleteCustomerSegment(seg.id).then(() => loadAll())}>
                         <Trash2 size={13} />
                       </button>
                     </div>
@@ -775,9 +853,23 @@ export const CustomerRetentionWorkspace: React.FC<{ organizationId: string; data
 
               {activeSegmentMembers && (
                 <div className="card" style={{ padding: '1.15rem 1.3rem' }}>
-                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '0.75rem' }}>
+                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '0.5rem', marginBottom: '0.75rem' }}>
                     <h4 style={{ margin: 0, color: '#f8fafc' }}>Segment Members — {activeSegmentMembers.name} ({activeSegmentMembers.members.length})</h4>
-                    <button className="btn btn-secondary btn-sm" onClick={() => setActiveSegmentMembers(null)}>Close</button>
+                    <div style={{ display: 'flex', gap: '0.45rem' }}>
+                      <button
+                        type="button"
+                        className="btn btn-primary btn-sm"
+                        onClick={() =>
+                          setSegmentUpdateModal({
+                            open: true,
+                            target: { mode: 'SEGMENT', savedSegmentId: activeSegmentMembers.id, segmentLabel: activeSegmentMembers.name },
+                          })
+                        }
+                      >
+                        <Bell size={13} /> Send Update to Segment ({activeSegmentMembers.members.length})
+                      </button>
+                      <button type="button" className="btn btn-secondary btn-sm" onClick={() => setActiveSegmentMembers(null)}>Close</button>
+                    </div>
                   </div>
                   <div className="saas-table-wrap">
                     <table className="inventory-table" style={{ width: '100%' }}>
@@ -1096,6 +1188,16 @@ export const CustomerRetentionWorkspace: React.FC<{ organizationId: string; data
           )}
         </>
       )}
+
+      <InstantSendUpdateModal
+        open={segmentUpdateModal.open}
+        onClose={() => setSegmentUpdateModal(prev => ({ ...prev, open: false }))}
+        initialTarget={segmentUpdateModal.target}
+        savedSegments={segments}
+        onSent={res => {
+          setNotice(`Instant segment update queued for ${res.recipientsSelected.toLocaleString()} customer(s) (ID: ${res.updateId}).`);
+        }}
+      />
     </div>
   );
 };

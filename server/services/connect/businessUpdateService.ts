@@ -86,6 +86,7 @@ export interface BusinessUpdateRecord {
   message: string;
   category: BusinessUpdateCategory;
   priority: 'NORMAL' | 'HIGH' | 'URGENT';
+  updateSource: 'CAMPAIGN' | 'INSTANT_UPDATE';
   actionLabel: string | null;
   iconUrl: string | null;
   imageUrl: string | null;
@@ -161,6 +162,8 @@ function mapUpdateRow(r: any): BusinessUpdateRecord {
         : 'NORMAL';
   const priority: 'NORMAL' | 'HIGH' | 'URGENT' =
     rawPriority === 'URGENT' || rawPriority === 'HIGH' ? (rawPriority as 'HIGH' | 'URGENT') : 'NORMAL';
+  const rawSource = String(r.update_source || bulkCfg.updateSource || 'CAMPAIGN').toUpperCase();
+  const updateSource: 'CAMPAIGN' | 'INSTANT_UPDATE' = rawSource === 'INSTANT_UPDATE' ? 'INSTANT_UPDATE' : 'CAMPAIGN';
   return {
     id: String(r.id),
     organizationId: String(r.organization_id),
@@ -169,6 +172,7 @@ function mapUpdateRow(r: any): BusinessUpdateRecord {
     message: String(r.message),
     category: (r.category || 'ANNOUNCEMENT') as BusinessUpdateCategory,
     priority,
+    updateSource,
     actionLabel: r.action_label ? String(r.action_label) : typeof bulkCfg.actionLabel === 'string' ? bulkCfg.actionLabel : null,
     iconUrl: r.icon_url ? String(r.icon_url) : typeof bulkCfg.iconUrl === 'string' ? bulkCfg.iconUrl : null,
     imageUrl: r.image_url ?? null,
@@ -838,6 +842,8 @@ export const businessUpdateService = {
     const cleanCampaignName = input.campaignName ? String(input.campaignName).trim().slice(0, 160) : null;
     const cleanPriority: 'NORMAL' | 'HIGH' | 'URGENT' =
       input.priority === 'URGENT' || input.priority === 'HIGH' ? input.priority : 'NORMAL';
+    const cleanUpdateSource: 'CAMPAIGN' | 'INSTANT_UPDATE' =
+      (input as any).updateSource === 'INSTANT_UPDATE' ? 'INSTANT_UPDATE' : 'CAMPAIGN';
     const cleanActionLabel = input.actionLabel ? String(input.actionLabel).trim().slice(0, 48) : null;
     const safeIconUrl = input.iconUrl && String(input.iconUrl).trim() ? sanitizePublicNotificationIconUrl(input.iconUrl) : null;
     // Persist non-breaking Phase 6/7 bulk-execution config inside recall_policy_json metadata (schema-compatible pre/post 0048)
@@ -849,6 +855,7 @@ export const businessUpdateService = {
       input.concurrency ||
       cleanCampaignName ||
       cleanPriority !== 'NORMAL' ||
+      cleanUpdateSource === 'INSTANT_UPDATE' ||
       cleanActionLabel ||
       safeIconUrl
         ? {
@@ -859,6 +866,7 @@ export const businessUpdateService = {
               concurrency: configuredConcurrency,
               ...(cleanCampaignName ? { campaignName: cleanCampaignName } : {}),
               priority: cleanPriority,
+              updateSource: cleanUpdateSource,
               ...(cleanActionLabel ? { actionLabel: cleanActionLabel } : {}),
               ...(safeIconUrl ? { iconUrl: safeIconUrl } : {}),
             },
@@ -924,17 +932,17 @@ export const businessUpdateService = {
           await db.query(`SAVEPOINT sp_bupd_create_s48`);
           res = await db.query(
             `INSERT INTO business_updates (
-               id, organization_id, campaign_name, title, message, category, priority, action_label, icon_url,
+               id, organization_id, campaign_name, title, message, category, priority, update_source, action_label, icon_url,
                image_url, attachment_url, attachment_name,
                audience_rule, target_customer_id, target_customer_ids_json, target_segment_id,
                target_project_id, target_location, routing_mode, destination_url, channels_json,
                template_id, status, scheduled_at, expires_at, recall_policy_json, created_by, created_at, updated_at
              ) VALUES (
-               $1, $2::uuid, $3, $4, $5, $6, $7, $8, $9,
-               $10, $11, $12,
-               $13, $14, $15::jsonb, $16,
-               $17, $18, $19, $20, $21::jsonb,
-               $22, $23, $24::timestamptz, $25::timestamptz, $26::jsonb, $27, $28::timestamptz, $28::timestamptz
+               $1, $2::uuid, $3, $4, $5, $6, $7, $8, $9, $10,
+               $11, $12, $13,
+               $14, $15, $16::jsonb, $17,
+               $18, $19, $20, $21, $22::jsonb,
+               $23, $24, $25::timestamptz, $26::timestamptz, $27::jsonb, $28, $29::timestamptz, $29::timestamptz
              )
              ON CONFLICT (id) DO NOTHING
              RETURNING *`,
@@ -946,6 +954,7 @@ export const businessUpdateService = {
               input.message.trim().slice(0, 4000),
               input.category || 'ANNOUNCEMENT',
               cleanPriority,
+              cleanUpdateSource,
               cleanActionLabel,
               safeIconUrl,
               safeImageUrl,
@@ -1126,12 +1135,12 @@ export const businessUpdateService = {
 
     db.prepare(
       `INSERT INTO business_updates (
-         id, organization_id, campaign_name, title, message, category, priority, action_label, icon_url,
+         id, organization_id, campaign_name, title, message, category, priority, update_source, action_label, icon_url,
          image_url, attachment_url, attachment_name,
          audience_rule, target_customer_id, target_customer_ids_json, target_segment_id,
          target_project_id, target_location, routing_mode, destination_url, channels_json,
          template_id, status, scheduled_at, expires_at, recall_policy_json, created_by, created_at, updated_at
-       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
        ON CONFLICT(id) DO NOTHING`
     ).run(
       id,
@@ -1141,6 +1150,7 @@ export const businessUpdateService = {
       input.message.trim().slice(0, 4000),
       input.category || 'ANNOUNCEMENT',
       cleanPriority,
+      cleanUpdateSource,
       cleanActionLabel,
       safeIconUrl,
       safeImageUrl,
@@ -4532,6 +4542,140 @@ export const businessUpdateService = {
       }
       return { ...upd, deliverySummary };
     });
+  },
+
+  async sendInstantUpdate(
+    ctx: ScopeContext,
+    input: {
+      title: string;
+      message: string;
+      category?: BusinessUpdateCategory;
+      priority?: 'NORMAL' | 'HIGH' | 'URGENT';
+      imageUrl?: string | null;
+      destinationUrl?: string | null;
+      audienceRule: BusinessUpdateAudienceRule;
+      targetCustomerId?: string | null;
+      targetCustomerIds?: string[];
+      targetSegmentId?: string | null;
+      targetProjectId?: string | null;
+      targetLocation?: string | null;
+      channels?: UpdateDeliveryChannel[];
+      idempotencyKey?: string | null;
+      batchSize?: number;
+      concurrency?: number;
+    }
+  ): Promise<{
+    deliveryId: string;
+    updateId: string;
+    updateSource: 'INSTANT_UPDATE';
+    status: string;
+    materializationStatus: string;
+    recipientsSelected: number;
+    webPushQueued?: number;
+    notificationId?: string | null;
+    queuedForBackgroundProcessing: boolean;
+  }> {
+    assertStaffContext(ctx);
+    const channels: UpdateDeliveryChannel[] =
+      Array.isArray(input.channels) && input.channels.length > 0
+        ? Array.from(new Set<UpdateDeliveryChannel>(['PERSONAL_SPACE', ...input.channels]))
+        : ['PERSONAL_SPACE', 'WEB_PUSH'];
+    const created = await this.createUpdate(ctx, {
+      campaignName: `Instant Update — ${input.title.trim().slice(0, 80)}`,
+      title: input.title,
+      message: input.message,
+      category: input.category || 'CUSTOMER_UPDATE',
+      priority: input.priority || 'NORMAL',
+      imageUrl: input.imageUrl ?? null,
+      destinationUrl: input.destinationUrl ?? null,
+      audienceRule: input.audienceRule,
+      targetCustomerId: input.targetCustomerId ?? null,
+      targetCustomerIds: input.targetCustomerIds,
+      targetSegmentId: input.targetSegmentId ?? null,
+      targetProjectId: input.targetProjectId ?? null,
+      targetLocation: input.targetLocation ?? null,
+      channels,
+      idempotencyKey: input.idempotencyKey ?? null,
+      batchSize: input.batchSize ?? 100,
+      concurrency: input.concurrency ?? 4,
+      updateSource: 'INSTANT_UPDATE',
+    } as any);
+
+    const queued = await this.enqueueAsyncPublish(ctx, created.id);
+    let recipientsSelected = Number(queued.materializationTotal || queued.totalRecipients || 0);
+    if (recipientsSelected === 0 && input.audienceRule !== 'INDIVIDUAL') {
+      const matched = isPostgresEnabled()
+        ? await withPostgresTransaction({ readOnly: true, tenantContext: ctx }, async pg =>
+            resolveRetentionAudiencePg(pg, ctx.organizationId, {
+              audienceRule: input.audienceRule,
+              targetCustomerId: input.targetCustomerId ?? null,
+              targetCustomerIds: input.targetCustomerIds,
+              targetSegmentId: input.targetSegmentId ?? null,
+              targetProjectId: input.targetProjectId ?? null,
+              targetLocation: input.targetLocation ?? null,
+              limit: 10_000,
+            })
+          )
+        : resolveRetentionAudienceSqlite(ctx.organizationId, {
+            audienceRule: input.audienceRule,
+            targetCustomerId: input.targetCustomerId ?? null,
+            targetCustomerIds: input.targetCustomerIds,
+            targetSegmentId: input.targetSegmentId ?? null,
+            targetProjectId: input.targetProjectId ?? null,
+            targetLocation: input.targetLocation ?? null,
+            limit: 10_000,
+          });
+      recipientsSelected = matched.length;
+      const snap = JSON.stringify({ totalMatched: recipientsSelected, eligibleCustomers: recipientsSelected, excludedCustomers: 0 });
+      if (isPostgresEnabled()) {
+        await withPostgresTransaction({ tenantContext: ctx }, async pg => {
+          await pg.query(
+            `UPDATE business_updates
+             SET materialization_total = $1, audience_snapshot_json = $2::jsonb, updated_at = NOW()
+             WHERE organization_id = $3::uuid AND id = $4`,
+            [recipientsSelected, snap, ctx.organizationId, created.id]
+          );
+        }).catch(() => {});
+      } else {
+        try {
+          getDb()
+            .prepare(
+              `UPDATE business_updates SET materialization_total = ?, audience_snapshot_json = ?, updated_at = ?
+               WHERE organization_id = ? AND id = ?`
+            )
+            .run(recipientsSelected, snap, new Date().toISOString(), ctx.organizationId, created.id);
+        } catch {}
+      }
+    }
+    return {
+      deliveryId: created.id,
+      updateId: created.id,
+      updateSource: 'INSTANT_UPDATE',
+      status: queued.update?.status || 'PUBLISHED',
+      materializationStatus: queued.materializationStatus || 'QUEUED',
+      recipientsSelected,
+      webPushQueued: typeof (queued as any).webPushQueued === 'number' ? (queued as any).webPushQueued : undefined,
+      notificationId: (queued as any).notificationId ?? null,
+      queuedForBackgroundProcessing: queued.materializationStatus !== 'COMPLETED',
+    };
+  },
+
+  async listInstantUpdates(ctx: ScopeContext, limit = 25) {
+    assertStaffContext(ctx);
+    const bounded = Math.max(1, Math.min(100, limit));
+    const all = await this.listUpdates(ctx, { limit: Math.min(200, bounded * 3) });
+    const filtered = all.filter(u => u.updateSource === 'INSTANT_UPDATE' || u.category === 'CUSTOMER_UPDATE').slice(0, bounded);
+    const enriched = await Promise.all(
+      filtered.map(async u => {
+        try {
+          const an = await getUnifiedCampaignAnalytics(ctx, u.id);
+          return { ...u, analytics: an.funnel };
+        } catch {
+          return { ...u, analytics: null };
+        }
+      })
+    );
+    return enriched;
   },
 
   async getUpdateWithDeliveries(ctx: ScopeContext, updateId: string) {

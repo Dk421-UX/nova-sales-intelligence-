@@ -15,6 +15,7 @@ import crypto from 'crypto';
 import fs from 'fs';
 import path from 'path';
 import { getDb } from '../server/db/database.ts';
+import { customerRepository } from '../server/repositories/customerRepository.ts';
 import { dataManagementService } from '../server/services/dataManagement/dataManagementService.ts';
 import { businessUpdateService } from '../server/services/connect/businessUpdateService.ts';
 import { relationshipSpaceService } from '../server/services/relationship/relationshipSpaceService.ts';
@@ -678,5 +679,266 @@ export async function runPhase7DataManagementAndPushTests(assert: (cond: boolean
   assert(
     settingsHubSrc.includes('DataManagementCenterWorkspace') && settingsHubSrc.includes('Data Management & Trash'),
     'Settings Hub mounts unified Data Management & Trash Centre'
+  );
+
+  // =========================================================================
+  // 56D. PHASE 7.1 — DIRECT CUSTOMER DELETE-ALL, PURCHASE HISTORY CONTROL,
+  //      INSTANT SEGMENT UPDATES (1,000+ SCALE) & MOBILE RESPONSIVE UI
+  // =========================================================================
+  console.log('  [56D] Phase 7.1 — Direct Customer Delete-All, Purchase Control, Instant Segment Updates & Mobile UI');
+
+  const org71A = crypto.randomUUID();
+  const org71B = crypto.randomUUID();
+  const owner71A = makeStaffCtx(org71A, 'OWNER');
+  const staff71A = makeStaffCtx(org71A, 'STAFF');
+  const owner71B = makeStaffCtx(org71B, 'OWNER');
+
+  db.prepare(
+    `INSERT OR IGNORE INTO saas_organizations (id, slug, display_name, status, created_at, updated_at)
+     VALUES (?, ?, 'Phase 7.1 Org A', 'ACTIVE', ?, ?), (?, ?, 'Phase 7.1 Org B', 'ACTIVE', ?, ?)`
+  ).run(org71A, `p71-a-${org71A.slice(0, 6)}`, now, now, org71B, `p71-b-${org71B.slice(0, 6)}`, now, now);
+
+  // Seed diverse customers for purchase control & all 6 dynamic segments
+  const cBuyer1 = `p71_buyer1_${org71A.slice(0, 5)}`;
+  const cRepeat = `p71_repeat_${org71A.slice(0, 5)}`;
+  const cLongTerm = `p71_long_${org71A.slice(0, 5)}`;
+  const cFupDue = `p71_fup_${org71A.slice(0, 5)}`;
+  const cNoInteract = `p71_noint_${org71A.slice(0, 5)}`;
+  const cOrgB = `p71_orgb_${org71B.slice(0, 5)}`;
+
+  db.transaction(() => {
+    const insC = db.prepare(
+      `INSERT INTO customers (id, organization_id, customer_name, city, customer_status, verification_status, created_at, updated_at)
+       VALUES (?, ?, ?, ?, 'ACTIVE', ?, ?, ?)`
+    );
+    insC.run(cBuyer1, org71A, 'Meera Buyer', 'Chennai', 'VERIFIED', now, now);
+    insC.run(cRepeat, org71A, 'Vikram Repeat', 'Bengaluru', 'VERIFIED', now, now);
+    insC.run(cLongTerm, org71A, 'Suresh LongTerm', 'Hyderabad', 'UNVERIFIED', now, now);
+    insC.run(cFupDue, org71A, 'Ananya Followup', 'Pune', 'UNVERIFIED', now, now);
+    insC.run(cNoInteract, org71A, 'Kiran QuietLead', 'Kochi', 'UNVERIFIED', now, now);
+    insC.run(cOrgB, org71B, 'Org B Isolated Customer', 'Mumbai', 'VERIFIED', now, now);
+
+    const insP = db.prepare(
+      `INSERT INTO customer_purchases (id, organization_id, customer_id, project_name_raw, amount, currency, purchase_date, transaction_status, verification_status, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, 'INR', ?, ?, ?, ?, ?)`
+    );
+    const oldDate = new Date(Date.now() - 420 * 86_400_000).toISOString().slice(0, 10);
+    insP.run(`p71_p1_${org71A.slice(0, 4)}`, org71A, cBuyer1, 'Emerald Park', 1200000, '2026-08-10', 'RECORDED', 'UNVERIFIED', now, now);
+    insP.run(`p71_p2_${org71A.slice(0, 4)}`, org71A, cBuyer1, 'Emerald Park', 3000000, '2026-08-15', 'COMPLETED', 'VERIFIED', now, now);
+    insP.run(`p71_p3_${org71A.slice(0, 4)}`, org71A, cRepeat, 'Skyline Residency', 1800000, '2026-09-01', 'BOOKED', 'UNVERIFIED', now, now);
+    insP.run(`p71_p4_${org71A.slice(0, 4)}`, org71A, cRepeat, 'Skyline Residency', 2200000, '2026-09-05', 'BOOKED', 'UNVERIFIED', now, now);
+    insP.run(`p71_p5_${org71A.slice(0, 4)}`, org71A, cLongTerm, 'Heritage Enclave', 1500000, oldDate, 'RECORDED', 'UNVERIFIED', now, now);
+    insP.run(`p71_pb_${org71B.slice(0, 4)}`, org71B, cOrgB, 'Org B Tower', 4500000, '2026-08-01', 'RECORDED', 'UNVERIFIED', now, now);
+
+    // Follow-up due for cFupDue + activity for cBuyer1/cRepeat/cLongTerm/cFupDue (leaving cNoInteract with zero interactions)
+    db.prepare(
+      `INSERT INTO customer_followups (id, organization_id, customer_id, title, status, due_at, created_by, created_at, updated_at)
+       VALUES (?, ?, ?, 'Callback today', 'PENDING', ?, 'staff', ?, ?)`
+    ).run(`p71_f_${org71A.slice(0, 4)}`, org71A, cFupDue, new Date(Date.now() - 3600_000).toISOString(), now, now);
+
+    const insAct = db.prepare(
+      `INSERT INTO customer_activities (id, organization_id, customer_id, activity_type, title, source, occurred_at, created_at)
+       VALUES (?, ?, ?, 'NOTE', 'Logged touchpoint', 'STAFF', ?, ?)`
+    );
+    for (const cid of [cBuyer1, cRepeat, cLongTerm, cFupDue]) {
+      insAct.run(`p71_a_${cid}`, org71A, cid, now, now);
+    }
+
+    // Active push subscriptions for cBuyer1 (2 devices) and cRepeat (1 device); invalid sub for cLongTerm
+    db.prepare(
+      `INSERT INTO customer_web_push_subscriptions (id, organization_id, customer_id, endpoint, p256dh, auth_secret, device_label, status, created_at, updated_at)
+       VALUES (?, ?, ?, 'https://fcm.googleapis.com/fcm/send/p71_b1_d1', 'k1', 'a1', 'Phone', 'ACTIVE', ?, ?),
+              (?, ?, ?, 'https://fcm.googleapis.com/fcm/send/p71_b1_d2', 'k2', 'a2', 'Laptop', 'ACTIVE', ?, ?),
+              (?, ?, ?, 'https://fcm.googleapis.com/fcm/send/p71_rep_d1', 'k3', 'a3', 'Edge', 'ACTIVE', ?, ?),
+              (?, ?, ?, 'https://fcm.googleapis.com/fcm/send/p71_inv', 'k4', 'a4', 'Expired', 'INVALID', ?, ?)`
+    ).run(
+      `p71_s1_${org71A.slice(0, 4)}`, org71A, cBuyer1, now, now,
+      `p71_s2_${org71A.slice(0, 4)}`, org71A, cBuyer1, now, now,
+      `p71_s3_${org71A.slice(0, 4)}`, org71A, cRepeat, now, now,
+      `p71_s4_${org71A.slice(0, 4)}`, org71A, cLongTerm, now, now
+    );
+  })();
+
+  // --- 1. Dynamic Segments + Instant Send Updates (no Campaigns workflow) ---
+  const segChecks: Array<{ rule: any; expectedMin: number; label: string }> = [
+    { rule: 'EXISTING_BUYERS', expectedMin: 3, label: 'Existing Buyers' },
+    { rule: 'REPEAT_BUYERS', expectedMin: 2, label: 'Repeat Buyers' },
+    { rule: 'LONG_TERM_BUYERS', expectedMin: 1, label: 'Long-Term Buyers' },
+    { rule: 'IMPORTANT_RELATIONS', expectedMin: 2, label: 'Important Relations' },
+    { rule: 'FOLLOWUPS_DUE', expectedMin: 1, label: 'Follow-ups Due' },
+    { rule: 'NO_INTERACTION', expectedMin: 1, label: 'No Interaction' },
+  ];
+  for (const sc of segChecks) {
+    const pv = await businessUpdateService.previewAudienceAndContent(owner71A, {
+      title: `Hello ${sc.label}`,
+      message: 'Check {{relationship_url}}',
+      audienceRule: sc.rule,
+      channels: ['PERSONAL_SPACE', 'WEB_PUSH'],
+    });
+    assert(pv.totalMatched >= sc.expectedMin, `Dynamic segment "${sc.label}" resolved live tenant members accurately (matched=${pv.totalMatched})`);
+  }
+
+  // Instant send to ONE customer (multi-device fanout + idempotent dedupe)
+  const instOne = await businessUpdateService.sendInstantUpdate(owner71A, {
+    title: 'Direct alert for {{customer_name}}',
+    message: 'Your space: {{relationship_url}}',
+    audienceRule: 'INDIVIDUAL',
+    targetCustomerId: cBuyer1,
+    channels: ['PERSONAL_SPACE', 'WEB_PUSH'],
+    idempotencyKey: `p71_inst_one_${org71A.slice(0, 6)}`,
+  });
+  const instOneDup = await businessUpdateService.sendInstantUpdate(owner71A, {
+    title: 'Direct alert for {{customer_name}}',
+    message: 'Your space: {{relationship_url}}',
+    audienceRule: 'INDIVIDUAL',
+    targetCustomerId: cBuyer1,
+    channels: ['PERSONAL_SPACE', 'WEB_PUSH'],
+    idempotencyKey: `p71_inst_one_${org71A.slice(0, 6)}`,
+  });
+  assert(
+    instOne.updateId === instOneDup.updateId && instOne.updateSource === 'INSTANT_UPDATE',
+    'Instant Send Update to one customer succeeds immediately and prevents duplicate sends via idempotency key'
+  );
+
+  // Instant send to SELECTED_CUSTOMERS + COMPLETE SEGMENT (verifies withoutActivePush + invalid sub excluded)
+  const instSeg = await businessUpdateService.sendInstantUpdate(owner71A, {
+    title: 'Segment alert {{customer_name}}',
+    message: 'Direct link: {{relationship_url}}',
+    audienceRule: 'EXISTING_BUYERS',
+    channels: ['PERSONAL_SPACE', 'WEB_PUSH'],
+  });
+  await businessUpdateService.materializeUpdateBatch(owner71A, instSeg.updateId, 100);
+  const instSegAn = await businessUpdateService.getCampaignAnalytics(owner71A, instSeg.updateId);
+  const instSegOutbox = db
+    .prepare(`SELECT customer_id, body_text FROM comm_outbox_messages WHERE organization_id = ? AND campaign_id = ? AND channel = 'WEB_PUSH'`)
+    .all(org71A, instSeg.updateId) as Array<{ customer_id: string; body_text: string }>;
+  const instSegUrls = new Set(instSegOutbox.map(r => (r.body_text.match(/\/r\/[A-Za-z0-9_-]+/) || [''])[0]).filter(Boolean));
+  assert(
+    instSegOutbox.length === 3 &&
+      instSegUrls.size === 2 &&
+      instSegAn.funnel.withoutActivePush === 1,
+    `Instant Segment Send queued 3 multi-device jobs across 2 push-ready buyers with 2 unique /r/:token URLs and reported 1 without active push (got jobs=${instSegOutbox.length}, urls=${instSegUrls.size}, noPush=${instSegAn.funnel.withoutActivePush})`
+  );
+
+  const instHist = await businessUpdateService.listInstantUpdates(owner71A, 10);
+  assert(instHist.length >= 2, `Lightweight instant-update history tracks sent operational updates (${instHist.length} recorded)`);
+
+  // --- 2. Purchase History Control (Edit, Delete One, Clear Customer, Clear All Org) ---
+  const p1Id = `p71_p1_${org71A.slice(0, 4)}`;
+  const p2Id = `p71_p2_${org71A.slice(0, 4)}`;
+  const editedP1 = await customerRepository.updatePurchase(owner71A, p1Id, { amount: 1350000, notes: 'Adjusted value' });
+  assert(Number(editedP1.amount) === 1350000, 'Individual purchase edit persists updated amount cleanly');
+
+  // Protected verified/completed purchase blocks permanent delete
+  let protPermBlocked = false;
+  try {
+    await customerRepository.deletePurchase(owner71A, p2Id, { permanent: true });
+  } catch (e: any) {
+    protPermBlocked = e?.code === 'FINANCIAL_RECORD_PROTECTED';
+  }
+  assert(protPermBlocked, 'Financial retention policy blocks permanent deletion of verified/completed purchase');
+
+  // Safe soft-delete of individual purchase removes from active ledger & refreshes totals while keeping customer intact
+  await customerRepository.deletePurchase(owner71A, p1Id, { reason: 'Duplicate entry' });
+  const sumAfterOneDel = await customerRepository.getPurchaseLedgerSummary(owner71A);
+  const custStillActive = await customerRepository.getCustomer360(owner71A, cBuyer1);
+  assert(
+    sumAfterOneDel.totalCount === 4 && Boolean(custStillActive?.customer) && (custStillActive?.purchases.length ?? -1) === 1,
+    `Deleting 1 purchase updated ledger & Customer 360 totals immediately (active=${sumAfterOneDel.totalCount}) without deleting customer`
+  );
+
+  // Clear ONE customer's purchase history (cRepeat) -> clears cRepeat's 2 purchases only; cRepeat & other customers stay intact
+  const clrCust = await customerRepository.clearPurchases(owner71A, { customerId: cRepeat, reason: 'Customer ledger cleanup' });
+  const cRepeat360 = await customerRepository.getCustomer360(owner71A, cRepeat);
+  const sumAfterCustClear = await customerRepository.getPurchaseLedgerSummary(owner71A);
+  assert(
+    clrCust.clearedCount === 2 && Boolean(cRepeat360?.customer) && (cRepeat360?.purchases.length ?? -1) === 0 && sumAfterCustClear.totalCount === 2,
+    `Clear This Customer's Purchase History cleared 2 purchases for cRepeat while preserving customer profile and other org purchases (remaining=${sumAfterCustClear.totalCount})`
+  );
+
+  // Non-admin STAFF cannot clear all organization purchase history
+  let staffClearPurchBlocked = false;
+  try {
+    await customerRepository.clearPurchases(staff71A, { confirmationPhrase: 'CLEAR PURCHASE HISTORY' });
+  } catch (e: any) {
+    staffClearPurchBlocked = e?.statusCode === 403;
+  }
+  assert(staffClearPurchBlocked, 'RBAC blocks non-admin staff from clearing all organization purchase history');
+
+  // Admin Clear All Organization Purchase History clears Org A only, leaves Org B purchases & ALL Org A customers intact
+  const clrOrgPurch = await customerRepository.clearPurchases(owner71A, {
+    confirmationPhrase: 'CLEAR PURCHASE HISTORY',
+    reason: 'Fiscal ledger reset',
+  });
+  const sumOrgAAfterClear = await customerRepository.getPurchaseLedgerSummary(owner71A);
+  const sumOrgBAfterClear = await customerRepository.getPurchaseLedgerSummary(owner71B);
+  const wsAnalyticsA = await customerRepository.getWorkspaceAnalytics(owner71A);
+  assert(
+    clrOrgPurch.clearedCount === 2 &&
+      sumOrgAAfterClear.totalCount === 0 &&
+      wsAnalyticsA.total_purchases === 0 &&
+      wsAnalyticsA.total_customers === 5 &&
+      sumOrgBAfterClear.totalCount === 1,
+    'Clear All Purchase History cleared Org A totals to 0, preserved all 5 Org A customers, and never touched Org B purchases'
+  );
+
+  // --- 3. Admin-Only Delete All Customers (Tenant-Isolated, Revokes Access, Audited) ---
+  await relationshipSpaceService.issueShortShareLink(owner71A, { customerId: cBuyer1 });
+  let staffDelAllBlocked = false;
+  try {
+    await dataManagementService.executeOperation(staff71A, {
+      category: 'customers',
+      operationType: 'CLEAR_ALL_ELIGIBLE',
+      confirmationPhrase: 'DELETE ALL CUSTOMERS',
+    });
+  } catch (e: any) {
+    staffDelAllBlocked = e?.statusCode === 403;
+  }
+  assert(staffDelAllBlocked, 'RBAC blocks non-admin staff from Delete All Customers');
+
+  const delAllA = await dataManagementService.executeOperation(owner71A, {
+    category: 'customers',
+    operationType: 'CLEAR_ALL_ELIGIBLE',
+    confirmationPhrase: 'DELETE ALL CUSTOMERS',
+    reason: 'Organization directory reset',
+  });
+  const remCustA = await customerRepository.countCustomers(owner71A, {});
+  const remCustB = await customerRepository.countCustomers(owner71B, {});
+  const revokedSpace71 = db
+    .prepare(`SELECT status FROM customer_relationship_spaces WHERE organization_id = ? AND customer_id = ?`)
+    .get(org71A, cBuyer1) as any;
+  assert(
+    delAllA.affectedCount === 5 && remCustA === 0 && remCustB === 1 && revokedSpace71?.status === 'REVOKED',
+    'Admin Delete All Customers removed all 5 Org A customers from active lists, revoked Relationship Space access, and left Org B untouched'
+  );
+
+  // --- 4. Mobile Responsiveness & Phase 7.1 UI Component Assertions ---
+  const dirSrc = readSrc('src/components/CRM/CustomerMasterWorkspace.tsx');
+  const c360Src = readSrc('src/components/CRM/Customer360Panel.tsx');
+  const retSrc = readSrc('src/components/CRM/CustomerRetentionWorkspace.tsx');
+  const instModalSrc = readSrc('src/components/CRM/InstantSendUpdateModal.tsx');
+  assert(
+    cssText.includes('.viyaan-dir-mobile-cards') &&
+      cssText.includes('.viyaan-ledger-mobile-cards') &&
+      cssText.includes('@media (max-width: 860px)'),
+    'src/index.css implements responsive mobile card layouts for Customer Directory and Purchase Ledger'
+  );
+  assert(
+    dirSrc.includes('Add Customer') &&
+      dirSrc.includes('Send Update') &&
+      dirSrc.includes('Delete Selected') &&
+      dirSrc.includes('More Actions') &&
+      dirSrc.includes('Delete All Customers') &&
+      dirSrc.includes('Clear All Purchase History') &&
+      dirSrc.includes('viyaan-dir-mobile-cards') &&
+      dirSrc.includes('viyaan-ledger-mobile-cards'),
+    'Customer Directory & Purchase Ledger expose toolbar, Delete All Customers, Clear All Purchase History, and mobile card layouts'
+  );
+  assert(
+    c360Src.includes("Clear This Customer&apos;s Purchase History") &&
+      retSrc.includes('InstantSendUpdateModal') &&
+      retSrc.includes('BUILTIN_DYNAMIC_SEGMENTS') &&
+      instModalSrc.includes('Send Update Now'),
+    'Customer 360, Segments & Retention, and InstantSendUpdateModal wire direct purchase clearing and instant segment sending'
   );
 }

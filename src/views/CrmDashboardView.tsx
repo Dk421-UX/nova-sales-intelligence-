@@ -1070,6 +1070,11 @@ export const CrmDashboardView: React.FC<CrmDashboardViewProps> = ({
               dataVersion={workspaceDataVersion}
               projects={projects}
               propertiesEnabled={propertiesEnabled}
+              isAdmin={isAdmin}
+              onDataMutated={() => {
+                setWorkspaceDataVersion(v => v + 1);
+                void loadAnalytics();
+              }}
               initialTab={
                 activeTab === 'PURCHASES'
                   ? 'PURCHASES'

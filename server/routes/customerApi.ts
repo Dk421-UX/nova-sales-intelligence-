@@ -153,16 +153,56 @@ function clampPagination(rawLimit: unknown, rawOffset: unknown, defaults = { lim
   return { limit, offset };
 }
 
+const updatePurchaseSchema = z
+  .object({
+    purchaseReference: z.string().trim().max(120).nullable().optional(),
+    projectId: z.string().trim().max(120).nullable().optional(),
+    projectNameRaw: z.string().trim().max(160).nullable().optional(),
+    propertyNumberRaw: z.string().trim().max(80).nullable().optional(),
+    purchaseDate: z.string().trim().max(32).nullable().optional(),
+    amount: z.number().min(0).nullable().optional(),
+    currency: z.string().trim().max(10).optional(),
+    transactionStatus: z
+      .enum(['RECORDED', 'BOOKED', 'AGREEMENT_SIGNED', 'COMPLETED', 'CANCELLED', 'PENDING', 'INITIATED', 'PENDING_CONFIRMATION', 'CONFIRMED', 'PROCESSING'])
+      .optional(),
+    verificationStatus: z.enum(['UNVERIFIED', 'PENDING_REVIEW', 'VERIFIED', 'DISPUTED']).optional(),
+    notes: z.string().trim().max(2000).nullable().optional(),
+  })
+  .strict();
+
+const deletePurchaseSchema = z
+  .object({
+    permanent: z.boolean().optional(),
+    reason: z.string().trim().max(400).nullable().optional(),
+  })
+  .strict();
+
+const clearPurchasesSchema = z
+  .object({
+    permanent: z.boolean().optional(),
+    confirmPermanent: z.boolean().optional(),
+    confirmationPhrase: z.string().trim().max(120).nullable().optional(),
+    reason: z.string().trim().max(400).nullable().optional(),
+    idempotencyKey: z.string().trim().max(120).nullable().optional(),
+  })
+  .strict();
+
 customerRouter.get('/purchases/ledger', authenticateToken, withSaasTenant('properties:read'), async (req: AuthRequest, res: Response) => {
   try {
-    const { limit, offset } = clampPagination(req.query.limit, req.query.offset, { limit: 50, maxLimit: 200, maxOffset: 50_000 });
-    const purchases = await customerRepository.listPurchases(req.tenantContext!, {
+    const { limit, offset } = clampPagination(req.query.limit, req.query.offset, { limit: 100, maxLimit: 200, maxOffset: 50_000 });
+    const filters = {
       customerId: req.query.customerId ? String(req.query.customerId) : undefined,
       projectId: req.query.projectId ? String(req.query.projectId) : undefined,
+      search: req.query.search ? String(req.query.search).slice(0, 160) : undefined,
+      includeArchived: req.query.includeArchived === 'true',
       limit,
       offset,
-    });
-    res.json({ success: true, purchases });
+    };
+    const [purchases, summary] = await Promise.all([
+      customerRepository.listPurchases(req.tenantContext!, filters),
+      customerRepository.getPurchaseLedgerSummary(req.tenantContext!, filters),
+    ]);
+    res.json({ success: true, purchases, summary });
   } catch (err) {
     handleCustomerError(res, err, 'Failed to load purchase ledger.');
   }
@@ -177,9 +217,86 @@ customerRouter.post('/purchases', authenticateToken, withSaasTenant('properties:
   }
 });
 
+customerRouter.post('/purchases/clear-preview', authenticateToken, withSaasTenant('properties:write'), validateBody(clearPurchasesSchema), async (req: AuthRequest, res: Response) => {
+  try {
+    const preview = await customerRepository.previewClearPurchases(req.tenantContext!, {
+      permanent: Boolean(req.body?.permanent),
+    });
+    res.json({ success: true, preview });
+  } catch (err) {
+    handleCustomerError(res, err, 'Failed to preview purchase history clearing.');
+  }
+});
+
+customerRouter.post('/purchases/clear', authenticateToken, withSaasTenant('org:manage'), validateBody(clearPurchasesSchema), async (req: AuthRequest, res: Response) => {
+  try {
+    const headerIdem = typeof req.headers['x-idempotency-key'] === 'string' ? req.headers['x-idempotency-key'] : null;
+    const result = await customerRepository.clearPurchases(req.tenantContext!, {
+      permanent: Boolean(req.body?.permanent),
+      confirmPermanent: Boolean(req.body?.confirmPermanent),
+      confirmationPhrase: req.body?.confirmationPhrase ?? null,
+      reason: req.body?.reason ?? null,
+      idempotencyKey: req.body?.idempotencyKey || headerIdem,
+    });
+    res.json({ success: true, ...result });
+  } catch (err) {
+    handleCustomerError(res, err, 'Failed to clear organization purchase history.');
+  }
+});
+
+customerRouter.patch('/purchases/:purchaseId', authenticateToken, withSaasTenant('properties:write'), validateBody(updatePurchaseSchema), async (req: AuthRequest, res: Response) => {
+  try {
+    const purchase = await customerRepository.updatePurchase(req.tenantContext!, String(req.params.purchaseId), req.body);
+    res.json({ success: true, purchase });
+  } catch (err) {
+    handleCustomerError(res, err, 'Failed to update purchase record.');
+  }
+});
+
+customerRouter.delete('/purchases/:purchaseId', authenticateToken, withSaasTenant('properties:write'), validateBody(deletePurchaseSchema), async (req: AuthRequest, res: Response) => {
+  try {
+    const result = await customerRepository.deletePurchase(req.tenantContext!, String(req.params.purchaseId), {
+      permanent: Boolean(req.body?.permanent),
+      reason: req.body?.reason ?? null,
+    });
+    res.json({ success: true, ...result });
+  } catch (err) {
+    handleCustomerError(res, err, 'Failed to delete purchase record.');
+  }
+});
+
+customerRouter.post('/:customerId/purchases/clear-preview', authenticateToken, withSaasTenant('properties:write'), validateBody(clearPurchasesSchema), async (req: AuthRequest, res: Response) => {
+  try {
+    const preview = await customerRepository.previewClearPurchases(req.tenantContext!, {
+      customerId: String(req.params.customerId),
+      permanent: Boolean(req.body?.permanent),
+    });
+    res.json({ success: true, preview });
+  } catch (err) {
+    handleCustomerError(res, err, 'Failed to preview customer purchase history clearing.');
+  }
+});
+
+customerRouter.post('/:customerId/purchases/clear', authenticateToken, withSaasTenant('properties:write'), validateBody(clearPurchasesSchema), async (req: AuthRequest, res: Response) => {
+  try {
+    const headerIdem = typeof req.headers['x-idempotency-key'] === 'string' ? req.headers['x-idempotency-key'] : null;
+    const result = await customerRepository.clearPurchases(req.tenantContext!, {
+      customerId: String(req.params.customerId),
+      permanent: Boolean(req.body?.permanent),
+      confirmPermanent: Boolean(req.body?.confirmPermanent),
+      confirmationPhrase: req.body?.confirmationPhrase ?? null,
+      reason: req.body?.reason ?? null,
+      idempotencyKey: req.body?.idempotencyKey || headerIdem,
+    });
+    res.json({ success: true, ...result });
+  } catch (err) {
+    handleCustomerError(res, err, 'Failed to clear customer purchase history.');
+  }
+});
+
 customerRouter.get('/ids', authenticateToken, withSaasTenant('properties:read'), async (req: AuthRequest, res: Response) => {
   try {
-    const { limit } = clampPagination(req.query.limit, 0, { limit: 500, maxLimit: 2000, maxOffset: 0 });
+    const { limit } = clampPagination(req.query.limit, 0, { limit: 2000, maxLimit: 10000, maxOffset: 0 });
     const result = await customerRepository.listCustomerIds(req.tenantContext!, {
       q: req.query.q ? String(req.query.q).slice(0, 200) : undefined,
       city: req.query.city ? String(req.query.city).slice(0, 100) : undefined,

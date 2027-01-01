@@ -16,6 +16,7 @@ import { getDb } from '../../db/database.ts';
 import { isPostgresEnabled } from '../../db/postgres/pool.ts';
 import { assertStaffContext, runScopedRead, runScopedWrite, ScopeContext } from '../../repositories/types.ts';
 import { customerRepository } from '../../repositories/customerRepository.ts';
+import { invalidateBusinessPulseCache } from '../intelligence/universalBusinessInsightsService.ts';
 import { escapeCsvFormulaCell } from '../communications/templateRegistry.ts';
 import {
   deletePrivateCustomerDocumentStrict,
@@ -129,6 +130,8 @@ export interface DataOperationRequest {
   confirmPermanent?: boolean;
   confirmationPhrase?: string;
   idempotencyKey?: string;
+  /** When true and affected volume exceeds async threshold, returns QUEUED/RUNNING job immediately and processes in background chunks. */
+  asyncIfLarge?: boolean;
   /** Test-only injection for verifying fail-closed storage deletion behavior */
   simulateStorageError?: string | null;
 }
@@ -407,6 +410,7 @@ function computeRecoveryExpiry(deletedAtIso: string | null, recoveryWindowDays: 
 
 function expectedConfirmationPhrase(category: DataManagementCategory, operationType: DataOperationType): string | null {
   if (operationType === 'CLEAR_ALL_ELIGIBLE') {
+    if (category === 'customers') return 'DELETE ALL CUSTOMERS';
     return `CLEAR ${category.toUpperCase()}`;
   }
   if (operationType === 'PERMANENT_DELETE') {
@@ -416,6 +420,22 @@ function expectedConfirmationPhrase(category: DataManagementCategory, operationT
     return 'PURGE EXPIRED TRASH';
   }
   return null;
+}
+
+function isAcceptedConfirmationPhrase(
+  category: DataManagementCategory,
+  operationType: DataOperationType,
+  providedRaw: string | undefined
+): boolean {
+  const required = expectedConfirmationPhrase(category, operationType);
+  if (!required) return true;
+  const provided = String(providedRaw || '').trim().toUpperCase();
+  if (provided === required) return true;
+  // Backwards-compatible alias for earlier Phase 7 tests/clients
+  if (category === 'customers' && operationType === 'CLEAR_ALL_ELIGIBLE' && provided === 'CLEAR CUSTOMERS') {
+    return true;
+  }
+  return false;
 }
 
 async function pgSafeCount(db: any, sp: string, sql: string, params: unknown[]): Promise<number> {
@@ -1636,8 +1656,7 @@ export const dataManagementService = {
           'Explicit permanent deletion confirmation is required.'
         );
       }
-      const provided = String(req.confirmationPhrase || '').trim().toUpperCase();
-      if (provided !== requiredPhrase) {
+      if (!isAcceptedConfirmationPhrase(req.category, req.operationType, req.confirmationPhrase)) {
         throw new TenantDomainError(
           400,
           'CONFIRMATION_PHRASE_MISMATCH',
@@ -1773,26 +1792,168 @@ export const dataManagementService = {
           recoveryExpiresAt = purgeAfterIso;
           let targetIds = cleanIds;
           if (req.operationType === 'CLEAR_FILTERED' || req.operationType === 'CLEAR_SECTION' || req.operationType === 'CLEAR_ALL_ELIGIBLE') {
-            const listed = await this.listCategoryRecords(ctx, 'customers', {
-              search: req.operationType === 'CLEAR_FILTERED' ? req.search : undefined,
-              status: 'ACTIVE',
-              includeDeleted: false,
-              limit: 200,
-            });
-            targetIds = listed.items.map(i => i.id);
-          }
-          for (const cid of targetIds) {
-            try {
-              await customerRepository.softDeleteCustomer(ctx, cid, {
-                skipConfirmCheck: true,
-                reason: req.reason || `Data Management ${req.operationType}`,
+            // Resolve ALL matching active customer IDs in the organization (never silently capped at 200)
+            if (isPostgresEnabled()) {
+              targetIds = await runScopedRead(ctx, async db => {
+                const clauses = [
+                  `organization_id = $1::uuid`,
+                  `COALESCE(customer_status, 'ACTIVE') NOT IN ('DELETED', 'MERGED')`,
+                  `deleted_at IS NULL`,
+                ];
+                const params: unknown[] = [ctx.organizationId];
+                if (req.operationType === 'CLEAR_FILTERED' && searchPattern) {
+                  params.push(searchPattern);
+                  clauses.push(`(LOWER(customer_name) LIKE $${params.length} OR LOWER(COALESCE(city,'')) LIKE $${params.length} OR LOWER(COALESCE(external_customer_code,'')) LIKE $${params.length})`);
+                }
+                const r = await db.query<{ id: string }>(
+                  `SELECT id FROM customers WHERE ${clauses.join(' AND ')} ORDER BY id ASC LIMIT 50000`,
+                  params
+                );
+                return r.rows.map(x => x.id);
               });
-              affectedCount++;
-              relatedAffectedCount++;
-            } catch {
-              failedCount++;
+            } else {
+              const clauses = [
+                `organization_id = ?`,
+                `COALESCE(customer_status, 'ACTIVE') NOT IN ('DELETED', 'MERGED')`,
+                `deleted_at IS NULL`,
+              ];
+              const params: unknown[] = [ctx.organizationId];
+              if (req.operationType === 'CLEAR_FILTERED' && searchPattern) {
+                clauses.push(`(LOWER(customer_name) LIKE ? OR LOWER(COALESCE(city,'')) LIKE ? OR LOWER(COALESCE(external_customer_code,'')) LIKE ?)`);
+                params.push(searchPattern, searchPattern, searchPattern);
+              }
+              targetIds = (
+                getDb()
+                  .prepare(`SELECT id FROM customers WHERE ${clauses.join(' AND ')} ORDER BY id ASC LIMIT 50000`)
+                  .all(...params) as Array<{ id: string }>
+              ).map(x => x.id);
             }
           }
+
+          // Update job total_items upfront for accurate live progress tracking
+          const totalTargets = targetIds.length;
+          if (totalTargets > 0) {
+            if (isPostgresEnabled()) {
+              await runScopedWrite(ctx, async db => {
+                await db.query(
+                  `UPDATE data_management_jobs SET total_items = $1, updated_at = $2::timestamptz WHERE organization_id = $3::uuid AND id = $4`,
+                  [totalTargets, new Date().toISOString(), ctx.organizationId, jobId]
+                );
+              });
+            } else {
+              getDb()
+                .prepare(`UPDATE data_management_jobs SET total_items = ?, updated_at = ? WHERE organization_id = ? AND id = ?`)
+                .run(totalTargets, new Date().toISOString(), ctx.organizationId, jobId);
+            }
+          }
+
+          const processCustomerTargets = async (idsToProcess: string[]) => {
+            let localAffected = 0;
+            let localFailed = 0;
+            const CHUNK = 50;
+            for (let i = 0; i < idsToProcess.length; i += CHUNK) {
+              const slice = idsToProcess.slice(i, i + CHUNK);
+              for (const cid of slice) {
+                try {
+                  await customerRepository.softDeleteCustomer(ctx, cid, {
+                    skipConfirmCheck: true,
+                    reason: req.reason || `Data Management ${req.operationType}`,
+                  });
+                  localAffected++;
+                } catch {
+                  localFailed++;
+                }
+              }
+              if (idsToProcess.length > CHUNK) {
+                const tick = new Date().toISOString();
+                if (isPostgresEnabled()) {
+                  await runScopedWrite(ctx, async db => {
+                    await db.query(
+                      `UPDATE data_management_jobs SET processed_items = $1, failed_items = $2, updated_at = $3::timestamptz WHERE organization_id = $4::uuid AND id = $5`,
+                      [localAffected, localFailed, tick, ctx.organizationId, jobId]
+                    );
+                  }).catch(() => {});
+                } else {
+                  try {
+                    getDb()
+                      .prepare(`UPDATE data_management_jobs SET processed_items = ?, failed_items = ?, updated_at = ? WHERE organization_id = ? AND id = ?`)
+                      .run(localAffected, localFailed, tick, ctx.organizationId, jobId);
+                  } catch {}
+                }
+              }
+            }
+            return { localAffected, localFailed };
+          };
+
+          // For large HTTP-initiated datasets (> ASYNC_JOB_THRESHOLD), run bounded chunked background processing and return job immediately
+          if (req.asyncIfLarge && totalTargets > ASYNC_JOB_THRESHOLD) {
+            const bgIds = [...targetIds];
+            setImmediate(async () => {
+              try {
+                const res = await processCustomerTargets(bgIds);
+                invalidateBusinessPulseCache(ctx.organizationId);
+                const auditId = await insertDeletionAuditLog(ctx, {
+                  jobId,
+                  operationType: req.operationType,
+                  category: req.category,
+                  actionMode,
+                  affectedCount: res.localAffected,
+                  relatedAffectedCount: res.localAffected,
+                  filesAffectedCount: 0,
+                  restorable,
+                  recoveryExpiresAt,
+                  reason: req.reason || null,
+                  filterSummary,
+                  metadata: { skippedProtectedCount: 0, failedCount: res.localFailed, asyncExecuted: true },
+                });
+                const finalSt = res.localFailed > 0 && res.localAffected > 0 ? 'PARTIAL' : res.localFailed > 0 ? 'FAILED' : 'COMPLETED';
+                await this.finishJob(ctx, jobId, finalSt, res.localAffected, res.localFailed, {
+                  auditLogId: auditId,
+                  skippedProtectedCount: 0,
+                  filesRemovedCount: 0,
+                  restorable,
+                  recoveryExpiresAt,
+                }, null);
+              } catch (bgErr: any) {
+                await this.finishJob(ctx, jobId, 'FAILED', 0, bgIds.length, { restorable }, bgErr?.message || 'Async customer delete failed').catch(() => {});
+              }
+            });
+            const runningJob: DataManagementJobDto = (await this.getJobById(ctx, jobId)) || {
+              id: jobId,
+              organizationId: ctx.organizationId,
+              operationType: req.operationType,
+              category: req.category,
+              status: 'RUNNING',
+              totalItems: totalTargets,
+              processedItems: 0,
+              failedItems: 0,
+              progressPercent: 0,
+              summary: { restorable, recoveryExpiresAt },
+              errorMessage: null,
+              requestedBy: actor,
+              startedAt: now,
+              completedAt: null,
+              createdAt: now,
+              updatedAt: now,
+            };
+            return {
+              job: runningJob,
+              auditLogId: '',
+              affectedCount: 0,
+              skippedProtectedCount: 0,
+              failedCount: 0,
+              filesRemovedCount: 0,
+              restorable,
+              recoveryExpiresAt,
+              idempotentReplay: false,
+            };
+          }
+
+          const syncRes = await processCustomerTargets(targetIds);
+          affectedCount += syncRes.localAffected;
+          relatedAffectedCount += syncRes.localAffected;
+          failedCount += syncRes.localFailed;
+          invalidateBusinessPulseCache(ctx.organizationId);
         }
       }
 
@@ -2515,6 +2676,35 @@ export const dataManagementService = {
       .run(status, total, processedItems, failedItems, JSON.stringify(summary), errorMessage, now, now, ctx.organizationId, jobId);
     const row = getDb().prepare(`SELECT * FROM data_management_jobs WHERE organization_id = ? AND id = ?`).get(ctx.organizationId, jobId);
     return mapJobRow(row);
+  },
+
+  async getJobById(ctx: ScopeContext, jobId: string): Promise<DataManagementJobDto | null> {
+    assertStaffContext(ctx);
+    if (isPostgresEnabled()) {
+      const row = await runScopedRead(ctx, async db => {
+        try {
+          await db.query(`SAVEPOINT sp_dm_job_one`);
+          const r = await db.query<any>(
+            `SELECT * FROM data_management_jobs WHERE organization_id = $1::uuid AND id = $2 LIMIT 1`,
+            [ctx.organizationId, jobId]
+          );
+          await db.query(`RELEASE SAVEPOINT sp_dm_job_one`);
+          return r.rows[0] || null;
+        } catch {
+          try { await db.query(`ROLLBACK TO SAVEPOINT sp_dm_job_one`); } catch {}
+          return null;
+        }
+      });
+      return row ? mapJobRow(row) : null;
+    }
+    try {
+      const row = getDb()
+        .prepare(`SELECT * FROM data_management_jobs WHERE organization_id = ? AND id = ? LIMIT 1`)
+        .get(ctx.organizationId, jobId);
+      return row ? mapJobRow(row) : null;
+    } catch {
+      return null;
+    }
   },
 
   async listJobs(ctx: ScopeContext, limit = 30): Promise<DataManagementJobDto[]> {

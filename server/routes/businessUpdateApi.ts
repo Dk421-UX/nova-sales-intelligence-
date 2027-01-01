@@ -87,10 +87,14 @@ const audienceEnum = z.enum([
   'INACTIVE',
   'EXISTING_BUYERS',
   'REPEAT_BUYERS',
+  'LONG_TERM_BUYERS',
+  'IMPORTANT_RELATIONS',
   'ACTIVE_BOOKINGS',
   'PROJECT_INTEREST',
   'LOCATION',
   'OVERDUE_FOLLOWUPS',
+  'FOLLOWUPS_DUE',
+  'NO_INTERACTION',
   'UPCOMING_APPOINTMENTS',
   'PUSH_SUBSCRIBED',
   'PUSH_NOT_SUBSCRIBED',
@@ -195,7 +199,85 @@ const testSendSchema = z.object({
   destinationUrl: z.string().trim().max(500).nullable().optional(),
 }).strict();
 
+const instantSendSchema = z
+  .object({
+    title: z.string().trim().min(1, 'Update title is required.').max(200),
+    message: z.string().trim().min(1, 'Update message is required.').max(4000),
+    category: categoryEnum.optional(),
+    priority: z.enum(['NORMAL', 'HIGH', 'URGENT']).optional(),
+    imageUrl: z
+      .string()
+      .trim()
+      .max(1000)
+      .transform(v => (v === '' ? null : v))
+      .nullable()
+      .optional(),
+    destinationUrl: z.string().trim().max(500).nullable().optional(),
+    audienceRule: audienceEnum,
+    targetCustomerId: z.string().trim().max(160).nullable().optional(),
+    targetCustomerIds: z.array(z.string().trim().min(1).max(160)).max(10000).optional(),
+    targetSegmentId: z.string().trim().max(160).nullable().optional(),
+    targetProjectId: z.string().trim().max(160).nullable().optional(),
+    targetLocation: z.string().trim().max(160).nullable().optional(),
+    channels: z.array(channelEnum).min(1).max(6).optional(),
+    idempotencyKey: z.string().trim().min(4).max(160).nullable().optional(),
+    batchSize: z.number().int().min(25).max(250).optional(),
+    concurrency: z.number().int().min(1).max(10).optional(),
+  })
+  .strict();
+
 export const businessUpdateRouter = express.Router();
+
+businessUpdateRouter.get('/instant-history', authenticateToken, withSaasTenant('org:read'), async (req: AuthRequest, res: Response) => {
+  try {
+    const limit = req.query.limit ? Number(req.query.limit) : 25;
+    const updates = await businessUpdateService.listInstantUpdates(req.tenantContext!, limit);
+    res.json({ success: true, updates });
+  } catch (err) {
+    handleUpdateError(req, res, err, 'Failed to load recent sent updates.');
+  }
+});
+
+businessUpdateRouter.post('/instant-preview', authenticateToken, withSaasTenant('org:read'), validateBody(previewSchema), async (req: AuthRequest, res: Response) => {
+  try {
+    const preview = await businessUpdateService.previewAudienceAndContent(req.tenantContext!, {
+      ...req.body,
+      channels: req.body.channels && req.body.channels.length > 0 ? req.body.channels : ['PERSONAL_SPACE', 'WEB_PUSH'],
+    });
+    const pushReady = Number(preview.pushEligibleCount || 0);
+    const withoutActivePush = Math.max(0, Number(preview.totalMatched || 0) - pushReady);
+    res.json({
+      success: true,
+      preview: {
+        ...preview,
+        pushReadyCount: pushReady,
+        withoutActivePushCount: withoutActivePush,
+      },
+    });
+  } catch (err) {
+    handleUpdateError(req, res, err, 'Failed to preview instant update recipients.');
+  }
+});
+
+businessUpdateRouter.post(
+  '/instant-send',
+  authenticateToken,
+  withSaasTenant('projects:write'),
+  rateLimit('business-updates-instant-send', 30, 60_000),
+  validateBody(instantSendSchema),
+  async (req: AuthRequest, res: Response) => {
+    try {
+      const headerIdem = typeof req.headers['x-idempotency-key'] === 'string' ? req.headers['x-idempotency-key'] : null;
+      const result = await businessUpdateService.sendInstantUpdate(req.tenantContext!, {
+        ...req.body,
+        idempotencyKey: req.body.idempotencyKey || headerIdem || undefined,
+      });
+      res.status(202).json({ success: true, ...result });
+    } catch (err) {
+      handleUpdateError(req, res, err, 'Failed to send instant update.');
+    }
+  }
+);
 
 businessUpdateRouter.get('/', authenticateToken, withSaasTenant('org:read'), async (req: AuthRequest, res: Response) => {
   try {
