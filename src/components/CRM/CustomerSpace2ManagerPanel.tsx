@@ -16,6 +16,7 @@ import {
 } from 'lucide-react';
 import { api } from '../../services/api.ts';
 import { Project } from '../../types/models.ts';
+import { QuantityStepper } from '../common/QuantityStepper.tsx';
 
 interface CustomerSpace2ManagerPanelProps {
   customerId: string;
@@ -628,14 +629,15 @@ export const CustomerSpace2ManagerPanel: React.FC<CustomerSpace2ManagerPanelProp
                   <option key={s} value={s}>{s.replace(/_/g, ' ')}</option>
                 ))}
               </select>
-              <input
-                type="number"
+              <QuantityStepper
+                label="Progress:"
+                value={projProgress}
+                onChange={setProjProgress}
                 min={0}
                 max={100}
-                value={projProgress}
-                onChange={e => setProjProgress(Number(e.target.value || 0))}
-                placeholder="Progress %"
-                className="form-input"
+                step={5}
+                unit="%"
+                ariaLabel="Project completion percentage"
               />
               <input type="date" value={projStart} onChange={e => setProjStart(e.target.value)} title="Start date" className="form-input" />
               <input type="date" value={projExpected} onChange={e => setProjExpected(e.target.value)} title="Expected completion" className="form-input" />

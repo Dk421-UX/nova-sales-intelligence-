@@ -194,10 +194,25 @@ export const NotificationsCenterWorkspace: React.FC<NotificationsCenterWorkspace
     await loadAll();
   };
 
+  const [confirmClearHistory, setConfirmClearHistory] = useState(false);
+
   const handleClearAll = async () => {
-    if (!confirm('Clear all notifications from your personal Notification Center history?')) return;
-    await api.clearStaffNotifications();
-    await loadAll();
+    setConfirmClearHistory(false);
+    try {
+      const res = await api.clearStaffNotifications();
+      await api.executeDataOperation({
+        category: 'notification_history',
+        operationType: 'CLEAR_SECTION',
+        reason: 'Cleared from Notification Center',
+      }).catch(() => {});
+      setFeedback({
+        ok: true,
+        text: `Cleared ${res?.clearedCount ?? 0} notification history item(s). Your push devices and customer portal links remain active.`,
+      });
+      await loadAll();
+    } catch (err: any) {
+      setFeedback({ ok: false, text: err?.message || 'Unable to clear notification history.' });
+    }
   };
 
   const prefs = pushStatus?.preferences || { pushEnabled: true, soundEnabled: false, categories: {} };
@@ -458,12 +473,28 @@ export const NotificationsCenterWorkspace: React.FC<NotificationsCenterWorkspace
               </button>
             )}
             {notifications.length > 0 && (
-              <button type="button" className="btn btn-secondary btn-sm" onClick={() => void handleClearAll()}>
+              <button type="button" className="btn btn-secondary btn-sm" onClick={() => setConfirmClearHistory(true)}>
                 <Trash2 size={13} /> Clear History
               </button>
             )}
           </div>
         </div>
+
+        {confirmClearHistory && (
+          <div style={{ padding: '0.7rem 0.9rem', borderRadius: 8, background: 'rgba(245,158,11,0.12)', border: '1px solid rgba(245,158,11,0.35)', display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '0.6rem', fontSize: '0.8rem', color: '#fde68a' }}>
+            <span>
+              <strong>Clear Notification History?</strong> This clears past alert entries ({notifications.length} item(s)) from your history and logs the cleanup. Customer portal access and browser push devices are NOT affected.
+            </span>
+            <div style={{ display: 'flex', gap: '0.4rem' }}>
+              <button type="button" className="btn btn-secondary btn-sm" onClick={() => setConfirmClearHistory(false)}>
+                Cancel
+              </button>
+              <button type="button" className="btn btn-danger btn-sm" onClick={() => void handleClearAll()}>
+                <Trash2 size={12} /> Confirm Clear History
+              </button>
+            </div>
+          </div>
+        )}
 
         {filteredNotifications.length === 0 ? (
           <div style={{ padding: '1.4rem', textAlign: 'center', color: 'var(--text-muted)', fontSize: '0.84rem' }}>

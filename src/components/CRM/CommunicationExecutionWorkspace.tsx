@@ -15,6 +15,7 @@ import {
   Zap,
 } from 'lucide-react';
 import { api } from '../../services/api.ts';
+import { QuantityStepper } from '../common/QuantityStepper.tsx';
 
 interface CommunicationExecutionWorkspaceProps {
   organizationId?: string;
@@ -381,10 +382,19 @@ export const CommunicationExecutionWorkspace: React.FC<CommunicationExecutionWor
             )}
             <input type="password" placeholder="API Token / Secret (encrypted server-side, never shown again)" value={provSecret} onChange={e => setProvSecret(e.target.value)} />
             <input type="password" placeholder="Webhook Verification Secret (optional)" value={provWebhookSecret} onChange={e => setProvWebhookSecret(e.target.value)} />
-            <div style={{ display: 'flex', gap: '1rem', flexWrap: 'wrap', fontSize: '0.8rem', color: '#cbd5e1' }}>
-              <label><input type="checkbox" checked={provEnabled} onChange={e => setProvEnabled(e.target.checked)} /> Enabled</label>
-              <label><input type="checkbox" checked={provVerified} onChange={e => setProvVerified(e.target.checked)} /> Sender Verified</label>
-              <input type="number" min={1} max={10000} value={provRateLimit} onChange={e => setProvRateLimit(e.target.value)} style={{ width: 90 }} title="Rate limit per minute" />
+            <div style={{ display: 'flex', gap: '1rem', flexWrap: 'wrap', alignItems: 'center', fontSize: '0.8rem', color: '#cbd5e1' }}>
+              <label style={{ display: 'inline-flex', alignItems: 'center', gap: '0.35rem' }}><input type="checkbox" checked={provEnabled} onChange={e => setProvEnabled(e.target.checked)} style={{ width: 'auto' }} /> Enabled</label>
+              <label style={{ display: 'inline-flex', alignItems: 'center', gap: '0.35rem' }}><input type="checkbox" checked={provVerified} onChange={e => setProvVerified(e.target.checked)} style={{ width: 'auto' }} /> Sender Verified</label>
+              <QuantityStepper
+                label="Rate limit:"
+                value={Number(provRateLimit) || 60}
+                onChange={v => setProvRateLimit(String(v))}
+                min={1}
+                max={10000}
+                step={10}
+                unit="/min"
+                ariaLabel="Provider rate limit per minute"
+              />
             </div>
             <button type="submit" className="btn btn-primary btn-sm" disabled={savingProv}>
               <ShieldCheck size={14} /> {savingProv ? 'Encrypting & Saving...' : 'Save Provider Configuration'}

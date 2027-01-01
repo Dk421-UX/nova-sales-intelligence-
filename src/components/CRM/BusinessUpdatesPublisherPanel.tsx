@@ -16,6 +16,7 @@ import {
 } from 'lucide-react';
 import { api } from '../../services/api.ts';
 import { Project } from '../../types/models.ts';
+import { QuantityStepper } from '../common/QuantityStepper.tsx';
 
 interface BusinessUpdatesPublisherPanelProps {
   organizationId: string;
@@ -25,6 +26,7 @@ interface BusinessUpdatesPublisherPanelProps {
 const AUDIENCE_OPTIONS: Array<{ value: string; label: string }> = [
   { value: 'ALL_ELIGIBLE', label: 'All Eligible Customers' },
   { value: 'PUSH_SUBSCRIBED', label: 'Browser Push Subscribed Customers' },
+  { value: 'PUSH_NOT_SUBSCRIBED', label: 'Customers Without Browser Push Enabled' },
   { value: 'RECENTLY_ACTIVE', label: 'Recently Active (Last 14 Days)' },
   { value: 'INACTIVE', label: 'Inactive / Dormant (60+ Days)' },
   { value: 'RETENTION_RISK', label: 'Retention Risk (At-Risk / Overdue / Dormant Buyers)' },
@@ -634,29 +636,25 @@ export const BusinessUpdatesPublisherPanel: React.FC<BusinessUpdatesPublisherPan
             onChange={e => setExcludedIdsText(e.target.value)}
             placeholder="Exclude Customer IDs (comma-separated)"
           />
-          <div style={{ display: 'flex', gap: '0.4rem', alignItems: 'center' }}>
-            <label style={{ fontSize: '0.72rem', color: '#94a3b8', display: 'flex', alignItems: 'center', gap: 4 }}>
-              Batch:
-              <input
-                type="number"
-                min={25}
-                max={250}
-                value={batchSize}
-                onChange={e => setBatchSize(Math.max(25, Math.min(250, Number(e.target.value) || 100)))}
-                style={{ width: 64 }}
-              />
-            </label>
-            <label style={{ fontSize: '0.72rem', color: '#94a3b8', display: 'flex', alignItems: 'center', gap: 4 }}>
-              Workers:
-              <input
-                type="number"
-                min={1}
-                max={10}
-                value={concurrency}
-                onChange={e => setConcurrency(Math.max(1, Math.min(10, Number(e.target.value) || 4)))}
-                style={{ width: 52 }}
-              />
-            </label>
+          <div style={{ display: 'flex', gap: '0.75rem', alignItems: 'center', flexWrap: 'wrap' }}>
+            <QuantityStepper
+              label="Batch:"
+              value={batchSize}
+              onChange={setBatchSize}
+              min={25}
+              max={250}
+              step={25}
+              ariaLabel="Bulk update batch size"
+            />
+            <QuantityStepper
+              label="Workers:"
+              value={concurrency}
+              onChange={setConcurrency}
+              min={1}
+              max={10}
+              step={1}
+              ariaLabel="Bulk update worker count"
+            />
           </div>
         </div>
 
@@ -741,17 +739,16 @@ export const BusinessUpdatesPublisherPanel: React.FC<BusinessUpdatesPublisherPan
           </label>
           {recallEnabled && (
             <>
-              <label style={{ display: 'inline-flex', alignItems: 'center', gap: '0.35rem', fontSize: '0.76rem', color: '#cbd5e1' }}>
-                After (hrs):
-                <input
-                  type="number"
-                  min={1}
-                  max={168}
-                  value={recallDelayHours}
-                  onChange={e => setRecallDelayHours(Number(e.target.value) || 24)}
-                  style={{ width: 64 }}
-                />
-              </label>
+              <QuantityStepper
+                label="After:"
+                value={recallDelayHours}
+                onChange={setRecallDelayHours}
+                min={1}
+                max={168}
+                step={1}
+                unit="hrs"
+                ariaLabel="Smart recall delay in hours"
+              />
               <label style={{ display: 'inline-flex', alignItems: 'center', gap: '0.35rem', fontSize: '0.76rem', color: '#cbd5e1' }}>
                 Stop when:
                 <select value={recallStopOn} onChange={e => setRecallStopOn(e.target.value as any)}>

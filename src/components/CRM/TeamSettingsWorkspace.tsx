@@ -1,6 +1,7 @@
 import React, { useEffect, useState } from 'react';
 import { Bell, Building2, CheckCircle2, Copy, FileText, ImagePlus, MailPlus, RotateCcw, Save, Shield, ShoppingBag, Trash2, Users } from 'lucide-react';
 import { api } from '../../services/api.ts';
+import { QuantityStepper } from '../common/QuantityStepper.tsx';
 
 const DEFAULT_BRAND_PALETTE = {
   primaryColor: '#d4af37',
@@ -825,23 +826,23 @@ export const TeamSettingsWorkspace: React.FC<TeamSettingsWorkspaceProps> = ({
                 Allow Smart Recall Reminders
               </label>
             </div>
-            <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(150px, 1fr))', gap: '0.65rem' }}>
-              <label style={{ fontSize: '0.75rem', color: 'var(--text-secondary)' }}>
-                1st Reminder (hours)
-                <input type="number" min={1} max={168} value={recallFirstHours} onChange={e => setRecallFirstHours(Number(e.target.value) || 24)} style={{ width: '100%', marginTop: 4 }} />
-              </label>
-              <label style={{ fontSize: '0.75rem', color: 'var(--text-secondary)' }}>
-                2nd Reminder (hours)
-                <input type="number" min={2} max={336} value={recallSecondHours} onChange={e => setRecallSecondHours(Number(e.target.value) || 72)} style={{ width: '100%', marginTop: 4 }} />
-              </label>
-              <label style={{ fontSize: '0.75rem', color: 'var(--text-secondary)' }}>
-                Customer Cooldown (hrs)
-                <input type="number" min={1} max={168} value={recallCooldownHours} onChange={e => setRecallCooldownHours(Number(e.target.value) || 24)} style={{ width: '100%', marginTop: 4 }} />
-              </label>
-              <label style={{ fontSize: '0.75rem', color: 'var(--text-secondary)' }}>
-                Max Reminders / 7d
-                <input type="number" min={1} max={10} value={recallMaxPer7Days} onChange={e => setRecallMaxPer7Days(Number(e.target.value) || 4)} style={{ width: '100%', marginTop: 4 }} />
-              </label>
+            <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(195px, 1fr))', gap: '0.75rem', alignItems: 'end' }}>
+              <div style={{ display: 'flex', flexDirection: 'column', gap: '0.35rem' }}>
+                <span style={{ fontSize: '0.75rem', color: 'var(--text-secondary)' }}>1st Reminder</span>
+                <QuantityStepper value={recallFirstHours} onChange={setRecallFirstHours} min={1} max={168} unit="hrs" ariaLabel="First reminder hours" />
+              </div>
+              <div style={{ display: 'flex', flexDirection: 'column', gap: '0.35rem' }}>
+                <span style={{ fontSize: '0.75rem', color: 'var(--text-secondary)' }}>2nd Reminder</span>
+                <QuantityStepper value={recallSecondHours} onChange={setRecallSecondHours} min={2} max={336} unit="hrs" ariaLabel="Second reminder hours" />
+              </div>
+              <div style={{ display: 'flex', flexDirection: 'column', gap: '0.35rem' }}>
+                <span style={{ fontSize: '0.75rem', color: 'var(--text-secondary)' }}>Customer Cooldown</span>
+                <QuantityStepper value={recallCooldownHours} onChange={setRecallCooldownHours} min={1} max={168} unit="hrs" ariaLabel="Customer cooldown hours" />
+              </div>
+              <div style={{ display: 'flex', flexDirection: 'column', gap: '0.35rem' }}>
+                <span style={{ fontSize: '0.75rem', color: 'var(--text-secondary)' }}>Max Reminders / 7d</span>
+                <QuantityStepper value={recallMaxPer7Days} onChange={setRecallMaxPer7Days} min={1} max={10} ariaLabel="Max reminders per 7 days" />
+              </div>
               <label style={{ fontSize: '0.75rem', color: 'var(--text-secondary)' }}>
                 Stop Reminders When
                 <select value={recallStopOn} onChange={e => setRecallStopOn(e.target.value as any)} style={{ width: '100%', marginTop: 4, padding: '0.45rem', background: 'var(--bg-surface-raised)', color: '#fff', border: '1px solid var(--border-medium)', borderRadius: 6 }}>

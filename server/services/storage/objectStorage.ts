@@ -1144,3 +1144,274 @@ export async function deletePrivateCustomerDocument(input: {
   }
   return deleted;
 }
+
+/**
+ * Fail-closed deletion of a private customer document object.
+ * Unlike best-effort deletion, this throws on real storage deletion errors so callers NEVER
+ * silently mark a document permanently deleted when the underlying object could not be removed.
+ */
+export async function deletePrivateCustomerDocumentStrict(input: {
+  organizationId: string;
+  customerId: string;
+  storageKey: string;
+  simulateStorageError?: string | null;
+}): Promise<{ deleted: boolean; existed: boolean; provider: 'supabase' | 'local-private' | 'none' }> {
+  const safeKey = assertCustomerDocumentKeyBelongsToCustomer(
+    input.organizationId,
+    input.customerId,
+    input.storageKey
+  );
+  if (input.simulateStorageError) {
+    throw new Error(input.simulateStorageError);
+  }
+  const explicitLocalDriver = process.env.CUSTOMER_DOCS_STORAGE_DRIVER === 'local';
+  const useSupabase = isSupabaseConfigured() && config.nodeEnv !== 'test' && !explicitLocalDriver;
+  let existed = false;
+  let deleted = false;
+  let provider: 'supabase' | 'local-private' | 'none' = 'none';
+
+  if (useSupabase) {
+    const supabase = getSupabaseAdmin();
+    if (!supabase) {
+      throw new Error('Durable Supabase Storage client unavailable; refusing to silently delete document record.');
+    }
+    const { data, error } = await supabase.storage.from(PRIVATE_CUSTOMER_DOCUMENTS_BUCKET).remove([safeKey]);
+    if (error) {
+      throw new Error(`Supabase private document deletion failed: ${error.message}`);
+    }
+    provider = 'supabase';
+    existed = Array.isArray(data) && data.length > 0;
+    deleted = true;
+  }
+
+  const fullPath = resolveLocalPrivatePath(safeKey);
+  if (fs.existsSync(fullPath)) {
+    fs.unlinkSync(fullPath);
+    existed = true;
+    deleted = true;
+    provider = provider === 'none' ? 'local-private' : provider;
+  }
+  return { deleted: deleted || !existed, existed, provider };
+}
+
+export interface TenantStoredObjectEntry {
+  bucket: string;
+  assetKind: 'CUSTOMER_DOCUMENT' | 'IMPORT_SOURCE' | 'BRANDING_ASSET';
+  storageKey: string;
+  sizeBytes: number;
+  provider: 'supabase' | 'local-private' | 'local-dev';
+}
+
+function walkLocalFilesSafe(baseDir: string, rootForRelative: string, maxFiles = 2000): Array<{ key: string; sizeBytes: number }> {
+  const out: Array<{ key: string; sizeBytes: number }> = [];
+  if (!fs.existsSync(baseDir)) return out;
+  const stack = [baseDir];
+  while (stack.length > 0 && out.length < maxFiles) {
+    const cur = stack.pop()!;
+    let entries: fs.Dirent[] = [];
+    try {
+      entries = fs.readdirSync(cur, { withFileTypes: true });
+    } catch {
+      continue;
+    }
+    for (const ent of entries) {
+      if (out.length >= maxFiles) break;
+      const full = path.join(cur, ent.name);
+      if (ent.isDirectory()) {
+        stack.push(full);
+      } else if (ent.isFile()) {
+        try {
+          const stat = fs.statSync(full);
+          const rel = path.relative(rootForRelative, full).replace(/\\/g, '/');
+          out.push({ key: rel, sizeBytes: Number(stat.size || 0) });
+        } catch {}
+      }
+    }
+  }
+  return out;
+}
+
+/**
+ * Lists tenant-owned objects across private customer documents, private import sources,
+ * and public branding assets strictly under `org/<organizationId>/...`.
+ * Used for measurable storage usage and orphan object reconciliation.
+ */
+export async function listTenantStoredObjects(organizationId: string): Promise<TenantStoredObjectEntry[]> {
+  const safeOrg = sanitizeSegment(organizationId);
+  const results: TenantStoredObjectEntry[] = [];
+  const seen = new Set<string>();
+
+  // 1. Local private objects (customer documents + import sources)
+  const privRoot = getLocalPrivateStorageRoot();
+  const orgCustDir = path.resolve(privRoot, 'org', safeOrg, 'customers');
+  if (orgCustDir.startsWith(privRoot + path.sep)) {
+    for (const f of walkLocalFilesSafe(orgCustDir, privRoot)) {
+      const id = `${PRIVATE_CUSTOMER_DOCUMENTS_BUCKET}:${f.key}`;
+      if (!seen.has(id)) {
+        seen.add(id);
+        results.push({
+          bucket: PRIVATE_CUSTOMER_DOCUMENTS_BUCKET,
+          assetKind: 'CUSTOMER_DOCUMENT',
+          storageKey: f.key,
+          sizeBytes: f.sizeBytes,
+          provider: 'local-private',
+        });
+      }
+    }
+  }
+  const orgImpDir = path.resolve(privRoot, 'org', safeOrg, 'imports');
+  if (orgImpDir.startsWith(privRoot + path.sep)) {
+    for (const f of walkLocalFilesSafe(orgImpDir, privRoot)) {
+      const id = `${PRIVATE_IMPORTS_BUCKET}:${f.key}`;
+      if (!seen.has(id)) {
+        seen.add(id);
+        results.push({
+          bucket: PRIVATE_IMPORTS_BUCKET,
+          assetKind: 'IMPORT_SOURCE',
+          storageKey: f.key,
+          sizeBytes: f.sizeBytes,
+          provider: 'local-private',
+        });
+      }
+    }
+  }
+
+  // 2. Local public branding assets
+  const brandRoot = getLocalPublicBrandAssetsRoot();
+  const orgBrandDir = path.resolve(brandRoot, safeOrg);
+  if (orgBrandDir.startsWith(brandRoot + path.sep) && fs.existsSync(orgBrandDir)) {
+    for (const f of walkLocalFilesSafe(orgBrandDir, orgBrandDir)) {
+      const key = `org/${safeOrg}/brand/${f.key}`;
+      const id = `${PUBLIC_TENANT_BRANDING_BUCKET}:${key}`;
+      if (!seen.has(id)) {
+        seen.add(id);
+        results.push({
+          bucket: PUBLIC_TENANT_BRANDING_BUCKET,
+          assetKind: 'BRANDING_ASSET',
+          storageKey: key,
+          sizeBytes: f.sizeBytes,
+          provider: 'local-dev',
+        });
+      }
+    }
+  }
+
+  // 3. Supabase Storage listing (when enabled outside test mode)
+  if (isSupabaseConfigured() && config.nodeEnv !== 'test') {
+    const supabase = getSupabaseAdmin();
+    if (supabase) {
+      const listSupabaseRecursive = async (
+        bucket: string,
+        prefix: string,
+        assetKind: TenantStoredObjectEntry['assetKind'],
+        depth = 0
+      ) => {
+        if (depth > 4 || results.length > 2500) return;
+        const { data, error } = await supabase.storage.from(bucket).list(prefix, { limit: 200 });
+        if (error || !Array.isArray(data)) return;
+        for (const item of data) {
+          if (!item?.name) continue;
+          const fullKey = `${prefix}/${item.name}`;
+          if (item.id === null || item.metadata === null) {
+            await listSupabaseRecursive(bucket, fullKey, assetKind, depth + 1);
+          } else {
+            const id = `${bucket}:${fullKey}`;
+            if (!seen.has(id)) {
+              seen.add(id);
+              results.push({
+                bucket,
+                assetKind,
+                storageKey: fullKey,
+                sizeBytes: Number((item.metadata as any)?.size || 0),
+                provider: 'supabase',
+              });
+            }
+          }
+        }
+      };
+      try {
+        await listSupabaseRecursive(PRIVATE_CUSTOMER_DOCUMENTS_BUCKET, `org/${safeOrg}/customers`, 'CUSTOMER_DOCUMENT');
+      } catch {}
+      try {
+        await listSupabaseRecursive(PRIVATE_IMPORTS_BUCKET, `org/${safeOrg}/imports`, 'IMPORT_SOURCE');
+      } catch {}
+      try {
+        await listSupabaseRecursive(PUBLIC_TENANT_BRANDING_BUCKET, `org/${safeOrg}/brand`, 'BRANDING_ASSET');
+      } catch {}
+    }
+  }
+
+  return results;
+}
+
+/**
+ * Deletes an explicitly verified tenant-owned object across any of the three managed buckets.
+ * Refuses cross-tenant keys and path traversal unconditionally.
+ */
+export async function deleteTenantManagedObjectStrict(input: {
+  organizationId: string;
+  bucket: string;
+  storageKey: string;
+  customerId?: string | null;
+  simulateStorageError?: string | null;
+}): Promise<{ deleted: boolean }> {
+  const safeOrg = sanitizeSegment(input.organizationId);
+  const normalizedKey = String(input.storageKey || '').replace(/\\/g, '/').trim();
+  if (
+    !normalizedKey ||
+    normalizedKey.startsWith('/') ||
+    normalizedKey.includes('\0') ||
+    normalizedKey.split('/').some(seg => seg === '..' || seg === '.')
+  ) {
+    throw new Error('Invalid storage key.');
+  }
+  if (!normalizedKey.startsWith(`org/${safeOrg}/`)) {
+    throw new Error('Cross-tenant storage deletion denied: key does not belong to active organization.');
+  }
+  if (input.simulateStorageError) {
+    throw new Error(input.simulateStorageError);
+  }
+
+  if (input.bucket === PRIVATE_CUSTOMER_DOCUMENTS_BUCKET) {
+    if (input.customerId) {
+      const r = await deletePrivateCustomerDocumentStrict({
+        organizationId: input.organizationId,
+        customerId: input.customerId,
+        storageKey: normalizedKey,
+      });
+      return { deleted: r.deleted };
+    }
+    const explicitLocalDriver = process.env.CUSTOMER_DOCS_STORAGE_DRIVER === 'local';
+    if (isSupabaseConfigured() && config.nodeEnv !== 'test' && !explicitLocalDriver) {
+      const supabase = getSupabaseAdmin();
+      if (!supabase) throw new Error('Supabase storage client unavailable.');
+      const { error } = await supabase.storage.from(PRIVATE_CUSTOMER_DOCUMENTS_BUCKET).remove([normalizedKey]);
+      if (error) throw new Error(`Supabase deletion failed: ${error.message}`);
+    }
+    const fullPath = resolveLocalPrivatePath(normalizedKey);
+    if (fs.existsSync(fullPath)) fs.unlinkSync(fullPath);
+    return { deleted: true };
+  }
+
+  if (input.bucket === PRIVATE_IMPORTS_BUCKET) {
+    assertStorageKeyBelongsToOrganization(input.organizationId, normalizedKey);
+    const useSupabase = isSupabaseConfigured() && config.nodeEnv !== 'test' && process.env.INGESTION_STORAGE_DRIVER !== 'local';
+    if (useSupabase) {
+      const supabase = getSupabaseAdmin();
+      if (supabase) {
+        const { error } = await supabase.storage.from(PRIVATE_IMPORTS_BUCKET).remove([normalizedKey]);
+        if (error) throw new Error(`Supabase import deletion failed: ${error.message}`);
+      }
+    }
+    const fullPath = resolveLocalPrivatePath(normalizedKey);
+    if (fs.existsSync(fullPath)) fs.unlinkSync(fullPath);
+    return { deleted: true };
+  }
+
+  if (input.bucket === PUBLIC_TENANT_BRANDING_BUCKET) {
+    const ok = await deletePublicTenantBrandAsset(input.organizationId, normalizedKey);
+    return { deleted: ok };
+  }
+
+  throw new Error(`Unsupported storage bucket '${input.bucket}'.`);
+}

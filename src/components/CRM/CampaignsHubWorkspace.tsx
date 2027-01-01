@@ -1,13 +1,17 @@
 import React, { lazy, useEffect, useState } from 'react';
 import {
   Activity,
+  AlertTriangle,
   ArrowRight,
   BarChart3,
+  Bell,
   CheckCircle2,
   ClipboardCheck,
   LayoutDashboard,
   Megaphone,
+  MessageSquare,
   RefreshCw,
+  RotateCcw,
   Settings,
   ShieldCheck,
   Sparkles,
@@ -35,6 +39,9 @@ const CampaignManagerPanel = lazy(() =>
 const BusinessUpdatesPublisherPanel = lazy(() =>
   import('./BusinessUpdatesPublisherPanel.tsx').then(m => ({ default: m.BusinessUpdatesPublisherPanel }))
 );
+const BulkPushNotificationCenter = lazy(() =>
+  import('./BulkPushNotificationCenter.tsx').then(m => ({ default: m.BulkPushNotificationCenter }))
+);
 const UniversalCommunicationCenter = lazy(() =>
   import('./UniversalCommunicationCenter.tsx').then(m => ({ default: m.UniversalCommunicationCenter }))
 );
@@ -48,8 +55,11 @@ const CommunicationsWorkspace = lazy(() =>
 export type CampaignsHubTab =
   | 'OVERVIEW'
   | 'UPDATES'
+  | 'BULK_PUSH'
+  | 'CUSTOMER_MESSAGES'
   | 'COMM_CENTER'
   | 'TEMPLATES'
+  | 'FAILED_DELIVERIES'
   | 'WIZARD'
   | 'STUDIO'
   | 'AUDIENCE'
@@ -128,6 +138,8 @@ export const CampaignsHubWorkspace: React.FC<CampaignsHubWorkspaceProps> = ({
   const [validatingChannel, setValidatingChannel] = useState<string | null>(null);
   const [validationMsg, setValidationMsg] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [recentUpdates, setRecentUpdates] = useState<any[]>([]);
+  const [retryingId, setRetryingId] = useState<string | null>(null);
 
   useEffect(() => {
     if (initialSegmentPreset) {
@@ -139,14 +151,16 @@ export const CampaignsHubWorkspace: React.FC<CampaignsHubWorkspaceProps> = ({
     setLoading(true);
     setError(null);
     try {
-      const [stOv, exAn, prRes] = await Promise.all([
+      const [stOv, exAn, prRes, updRes] = await Promise.all([
         api.getCampaignStudioOverview().catch(() => null),
         api.getExecutionAnalytics().catch(() => null),
         api.listExecutionProviders().catch(() => ({ configs: [] })),
+        api.listBusinessUpdates().catch(() => ({ updates: [] })),
       ]);
       setStudioOverview(stOv);
       setExecAnalytics(exAn);
       setProviders(prRes.configs || (prRes as any).providers || []);
+      setRecentUpdates(updRes.updates || []);
     } catch (err: any) {
       setError(err?.message || 'Unable to load campaign overview.');
     } finally {
@@ -182,20 +196,19 @@ export const CampaignsHubWorkspace: React.FC<CampaignsHubWorkspaceProps> = ({
 
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: '1rem', minWidth: 0, width: '100%' }}>
-      {/* Unified Communication Centre Navigation */}
-      <div className="viyaan-subtabs" role="tablist" aria-label="Unified Communication Centre Sections">
+      {/* Simplified 8-Section Non-Technical Communication Centre Navigation */}
+      <div className="viyaan-subtabs" role="tablist" aria-label="Communication Centre Sections">
         {[
-          { key: 'OVERVIEW' as CampaignsHubTab, label: 'Overview', icon: LayoutDashboard },
           { key: 'UPDATES' as CampaignsHubTab, label: 'Send Update', icon: Sparkles },
-          { key: 'COMM_CENTER' as CampaignsHubTab, label: 'WhatsApp Campaigns', icon: Megaphone },
+          { key: 'BULK_PUSH' as CampaignsHubTab, label: 'Bulk Notifications', icon: Bell },
+          { key: 'CUSTOMER_MESSAGES' as CampaignsHubTab, label: 'Customer Messages', icon: MessageSquare },
+          { key: 'COMM_CENTER' as CampaignsHubTab, label: 'WhatsApp Distribution', icon: Megaphone },
           { key: 'TEMPLATES' as CampaignsHubTab, label: 'Templates', icon: ClipboardCheck },
+          { key: 'STUDIO' as CampaignsHubTab, label: 'Campaign History', icon: LayoutDashboard },
           { key: 'DELIVERY' as CampaignsHubTab, label: 'Delivery Reports', icon: Activity },
-          { key: 'PREFERENCES' as CampaignsHubTab, label: 'Preferences & Suppressions', icon: ShieldCheck },
-          { key: 'WIZARD' as CampaignsHubTab, label: 'Guided Wizard', icon: Sparkles },
-          { key: 'STUDIO' as CampaignsHubTab, label: 'Campaign History', icon: Megaphone },
-          { key: 'AUDIENCE' as CampaignsHubTab, label: 'Audience', icon: Users },
-          { key: 'APPROVALS' as CampaignsHubTab, label: 'Approvals', icon: ClipboardCheck },
-          { key: 'PERFORMANCE' as CampaignsHubTab, label: 'Performance', icon: BarChart3 },
+          { key: 'FAILED_DELIVERIES' as CampaignsHubTab, label: 'Failed Deliveries', icon: AlertTriangle },
+          { key: 'OVERVIEW' as CampaignsHubTab, label: 'Overview', icon: BarChart3 },
+          { key: 'PREFERENCES' as CampaignsHubTab, label: 'Preferences', icon: ShieldCheck },
         ].map(t => {
           const Icon = t.icon;
           const active = tab === t.key;
@@ -376,6 +389,88 @@ export const CampaignsHubWorkspace: React.FC<CampaignsHubWorkspaceProps> = ({
         <LazyBoundary label="Communication Center">
           <UniversalCommunicationCenter key={`ch-comm-${organizationId}`} organizationId={organizationId} projects={projects} />
         </LazyBoundary>
+      )}
+
+      {/* ==================== TAB: BULK WEB PUSH NOTIFICATIONS ==================== */}
+      {tab === 'BULK_PUSH' && (
+        <LazyBoundary label="Bulk Notifications">
+          <BulkPushNotificationCenter key={`ch-push-${organizationId}`} organizationId={organizationId} projects={projects} />
+        </LazyBoundary>
+      )}
+
+      {/* ==================== TAB: CUSTOMER MESSAGES ==================== */}
+      {tab === 'CUSTOMER_MESSAGES' && (
+        <LazyBoundary label="Customer Messages">
+          <CommunicationsWorkspace
+            key={`ch-msg-${organizationId}`}
+            organizationId={organizationId}
+            projects={projects}
+            initialSubTab="INBOX"
+            isAdmin={isAdmin}
+          />
+        </LazyBoundary>
+      )}
+
+      {/* ==================== TAB: FAILED DELIVERIES INSPECTOR ==================== */}
+      {tab === 'FAILED_DELIVERIES' && (
+        <div className="card" style={{ padding: '1.1rem 1.25rem', display: 'flex', flexDirection: 'column', gap: '0.85rem' }}>
+          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '0.5rem' }}>
+            <div>
+              <h3 style={{ margin: 0, color: '#fff', fontSize: '1.02rem' }}>Failed Deliveries &amp; Quick Retry</h3>
+              <p style={{ margin: '0.2rem 0 0', fontSize: '0.8rem', color: 'var(--text-muted)' }}>
+                Inspect campaigns with failed or retrying deliveries and retry only the failed recipients without re-sending to customers who already received the update.
+              </p>
+            </div>
+            <button type="button" className="btn btn-secondary btn-sm" onClick={() => void loadOverview()}>
+              <RefreshCw size={13} /> Refresh
+            </button>
+          </div>
+          {validationMsg && (
+            <div style={{ padding: '0.55rem 0.8rem', borderRadius: 8, background: 'rgba(16,185,129,0.12)', color: '#a7f3d0', fontSize: '0.8rem' }}>
+              {validationMsg}
+            </div>
+          )}
+          {recentUpdates.filter(u => Number(u.deliverySummary?.FAILED || 0) > 0 || Number(u.deliverySummary?.RETRY_WAIT || 0) > 0).length === 0 ? (
+            <div style={{ padding: '1.5rem', textAlign: 'center', color: 'var(--text-muted)', fontSize: '0.85rem', border: '1px dashed var(--border-medium)', borderRadius: 8 }}>
+              No failed campaign deliveries right now. All completed updates are healthy.
+            </div>
+          ) : (
+            recentUpdates
+              .filter(u => Number(u.deliverySummary?.FAILED || 0) > 0 || Number(u.deliverySummary?.RETRY_WAIT || 0) > 0)
+              .map(u => (
+                <div key={u.id} style={{ padding: '0.75rem 0.9rem', borderRadius: 8, background: 'rgba(15,23,42,0.55)', border: '1px solid rgba(239,68,68,0.3)', display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '0.6rem' }}>
+                  <div>
+                    <div style={{ fontWeight: 700, color: '#fff', fontSize: '0.88rem' }}>{u.campaignName || u.title}</div>
+                    <div style={{ fontSize: '0.75rem', color: '#fca5a5', marginTop: 2 }}>
+                      Failed: {u.deliverySummary?.FAILED || 0} · Retrying: {u.deliverySummary?.RETRY_WAIT || 0} · Delivered/Accepted: {(u.deliverySummary?.SENT || 0) + (u.deliverySummary?.DELIVERED || 0)}
+                    </div>
+                  </div>
+                  <div style={{ display: 'flex', gap: '0.45rem' }}>
+                    <button
+                      type="button"
+                      className="btn btn-warning btn-sm"
+                      disabled={retryingId === u.id}
+                      onClick={async () => {
+                        setRetryingId(u.id);
+                        try {
+                          const r = await api.retryFailedBusinessUpdate(u.id);
+                          setValidationMsg(`Requeued ${r.requeuedCount || 0} failed delivery(ies) for "${u.title}".`);
+                          await loadOverview();
+                        } finally {
+                          setRetryingId(null);
+                        }
+                      }}
+                    >
+                      <RotateCcw size={13} /> {retryingId === u.id ? 'Retrying…' : 'Retry Failed'}
+                    </button>
+                    <button type="button" className="btn btn-secondary btn-sm" onClick={() => setTab('DELIVERY')}>
+                      View Report
+                    </button>
+                  </div>
+                </div>
+              ))
+          )}
+        </div>
       )}
 
       {/* ==================== TAB: CUSTOMER UPDATES PUBLISHER ==================== */}

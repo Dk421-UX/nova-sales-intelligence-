@@ -19,6 +19,7 @@ import type { DbExecutor } from '../../db/postgres/types.ts';
 import { assertStaffContext, ScopeContext } from '../../repositories/types.ts';
 import {
   DEFAULT_CATEGORY_PREFS,
+  isWithinQuietHours,
   NotificationCategoryPreferences,
   universalCommEngine,
 } from '../communications/universalCommEngine.ts';
@@ -26,7 +27,7 @@ import {
   assertValidTemplateContent,
   SUPPORTED_TEMPLATE_VARIABLES,
 } from '../communications/templateRegistry.ts';
-import { sanitizePublicNotificationImageUrl, webPushService } from '../communications/webPushService.ts';
+import { sanitizePublicNotificationIconUrl, sanitizePublicNotificationImageUrl, webPushService } from '../communications/webPushService.ts';
 import { fcmPushService, getFcmRuntimeStatus } from '../communications/fcmPushService.ts';
 import { notificationIntelligenceService } from '../notifications/notificationIntelligenceService.ts';
 import { buildCustomerRelationshipUrl, resolvePublicAppUrl } from '../relationship/publicUrlPolicy.ts';
@@ -80,9 +81,13 @@ export type UpdateDeliveryChannel = OmnichannelDeliveryChannel;
 export interface BusinessUpdateRecord {
   id: string;
   organizationId: string;
+  campaignName: string | null;
   title: string;
   message: string;
   category: BusinessUpdateCategory;
+  priority: 'NORMAL' | 'HIGH' | 'URGENT';
+  actionLabel: string | null;
+  iconUrl: string | null;
   imageUrl: string | null;
   attachmentUrl: string | null;
   attachmentName: string | null;
@@ -144,12 +149,28 @@ function parseJsonSafe<T>(val: unknown, fallback: T): T {
 }
 
 function mapUpdateRow(r: any): BusinessUpdateRecord {
+  const recallPolicy = parseJsonSafe<Record<string, unknown>>(r.recall_policy_json, {});
+  const bulkCfg = (recallPolicy && typeof recallPolicy.bulkConfig === 'object' && recallPolicy.bulkConfig ? recallPolicy.bulkConfig : {}) as Record<string, any>;
+  const colPriority = String(r.priority || '').toUpperCase();
+  const cfgPriority = String(bulkCfg.priority || '').toUpperCase();
+  const rawPriority =
+    colPriority === 'URGENT' || colPriority === 'HIGH'
+      ? colPriority
+      : cfgPriority === 'URGENT' || cfgPriority === 'HIGH'
+        ? cfgPriority
+        : 'NORMAL';
+  const priority: 'NORMAL' | 'HIGH' | 'URGENT' =
+    rawPriority === 'URGENT' || rawPriority === 'HIGH' ? (rawPriority as 'HIGH' | 'URGENT') : 'NORMAL';
   return {
     id: String(r.id),
     organizationId: String(r.organization_id),
+    campaignName: r.campaign_name ? String(r.campaign_name) : typeof bulkCfg.campaignName === 'string' ? bulkCfg.campaignName : null,
     title: String(r.title),
     message: String(r.message),
     category: (r.category || 'ANNOUNCEMENT') as BusinessUpdateCategory,
+    priority,
+    actionLabel: r.action_label ? String(r.action_label) : typeof bulkCfg.actionLabel === 'string' ? bulkCfg.actionLabel : null,
+    iconUrl: r.icon_url ? String(r.icon_url) : typeof bulkCfg.iconUrl === 'string' ? bulkCfg.iconUrl : null,
     imageUrl: r.image_url ?? null,
     attachmentUrl: r.attachment_url ?? null,
     attachmentName: r.attachment_name ?? null,
@@ -304,6 +325,43 @@ async function resolveAudienceCustomersPg(
          FROM customers c
          JOIN customer_web_push_subscriptions s ON s.organization_id = c.organization_id AND s.customer_id = c.id
          WHERE c.organization_id = $1::uuid AND COALESCE(c.customer_status, 'ACTIVE') NOT IN ('MERGED', 'DELETED') AND c.deleted_at IS NULL AND s.status = 'ACTIVE'
+         ORDER BY c.customer_name ASC`,
+        [organizationId]
+      );
+      return res.rows;
+    }
+  }
+
+  if (input.audienceRule === 'PUSH_NOT_SUBSCRIBED') {
+    try {
+      await db.query(`SAVEPOINT sp_bupd_push_unsub_fcm`);
+      const res = await db.query(
+        `SELECT c.id, c.customer_name, c.city
+         FROM customers c
+         WHERE c.organization_id = $1::uuid AND COALESCE(c.customer_status, 'ACTIVE') NOT IN ('MERGED', 'DELETED') AND c.deleted_at IS NULL
+           AND NOT EXISTS (
+             SELECT 1 FROM customer_web_push_subscriptions s
+             WHERE s.organization_id = c.organization_id AND s.customer_id = c.id AND s.status = 'ACTIVE'
+           )
+           AND NOT EXISTS (
+             SELECT 1 FROM customer_fcm_tokens f
+             WHERE f.organization_id = c.organization_id AND f.customer_id = c.id AND f.status = 'ACTIVE'
+           )
+         ORDER BY c.customer_name ASC`,
+        [organizationId]
+      );
+      await db.query(`RELEASE SAVEPOINT sp_bupd_push_unsub_fcm`);
+      return res.rows;
+    } catch {
+      try { await db.query(`ROLLBACK TO SAVEPOINT sp_bupd_push_unsub_fcm`); } catch {}
+      const res = await db.query(
+        `SELECT c.id, c.customer_name, c.city
+         FROM customers c
+         WHERE c.organization_id = $1::uuid AND COALESCE(c.customer_status, 'ACTIVE') NOT IN ('MERGED', 'DELETED') AND c.deleted_at IS NULL
+           AND NOT EXISTS (
+             SELECT 1 FROM customer_web_push_subscriptions s
+             WHERE s.organization_id = c.organization_id AND s.customer_id = c.id AND s.status = 'ACTIVE'
+           )
          ORDER BY c.customer_name ASC`,
         [organizationId]
       );
@@ -526,6 +584,40 @@ function resolveAudienceCustomersSqlite(
     }
   }
 
+  if (input.audienceRule === 'PUSH_NOT_SUBSCRIBED') {
+    try {
+      return db
+        .prepare(
+          `SELECT c.id, c.customer_name, c.city
+           FROM customers c
+           WHERE c.organization_id = ? AND COALESCE(c.customer_status, 'ACTIVE') NOT IN ('MERGED', 'DELETED') AND c.deleted_at IS NULL
+             AND NOT EXISTS (
+               SELECT 1 FROM customer_web_push_subscriptions s
+               WHERE s.organization_id = c.organization_id AND s.customer_id = c.id AND s.status = 'ACTIVE'
+             )
+             AND NOT EXISTS (
+               SELECT 1 FROM customer_fcm_tokens f
+               WHERE f.organization_id = c.organization_id AND f.customer_id = c.id AND f.status = 'ACTIVE'
+             )
+           ORDER BY c.customer_name ASC`
+        )
+        .all(organizationId) as any[];
+    } catch {
+      return db
+        .prepare(
+          `SELECT c.id, c.customer_name, c.city
+           FROM customers c
+           WHERE c.organization_id = ? AND COALESCE(c.customer_status, 'ACTIVE') NOT IN ('MERGED', 'DELETED') AND c.deleted_at IS NULL
+             AND NOT EXISTS (
+               SELECT 1 FROM customer_web_push_subscriptions s
+               WHERE s.organization_id = c.organization_id AND s.customer_id = c.id AND s.status = 'ACTIVE'
+             )
+           ORDER BY c.customer_name ASC`
+        )
+        .all(organizationId) as any[];
+    }
+  }
+
   if (input.audienceRule === 'PROJECT_INTEREST') {
     const pid = String(input.targetProjectId || '').trim();
     const proj = pid
@@ -691,9 +783,13 @@ export const businessUpdateService = {
   async createUpdate(
     ctx: ScopeContext,
     input: {
+      campaignName?: string | null;
       title: string;
       message: string;
       category?: BusinessUpdateCategory;
+      priority?: 'NORMAL' | 'HIGH' | 'URGENT';
+      actionLabel?: string | null;
+      iconUrl?: string | null;
       imageUrl?: string | null;
       attachmentUrl?: string | null;
       attachmentName?: string | null;
@@ -739,16 +835,32 @@ export const businessUpdateService = {
     const configuredBatchSize = Math.max(25, Math.min(250, Number(input.batchSize || 100) || 100));
     const configuredConcurrency = Math.max(1, Math.min(10, Number(input.concurrency || 4) || 4));
     const normalizedTargetBookingId = input.targetBookingId ? String(input.targetBookingId).trim().slice(0, 160) : null;
-    // Persist non-breaking Phase 6 bulk-execution config inside recall_policy_json metadata
+    const cleanCampaignName = input.campaignName ? String(input.campaignName).trim().slice(0, 160) : null;
+    const cleanPriority: 'NORMAL' | 'HIGH' | 'URGENT' =
+      input.priority === 'URGENT' || input.priority === 'HIGH' ? input.priority : 'NORMAL';
+    const cleanActionLabel = input.actionLabel ? String(input.actionLabel).trim().slice(0, 48) : null;
+    const safeIconUrl = input.iconUrl && String(input.iconUrl).trim() ? sanitizePublicNotificationIconUrl(input.iconUrl) : null;
+    // Persist non-breaking Phase 6/7 bulk-execution config inside recall_policy_json metadata (schema-compatible pre/post 0048)
     const mergedPolicyPayload: Record<string, unknown> = {
       ...(input.recallPolicy || {}),
-      ...(excludeCustomerIds.length > 0 || normalizedTargetBookingId || input.batchSize || input.concurrency
+      ...(excludeCustomerIds.length > 0 ||
+      normalizedTargetBookingId ||
+      input.batchSize ||
+      input.concurrency ||
+      cleanCampaignName ||
+      cleanPriority !== 'NORMAL' ||
+      cleanActionLabel ||
+      safeIconUrl
         ? {
             bulkConfig: {
               excludeCustomerIds,
               targetBookingId: normalizedTargetBookingId,
               batchSize: configuredBatchSize,
               concurrency: configuredConcurrency,
+              ...(cleanCampaignName ? { campaignName: cleanCampaignName } : {}),
+              priority: cleanPriority,
+              ...(cleanActionLabel ? { actionLabel: cleanActionLabel } : {}),
+              ...(safeIconUrl ? { iconUrl: safeIconUrl } : {}),
             },
           }
         : {}),
@@ -809,27 +921,33 @@ export const businessUpdateService = {
         const recallPolicyJson = JSON.stringify(mergedPolicyPayload);
         let res: any;
         try {
-          await db.query(`SAVEPOINT sp_bupd_create_s45`);
+          await db.query(`SAVEPOINT sp_bupd_create_s48`);
           res = await db.query(
             `INSERT INTO business_updates (
-               id, organization_id, title, message, category, image_url, attachment_url, attachment_name,
+               id, organization_id, campaign_name, title, message, category, priority, action_label, icon_url,
+               image_url, attachment_url, attachment_name,
                audience_rule, target_customer_id, target_customer_ids_json, target_segment_id,
                target_project_id, target_location, routing_mode, destination_url, channels_json,
                template_id, status, scheduled_at, expires_at, recall_policy_json, created_by, created_at, updated_at
              ) VALUES (
-               $1, $2::uuid, $3, $4, $5, $6, $7, $8,
-               $9, $10, $11::jsonb, $12,
-               $13, $14, $15, $16, $17::jsonb,
-               $18, $19, $20::timestamptz, $21::timestamptz, $22::jsonb, $23, $24::timestamptz, $24::timestamptz
+               $1, $2::uuid, $3, $4, $5, $6, $7, $8, $9,
+               $10, $11, $12,
+               $13, $14, $15::jsonb, $16,
+               $17, $18, $19, $20, $21::jsonb,
+               $22, $23, $24::timestamptz, $25::timestamptz, $26::jsonb, $27, $28::timestamptz, $28::timestamptz
              )
              ON CONFLICT (id) DO NOTHING
              RETURNING *`,
             [
               id,
               ctx.organizationId,
+              cleanCampaignName,
               input.title.trim().slice(0, 200),
               input.message.trim().slice(0, 4000),
               input.category || 'ANNOUNCEMENT',
+              cleanPriority,
+              cleanActionLabel,
+              safeIconUrl,
               safeImageUrl,
               input.attachmentUrl ?? null,
               input.attachmentName ?? null,
@@ -851,23 +969,23 @@ export const businessUpdateService = {
               now,
             ]
           );
-          await db.query(`RELEASE SAVEPOINT sp_bupd_create_s45`);
-        } catch (err45: any) {
-          if (err45?.code !== '42703') throw err45;
-          await db.query(`ROLLBACK TO SAVEPOINT sp_bupd_create_s45`);
+          await db.query(`RELEASE SAVEPOINT sp_bupd_create_s48`);
+        } catch (err48: any) {
+          if (err48?.code !== '42703') throw err48;
+          await db.query(`ROLLBACK TO SAVEPOINT sp_bupd_create_s48`);
           try {
-            await db.query(`SAVEPOINT sp_bupd_create_s3b`);
+            await db.query(`SAVEPOINT sp_bupd_create_s45`);
             res = await db.query(
               `INSERT INTO business_updates (
                  id, organization_id, title, message, category, image_url, attachment_url, attachment_name,
                  audience_rule, target_customer_id, target_customer_ids_json, target_segment_id,
                  target_project_id, target_location, routing_mode, destination_url, channels_json,
-                 template_id, status, scheduled_at, expires_at, created_by, created_at, updated_at
+                 template_id, status, scheduled_at, expires_at, recall_policy_json, created_by, created_at, updated_at
                ) VALUES (
                  $1, $2::uuid, $3, $4, $5, $6, $7, $8,
                  $9, $10, $11::jsonb, $12,
                  $13, $14, $15, $16, $17::jsonb,
-                 $18, $19, $20::timestamptz, $21::timestamptz, $22, $23::timestamptz, $23::timestamptz
+                 $18, $19, $20::timestamptz, $21::timestamptz, $22::jsonb, $23, $24::timestamptz, $24::timestamptz
                )
                ON CONFLICT (id) DO NOTHING
                RETURNING *`,
@@ -893,48 +1011,96 @@ export const businessUpdateService = {
                 initialStatus,
                 input.scheduledAt ?? null,
                 input.expiresAt ?? null,
+                recallPolicyJson,
                 actor,
                 now,
               ]
             );
-            await db.query(`RELEASE SAVEPOINT sp_bupd_create_s3b`);
-          } catch (err: any) {
-            if (err?.code !== '42703') throw err;
-            await db.query(`ROLLBACK TO SAVEPOINT sp_bupd_create_s3b`);
-            res = await db.query(
-              `INSERT INTO business_updates (
-                 id, organization_id, title, message, category, image_url, attachment_url, attachment_name,
-                 audience_rule, target_customer_id, target_project_id, target_location, channels_json,
-                 template_id, status, scheduled_at, expires_at, created_by, created_at, updated_at
-               ) VALUES (
-                 $1, $2::uuid, $3, $4, $5, $6, $7, $8,
-                 $9, $10, $11, $12, $13::jsonb,
-                 $14, $15, $16::timestamptz, $17::timestamptz, $18, $19::timestamptz, $19::timestamptz
-               )
-               ON CONFLICT (id) DO NOTHING
-               RETURNING *`,
-              [
-                id,
-                ctx.organizationId,
-                input.title.trim().slice(0, 200),
-                input.message.trim().slice(0, 4000),
-                input.category || 'ANNOUNCEMENT',
-                safeImageUrl,
-                input.attachmentUrl ?? null,
-                input.attachmentName ?? null,
-                effectiveAudienceRule,
-                input.targetCustomerId ?? null,
-                input.targetProjectId ?? null,
-                input.targetLocation ?? null,
-                JSON.stringify(channels),
-                input.templateId ?? null,
-                initialStatus,
-                input.scheduledAt ?? null,
-                input.expiresAt ?? null,
-                actor,
-                now,
-              ]
-            );
+            await db.query(`RELEASE SAVEPOINT sp_bupd_create_s45`);
+          } catch (err45: any) {
+            if (err45?.code !== '42703') throw err45;
+            await db.query(`ROLLBACK TO SAVEPOINT sp_bupd_create_s45`);
+            try {
+              await db.query(`SAVEPOINT sp_bupd_create_s3b`);
+              res = await db.query(
+                `INSERT INTO business_updates (
+                   id, organization_id, title, message, category, image_url, attachment_url, attachment_name,
+                   audience_rule, target_customer_id, target_customer_ids_json, target_segment_id,
+                   target_project_id, target_location, routing_mode, destination_url, channels_json,
+                   template_id, status, scheduled_at, expires_at, created_by, created_at, updated_at
+                 ) VALUES (
+                   $1, $2::uuid, $3, $4, $5, $6, $7, $8,
+                   $9, $10, $11::jsonb, $12,
+                   $13, $14, $15, $16, $17::jsonb,
+                   $18, $19, $20::timestamptz, $21::timestamptz, $22, $23::timestamptz, $23::timestamptz
+                 )
+                 ON CONFLICT (id) DO NOTHING
+                 RETURNING *`,
+                [
+                  id,
+                  ctx.organizationId,
+                  input.title.trim().slice(0, 200),
+                  input.message.trim().slice(0, 4000),
+                  input.category || 'ANNOUNCEMENT',
+                  safeImageUrl,
+                  input.attachmentUrl ?? null,
+                  input.attachmentName ?? null,
+                  effectiveAudienceRule,
+                  input.targetCustomerId ?? null,
+                  JSON.stringify(targetCustomerIds),
+                  input.targetSegmentId ?? null,
+                  input.targetProjectId ?? null,
+                  input.targetLocation ?? null,
+                  routingMode,
+                  safeDestUrl,
+                  JSON.stringify(channels),
+                  input.templateId ?? null,
+                  initialStatus,
+                  input.scheduledAt ?? null,
+                  input.expiresAt ?? null,
+                  actor,
+                  now,
+                ]
+              );
+              await db.query(`RELEASE SAVEPOINT sp_bupd_create_s3b`);
+            } catch (err: any) {
+              if (err?.code !== '42703') throw err;
+              await db.query(`ROLLBACK TO SAVEPOINT sp_bupd_create_s3b`);
+              res = await db.query(
+                `INSERT INTO business_updates (
+                   id, organization_id, title, message, category, image_url, attachment_url, attachment_name,
+                   audience_rule, target_customer_id, target_project_id, target_location, channels_json,
+                   template_id, status, scheduled_at, expires_at, created_by, created_at, updated_at
+                 ) VALUES (
+                   $1, $2::uuid, $3, $4, $5, $6, $7, $8,
+                   $9, $10, $11, $12, $13::jsonb,
+                   $14, $15, $16::timestamptz, $17::timestamptz, $18, $19::timestamptz, $19::timestamptz
+                 )
+                 ON CONFLICT (id) DO NOTHING
+                 RETURNING *`,
+                [
+                  id,
+                  ctx.organizationId,
+                  input.title.trim().slice(0, 200),
+                  input.message.trim().slice(0, 4000),
+                  input.category || 'ANNOUNCEMENT',
+                  safeImageUrl,
+                  input.attachmentUrl ?? null,
+                  input.attachmentName ?? null,
+                  effectiveAudienceRule,
+                  input.targetCustomerId ?? null,
+                  input.targetProjectId ?? null,
+                  input.targetLocation ?? null,
+                  JSON.stringify(channels),
+                  input.templateId ?? null,
+                  initialStatus,
+                  input.scheduledAt ?? null,
+                  input.expiresAt ?? null,
+                  actor,
+                  now,
+                ]
+              );
+            }
           }
         }
         if (!res.rows[0]) {
@@ -960,18 +1126,23 @@ export const businessUpdateService = {
 
     db.prepare(
       `INSERT INTO business_updates (
-         id, organization_id, title, message, category, image_url, attachment_url, attachment_name,
+         id, organization_id, campaign_name, title, message, category, priority, action_label, icon_url,
+         image_url, attachment_url, attachment_name,
          audience_rule, target_customer_id, target_customer_ids_json, target_segment_id,
          target_project_id, target_location, routing_mode, destination_url, channels_json,
          template_id, status, scheduled_at, expires_at, recall_policy_json, created_by, created_at, updated_at
-       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
        ON CONFLICT(id) DO NOTHING`
     ).run(
       id,
       ctx.organizationId,
+      cleanCampaignName,
       input.title.trim().slice(0, 200),
       input.message.trim().slice(0, 4000),
       input.category || 'ANNOUNCEMENT',
+      cleanPriority,
+      cleanActionLabel,
+      safeIconUrl,
       safeImageUrl,
       input.attachmentUrl ?? null,
       input.attachmentName ?? null,
@@ -2767,15 +2938,33 @@ export const businessUpdateService = {
     const catKey = categoryPreferenceKey(upd.category);
     const safeDestUrl = sanitizeCampaignDestinationUrl(upd.destinationUrl);
     const hasExternalChannels = (upd.channels || []).some(ch => ch !== 'PERSONAL_SPACE');
-    const templateNeedsPortalUrl = /\{\{\s*(?:customer_portal_url|relationship_space_url|business_update_url)\s*\}\}/i.test(
+    const templateNeedsPortalUrl = /\{\{\s*(?:customer_portal_url|relationship_space_url|relationship_url|business_update_url)\s*\}\}/i.test(
       `${upd.title}\n${upd.message}`
     );
     const chunkCtxMap = await loadCustomerChunkContext(ctx, chunk, upd.targetProjectId);
 
-    // High-volume optimization: pre-load existing Relationship Space paths for the entire chunk in O(1) query
+    // High-volume optimization: pre-load Relationship Spaces, consents, notification preferences,
+    // active Web Push subscriptions, and active FCM tokens for the ENTIRE chunk in O(1) SQL queries!
     const chunkIds = chunk.map(c => c.id);
     const existingSpacePathByCustomer = new Map<string, string>();
     const chunkConsentsByCustomer = new Map<string, Map<string, string>>();
+    const chunkPrefsByCustomer = new Map<
+      string,
+      {
+        optedOutAll: boolean;
+        webPushEnabled: boolean;
+        emailEnabled: boolean;
+        smsEnabled: boolean;
+        whatsappEnabled: boolean;
+        telegramEnabled: boolean;
+        quietHoursStart: string | null;
+        quietHoursEnd: string | null;
+        categoryPreferences: NotificationCategoryPreferences;
+      }
+    >();
+    const chunkVapidByCustomer = new Map<string, Array<{ id: string; endpoint: string }>>();
+    const chunkFcmByCustomer = new Map<string, Array<{ id: string }>>();
+
     if (chunkIds.length > 0) {
       if (usePg) {
         await withPostgresTransaction({ readOnly: true, tenantContext: ctx }, async pg => {
@@ -2809,6 +2998,73 @@ export const businessUpdateService = {
                 chunkConsentsByCustomer.set(cid, m);
               }
               m.set(String(r.channel_type).toUpperCase(), String(r.consent_status).toUpperCase());
+            }
+
+            try {
+              await pg.query(`SAVEPOINT sp_chunk_prefs`);
+              const pRows = await pg.query<any>(
+                `SELECT customer_id, opted_out_all, web_push_enabled, email_enabled, sms_enabled,
+                        whatsapp_enabled, telegram_enabled, quiet_hours_start, quiet_hours_end, category_prefs_json
+                 FROM customer_notification_preferences
+                 WHERE organization_id = $1::uuid AND customer_id = ANY($2::text[])`,
+                [ctx.organizationId, chunkIds]
+              );
+              await pg.query(`RELEASE SAVEPOINT sp_chunk_prefs`);
+              for (const r of pRows.rows) {
+                const cats = parseJsonSafe<Partial<NotificationCategoryPreferences>>(r.category_prefs_json, {});
+                chunkPrefsByCustomer.set(String(r.customer_id), {
+                  optedOutAll: Boolean(r.opted_out_all),
+                  webPushEnabled: r.web_push_enabled !== false,
+                  emailEnabled: r.email_enabled !== false,
+                  smsEnabled: r.sms_enabled !== false,
+                  whatsappEnabled: r.whatsapp_enabled !== false,
+                  telegramEnabled: r.telegram_enabled !== false,
+                  quietHoursStart: r.quiet_hours_start ? String(r.quiet_hours_start) : null,
+                  quietHoursEnd: r.quiet_hours_end ? String(r.quiet_hours_end) : null,
+                  categoryPreferences: { ...DEFAULT_CATEGORY_PREFS, ...cats },
+                });
+              }
+            } catch {
+              try { await pg.query(`ROLLBACK TO SAVEPOINT sp_chunk_prefs`); } catch {}
+            }
+
+            if (upd.channels.includes('WEB_PUSH')) {
+              try {
+                await pg.query(`SAVEPOINT sp_chunk_vapid`);
+                const vRows = await pg.query<{ id: string; customer_id: string; endpoint: string }>(
+                  `SELECT id, customer_id, endpoint FROM customer_web_push_subscriptions
+                   WHERE organization_id = $1::uuid AND customer_id = ANY($2::text[]) AND status = 'ACTIVE'
+                   ORDER BY created_at DESC`,
+                  [ctx.organizationId, chunkIds]
+                );
+                await pg.query(`RELEASE SAVEPOINT sp_chunk_vapid`);
+                for (const r of vRows.rows) {
+                  const cid = String(r.customer_id);
+                  const arr = chunkVapidByCustomer.get(cid) || [];
+                  if (arr.length < 5) arr.push({ id: String(r.id), endpoint: String(r.endpoint) });
+                  chunkVapidByCustomer.set(cid, arr);
+                }
+              } catch {
+                try { await pg.query(`ROLLBACK TO SAVEPOINT sp_chunk_vapid`); } catch {}
+              }
+              try {
+                await pg.query(`SAVEPOINT sp_chunk_fcm`);
+                const fRows = await pg.query<{ id: string; customer_id: string }>(
+                  `SELECT id, customer_id FROM customer_fcm_tokens
+                   WHERE organization_id = $1::uuid AND customer_id = ANY($2::text[]) AND status = 'ACTIVE'
+                   ORDER BY updated_at DESC`,
+                  [ctx.organizationId, chunkIds]
+                );
+                await pg.query(`RELEASE SAVEPOINT sp_chunk_fcm`);
+                for (const r of fRows.rows) {
+                  const cid = String(r.customer_id);
+                  const arr = chunkFcmByCustomer.get(cid) || [];
+                  if (arr.length < 10) arr.push({ id: String(r.id) });
+                  chunkFcmByCustomer.set(cid, arr);
+                }
+              } catch {
+                try { await pg.query(`ROLLBACK TO SAVEPOINT sp_chunk_fcm`); } catch {}
+              }
             }
           }
         });
@@ -2848,6 +3104,62 @@ export const businessUpdateService = {
               chunkConsentsByCustomer.set(cid, m);
             }
             m.set(String(r.channel_type).toUpperCase(), String(r.consent_status).toUpperCase());
+          }
+          try {
+            const pRows = db!
+              .prepare(
+                `SELECT customer_id, opted_out_all, web_push_enabled, email_enabled, sms_enabled,
+                        whatsapp_enabled, telegram_enabled, quiet_hours_start, quiet_hours_end, category_prefs_json
+                 FROM customer_notification_preferences
+                 WHERE organization_id = ? AND customer_id IN (${ph})`
+              )
+              .all(ctx.organizationId, ...chunkIds) as any[];
+            for (const r of pRows) {
+              const cats = parseJsonSafe<Partial<NotificationCategoryPreferences>>(r.category_prefs_json, {});
+              chunkPrefsByCustomer.set(String(r.customer_id), {
+                optedOutAll: Boolean(r.opted_out_all),
+                webPushEnabled: r.web_push_enabled !== 0 && r.web_push_enabled !== false,
+                emailEnabled: r.email_enabled !== 0 && r.email_enabled !== false,
+                smsEnabled: r.sms_enabled !== 0 && r.sms_enabled !== false,
+                whatsappEnabled: r.whatsapp_enabled !== 0 && r.whatsapp_enabled !== false,
+                telegramEnabled: r.telegram_enabled !== 0 && r.telegram_enabled !== false,
+                quietHoursStart: r.quiet_hours_start ? String(r.quiet_hours_start) : null,
+                quietHoursEnd: r.quiet_hours_end ? String(r.quiet_hours_end) : null,
+                categoryPreferences: { ...DEFAULT_CATEGORY_PREFS, ...cats },
+              });
+            }
+          } catch {}
+          if (upd.channels.includes('WEB_PUSH')) {
+            try {
+              const vRows = db!
+                .prepare(
+                  `SELECT id, customer_id, endpoint FROM customer_web_push_subscriptions
+                   WHERE organization_id = ? AND customer_id IN (${ph}) AND status = 'ACTIVE'
+                   ORDER BY created_at DESC`
+                )
+                .all(ctx.organizationId, ...chunkIds) as Array<{ id: string; customer_id: string; endpoint: string }>;
+              for (const r of vRows) {
+                const cid = String(r.customer_id);
+                const arr = chunkVapidByCustomer.get(cid) || [];
+                if (arr.length < 5) arr.push({ id: String(r.id), endpoint: String(r.endpoint) });
+                chunkVapidByCustomer.set(cid, arr);
+              }
+            } catch {}
+            try {
+              const fRows = db!
+                .prepare(
+                  `SELECT id, customer_id FROM customer_fcm_tokens
+                   WHERE organization_id = ? AND customer_id IN (${ph}) AND status = 'ACTIVE'
+                   ORDER BY updated_at DESC`
+                )
+                .all(ctx.organizationId, ...chunkIds) as Array<{ id: string; customer_id: string }>;
+              for (const r of fRows) {
+                const cid = String(r.customer_id);
+                const arr = chunkFcmByCustomer.get(cid) || [];
+                if (arr.length < 10) arr.push({ id: String(r.id) });
+                chunkFcmByCustomer.set(cid, arr);
+              }
+            } catch {}
           }
         }
       }
@@ -2977,13 +3289,24 @@ export const businessUpdateService = {
       }
 
       if (hasExternalChannels) {
-      const prefs = await universalCommEngine.getNotificationPreferences(ctx, c.id);
-      const [activeSubs, activeFcmTokens] = upd.channels.includes('WEB_PUSH')
-          ? await Promise.all([
-              webPushService.listActiveSubscriptions(ctx, c.id),
-              fcmPushService.listActiveCustomerTokens(ctx, c.id),
-            ])
-          : [[], []];
+      const prefs = chunkPrefsByCustomer.get(c.id) || {
+        optedOutAll: false,
+        webPushEnabled: true,
+        emailEnabled: true,
+        smsEnabled: true,
+        whatsappEnabled: true,
+        telegramEnabled: true,
+        quietHoursStart: null,
+        quietHoursEnd: null,
+        categoryPreferences: { ...DEFAULT_CATEGORY_PREFS },
+      };
+      const activeSubs = upd.channels.includes('WEB_PUSH') ? chunkVapidByCustomer.get(c.id) || [] : [];
+      const activeFcmTokens = upd.channels.includes('WEB_PUSH') ? chunkFcmByCustomer.get(c.id) || [] : [];
+      const inQuietHours =
+        upd.priority !== 'URGENT' &&
+        Boolean(prefs.quietHoursStart && prefs.quietHoursEnd) &&
+        isWithinQuietHours(prefs.quietHoursStart, prefs.quietHoursEnd);
+      const resolvedIcon = upd.iconUrl || orgLogoUrl;
 
       const consentMap = chunkConsentsByCustomer.get(c.id) || new Map<string, string>();
 
@@ -3010,7 +3333,20 @@ export const businessUpdateService = {
 
       if (upd.channels.includes('WEB_PUSH')) {
         const pushEval = evalByChannel.get('WEB_PUSH');
-        if (!selectedChannels.includes('WEB_PUSH') || !pushEval?.eligible) {
+        if (inQuietHours) {
+          await writeDelivery({
+            id: `bdel_${crypto.randomUUID().slice(0, 12)}`,
+            customerId: c.id,
+            renderedTitle: titleRendered,
+            renderedBody: bodyRendered,
+            spaceUrl: canonicalSpaceUrl || null,
+            channel: 'WEB_PUSH',
+            status: 'SUPPRESSED',
+            outboxMessageId: null,
+            errorMessage: `Quiet hours active (${prefs.quietHoursStart}–${prefs.quietHoursEnd}); in-app update delivered without waking device.`,
+          });
+          suppressedCount++;
+        } else if (!selectedChannels.includes('WEB_PUSH') || !pushEval?.eligible) {
           await writeDelivery({
             id: `bdel_${crypto.randomUUID().slice(0, 12)}`,
             customerId: c.id,
@@ -3032,7 +3368,7 @@ export const businessUpdateService = {
               campaignId: updateId,
               channel: 'WEB_PUSH',
               providerName: 'firebase_fcm',
-              messageCategory: 'RELATIONSHIP_UPDATE',
+              messageCategory: upd.priority === 'URGENT' ? 'TRANSACTIONAL' : 'RELATIONSHIP_UPDATE',
               recipientAddress: `fcm:${tok.id}`,
               subject: titleRendered,
               bodyText: bodyRendered,
@@ -3042,11 +3378,15 @@ export const businessUpdateService = {
                 updateId,
                 campaignId: updateId,
                 category: upd.category,
+                priority: upd.priority,
+                requireInteraction: upd.priority === 'URGENT',
+                ...(upd.actionLabel ? { actionLabel: upd.actionLabel } : {}),
                 deepLink: safeDestUrl || null,
                 section: 'updates',
-                icon: orgLogoUrl,
+                icon: resolvedIcon,
                 ...(upd.imageUrl ? { image: sanitizePublicNotificationImageUrl(upd.imageUrl) } : {}),
                 audienceType: 'CUSTOMER',
+                mandatory: upd.priority === 'URGENT',
               },
               idempotencyKey: `bupd_fcm:${updateId}:${c.id}:${tok.id}`,
             });
@@ -3060,7 +3400,7 @@ export const businessUpdateService = {
               customerId: c.id,
               campaignId: updateId,
               channel: 'WEB_PUSH',
-              messageCategory: 'RELATIONSHIP_UPDATE',
+              messageCategory: upd.priority === 'URGENT' ? 'TRANSACTIONAL' : 'RELATIONSHIP_UPDATE',
               recipientAddress: sub.endpoint,
               subject: titleRendered,
               bodyText: bodyRendered,
@@ -3069,12 +3409,16 @@ export const businessUpdateService = {
                 updateId,
                 campaignId: updateId,
                 category: upd.category,
+                priority: upd.priority,
+                requireInteraction: upd.priority === 'URGENT',
+                ...(upd.actionLabel ? { actionLabel: upd.actionLabel } : {}),
                 deepLink: safeDestUrl || null,
                 section: 'updates',
-                icon: orgLogoUrl,
+                icon: resolvedIcon,
                 ...(upd.imageUrl ? { image: sanitizePublicNotificationImageUrl(upd.imageUrl) } : {}),
                 subscriptionId: sub.id,
                 audienceType: 'CUSTOMER',
+                mandatory: upd.priority === 'URGENT',
               },
               idempotencyKey: `bupd_push:${updateId}:${c.id}:${sub.id}`,
             });
@@ -3811,22 +4155,337 @@ export const businessUpdateService = {
     return mapUpdateRow(db.prepare(`SELECT * FROM business_updates WHERE organization_id = ? AND id = ?`).get(ctx.organizationId, updateId));
   },
 
+  /**
+   * Resolves validated CSV-supplied customer identifiers (customer IDs, phones, or emails) strictly
+   * inside the active tenant organization. Rejects/ignores cross-tenant IDs and deduplicates matches.
+   */
+  async resolveCsvCustomerAudience(
+    ctx: ScopeContext,
+    input: { identifiers: string[] }
+  ): Promise<{
+    submittedCount: number;
+    matchedCustomerIds: string[];
+    matchedCustomers: Array<{ id: string; customerName: string; city: string | null; activePushDevices: number }>;
+    unmatchedCount: number;
+    duplicateInputCount: number;
+    pushSubscribedCount: number;
+    pushNotSubscribedCount: number;
+  }> {
+    assertStaffContext(ctx);
+    const rawList = (input.identifiers || []).map(x => String(x || '').trim()).filter(Boolean).slice(0, 10_000);
+    const uniqueRaw = Array.from(new Set(rawList));
+    const duplicateInputCount = rawList.length - uniqueRaw.length;
+    if (uniqueRaw.length === 0) {
+      return {
+        submittedCount: 0,
+        matchedCustomerIds: [],
+        matchedCustomers: [],
+        unmatchedCount: 0,
+        duplicateInputCount: 0,
+        pushSubscribedCount: 0,
+        pushNotSubscribedCount: 0,
+      };
+    }
+
+    const lowerSet = new Set(uniqueRaw.map(v => v.toLowerCase()));
+    const phoneDigits = new Set(uniqueRaw.map(v => v.replace(/[^0-9]/g, '')).filter(d => d.length >= 10));
+    const matchedMap = new Map<string, { id: string; customerName: string; city: string | null; activePushDevices: number }>();
+
+    if (isPostgresEnabled()) {
+      await withPostgresTransaction({ readOnly: true, tenantContext: ctx }, async pg => {
+        const directRes = await pg.query<{ id: string; customer_name: string; city: string | null }>(
+          `SELECT id, customer_name, city FROM customers
+           WHERE organization_id = $1::uuid AND deleted_at IS NULL
+             AND COALESCE(UPPER(customer_status),'ACTIVE') NOT IN ('DELETED','MERGED')
+             AND (id = ANY($2::text[]) OR LOWER(COALESCE(external_customer_code,'')) = ANY($3::text[]))`,
+          [ctx.organizationId, uniqueRaw, Array.from(lowerSet)]
+        );
+        for (const r of directRes.rows) {
+          matchedMap.set(String(r.id), { id: String(r.id), customerName: String(r.customer_name), city: r.city ?? null, activePushDevices: 0 });
+        }
+
+        const contactRes = await pg.query<{ id: string; customer_name: string; city: string | null; val: string }>(
+          `SELECT c.id, c.customer_name, c.city, COALESCE(ct.normalized_value, ct.raw_value) AS val
+           FROM customer_contacts ct
+           JOIN customers c ON c.organization_id = ct.organization_id AND c.id = ct.customer_id
+           WHERE ct.organization_id = $1::uuid AND c.deleted_at IS NULL
+             AND COALESCE(UPPER(c.customer_status),'ACTIVE') NOT IN ('DELETED','MERGED')
+             AND (LOWER(COALESCE(ct.normalized_value, ct.raw_value, '')) = ANY($2::text[])
+                  OR regexp_replace(COALESCE(ct.normalized_value, ct.raw_value, ''), '[^0-9]', '', 'g') = ANY($3::text[]))`,
+          [ctx.organizationId, Array.from(lowerSet), Array.from(phoneDigits)]
+        );
+        for (const r of contactRes.rows) {
+          if (!matchedMap.has(String(r.id))) {
+            matchedMap.set(String(r.id), { id: String(r.id), customerName: String(r.customer_name), city: r.city ?? null, activePushDevices: 0 });
+          }
+        }
+
+        const ids = Array.from(matchedMap.keys());
+        if (ids.length > 0) {
+          const vRes = await pg.query<{ customer_id: string; c: number }>(
+            `SELECT customer_id, COUNT(*)::int AS c FROM customer_web_push_subscriptions
+             WHERE organization_id = $1::uuid AND customer_id = ANY($2::text[]) AND status = 'ACTIVE' GROUP BY customer_id`,
+            [ctx.organizationId, ids]
+          );
+          for (const r of vRes.rows) {
+            const m = matchedMap.get(String(r.customer_id));
+            if (m) m.activePushDevices += Number(r.c || 0);
+          }
+          try {
+            await pg.query(`SAVEPOINT sp_csv_fcm`);
+            const fRes = await pg.query<{ customer_id: string; c: number }>(
+              `SELECT customer_id, COUNT(*)::int AS c FROM customer_fcm_tokens
+               WHERE organization_id = $1::uuid AND customer_id = ANY($2::text[]) AND status = 'ACTIVE' GROUP BY customer_id`,
+              [ctx.organizationId, ids]
+            );
+            await pg.query(`RELEASE SAVEPOINT sp_csv_fcm`);
+            for (const r of fRes.rows) {
+              const m = matchedMap.get(String(r.customer_id));
+              if (m) m.activePushDevices += Number(r.c || 0);
+            }
+          } catch {
+            try { await pg.query(`ROLLBACK TO SAVEPOINT sp_csv_fcm`); } catch {}
+          }
+        }
+      });
+    } else {
+      const db = getDb();
+      const allCusts = db
+        .prepare(
+          `SELECT id, customer_name, city, external_customer_code FROM customers
+           WHERE organization_id = ? AND deleted_at IS NULL AND COALESCE(UPPER(customer_status),'ACTIVE') NOT IN ('DELETED','MERGED')`
+        )
+        .all(ctx.organizationId) as any[];
+      const custById = new Map<string, any>();
+      for (const c of allCusts) {
+        custById.set(String(c.id), c);
+        if (lowerSet.has(String(c.id).toLowerCase()) || (c.external_customer_code && lowerSet.has(String(c.external_customer_code).toLowerCase()))) {
+          matchedMap.set(String(c.id), { id: String(c.id), customerName: String(c.customer_name), city: c.city ?? null, activePushDevices: 0 });
+        }
+      }
+      const contacts = db
+        .prepare(`SELECT customer_id, COALESCE(normalized_value, raw_value) AS val FROM customer_contacts WHERE organization_id = ?`)
+        .all(ctx.organizationId) as any[];
+      for (const ct of contacts) {
+        const cid = String(ct.customer_id);
+        const cust = custById.get(cid);
+        if (!cust || matchedMap.has(cid)) continue;
+        const val = String(ct.val || '').trim();
+        const digits = val.replace(/[^0-9]/g, '');
+        if (lowerSet.has(val.toLowerCase()) || (digits.length >= 10 && (phoneDigits.has(digits) || phoneDigits.has(digits.slice(-10))))) {
+          matchedMap.set(cid, { id: cid, customerName: String(cust.customer_name), city: cust.city ?? null, activePushDevices: 0 });
+        }
+      }
+      const ids = Array.from(matchedMap.keys());
+      if (ids.length > 0) {
+        for (let i = 0; i < ids.length; i += 200) {
+          const slice = ids.slice(i, i + 200);
+          const ph = slice.map(() => '?').join(',');
+          try {
+            const vRows = db
+              .prepare(`SELECT customer_id, COUNT(*) AS c FROM customer_web_push_subscriptions WHERE organization_id = ? AND customer_id IN (${ph}) AND status = 'ACTIVE' GROUP BY customer_id`)
+              .all(ctx.organizationId, ...slice) as any[];
+            for (const r of vRows) {
+              const m = matchedMap.get(String(r.customer_id));
+              if (m) m.activePushDevices += Number(r.c || 0);
+            }
+          } catch {}
+          try {
+            const fRows = db
+              .prepare(`SELECT customer_id, COUNT(*) AS c FROM customer_fcm_tokens WHERE organization_id = ? AND customer_id IN (${ph}) AND status = 'ACTIVE' GROUP BY customer_id`)
+              .all(ctx.organizationId, ...slice) as any[];
+            for (const r of fRows) {
+              const m = matchedMap.get(String(r.customer_id));
+              if (m) m.activePushDevices += Number(r.c || 0);
+            }
+          } catch {}
+        }
+      }
+    }
+
+    const matchedCustomers = Array.from(matchedMap.values());
+    const pushSubscribedCount = matchedCustomers.filter(c => c.activePushDevices > 0).length;
+    return {
+      submittedCount: rawList.length,
+      matchedCustomerIds: matchedCustomers.map(c => c.id),
+      matchedCustomers: matchedCustomers.slice(0, 200),
+      unmatchedCount: Math.max(0, uniqueRaw.length - matchedCustomers.length),
+      duplicateInputCount,
+      pushSubscribedCount,
+      pushNotSubscribedCount: matchedCustomers.length - pushSubscribedCount,
+    };
+  },
+
+  /**
+   * Resolves a realistic per-recipient notification preview (desktop + mobile branded view)
+   * without leaking raw access tokens in logs or exposing other customers' data.
+   */
+  async previewRecipientNotification(
+    ctx: ScopeContext,
+    input: {
+      customerId: string;
+      title: string;
+      message: string;
+      category?: BusinessUpdateCategory;
+      priority?: 'NORMAL' | 'HIGH' | 'URGENT';
+      actionLabel?: string | null;
+      iconUrl?: string | null;
+      imageUrl?: string | null;
+      destinationUrl?: string | null;
+      targetProjectId?: string | null;
+    }
+  ): Promise<{
+    customerId: string;
+    customerName: string;
+    companyName: string;
+    renderedTitle: string;
+    renderedBody: string;
+    iconUrl: string;
+    imageUrl: string | null;
+    actionLabel: string;
+    priority: 'NORMAL' | 'HIGH' | 'URGENT';
+    destinationPreviewLabel: string;
+    activePushDeviceCount: number;
+    hasActivePushSubscription: boolean;
+    quietHoursActive: boolean;
+    missingVariables: string[];
+  }> {
+    assertStaffContext(ctx);
+    assertValidTemplateContent({ title: input.title, body: input.message });
+
+    let custRow: { id: string; customer_name: string; city: string | null } | null = null;
+    let companyName = 'Your Company';
+    let companyIcon = '/viyaan-ai-logo.png';
+
+    if (isPostgresEnabled()) {
+      await withPostgresTransaction({ readOnly: true, tenantContext: ctx }, async pg => {
+        const cr = await pg.query<any>(
+          `SELECT id, customer_name, city FROM customers WHERE organization_id = $1::uuid AND id = $2 AND deleted_at IS NULL LIMIT 1`,
+          [ctx.organizationId, input.customerId]
+        );
+        custRow = cr.rows[0] || null;
+        const or = await pg.query<any>(
+          `SELECT o.display_name, s.branding FROM organizations o LEFT JOIN organization_settings s ON s.organization_id = o.id WHERE o.id = $1::uuid LIMIT 1`,
+          [ctx.organizationId]
+        );
+        if (or.rows[0]?.display_name) companyName = String(or.rows[0].display_name);
+        const br = parseJsonSafe<Record<string, any>>(or.rows[0]?.branding, {});
+        if (typeof br.logoUrl === 'string' && br.logoUrl) companyIcon = sanitizePublicNotificationIconUrl(br.logoUrl);
+      });
+    } else {
+      const db = getDb();
+      custRow = (db
+        .prepare(`SELECT id, customer_name, city FROM customers WHERE organization_id = ? AND id = ? AND deleted_at IS NULL LIMIT 1`)
+        .get(ctx.organizationId, input.customerId) as any) || null;
+      const org = db
+        .prepare(
+          `SELECT o.display_name, s.branding FROM saas_organizations o
+           LEFT JOIN saas_organization_settings s ON s.organization_id = o.id
+           WHERE o.id = ? LIMIT 1`
+        )
+        .get(ctx.organizationId) as any;
+      if (org?.display_name) companyName = String(org.display_name);
+      const br = parseJsonSafe<Record<string, any>>(org?.branding, {});
+      if (typeof br.logoUrl === 'string' && br.logoUrl) companyIcon = sanitizePublicNotificationIconUrl(br.logoUrl);
+    }
+
+    if (!custRow) {
+      throw new TenantDomainError(404, 'CUSTOMER_NOT_FOUND', 'Customer not found in this organization.');
+    }
+
+    const chunkCtx = await loadCustomerChunkContext(ctx, [custRow], input.targetProjectId);
+    const pCtx = chunkCtx.get(custRow.id)!;
+    const [prefs, subs, fcmToks] = await Promise.all([
+      universalCommEngine.getNotificationPreferences(ctx, custRow.id),
+      webPushService.listActiveSubscriptions(ctx, custRow.id).catch(() => []),
+      fcmPushService.listActiveCustomerTokens(ctx, custRow.id).catch(() => []),
+    ]);
+
+    const safeDestUrl = sanitizeCampaignDestinationUrl(input.destinationUrl);
+    const maskedPortalPreview = `${resolvePublicAppUrl()}/r/[unique-customer-link]`;
+    const titleRes = renderRetentionCampaignMessage(input.title, {
+      customerName: custRow.customer_name,
+      companyName,
+      projectName: pCtx.projectName,
+      bookingReference: pCtx.bookingReference,
+      purchaseAmount: pCtx.purchaseAmount,
+      lastPurchaseDate: pCtx.lastPurchaseDate,
+      customerCity: pCtx.city,
+      relationshipSpaceUrl: maskedPortalPreview,
+      businessUpdateUrl: safeDestUrl || maskedPortalPreview,
+    });
+    const bodyRes = renderRetentionCampaignMessage(input.message, {
+      customerName: custRow.customer_name,
+      companyName,
+      projectName: pCtx.projectName,
+      bookingReference: pCtx.bookingReference,
+      purchaseAmount: pCtx.purchaseAmount,
+      lastPurchaseDate: pCtx.lastPurchaseDate,
+      customerCity: pCtx.city,
+      relationshipSpaceUrl: maskedPortalPreview,
+      businessUpdateUrl: safeDestUrl || maskedPortalPreview,
+    });
+
+    const priority: 'NORMAL' | 'HIGH' | 'URGENT' =
+      input.priority === 'URGENT' || input.priority === 'HIGH' ? input.priority : 'NORMAL';
+    const quietHoursActive =
+      priority !== 'URGENT' &&
+      Boolean(prefs.quietHoursStart && prefs.quietHoursEnd) &&
+      isWithinQuietHours(prefs.quietHoursStart, prefs.quietHoursEnd);
+    const activePushDeviceCount = subs.length + fcmToks.length;
+
+    return {
+      customerId: custRow.id,
+      customerName: custRow.customer_name,
+      companyName,
+      renderedTitle: titleRes.rendered,
+      renderedBody: bodyRes.rendered,
+      iconUrl: input.iconUrl ? sanitizePublicNotificationIconUrl(input.iconUrl) : companyIcon,
+      imageUrl: input.imageUrl ? sanitizePublicNotificationImageUrl(input.imageUrl) : null,
+      actionLabel: input.actionLabel?.trim() || 'Open Customer Space',
+      priority,
+      destinationPreviewLabel: safeDestUrl || `${companyName} Personal Customer Space (secure unique link)`,
+      activePushDeviceCount,
+      hasActivePushSubscription: activePushDeviceCount > 0,
+      quietHoursActive,
+      missingVariables: Array.from(new Set([...titleRes.missingVariables, ...bodyRes.missingVariables])),
+    };
+  },
+
   async listUpdates(ctx: ScopeContext, opts: { status?: string; limit?: number } = {}): Promise<Array<BusinessUpdateRecord & { deliverySummary: Record<string, number> }>> {
     assertStaffContext(ctx);
     const limit = Math.max(1, Math.min(100, opts.limit || 40));
     if (isPostgresEnabled()) {
       return withPostgresTransaction({ tenantContext: ctx }, async pg => {
-        const res = opts.status
-          ? await pg.query(
-              `SELECT * FROM business_updates WHERE organization_id = $1::uuid AND status = $2 ORDER BY updated_at DESC LIMIT $3`,
-              [ctx.organizationId, opts.status.toUpperCase(), limit]
-            )
-          : await pg.query(
-              `SELECT * FROM business_updates WHERE organization_id = $1::uuid ORDER BY updated_at DESC LIMIT $2`,
-              [ctx.organizationId, limit]
-            );
+        let rows: any[] = [];
+        try {
+          await pg.query(`SAVEPOINT sp_bupd_list_del`);
+          const res = opts.status
+            ? await pg.query(
+                `SELECT * FROM business_updates WHERE organization_id = $1::uuid AND deleted_at IS NULL AND status = $2 ORDER BY updated_at DESC LIMIT $3`,
+                [ctx.organizationId, opts.status.toUpperCase(), limit]
+              )
+            : await pg.query(
+                `SELECT * FROM business_updates WHERE organization_id = $1::uuid AND deleted_at IS NULL ORDER BY updated_at DESC LIMIT $2`,
+                [ctx.organizationId, limit]
+              );
+          await pg.query(`RELEASE SAVEPOINT sp_bupd_list_del`);
+          rows = res.rows;
+        } catch {
+          try { await pg.query(`ROLLBACK TO SAVEPOINT sp_bupd_list_del`); } catch {}
+          const res = opts.status
+            ? await pg.query(
+                `SELECT * FROM business_updates WHERE organization_id = $1::uuid AND status = $2 ORDER BY updated_at DESC LIMIT $3`,
+                [ctx.organizationId, opts.status.toUpperCase(), limit]
+              )
+            : await pg.query(
+                `SELECT * FROM business_updates WHERE organization_id = $1::uuid ORDER BY updated_at DESC LIMIT $2`,
+                [ctx.organizationId, limit]
+              );
+          rows = res.rows;
+        }
         const results: Array<BusinessUpdateRecord & { deliverySummary: Record<string, number> }> = [];
-        for (const r of res.rows) {
+        for (const r of rows) {
           const upd = mapUpdateRow(r);
           const cntRes = await pg.query<{ delivery_status: string; c: number }>(
             `SELECT delivery_status, COUNT(*)::int AS c FROM business_update_deliveries WHERE organization_id = $1::uuid AND update_id = $2 GROUP BY delivery_status`,
@@ -3842,15 +4501,22 @@ export const businessUpdateService = {
       });
     }
     const db = getDb();
-    const clauses = ['organization_id = ?'];
+    const clauses = ['organization_id = ?', 'deleted_at IS NULL'];
     const params: unknown[] = [ctx.organizationId];
     if (opts.status) {
       clauses.push('status = ?');
       params.push(opts.status.toUpperCase());
     }
-    const rows = db
-      .prepare(`SELECT * FROM business_updates WHERE ${clauses.join(' AND ')} ORDER BY updated_at DESC LIMIT ?`)
-      .all(...params, limit) as any[];
+    let rows: any[] = [];
+    try {
+      rows = db
+        .prepare(`SELECT * FROM business_updates WHERE ${clauses.join(' AND ')} ORDER BY updated_at DESC LIMIT ?`)
+        .all(...params, limit) as any[];
+    } catch {
+      rows = db
+        .prepare(`SELECT * FROM business_updates WHERE organization_id = ? ${opts.status ? 'AND status = ?' : ''} ORDER BY updated_at DESC LIMIT ?`)
+        .all(...params, limit) as any[];
+    }
 
     return rows.map(r => {
       const upd = mapUpdateRow(r);

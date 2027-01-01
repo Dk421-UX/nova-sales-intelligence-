@@ -89,6 +89,13 @@ export const SUPPORTED_TEMPLATE_VARIABLES: readonly TemplateVariableSpec[] = [
     category: 'RELATIONSHIP',
   },
   {
+    key: 'relationship_url',
+    label: 'Relationship URL (alias)',
+    description: 'Short alias of customer_portal_url (https://<domain>/r/<token>)',
+    sampleValue: 'https://viyaan-ai-data-intelligence-platform.vercel.app/r/example-customer-link',
+    category: 'RELATIONSHIP',
+  },
+  {
     key: 'business_update_url',
     label: 'Business Update Destination URL',
     description: 'Validated campaign destination URL or fallback Relationship Space URL',

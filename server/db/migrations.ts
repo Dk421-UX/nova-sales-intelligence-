@@ -3267,4 +3267,136 @@ export function runMigrations(db: DatabaseType = getDb()) {
     applyM50();
     console.log('[Migration] Applied: 050_phase6_communication_scale');
   }
+
+  // Migration 051: Phase 7 — Unified Data Management, Recovery/Trash, Storage Reconciliation & Scheduled Bulk Push
+  const m51Exists = db.prepare('SELECT 1 FROM schema_migrations WHERE version = 51').get();
+  if (!m51Exists) {
+    const safeAlter51 = (sql: string) => {
+      try {
+        db.exec(sql);
+      } catch {
+        // Column may already exist
+      }
+    };
+    const applyM51 = db.transaction(() => {
+      db.exec(`
+        CREATE TABLE IF NOT EXISTS organization_data_retention_policies (
+          organization_id TEXT PRIMARY KEY,
+          recovery_window_days INTEGER NOT NULL DEFAULT 30,
+          notification_history_days INTEGER NOT NULL DEFAULT 90,
+          communication_history_days INTEGER NOT NULL DEFAULT 180,
+          temporary_records_days INTEGER NOT NULL DEFAULT 14,
+          protect_financial_records INTEGER NOT NULL DEFAULT 1,
+          protect_audit_logs INTEGER NOT NULL DEFAULT 1,
+          updated_by TEXT,
+          created_at TEXT NOT NULL,
+          updated_at TEXT NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS data_management_jobs (
+          id TEXT PRIMARY KEY,
+          organization_id TEXT NOT NULL,
+          operation_type TEXT NOT NULL,
+          category TEXT NOT NULL,
+          status TEXT NOT NULL DEFAULT 'QUEUED',
+          total_items INTEGER NOT NULL DEFAULT 0,
+          processed_items INTEGER NOT NULL DEFAULT 0,
+          failed_items INTEGER NOT NULL DEFAULT 0,
+          idempotency_key TEXT,
+          filter_json TEXT NOT NULL DEFAULT '{}',
+          summary_json TEXT NOT NULL DEFAULT '{}',
+          error_message TEXT,
+          requested_by TEXT NOT NULL,
+          started_at TEXT,
+          completed_at TEXT,
+          created_at TEXT NOT NULL,
+          updated_at TEXT NOT NULL
+        );
+
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_sq_dm_jobs_org_idem
+          ON data_management_jobs (organization_id, idempotency_key)
+          WHERE idempotency_key IS NOT NULL;
+
+        CREATE INDEX IF NOT EXISTS idx_sq_dm_jobs_org_status
+          ON data_management_jobs (organization_id, status, created_at DESC);
+
+        CREATE TABLE IF NOT EXISTS data_deletion_audit_logs (
+          id TEXT PRIMARY KEY,
+          organization_id TEXT NOT NULL,
+          job_id TEXT,
+          operation_type TEXT NOT NULL,
+          category TEXT NOT NULL,
+          action_mode TEXT NOT NULL,
+          affected_count INTEGER NOT NULL DEFAULT 0,
+          related_affected_count INTEGER NOT NULL DEFAULT 0,
+          files_affected_count INTEGER NOT NULL DEFAULT 0,
+          restorable INTEGER NOT NULL DEFAULT 0,
+          recovery_expires_at TEXT,
+          actor_user_id TEXT NOT NULL,
+          actor_label TEXT,
+          reason TEXT,
+          filter_summary TEXT,
+          metadata_json TEXT NOT NULL DEFAULT '{}',
+          created_at TEXT NOT NULL
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_sq_dm_audit_org_created
+          ON data_deletion_audit_logs (organization_id, created_at DESC);
+
+        CREATE TABLE IF NOT EXISTS storage_cleanup_queue (
+          id TEXT PRIMARY KEY,
+          organization_id TEXT NOT NULL,
+          asset_kind TEXT NOT NULL,
+          bucket_name TEXT NOT NULL,
+          storage_key TEXT NOT NULL,
+          entity_id TEXT,
+          customer_id TEXT,
+          status TEXT NOT NULL DEFAULT 'PENDING',
+          attempt_count INTEGER NOT NULL DEFAULT 0,
+          last_error TEXT,
+          requested_by TEXT,
+          completed_at TEXT,
+          created_at TEXT NOT NULL,
+          updated_at TEXT NOT NULL
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_sq_storage_cleanup_pending
+          ON storage_cleanup_queue (organization_id, status, updated_at ASC);
+      `);
+
+      safeAlter51(`ALTER TABLE business_updates ADD COLUMN campaign_name TEXT;`);
+      safeAlter51(`ALTER TABLE business_updates ADD COLUMN priority TEXT NOT NULL DEFAULT 'NORMAL';`);
+      safeAlter51(`ALTER TABLE business_updates ADD COLUMN action_label TEXT;`);
+      safeAlter51(`ALTER TABLE business_updates ADD COLUMN icon_url TEXT;`);
+      safeAlter51(`ALTER TABLE business_updates ADD COLUMN deleted_at TEXT;`);
+      safeAlter51(`ALTER TABLE business_updates ADD COLUMN deleted_by TEXT;`);
+
+      safeAlter51(`ALTER TABLE comm_templates ADD COLUMN deleted_at TEXT;`);
+      safeAlter51(`ALTER TABLE comm_templates ADD COLUMN deleted_by TEXT;`);
+
+      safeAlter51(`ALTER TABLE customer_documents ADD COLUMN deleted_at TEXT;`);
+      safeAlter51(`ALTER TABLE customer_documents ADD COLUMN deleted_by TEXT;`);
+      safeAlter51(`ALTER TABLE customer_documents ADD COLUMN purge_after_at TEXT;`);
+      safeAlter51(`ALTER TABLE customer_documents ADD COLUMN storage_delete_status TEXT NOT NULL DEFAULT 'ACTIVE';`);
+
+      db.exec(`
+        CREATE INDEX IF NOT EXISTS idx_sq_bupd_org_scheduled
+          ON business_updates (organization_id, status, scheduled_at);
+        CREATE INDEX IF NOT EXISTS idx_sq_bupd_org_deleted
+          ON business_updates (organization_id, deleted_at);
+        CREATE INDEX IF NOT EXISTS idx_sq_comm_templates_org_deleted
+          ON comm_templates (organization_id, deleted_at);
+        CREATE INDEX IF NOT EXISTS idx_sq_cust_docs_org_deleted
+          ON customer_documents (organization_id, deleted_at);
+      `);
+
+      db.prepare('INSERT INTO schema_migrations (version, name, applied_at) VALUES (?, ?, ?)').run(
+        51,
+        '051_phase7_data_management',
+        new Date().toISOString()
+      );
+    });
+    applyM51();
+    console.log('[Migration] Applied: 051_phase7_data_management');
+  }
 }

@@ -186,6 +186,119 @@ input::placeholder {
   color: var(--text-muted);
 }
 
+/* Defensive numeric input clarity: prevents browser spin arrows from hiding digits in narrow layouts */
+input[type="number"] {
+  font-variant-numeric: tabular-nums;
+  padding-left: 0.65rem;
+  padding-right: 0.65rem;
+  min-width: 5.5rem;
+}
+
+/* Phase 7 Reusable Quantity Stepper: [ − ]  12  [ + ] — guaranteed visible digits across all viewports */
+.viyaan-qty-stepper-wrap {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.45rem;
+  flex-wrap: nowrap;
+  max-width: 100%;
+}
+
+.viyaan-qty-stepper-label {
+  font-size: 0.78rem;
+  color: var(--text-secondary);
+  white-space: nowrap;
+  font-weight: 500;
+}
+
+.viyaan-qty-stepper {
+  display: inline-flex;
+  align-items: stretch;
+  flex-wrap: nowrap;
+  background-color: var(--bg-surface-raised);
+  border: 1px solid var(--border-medium);
+  border-radius: var(--radius-sm);
+  overflow: visible;
+  min-width: max-content;
+  flex-shrink: 0;
+}
+
+.viyaan-qty-stepper:focus-within {
+  border-color: var(--brand-gold);
+  box-shadow: 0 0 0 3px var(--brand-gold-subtle);
+}
+
+.viyaan-qty-stepper-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  min-width: 32px;
+  height: 32px;
+  padding: 0 0.45rem;
+  color: var(--text-primary);
+  background-color: rgba(255, 255, 255, 0.04);
+  transition: background-color var(--transition-fast), color var(--transition-fast);
+}
+
+.viyaan-qty-stepper-md .viyaan-qty-stepper-btn {
+  min-width: 36px;
+  height: 36px;
+}
+
+.viyaan-qty-stepper-btn:first-child {
+  border-right: 1px solid var(--border-subtle);
+  border-top-left-radius: calc(var(--radius-sm) - 1px);
+  border-bottom-left-radius: calc(var(--radius-sm) - 1px);
+}
+
+.viyaan-qty-stepper-btn:last-child {
+  border-left: 1px solid var(--border-subtle);
+  border-top-right-radius: calc(var(--radius-sm) - 1px);
+  border-bottom-right-radius: calc(var(--radius-sm) - 1px);
+}
+
+.viyaan-qty-stepper-btn:hover:not(:disabled) {
+  background-color: var(--bg-surface-hover);
+  color: var(--brand-gold);
+}
+
+.viyaan-qty-stepper-btn:disabled {
+  opacity: 0.35;
+  cursor: not-allowed;
+}
+
+.viyaan-qty-stepper-input {
+  width: auto !important;
+  flex: 1 0 auto;
+  height: 32px;
+  padding: 0 0.45rem !important;
+  border: none !important;
+  border-radius: 0 !important;
+  background: transparent !important;
+  box-shadow: none !important;
+  text-align: center;
+  font-weight: 700;
+  font-size: 0.88rem;
+  font-variant-numeric: tabular-nums;
+  color: #fff;
+  line-height: 1;
+}
+
+.viyaan-qty-stepper-md .viyaan-qty-stepper-input {
+  height: 36px;
+  font-size: 0.94rem;
+}
+
+.viyaan-qty-stepper-unit {
+  display: inline-flex;
+  align-items: center;
+  padding-right: 0.45rem;
+  font-size: 0.72rem;
+  color: var(--text-muted);
+  white-space: nowrap;
+  user-select: none;
+}
+
 img {
   max-width: 100%;
   display: block;

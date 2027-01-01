@@ -19,6 +19,7 @@ import {
 } from 'lucide-react';
 import { api } from '../../services/api.ts';
 import { Project } from '../../types/models.ts';
+import { QuantityStepper } from '../common/QuantityStepper.tsx';
 
 type CommChannel = 'WHATSAPP_MESSENGER' | 'WHATSAPP_CLOUD_API' | 'SMS' | 'EMAIL';
 type DeliveryMode = 'MANUAL_ASSISTED' | 'AUTOMATED_PROVIDER';
@@ -598,29 +599,25 @@ export const UniversalCommunicationCenter: React.FC<UniversalCommunicationCenter
             onChange={e => setExcludedIdsText(e.target.value)}
             placeholder="Exclude Customer IDs (comma-separated)"
           />
-          <div style={{ display: 'flex', gap: '0.4rem', alignItems: 'center' }}>
-            <label style={{ fontSize: '0.72rem', color: '#94a3b8', display: 'flex', alignItems: 'center', gap: 4 }}>
-              Batch:
-              <input
-                type="number"
-                min={25}
-                max={250}
-                value={batchSize}
-                onChange={e => setBatchSize(Math.max(25, Math.min(250, Number(e.target.value) || 100)))}
-                style={{ width: 64 }}
-              />
-            </label>
-            <label style={{ fontSize: '0.72rem', color: '#94a3b8', display: 'flex', alignItems: 'center', gap: 4 }}>
-              Concurrency:
-              <input
-                type="number"
-                min={1}
-                max={10}
-                value={concurrency}
-                onChange={e => setConcurrency(Math.max(1, Math.min(10, Number(e.target.value) || 4)))}
-                style={{ width: 52 }}
-              />
-            </label>
+          <div style={{ display: 'flex', gap: '0.75rem', alignItems: 'center', flexWrap: 'wrap' }}>
+            <QuantityStepper
+              label="Batch:"
+              value={batchSize}
+              onChange={setBatchSize}
+              min={25}
+              max={250}
+              step={25}
+              ariaLabel="WhatsApp batch size"
+            />
+            <QuantityStepper
+              label="Concurrency:"
+              value={concurrency}
+              onChange={setConcurrency}
+              min={1}
+              max={10}
+              step={1}
+              ariaLabel="WhatsApp worker concurrency"
+            />
           </div>
         </div>
 

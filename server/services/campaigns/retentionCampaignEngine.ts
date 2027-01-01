@@ -46,6 +46,7 @@ export type RetentionAudienceType =
   | 'OVERDUE_FOLLOWUPS'
   | 'UPCOMING_APPOINTMENTS'
   | 'PUSH_SUBSCRIBED'
+  | 'PUSH_NOT_SUBSCRIBED'
   | 'RETENTION_RISK';
 
 export type OmnichannelDeliveryChannel =
@@ -170,6 +171,7 @@ export interface UnifiedCampaignAnalyticsFunnel {
     emailLinkClicked: number | null;
     relationshipSpaceViewed: number;
     failed: number;
+    expired: number;
     suppressed: number;
     skipped: number;
     paused: number;
@@ -296,6 +298,7 @@ export function renderRetentionCampaignMessage(
     location: vars.customerCity,
     customer_portal_url: vars.relationshipSpaceUrl,
     relationship_space_url: vars.relationshipSpaceUrl,
+    relationship_url: vars.relationshipSpaceUrl,
     business_update_url: vars.businessUpdateUrl || vars.relationshipSpaceUrl,
   };
 
@@ -513,12 +516,14 @@ export async function resolveRetentionAudiencePg(
       return r.rows;
     }
     case 'PUSH_SUBSCRIBED': {
+      const afterId = typeof input.afterCustomerId === 'string' ? input.afterCustomerId.trim() : '';
       try {
         await db.query(`SAVEPOINT sp_ret_push_sub_fcm`);
         const r = await db.query<AudienceCustomerRow>(
           `SELECT DISTINCT c.id, c.customer_name, c.city
            FROM customers c
            WHERE c.organization_id = $1::uuid AND ${activeClause}
+             AND ($2 = '' OR c.id > $2)
              AND (
                EXISTS (
                  SELECT 1 FROM customer_web_push_subscriptions s
@@ -529,8 +534,8 @@ export async function resolveRetentionAudiencePg(
                  WHERE f.organization_id = c.organization_id AND f.customer_id = c.id AND f.status = 'ACTIVE'
                )
              )
-           ORDER BY c.customer_name ASC LIMIT $2`,
-          [organizationId, limit]
+           ORDER BY c.id ASC LIMIT $3`,
+          [organizationId, afterId, limit]
         );
         await db.query(`RELEASE SAVEPOINT sp_ret_push_sub_fcm`);
         return r.rows;
@@ -541,8 +546,48 @@ export async function resolveRetentionAudiencePg(
            FROM customers c
            JOIN customer_web_push_subscriptions s ON s.organization_id = c.organization_id AND s.customer_id = c.id
            WHERE c.organization_id = $1::uuid AND ${activeClause} AND s.status = 'ACTIVE'
-           ORDER BY c.customer_name ASC LIMIT $2`,
-          [organizationId, limit]
+             AND ($2 = '' OR c.id > $2)
+           ORDER BY c.id ASC LIMIT $3`,
+          [organizationId, afterId, limit]
+        );
+        return r.rows;
+      }
+    }
+    case 'PUSH_NOT_SUBSCRIBED': {
+      const afterId = typeof input.afterCustomerId === 'string' ? input.afterCustomerId.trim() : '';
+      try {
+        await db.query(`SAVEPOINT sp_ret_push_unsub_fcm`);
+        const r = await db.query<AudienceCustomerRow>(
+          `SELECT c.id, c.customer_name, c.city
+           FROM customers c
+           WHERE c.organization_id = $1::uuid AND ${activeClause}
+             AND ($2 = '' OR c.id > $2)
+             AND NOT EXISTS (
+               SELECT 1 FROM customer_web_push_subscriptions s
+               WHERE s.organization_id = c.organization_id AND s.customer_id = c.id AND s.status = 'ACTIVE'
+             )
+             AND NOT EXISTS (
+               SELECT 1 FROM customer_fcm_tokens f
+               WHERE f.organization_id = c.organization_id AND f.customer_id = c.id AND f.status = 'ACTIVE'
+             )
+           ORDER BY c.id ASC LIMIT $3`,
+          [organizationId, afterId, limit]
+        );
+        await db.query(`RELEASE SAVEPOINT sp_ret_push_unsub_fcm`);
+        return r.rows;
+      } catch {
+        try { await db.query(`ROLLBACK TO SAVEPOINT sp_ret_push_unsub_fcm`); } catch {}
+        const r = await db.query<AudienceCustomerRow>(
+          `SELECT c.id, c.customer_name, c.city
+           FROM customers c
+           WHERE c.organization_id = $1::uuid AND ${activeClause}
+             AND ($2 = '' OR c.id > $2)
+             AND NOT EXISTS (
+               SELECT 1 FROM customer_web_push_subscriptions s
+               WHERE s.organization_id = c.organization_id AND s.customer_id = c.id AND s.status = 'ACTIVE'
+             )
+           ORDER BY c.id ASC LIMIT $3`,
+          [organizationId, afterId, limit]
         );
         return r.rows;
       }
@@ -845,13 +890,15 @@ export function resolveRetentionAudienceSqlite(
         )
         .all(organizationId, nowIso, riskCutoff, limit) as AudienceCustomerRow[];
     }
-    case 'PUSH_SUBSCRIBED':
+    case 'PUSH_SUBSCRIBED': {
+      const afterId = typeof input.afterCustomerId === 'string' ? input.afterCustomerId.trim() : '';
       try {
         return db
           .prepare(
             `SELECT DISTINCT c.id, c.customer_name, c.city
              FROM customers c
              WHERE c.organization_id = ? AND ${activeClause}
+               AND (? = '' OR c.id > ?)
                AND (
                  EXISTS (
                    SELECT 1 FROM customer_web_push_subscriptions s
@@ -862,9 +909,9 @@ export function resolveRetentionAudienceSqlite(
                    WHERE f.organization_id = c.organization_id AND f.customer_id = c.id AND f.status = 'ACTIVE'
                  )
                )
-             ORDER BY c.customer_name ASC LIMIT ?`
+             ORDER BY c.id ASC LIMIT ?`
           )
-          .all(organizationId, limit) as AudienceCustomerRow[];
+          .all(organizationId, afterId, afterId, limit) as AudienceCustomerRow[];
       } catch {
         return db
           .prepare(
@@ -872,10 +919,48 @@ export function resolveRetentionAudienceSqlite(
              FROM customers c
              JOIN customer_web_push_subscriptions s ON s.organization_id = c.organization_id AND s.customer_id = c.id
              WHERE c.organization_id = ? AND ${activeClause} AND s.status = 'ACTIVE'
-             ORDER BY c.customer_name ASC LIMIT ?`
+               AND (? = '' OR c.id > ?)
+             ORDER BY c.id ASC LIMIT ?`
           )
-          .all(organizationId, limit) as AudienceCustomerRow[];
+          .all(organizationId, afterId, afterId, limit) as AudienceCustomerRow[];
       }
+    }
+    case 'PUSH_NOT_SUBSCRIBED': {
+      const afterId = typeof input.afterCustomerId === 'string' ? input.afterCustomerId.trim() : '';
+      try {
+        return db
+          .prepare(
+            `SELECT c.id, c.customer_name, c.city
+             FROM customers c
+             WHERE c.organization_id = ? AND ${activeClause}
+               AND (? = '' OR c.id > ?)
+               AND NOT EXISTS (
+                 SELECT 1 FROM customer_web_push_subscriptions s
+                 WHERE s.organization_id = c.organization_id AND s.customer_id = c.id AND s.status = 'ACTIVE'
+               )
+               AND NOT EXISTS (
+                 SELECT 1 FROM customer_fcm_tokens f
+                 WHERE f.organization_id = c.organization_id AND f.customer_id = c.id AND f.status = 'ACTIVE'
+               )
+             ORDER BY c.id ASC LIMIT ?`
+          )
+          .all(organizationId, afterId, afterId, limit) as AudienceCustomerRow[];
+      } catch {
+        return db
+          .prepare(
+            `SELECT c.id, c.customer_name, c.city
+             FROM customers c
+             WHERE c.organization_id = ? AND ${activeClause}
+               AND (? = '' OR c.id > ?)
+               AND NOT EXISTS (
+                 SELECT 1 FROM customer_web_push_subscriptions s
+                 WHERE s.organization_id = c.organization_id AND s.customer_id = c.id AND s.status = 'ACTIVE'
+               )
+             ORDER BY c.id ASC LIMIT ?`
+          )
+          .all(organizationId, afterId, afterId, limit) as AudienceCustomerRow[];
+      }
+    }
     case 'PROJECT_INTEREST': {
       const pid = String(input.targetProjectId || '').trim();
       const proj = pid
@@ -1473,6 +1558,7 @@ export async function getUnifiedCampaignAnalytics(
   let providerAccepted = 0;
   let providerDelivered = 0;
   let failed = 0;
+  let expired = 0;
   let suppressed = 0;
   let paused = 0;
   let cancelled = 0;
@@ -1507,9 +1593,18 @@ export async function getUnifiedCampaignAnalytics(
       channelBreakdown[ch].providerAccepted++;
       channelBreakdown[ch].providerDelivered++;
     } else if (st === 'FAILED') {
-      failed++;
-      channelBreakdown[ch].failed++;
       const code = String(r.error_code || 'UNKNOWN_ERROR');
+      if (
+        code === 'PUSH_SUBSCRIPTION_EXPIRED' ||
+        code === 'FCM_TOKEN_INVALID' ||
+        code === 'SUBSCRIPTION_GONE' ||
+        code === '410_GONE'
+      ) {
+        expired++;
+      } else {
+        failed++;
+      }
+      channelBreakdown[ch].failed++;
       failureMap.set(code, (failureMap.get(code) || 0) + 1);
     } else if (st === 'SUPPRESSED') {
       suppressed++;
@@ -1542,7 +1637,7 @@ export async function getUnifiedCampaignAnalytics(
   if (audienceMatched === 0) audienceMatched = uniqueOutboxCustomers;
   if (eligibleCustomers === 0) eligibleCustomers = uniqueOutboxCustomers;
 
-  const terminalCount = providerAccepted + failed + suppressed + cancelled;
+  const terminalCount = providerAccepted + failed + expired + suppressed + cancelled;
   const totalTracked = Math.max(outboxRows.length, audienceMatched);
   const processed = outboxRows.length > 0 ? terminalCount : audienceMatched;
   const completionPercent =
@@ -1570,6 +1665,7 @@ export async function getUnifiedCampaignAnalytics(
       emailLinkClicked: emailLinkClickedCount > 0 ? emailLinkClickedCount : null,
       relationshipSpaceViewed,
       failed,
+      expired,
       suppressed,
       skipped: suppressed + excludedCustomers,
       paused,

@@ -93,6 +93,7 @@ const audienceEnum = z.enum([
   'OVERDUE_FOLLOWUPS',
   'UPCOMING_APPOINTMENTS',
   'PUSH_SUBSCRIBED',
+  'PUSH_NOT_SUBSCRIBED',
   'RETENTION_RISK',
 ]);
 
@@ -118,9 +119,19 @@ const recallPolicySchema = z.object({
 }).strict();
 
 const createUpdateSchema = z.object({
+  campaignName: z.string().trim().max(160).nullable().optional(),
   title: z.string().trim().min(1, 'Notification title is required.').max(200),
   message: z.string().trim().min(1, 'Notification message is required.').max(4000),
   category: categoryEnum.optional(),
+  priority: z.enum(['NORMAL', 'HIGH', 'URGENT']).optional(),
+  actionLabel: z.string().trim().max(48).nullable().optional(),
+  iconUrl: z
+    .string()
+    .trim()
+    .max(500)
+    .transform(v => (v === '' ? null : v))
+    .nullable()
+    .optional(),
   imageUrl: z
     .string()
     .trim()
@@ -206,6 +217,52 @@ businessUpdateRouter.post('/preview', authenticateToken, withSaasTenant('org:rea
     handleUpdateError(req, res, err, 'Failed to preview update audience and personalization.');
   }
 });
+
+businessUpdateRouter.post(
+  '/resolve-csv-audience',
+  authenticateToken,
+  withSaasTenant('org:read'),
+  rateLimit('business-updates-csv-resolve', 20, 60_000),
+  validateBody(z.object({ identifiers: z.array(z.string().trim().min(1).max(200)).min(1).max(10000) }).strict()),
+  async (req: AuthRequest, res: Response) => {
+    try {
+      const resolution = await businessUpdateService.resolveCsvCustomerAudience(req.tenantContext!, req.body);
+      res.json({ success: true, ...resolution });
+    } catch (err) {
+      handleUpdateError(req, res, err, 'Failed to resolve CSV customer audience.');
+    }
+  }
+);
+
+businessUpdateRouter.post(
+  '/preview-recipient',
+  authenticateToken,
+  withSaasTenant('org:read'),
+  validateBody(
+    z
+      .object({
+        customerId: z.string().trim().min(1).max(160),
+        title: z.string().trim().min(1).max(200),
+        message: z.string().trim().min(1).max(4000),
+        category: categoryEnum.optional(),
+        priority: z.enum(['NORMAL', 'HIGH', 'URGENT']).optional(),
+        actionLabel: z.string().trim().max(48).nullable().optional(),
+        iconUrl: z.string().trim().max(500).nullable().optional(),
+        imageUrl: z.string().trim().max(1000).nullable().optional(),
+        destinationUrl: z.string().trim().max(500).nullable().optional(),
+        targetProjectId: z.string().trim().max(160).nullable().optional(),
+      })
+      .strict()
+  ),
+  async (req: AuthRequest, res: Response) => {
+    try {
+      const preview = await businessUpdateService.previewRecipientNotification(req.tenantContext!, req.body);
+      res.json({ success: true, preview });
+    } catch (err) {
+      handleUpdateError(req, res, err, 'Failed to preview recipient notification.');
+    }
+  }
+);
 
 businessUpdateRouter.post(
   '/notification-image',

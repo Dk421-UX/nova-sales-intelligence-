@@ -973,6 +973,10 @@ async function runSuite() {
   const { runPhase6EnterpriseCommunicationTests } = await import('./phase6EnterpriseCommunicationTests.ts');
   await runPhase6EnterpriseCommunicationTests(assert);
 
+  // Test Group 56: Phase 7 — Data Management, Bulk Web Push (10k Scale) & Quantity Stepper UI Fix
+  const { runPhase7DataManagementAndPushTests } = await import('./phase7DataManagementAndPushTests.ts');
+  await runPhase7DataManagementAndPushTests(assert);
+
   // -------------------------------------------------------------
   // SUMMARY & CLEANUP
   // -------------------------------------------------------------

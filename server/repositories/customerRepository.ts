@@ -19,7 +19,7 @@ import {
   parsePurchaseDate,
 } from '../services/customer/purchaseAndCohortEngine.ts';
 import { evaluateExplainableRetention } from '../services/intelligence/explainableRetentionEngine.ts';
-import { TenantDomainError } from '../services/tenant/types.ts';
+import { isValidUuid, TenantDomainError } from '../services/tenant/types.ts';
 import { auditRepository } from './auditRepository.ts';
 import { assertStaffContext, runScopedRead, runScopedWrite, ScopeContext } from './types.ts';
 
@@ -2064,6 +2064,65 @@ export const customerRepository = {
 
   async getDeletionImpact(ctx: ScopeContext, customerId: string) {
     assertStaffContext(ctx);
+    const isAdmin = ctx.source === 'staff' && (ctx.roleKeys.includes('OWNER') || ctx.roleKeys.includes('ADMIN'));
+
+    if (isPostgresEnabled()) {
+      return runScopedRead(ctx, async db => {
+        const custRes = await db.query<any>(
+          `SELECT id, customer_name, external_customer_code, customer_status, deleted_at
+           FROM customers WHERE organization_id = $1::uuid AND id = $2 LIMIT 1`,
+          [ctx.organizationId, customerId]
+        );
+        const customer = custRes.rows[0];
+        if (!customer) throw new TenantDomainError(404, 'CUSTOMER_NOT_FOUND', 'Customer not found in organization.');
+
+        const qPg = async (sql: string, params: unknown[]) => {
+          try {
+            await db.query(`SAVEPOINT sp_del_imp`);
+            const r = await db.query<any>(sql, params);
+            await db.query(`RELEASE SAVEPOINT sp_del_imp`);
+            return Number(r.rows[0]?.c || 0);
+          } catch {
+            try { await db.query(`ROLLBACK TO SAVEPOINT sp_del_imp`); } catch {}
+            return 0;
+          }
+        };
+
+        const purchasesCount = await qPg(`SELECT COUNT(*)::int AS c FROM customer_purchases WHERE organization_id = $1::uuid AND customer_id = $2`, [ctx.organizationId, customerId]);
+        const communicationsCount =
+          (await qPg(`SELECT COUNT(*)::int AS c FROM comm_outbox_messages WHERE organization_id = $1::uuid AND customer_id = $2`, [ctx.organizationId, customerId])) +
+          (await qPg(`SELECT COUNT(*)::int AS c FROM comm_distribution_items WHERE organization_id = $1::uuid AND customer_id = $2`, [ctx.organizationId, customerId]));
+        const followupsCount = await qPg(`SELECT COUNT(*)::int AS c FROM customer_followups WHERE organization_id = $1::uuid AND customer_id = $2`, [ctx.organizationId, customerId]);
+        const activeRelationshipSpaces = await qPg(`SELECT COUNT(*)::int AS c FROM customer_relationship_spaces WHERE organization_id = $1::uuid AND customer_id = $2 AND status = 'ACTIVE'`, [ctx.organizationId, customerId]);
+        const documentsCount = await qPg(`SELECT COUNT(*)::int AS c FROM customer_documents WHERE organization_id = $1::uuid AND customer_id = $2 AND status = 'ACTIVE'`, [ctx.organizationId, customerId]);
+        const auditLogsCount = await qPg(`SELECT COUNT(*)::int AS c FROM audit_logs WHERE organization_id = $1::uuid AND entity_id = $2`, [ctx.organizationId, customerId]);
+
+        const hasLegalRetentionRecords = purchasesCount > 0;
+        return {
+          customerId: String(customer.id),
+          customerName: String(customer.customer_name),
+          externalCustomerCode: customer.external_customer_code ?? null,
+          currentStatus: String(customer.customer_status || 'ACTIVE'),
+          isAlreadyDeleted: String(customer.customer_status || '').toUpperCase() === 'DELETED' || Boolean(customer.deleted_at),
+          dependencies: {
+            purchasesCount,
+            communicationsCount,
+            followupsCount,
+            activeRelationshipSpaces,
+            documentsCount,
+            auditLogsCount,
+          },
+          softDeleteAllowed: true,
+          permanentDeleteAllowed: isAdmin && !hasLegalRetentionRecords,
+          permanentDeleteBlockedReason: !isAdmin
+            ? 'Permanent deletion is restricted to Organization Owners and Admins.'
+            : hasLegalRetentionRecords
+            ? `Customer has ${purchasesCount} recorded purchase/financial record(s) protected by retention policy. Use soft delete instead.`
+            : null,
+        };
+      });
+    }
+
     const db = getDb();
     const customer = db
       .prepare(`SELECT id, customer_name, external_customer_code, customer_status, deleted_at FROM customers WHERE organization_id = ? AND id = ?`)
@@ -2087,10 +2146,14 @@ export const customerRepository = {
       ctx.organizationId,
       customerId
     );
+    const documentsCount = q(
+      `SELECT COUNT(*) AS c FROM customer_documents WHERE organization_id = ? AND customer_id = ? AND status = 'ACTIVE'`,
+      ctx.organizationId,
+      customerId
+    );
     const auditLogsCount = q(`SELECT COUNT(*) AS c FROM audit_logs WHERE organization_id = ? AND entity_id = ?`, ctx.organizationId, customerId);
 
     const hasLegalRetentionRecords = purchasesCount > 0;
-    const isAdmin = ctx.source === 'staff' && (ctx.roleKeys.includes('OWNER') || ctx.roleKeys.includes('ADMIN'));
     return {
       customerId: String(customer.id),
       customerName: String(customer.customer_name),
@@ -2102,6 +2165,7 @@ export const customerRepository = {
         communicationsCount,
         followupsCount,
         activeRelationshipSpaces,
+        documentsCount,
         auditLogsCount,
       },
       softDeleteAllowed: true,
@@ -2117,9 +2181,135 @@ export const customerRepository = {
   async softDeleteCustomer(
     ctx: ScopeContext,
     customerId: string,
-    opts: { confirmName: string; reason?: string | null }
+    opts: { confirmName?: string; skipConfirmCheck?: boolean; reason?: string | null }
   ) {
     assertStaffContext(ctx);
+    const now = new Date().toISOString();
+    const actor = ctx.source === 'staff' ? ctx.userId : 'system';
+    const actorUuid = isValidUuid(actor) ? actor : null;
+    const reason = String(opts.reason || 'Deleted from Customer 360').trim().slice(0, 500);
+
+    if (isPostgresEnabled()) {
+      return runScopedWrite(ctx, async db => {
+        const exRes = await db.query<any>(
+          `SELECT * FROM customers WHERE organization_id = $1::uuid AND id = $2 LIMIT 1`,
+          [ctx.organizationId, customerId]
+        );
+        const existing = exRes.rows[0];
+        if (!existing) throw new TenantDomainError(404, 'CUSTOMER_NOT_FOUND', 'Customer not found in organization.');
+
+        const expectedName = String(existing.customer_name || '').trim();
+        if (!opts.skipConfirmCheck) {
+          const providedName = String(opts.confirmName || '').trim();
+          if (!providedName || providedName.toLowerCase() !== expectedName.toLowerCase()) {
+            throw new TenantDomainError(400, 'CONFIRMATION_NAME_MISMATCH', 'Please type the exact customer name to confirm deletion.');
+          }
+        }
+
+        const safePg = async (sp: string, sql: string, params: unknown[]) => {
+          try {
+            await db.query(`SAVEPOINT ${sp}`);
+            await db.query(sql, params);
+            await db.query(`RELEASE SAVEPOINT ${sp}`);
+          } catch {
+            try { await db.query(`ROLLBACK TO SAVEPOINT ${sp}`); } catch {}
+          }
+        };
+
+        await db.query(
+          `UPDATE customers
+           SET customer_status = 'DELETED', deleted_at = $1::timestamptz, deleted_by = $2, delete_reason = $3, updated_at = $1::timestamptz
+           WHERE organization_id = $4::uuid AND id = $5`,
+          [now, actor, reason, ctx.organizationId, customerId]
+        );
+
+        // Revoke active Relationship Spaces, opaque tokens, and active device sessions immediately
+        await safePg(
+          'sp_sd_space',
+          `UPDATE customer_relationship_spaces SET status = 'REVOKED', updated_at = $1::timestamptz
+           WHERE organization_id = $2::uuid AND customer_id = $3 AND status <> 'REVOKED'`,
+          [now, ctx.organizationId, customerId]
+        );
+        await safePg(
+          'sp_sd_tok',
+          `UPDATE relationship_space_tokens SET status = 'REVOKED', revoked_at = $1::timestamptz
+           WHERE organization_id = $2::uuid AND relationship_space_id IN (
+             SELECT id FROM customer_relationship_spaces WHERE organization_id = $2::uuid AND customer_id = $3
+           ) AND status = 'ACTIVE'`,
+          [now, ctx.organizationId, customerId]
+        );
+        await safePg(
+          'sp_sd_sess',
+          `UPDATE relationship_space_device_sessions SET status = 'REVOKED', revoked_at = $1::timestamptz, revoke_reason = 'Customer soft-deleted', updated_at = $1::timestamptz
+           WHERE organization_id = $2::uuid AND customer_id = $3 AND status = 'ACTIVE'`,
+          [now, ctx.organizationId, customerId]
+        );
+        await safePg(
+          'sp_sd_push',
+          `UPDATE customer_web_push_subscriptions SET status = 'OPTED_OUT', updated_at = $1::timestamptz
+           WHERE organization_id = $2::uuid AND customer_id = $3 AND status = 'ACTIVE'`,
+          [now, ctx.organizationId, customerId]
+        );
+        await safePg(
+          'sp_sd_fcm',
+          `UPDATE customer_fcm_tokens SET status = 'REVOKED', updated_at = $1::timestamptz
+           WHERE organization_id = $2::uuid AND customer_id = $3 AND status = 'ACTIVE'`,
+          [now, ctx.organizationId, customerId]
+        );
+        await safePg(
+          'sp_sd_outbox',
+          `UPDATE comm_outbox_messages SET status = 'CANCELLED', error_message = 'Customer deleted', updated_at = $1::timestamptz
+           WHERE organization_id = $2::uuid AND customer_id = $3 AND status IN ('PENDING', 'RETRY_WAIT')`,
+          [now, ctx.organizationId, customerId]
+        );
+        await safePg(
+          'sp_sd_dist',
+          `UPDATE comm_distribution_items SET status = 'CANCELLED', error_message = 'Customer deleted', updated_at = $1::timestamptz
+           WHERE organization_id = $2::uuid AND customer_id = $3 AND status IN ('ELIGIBLE', 'QUEUED', 'MANUAL_COMPOSER_OPENED', 'RETRYING')`,
+          [now, ctx.organizationId, customerId]
+        );
+        await safePg(
+          'sp_sd_act',
+          `INSERT INTO customer_activities (
+             id, organization_id, customer_id, activity_type, title, details, source, performed_by, occurred_at, created_at
+           ) VALUES ($1, $2::uuid, $3, 'CUSTOMER_DELETED', $4, $5::jsonb, 'STAFF_CRM', $6::uuid, $7::timestamptz, $7::timestamptz)`,
+          [
+            `act_${crypto.randomUUID().slice(0, 12)}`,
+            ctx.organizationId,
+            customerId,
+            `Customer soft-deleted (${reason})`,
+            JSON.stringify({ deletionType: 'SOFT_DELETE', reason, previousStatus: existing.customer_status, relationshipSpaceRevoked: true, pushSubscriptionsDeactivated: true }),
+            actorUuid,
+            now,
+          ]
+        );
+        await safePg(
+          'sp_sd_aud',
+          `INSERT INTO audit_logs (
+             id, organization_id, project_id, entity_type, entity_id, action, performed_by, old_values, new_values, created_at
+           ) VALUES ($1, $2::uuid, NULL, 'customer', $3, 'DELETE_CUSTOMER_SOFT', $4, $5::jsonb, $6::jsonb, $7::timestamptz)`,
+          [
+            `aud_${crypto.randomUUID().slice(0, 12)}`,
+            ctx.organizationId,
+            customerId,
+            actor,
+            JSON.stringify({ customerName: existing.customer_name, customerStatus: existing.customer_status }),
+            JSON.stringify({ customerStatus: 'DELETED', deletedAt: now, reason, relationshipSpaceRevoked: true }),
+            now,
+          ]
+        );
+
+        return {
+          deleted: true,
+          mode: 'SOFT_DELETE' as const,
+          customerId,
+          customerName: expectedName,
+          deletedAt: now,
+          relationshipSpaceRevoked: true,
+        };
+      });
+    }
+
     const db = getDb();
     const existing = db
       .prepare(`SELECT * FROM customers WHERE organization_id = ? AND id = ?`)
@@ -2127,14 +2317,12 @@ export const customerRepository = {
     if (!existing) throw new TenantDomainError(404, 'CUSTOMER_NOT_FOUND', 'Customer not found in organization.');
 
     const expectedName = String(existing.customer_name || '').trim();
-    const providedName = String(opts.confirmName || '').trim();
-    if (!providedName || providedName.toLowerCase() !== expectedName.toLowerCase()) {
-      throw new TenantDomainError(400, 'CONFIRMATION_NAME_MISMATCH', 'Please type the exact customer name to confirm deletion.');
+    if (!opts.skipConfirmCheck) {
+      const providedName = String(opts.confirmName || '').trim();
+      if (!providedName || providedName.toLowerCase() !== expectedName.toLowerCase()) {
+        throw new TenantDomainError(400, 'CONFIRMATION_NAME_MISMATCH', 'Please type the exact customer name to confirm deletion.');
+      }
     }
-
-    const now = new Date().toISOString();
-    const actor = ctx.source === 'staff' ? ctx.userId : 'system';
-    const reason = String(opts.reason || 'Deleted from Customer 360').trim().slice(0, 500);
 
     db.transaction(() => {
       db.prepare(
@@ -2143,7 +2331,7 @@ export const customerRepository = {
          WHERE organization_id = ? AND id = ?`
       ).run(now, actor, reason, now, ctx.organizationId, customerId);
 
-      // Revoke active Relationship Spaces AND their tokens immediately so deleted customers cannot access stale links
+      // Revoke active Relationship Spaces, opaque tokens, and active device sessions immediately
       try {
         const spaces = db
           .prepare(`SELECT id FROM customer_relationship_spaces WHERE organization_id = ? AND customer_id = ? AND status <> 'REVOKED'`)
@@ -2175,17 +2363,38 @@ export const customerRepository = {
         }
       } catch {}
 
+      try {
+        db.prepare(
+          `UPDATE relationship_space_device_sessions SET status = 'REVOKED', revoked_at = ?, revoke_reason = 'Customer soft-deleted', updated_at = ?
+           WHERE organization_id = ? AND customer_id = ? AND status = 'ACTIVE'`
+        ).run(now, now, ctx.organizationId, customerId);
+      } catch {}
+
+      // Deactivate push subscriptions & FCM tokens so deleted customers never receive notifications
+      try {
+        db.prepare(
+          `UPDATE customer_web_push_subscriptions SET status = 'OPTED_OUT', updated_at = ?
+           WHERE organization_id = ? AND customer_id = ? AND status = 'ACTIVE'`
+        ).run(now, ctx.organizationId, customerId);
+      } catch {}
+      try {
+        db.prepare(
+          `UPDATE customer_fcm_tokens SET status = 'REVOKED', updated_at = ?
+           WHERE organization_id = ? AND customer_id = ? AND status = 'ACTIVE'`
+        ).run(now, ctx.organizationId, customerId);
+      } catch {}
+
       // Cancel any pending outbound messages and pending distribution items so deleted customers never receive campaigns
       try {
         db.prepare(
           `UPDATE comm_outbox_messages SET status = 'CANCELLED', error_message = 'Customer deleted', updated_at = ?
-           WHERE organization_id = ? AND customer_id = ? AND status IN ('PENDING', 'RETRY_SCHEDULED')`
+           WHERE organization_id = ? AND customer_id = ? AND status IN ('PENDING', 'RETRY_WAIT', 'RETRY_SCHEDULED')`
         ).run(now, ctx.organizationId, customerId);
       } catch {}
       try {
         db.prepare(
           `UPDATE comm_distribution_items SET status = 'CANCELLED', error_message = 'Customer deleted', updated_at = ?
-           WHERE organization_id = ? AND customer_id = ? AND status IN ('ELIGIBLE', 'QUEUED', 'MANUAL_COMPOSER_OPENED')`
+           WHERE organization_id = ? AND customer_id = ? AND status IN ('ELIGIBLE', 'QUEUED', 'MANUAL_COMPOSER_OPENED', 'RETRYING')`
         ).run(now, ctx.organizationId, customerId);
       } catch {}
 
@@ -2194,7 +2403,7 @@ export const customerRepository = {
         customerId,
         activityType: 'CUSTOMER_DELETED',
         title: `Customer soft-deleted (${reason})`,
-        details: { deletionType: 'SOFT_DELETE', reason, previousStatus: existing.customer_status, relationshipSpaceRevoked: true },
+        details: { deletionType: 'SOFT_DELETE', reason, previousStatus: existing.customer_status, relationshipSpaceRevoked: true, pushSubscriptionsDeactivated: true },
         performedBy: actor,
         occurredAt: now,
       });
@@ -2219,6 +2428,75 @@ export const customerRepository = {
 
   async restoreDeletedCustomer(ctx: ScopeContext, customerId: string) {
     assertStaffContext(ctx);
+    const now = new Date().toISOString();
+    const actor = ctx.source === 'staff' ? ctx.userId : 'system';
+    const actorUuid = isValidUuid(actor) ? actor : null;
+
+    if (isPostgresEnabled()) {
+      return runScopedWrite(ctx, async db => {
+        const exRes = await db.query<any>(
+          `SELECT * FROM customers WHERE organization_id = $1::uuid AND id = $2 LIMIT 1`,
+          [ctx.organizationId, customerId]
+        );
+        const existing = exRes.rows[0];
+        if (!existing) throw new TenantDomainError(404, 'CUSTOMER_NOT_FOUND', 'Customer not found in organization.');
+        if (String(existing.customer_status || '').toUpperCase() !== 'DELETED' && !existing.deleted_at) {
+          throw new TenantDomainError(400, 'CUSTOMER_NOT_DELETED', 'Customer is not soft-deleted.');
+        }
+
+        const updated = await db.query<any>(
+          `UPDATE customers
+           SET customer_status = 'ACTIVE', deleted_at = NULL, deleted_by = NULL, delete_reason = NULL, updated_at = $1::timestamptz
+           WHERE organization_id = $2::uuid AND id = $3
+           RETURNING *`,
+          [now, ctx.organizationId, customerId]
+        );
+
+        try {
+          await db.query(`SAVEPOINT sp_rc_act`);
+          await db.query(
+            `INSERT INTO customer_activities (
+               id, organization_id, customer_id, activity_type, title, details, source, performed_by, occurred_at, created_at
+             ) VALUES ($1, $2::uuid, $3, 'CUSTOMER_RESTORED', 'Soft-deleted customer restored to Active status', $4::jsonb, 'STAFF_CRM', $5::uuid, $6::timestamptz, $6::timestamptz)`,
+            [
+              `act_${crypto.randomUUID().slice(0, 12)}`,
+              ctx.organizationId,
+              customerId,
+              JSON.stringify({ restoredBy: actor, note: 'Relationship Space remains revoked until explicitly re-issued.' }),
+              actorUuid,
+              now,
+            ]
+          );
+          await db.query(`RELEASE SAVEPOINT sp_rc_act`);
+        } catch {
+          try { await db.query(`ROLLBACK TO SAVEPOINT sp_rc_act`); } catch {}
+        }
+
+        try {
+          await db.query(`SAVEPOINT sp_rc_aud`);
+          await db.query(
+            `INSERT INTO audit_logs (
+               id, organization_id, project_id, entity_type, entity_id, action, performed_by, old_values, new_values, created_at
+             ) VALUES ($1, $2::uuid, NULL, 'customer', $3, 'RESTORE_CUSTOMER', $4, $5::jsonb, $6::jsonb, $7::timestamptz)`,
+            [
+              `aud_${crypto.randomUUID().slice(0, 12)}`,
+              ctx.organizationId,
+              customerId,
+              actor,
+              JSON.stringify({ customerStatus: 'DELETED', deletedAt: existing.deleted_at }),
+              JSON.stringify({ customerStatus: 'ACTIVE', restoredAt: now }),
+              now,
+            ]
+          );
+          await db.query(`RELEASE SAVEPOINT sp_rc_aud`);
+        } catch {
+          try { await db.query(`ROLLBACK TO SAVEPOINT sp_rc_aud`); } catch {}
+        }
+
+        return updated.rows[0];
+      });
+    }
+
     const db = getDb();
     const existing = db
       .prepare(`SELECT * FROM customers WHERE organization_id = ? AND id = ?`)
@@ -2228,8 +2506,6 @@ export const customerRepository = {
       throw new TenantDomainError(400, 'CUSTOMER_NOT_DELETED', 'Customer is not soft-deleted.');
     }
 
-    const now = new Date().toISOString();
-    const actor = ctx.source === 'staff' ? ctx.userId : 'system';
     db.transaction(() => {
       db.prepare(
         `UPDATE customers
@@ -2261,7 +2537,7 @@ export const customerRepository = {
   async permanentlyDeleteCustomer(
     ctx: ScopeContext,
     customerId: string,
-    opts: { confirmName: string; reason?: string | null }
+    opts: { confirmName?: string; skipConfirmCheck?: boolean; reason?: string | null }
   ) {
     assertStaffContext(ctx);
     const isAdmin = ctx.source === 'staff' && (ctx.roleKeys.includes('OWNER') || ctx.roleKeys.includes('ADMIN'));
@@ -2269,9 +2545,11 @@ export const customerRepository = {
       throw new TenantDomainError(403, 'ADMIN_REQUIRED', 'Permanent customer deletion is restricted to Organization Owners and Admins.');
     }
     const impact = await this.getDeletionImpact(ctx, customerId);
-    const providedName = String(opts.confirmName || '').trim();
-    if (!providedName || providedName.toLowerCase() !== impact.customerName.trim().toLowerCase()) {
-      throw new TenantDomainError(400, 'CONFIRMATION_NAME_MISMATCH', 'Please type the exact customer name to confirm permanent deletion.');
+    if (!opts.skipConfirmCheck) {
+      const providedName = String(opts.confirmName || '').trim();
+      if (!providedName || providedName.toLowerCase() !== impact.customerName.trim().toLowerCase()) {
+        throw new TenantDomainError(400, 'CONFIRMATION_NAME_MISMATCH', 'Please type the exact customer name to confirm permanent deletion.');
+      }
     }
     if (!impact.permanentDeleteAllowed) {
       throw new TenantDomainError(
@@ -2281,10 +2559,64 @@ export const customerRepository = {
       );
     }
 
-    const db = getDb();
     const now = new Date().toISOString();
+    const actor = ctx.source === 'staff' ? ctx.userId : 'system';
     const reason = String(opts.reason || 'Permanent admin deletion').trim().slice(0, 500);
 
+    if (isPostgresEnabled()) {
+      return runScopedWrite(ctx, async db => {
+        const safePgDel = async (sp: string, sql: string, params: unknown[]) => {
+          try {
+            await db.query(`SAVEPOINT ${sp}`);
+            await db.query(sql, params);
+            await db.query(`RELEASE SAVEPOINT ${sp}`);
+          } catch {
+            try { await db.query(`ROLLBACK TO SAVEPOINT ${sp}`); } catch {}
+          }
+        };
+
+        await safePgDel('sp_pd_rsds', `DELETE FROM relationship_space_device_sessions WHERE organization_id = $1::uuid AND customer_id = $2`, [ctx.organizationId, customerId]);
+        await safePgDel('sp_pd_rse', `DELETE FROM relationship_space_events WHERE organization_id = $1::uuid AND customer_id = $2`, [ctx.organizationId, customerId]);
+        await safePgDel('sp_pd_crs', `DELETE FROM customer_relationship_spaces WHERE organization_id = $1::uuid AND customer_id = $2`, [ctx.organizationId, customerId]);
+        await safePgDel('sp_pd_push', `DELETE FROM customer_web_push_subscriptions WHERE organization_id = $1::uuid AND customer_id = $2`, [ctx.organizationId, customerId]);
+        await safePgDel('sp_pd_fcm', `DELETE FROM customer_fcm_tokens WHERE organization_id = $1::uuid AND customer_id = $2`, [ctx.organizationId, customerId]);
+        await safePgDel('sp_pd_npref', `DELETE FROM customer_notification_preferences WHERE organization_id = $1::uuid AND customer_id = $2`, [ctx.organizationId, customerId]);
+        await safePgDel('sp_pd_cons', `DELETE FROM customer_comm_consents WHERE organization_id = $1::uuid AND customer_id = $2`, [ctx.organizationId, customerId]);
+        await safePgDel('sp_pd_cpref', `DELETE FROM customer_preferences WHERE organization_id = $1::uuid AND customer_id = $2`, [ctx.organizationId, customerId]);
+        await safePgDel('sp_pd_alias', `DELETE FROM customer_aliases WHERE organization_id = $1::uuid AND customer_id = $2`, [ctx.organizationId, customerId]);
+        await safePgDel('sp_pd_fup', `DELETE FROM customer_followups WHERE organization_id = $1::uuid AND customer_id = $2`, [ctx.organizationId, customerId]);
+        await safePgDel('sp_pd_ct', `DELETE FROM customer_contacts WHERE organization_id = $1::uuid AND customer_id = $2`, [ctx.organizationId, customerId]);
+        await safePgDel('sp_pd_cdi', `DELETE FROM comm_distribution_items WHERE organization_id = $1::uuid AND customer_id = $2`, [ctx.organizationId, customerId]);
+        await safePgDel('sp_pd_notif', `DELETE FROM viyaan_notifications WHERE organization_id = $1::uuid AND customer_id = $2`, [ctx.organizationId, customerId]);
+        await db.query(`DELETE FROM customers WHERE organization_id = $1::uuid AND id = $2`, [ctx.organizationId, customerId]);
+
+        await safePgDel(
+          'sp_pd_aud',
+          `INSERT INTO audit_logs (
+             id, organization_id, project_id, entity_type, entity_id, action, performed_by, old_values, new_values, created_at
+           ) VALUES ($1, $2::uuid, NULL, 'customer', $3, 'DELETE_CUSTOMER_PERMANENT', $4, $5::jsonb, $6::jsonb, $7::timestamptz)`,
+          [
+            `aud_${crypto.randomUUID().slice(0, 12)}`,
+            ctx.organizationId,
+            customerId,
+            actor,
+            JSON.stringify({ customerId, customerName: impact.customerName, dependencies: impact.dependencies }),
+            JSON.stringify({ permanentlyDeletedAt: now, reason }),
+            now,
+          ]
+        );
+
+        return {
+          deleted: true,
+          mode: 'PERMANENT_DELETE' as const,
+          customerId,
+          customerName: impact.customerName,
+          deletedAt: now,
+        };
+      });
+    }
+
+    const db = getDb();
     db.transaction(() => {
       // Preserve immutable audit_logs; remove non-financial personal profile/access records safely
       const safeDelete = (sql: string, ...args: unknown[]) => {
@@ -2292,6 +2624,7 @@ export const customerRepository = {
           db.prepare(sql).run(...args);
         } catch {}
       };
+      safeDelete(`DELETE FROM relationship_space_device_sessions WHERE organization_id = ? AND customer_id = ?`, ctx.organizationId, customerId);
       safeDelete(`DELETE FROM relationship_space_events WHERE organization_id = ? AND customer_id = ?`, ctx.organizationId, customerId);
       safeDelete(`DELETE FROM customer_relationship_spaces WHERE organization_id = ? AND customer_id = ?`, ctx.organizationId, customerId);
       safeDelete(`DELETE FROM customer_web_push_subscriptions WHERE organization_id = ? AND customer_id = ?`, ctx.organizationId, customerId);
@@ -2304,6 +2637,7 @@ export const customerRepository = {
       safeDelete(`DELETE FROM customer_followups WHERE organization_id = ? AND customer_id = ?`, ctx.organizationId, customerId);
       safeDelete(`DELETE FROM customer_contacts WHERE organization_id = ? AND customer_id = ?`, ctx.organizationId, customerId);
       safeDelete(`DELETE FROM comm_distribution_items WHERE organization_id = ? AND customer_id = ?`, ctx.organizationId, customerId);
+      safeDelete(`DELETE FROM viyaan_notifications WHERE organization_id = ? AND customer_id = ?`, ctx.organizationId, customerId);
       safeDelete(`DELETE FROM customers WHERE organization_id = ? AND id = ?`, ctx.organizationId, customerId);
 
       recordSqliteCustomerAudit(db, ctx, {

@@ -1,5 +1,5 @@
 import React, { lazy, useEffect, useState } from 'react';
-import { BookOpen, Building2, History, MessageSquare, ShieldCheck, Sparkles, Users } from 'lucide-react';
+import { BookOpen, Building2, Database, History, MessageSquare, ShieldCheck, Sparkles, Users } from 'lucide-react';
 import { api } from '../../services/api.ts';
 import { WorkspaceSectionKey } from '../../utils/appRouter.ts';
 import { LazyBoundary } from './LazyBoundary.tsx';
@@ -13,6 +13,9 @@ const ApiWebhooksAndHealthPanel = lazy(() =>
 const CommunicationSettingsPanel = lazy(() =>
   import('./CommunicationSettingsPanel.tsx').then(m => ({ default: m.CommunicationSettingsPanel }))
 );
+const DataManagementCenterWorkspace = lazy(() =>
+  import('./DataManagementCenterWorkspace.tsx').then(m => ({ default: m.DataManagementCenterWorkspace }))
+);
 const OnboardingGuidanceCenter = lazy(() =>
   import('./OnboardingGuidanceCenter.tsx').then(m => ({ default: m.OnboardingGuidanceCenter }))
 );
@@ -20,7 +23,7 @@ const TeamSettingsWorkspace = lazy(() =>
   import('./TeamSettingsWorkspace.tsx').then(m => ({ default: m.TeamSettingsWorkspace }))
 );
 
-export type SettingsHubTab = 'PROFILE' | 'TEAM' | 'AI_PRIVACY' | 'CHANNELS' | 'GUIDANCE' | 'ACTIVITY';
+export type SettingsHubTab = 'PROFILE' | 'TEAM' | 'DATA_MANAGEMENT' | 'AI_PRIVACY' | 'CHANNELS' | 'GUIDANCE' | 'ACTIVITY';
 
 interface SettingsHubWorkspaceProps {
   organizationId: string;
@@ -101,6 +104,7 @@ export const SettingsHubWorkspace: React.FC<SettingsHubWorkspaceProps> = ({
 
   const tabs: Array<{ key: SettingsHubTab; label: string; icon: React.ComponentType<{ size?: number }>; visible: boolean }> = [
     { key: 'PROFILE', label: 'Company Profile & Branding', icon: Building2, visible: true },
+    { key: 'DATA_MANAGEMENT', label: 'Data Management & Trash', icon: Database, visible: true },
     { key: 'TEAM', label: 'Team & Roles', icon: Users, visible: isAdmin },
     { key: 'AI_PRIVACY', label: 'AI & Privacy', icon: Sparkles, visible: isAdmin },
     { key: 'CHANNELS', label: 'Integrations & Channels', icon: MessageSquare, visible: isAdmin },
@@ -276,6 +280,16 @@ export const SettingsHubWorkspace: React.FC<SettingsHubWorkspaceProps> = ({
             <div style={{ fontSize: '0.84rem', color: 'var(--text-muted)' }}>Unable to load AI configuration.</div>
           )}
         </form>
+      )}
+
+      {effectiveTab === 'DATA_MANAGEMENT' && (
+        <LazyBoundary label="Data Management Centre" resetKey={`set-dm-${organizationId}`}>
+          <DataManagementCenterWorkspace
+            key={`set-dm-${organizationId}`}
+            organizationId={organizationId}
+            isAdmin={isAdmin}
+          />
+        </LazyBoundary>
       )}
 
       {effectiveTab === 'CHANNELS' && isAdmin && (

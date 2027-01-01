@@ -13,6 +13,7 @@ import {
   XCircle,
 } from 'lucide-react';
 import { api } from '../../services/api.ts';
+import { QuantityStepper } from '../common/QuantityStepper.tsx';
 
 type RetentionSubTab = 'overview' | 'attention' | 'explainable' | 'automations' | 'insights' | 'segments' | 'followups' | 'activities';
 
@@ -609,10 +610,19 @@ export const CustomerRetentionWorkspace: React.FC<{ organizationId: string; data
                       <option value="real_estate">Real Estate Customer Lifecycle (Site Visits, Bookings, Projects)</option>
                     </select>
                   </label>
-                  <label style={{ display: 'flex', flexDirection: 'column', gap: '0.3rem', fontSize: '0.82rem', color: '#cbd5e1' }}>
-                    Inactivity Window (Days)
-                    <input type="number" min={7} max={730} value={inactivityDays} onChange={e => setInactivityDays(Number(e.target.value))} />
-                  </label>
+                  <div style={{ display: 'flex', flexDirection: 'column', gap: '0.35rem', fontSize: '0.82rem', color: '#cbd5e1' }}>
+                    <span>Inactivity Window</span>
+                    <QuantityStepper
+                      value={inactivityDays}
+                      onChange={setInactivityDays}
+                      min={7}
+                      max={730}
+                      step={5}
+                      unit="days"
+                      ariaLabel="Inactivity window in days"
+                      size="md"
+                    />
+                  </div>
                 </div>
                 <div style={{ marginTop: '0.9rem' }}>
                   <button type="submit" className="btn btn-primary btn-sm">Save Lifecycle Settings</button>

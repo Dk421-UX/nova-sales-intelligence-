@@ -4936,4 +4936,211 @@ export const api = {
       'Unable to load customer notification delivery diagnostics.'
     );
   },
+
+  // --- Phase 7: Bulk Web Push CSV Audience & Realistic Per-Recipient Preview ---
+  async resolveCsvPushAudience(identifiers: string[]) {
+    return request<{
+      success: boolean;
+      submittedCount: number;
+      matchedCustomerIds: string[];
+      matchedCustomers: any[];
+      unmatchedCount: number;
+      duplicateInputCount: number;
+      pushSubscribedCount: number;
+      pushNotSubscribedCount: number;
+    }>(
+      '/crm/updates/resolve-csv-audience',
+      { method: 'POST', headers: getCrmHeaders({ 'Content-Type': 'application/json' }), body: JSON.stringify({ identifiers }) },
+      'Unable to validate CSV customer list.'
+    );
+  },
+  async previewRecipientPushNotification(payload: {
+    customerId: string;
+    title: string;
+    message: string;
+    category?: string;
+    priority?: 'NORMAL' | 'HIGH' | 'URGENT';
+    actionLabel?: string | null;
+    iconUrl?: string | null;
+    imageUrl?: string | null;
+    destinationUrl?: string | null;
+    targetProjectId?: string | null;
+  }) {
+    return request<{ success: boolean; preview: any }>(
+      '/crm/updates/preview-recipient',
+      { method: 'POST', headers: getCrmHeaders({ 'Content-Type': 'application/json' }), body: JSON.stringify(payload) },
+      'Unable to preview recipient notification.'
+    );
+  },
+
+  // --- Phase 7: Unified Enterprise Data Management, Trash/Restore & Storage Consistency ---
+  async getDataManagementOverview() {
+    return request<{
+      success: boolean;
+      organizationId: string;
+      isAdmin: boolean;
+      retentionPolicy: any;
+      categories: any[];
+      totals: any;
+    }>(
+      '/crm/data-management/overview',
+      { headers: getCrmHeaders() },
+      'Unable to load Data Management overview.'
+    );
+  },
+  async getDataRetentionPolicy() {
+    return request<{ success: boolean; policy: any }>(
+      '/crm/data-management/retention-policy',
+      { headers: getCrmHeaders() },
+      'Unable to load retention policy.'
+    );
+  },
+  async updateDataRetentionPolicy(payload: {
+    recoveryWindowDays?: number;
+    notificationHistoryDays?: number;
+    communicationHistoryDays?: number;
+    temporaryRecordsDays?: number;
+    protectFinancialRecords?: boolean;
+  }) {
+    return request<{ success: boolean; policy: any }>(
+      '/crm/data-management/retention-policy',
+      { method: 'PUT', headers: getCrmHeaders({ 'Content-Type': 'application/json' }), body: JSON.stringify(payload) },
+      'Unable to update data retention policy.'
+    );
+  },
+  async listDataCategoryRecords(
+    category: string,
+    params: { search?: string; status?: string; includeDeleted?: boolean; limit?: number; offset?: number } = {}
+  ) {
+    const qs = new URLSearchParams();
+    if (params.search) qs.set('search', params.search);
+    if (params.status) qs.set('status', params.status);
+    if (params.includeDeleted) qs.set('includeDeleted', 'true');
+    if (params.limit) qs.set('limit', String(params.limit));
+    if (params.offset) qs.set('offset', String(params.offset));
+    const suffix = qs.toString() ? `?${qs.toString()}` : '';
+    return request<{ success: boolean; category: string; total: number; items: any[] }>(
+      `/crm/data-management/categories/${encodeURIComponent(category)}/records${suffix}`,
+      { headers: getCrmHeaders() },
+      'Unable to load category records.'
+    );
+  },
+  async downloadDataCategoryCsv(
+    category: string,
+    params: { ids?: string[]; search?: string; includeDeleted?: boolean } = {}
+  ): Promise<void> {
+    const qs = new URLSearchParams();
+    if (params.ids && params.ids.length > 0) qs.set('ids', params.ids.join(','));
+    if (params.search) qs.set('search', params.search);
+    if (params.includeDeleted !== undefined) qs.set('includeDeleted', String(params.includeDeleted));
+    const suffix = qs.toString() ? `?${qs.toString()}` : '';
+    const res = await fetch(
+      `${API_BASE}/crm/data-management/categories/${encodeURIComponent(category)}/export.csv${suffix}`,
+      { headers: getCrmHeaders(), credentials: 'include' }
+    );
+    if (!res.ok) {
+      let msg = 'Unable to export backup CSV.';
+      try { const j = await res.json(); if (j?.error) msg = j.error; } catch {}
+      throw new Error(msg);
+    }
+    const blob = await res.blob();
+    const cd = res.headers.get('content-disposition') || '';
+    const m = cd.match(/filename="([^"]+)"/i);
+    const filename = m?.[1] || `viyaan-backup-${category}.csv`;
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = filename;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    URL.revokeObjectURL(url);
+  },
+  async listDataTrash(params: { search?: string; limit?: number } = {}) {
+    const qs = new URLSearchParams();
+    if (params.search) qs.set('search', params.search);
+    if (params.limit) qs.set('limit', String(params.limit));
+    const suffix = qs.toString() ? `?${qs.toString()}` : '';
+    return request<{ success: boolean; recoveryWindowDays: number; items: any[]; expiredCount: number }>(
+      `/crm/data-management/trash${suffix}`,
+      { headers: getCrmHeaders() },
+      'Unable to load Trash items.'
+    );
+  },
+  async previewDataOperation(payload: {
+    category: string;
+    operationType: string;
+    ids?: string[];
+    search?: string;
+    statusFilter?: string;
+  }) {
+    return request<{ success: boolean; preview: any }>(
+      '/crm/data-management/preview',
+      { method: 'POST', headers: getCrmHeaders({ 'Content-Type': 'application/json' }), body: JSON.stringify(payload) },
+      'Unable to preview deletion impact.'
+    );
+  },
+  async executeDataOperation(payload: {
+    category: string;
+    operationType: string;
+    ids?: string[];
+    search?: string;
+    statusFilter?: string;
+    reason?: string;
+    confirmPermanent?: boolean;
+    confirmationPhrase?: string;
+    idempotencyKey?: string;
+  }) {
+    return request<{
+      success: boolean;
+      job: any;
+      auditLogId: string;
+      affectedCount: number;
+      skippedProtectedCount: number;
+      failedCount: number;
+      filesRemovedCount: number;
+      restorable: boolean;
+      recoveryExpiresAt: string | null;
+      idempotentReplay: boolean;
+    }>(
+      '/crm/data-management/execute',
+      { method: 'POST', headers: getCrmHeaders({ 'Content-Type': 'application/json' }), body: JSON.stringify(payload) },
+      'Unable to execute data management action.'
+    );
+  },
+  async listDataManagementJobs(limit = 30) {
+    return request<{ success: boolean; jobs: any[] }>(
+      `/crm/data-management/jobs?limit=${limit}`,
+      { headers: getCrmHeaders() },
+      'Unable to load cleanup jobs.'
+    );
+  },
+  async listDeletionAuditLogs(limit = 50) {
+    return request<{ success: boolean; logs: any[] }>(
+      `/crm/data-management/audit-logs?limit=${limit}`,
+      { headers: getCrmHeaders() },
+      'Unable to load deletion audit history.'
+    );
+  },
+  async reconcileDataStorage(removeVerifiedOrphans = false) {
+    if (removeVerifiedOrphans) {
+      return request<{ success: boolean; report: any }>(
+        '/crm/data-management/storage/reconcile',
+        { method: 'POST', headers: getCrmHeaders({ 'Content-Type': 'application/json' }), body: JSON.stringify({ removeVerifiedOrphans: true }) },
+        'Unable to reconcile stored files.'
+      );
+    }
+    return request<{ success: boolean; report: any }>(
+      '/crm/data-management/storage/reconcile',
+      { headers: getCrmHeaders() },
+      'Unable to scan stored files.'
+    );
+  },
+  async retryStorageCleanupQueue() {
+    return request<{ success: boolean; attempted: number; succeeded: number; failed: number }>(
+      '/crm/data-management/storage/retry-cleanup',
+      { method: 'POST', headers: getCrmHeaders() },
+      'Unable to retry storage cleanup queue.'
+    );
+  },
 };

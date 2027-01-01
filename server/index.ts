@@ -43,6 +43,7 @@ import { notificationRouter } from './routes/notificationApi.ts';
 import { humanizeBusinessText } from './services/intelligence/humanLanguageFormatter.ts';
 import { attachConnectWebSocketServer, closeConnectWebSocketServer, getConnectRealtimeStats } from './services/connect/realtimeGateway.ts';
 import { dataIntelligenceRouter } from './routes/dataIntelligenceApi.ts';
+import { dataManagementRouter } from './routes/dataManagementApi.ts';
 import { aiRouter } from './routes/aiApi.ts';
 import { organizationRouter } from './routes/organizationApi.ts';
 import { saasRouter } from './routes/saasApi.ts';
@@ -510,6 +511,10 @@ app.use('/api/v1', v1PlatformRouter);
 
 app.use('/api/crm/data-intelligence', dataIntelligenceRouter);
 app.use('/crm/data-intelligence', dataIntelligenceRouter);
+
+// Phase 7: Unified Enterprise Data Management, Recovery/Trash & Storage Reconciliation
+app.use('/api/crm/data-management', dataManagementRouter);
+app.use('/crm/data-management', dataManagementRouter);
 
 app.use('/api/crm', crmRouter);
 app.use('/crm', crmRouter);
