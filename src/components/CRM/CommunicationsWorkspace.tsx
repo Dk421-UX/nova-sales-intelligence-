@@ -68,13 +68,25 @@ export const CommunicationsWorkspace: React.FC<CommunicationsWorkspaceProps> = (
   const [campTemplateId, setCampTemplateId] = useState('');
   const [creatingCamp, setCreatingCamp] = useState(false);
 
-  // Template Builder form
+  // Template Builder form (Phase 6: Create, Edit, Duplicate, Archive, Preview + Internal vs WhatsApp Provider scope)
+  const [editingTplId, setEditingTplId] = useState<string | null>(null);
   const [tplName, setTplName] = useState('');
-  const [tplChannel, setTplChannel] = useState<'WHATSAPP_OFFICIAL' | 'EMAIL_SMTP'>('WHATSAPP_OFFICIAL');
+  const [tplChannel, setTplChannel] = useState<'WHATSAPP_OFFICIAL' | 'EMAIL_SMTP' | 'BULK_UPDATE' | 'SMS_DLT'>('WHATSAPP_OFFICIAL');
+  const [tplScope, setTplScope] = useState<'INTERNAL_CRM' | 'WHATSAPP_PROVIDER_TEMPLATE'>('INTERNAL_CRM');
   const [tplPurpose, setTplPurpose] = useState('NEW_PROJECT_ANNOUNCEMENT');
   const [tplProviderName, setTplProviderName] = useState('');
-  const [tplBody, setTplBody] = useState('Hello {{first_name}}, thank you for your association with {{company_name}}. We would love to share verified updates about {{target_project}}. Reply STOP to opt out.');
+  const [tplSubject, setTplSubject] = useState('');
+  const [tplBody, setTplBody] = useState(
+    'Hello {{customer_name}},\n\nWelcome to {{company_name}}. Access your personal customer portal here:\n{{customer_portal_url}}'
+  );
+  const [tplPreview, setTplPreview] = useState<any | null>(null);
   const [savingTpl, setSavingTpl] = useState(false);
+
+  // Suppression list state
+  const [suppressions, setSuppressions] = useState<any[]>([]);
+  const [supChannel, setSupChannel] = useState<'WHATSAPP_OFFICIAL' | 'EMAIL_SMTP' | 'SMS_DLT'>('WHATSAPP_OFFICIAL');
+  const [supContact, setSupContact] = useState('');
+  const [supReason, setSupReason] = useState<'OPT_OUT' | 'UNSUBSCRIBE' | 'HARD_BOUNCE' | 'SPAM_COMPLAINT' | 'ADMIN_SUPPRESSED'>('OPT_OUT');
 
   // Draft editing
   const [editingMsgId, setEditingMsgId] = useState<string | null>(null);
@@ -104,15 +116,17 @@ export const CommunicationsWorkspace: React.FC<CommunicationsWorkspaceProps> = (
 
   const loadAll = async (epoch = loadEpochRef.current) => {
     try {
-      const [ov, cmp, tpl] = await Promise.all([
+      const [ov, cmp, tpl, sup] = await Promise.all([
         api.getCommunicationsOverview(),
         api.listCommunicationCampaigns(),
         api.listCommunicationTemplates(),
+        api.listCommunicationSuppressions().catch(() => ({ suppressions: [] })),
       ]);
       if (epoch !== loadEpochRef.current) return;
       setOverview(ov.overview || null);
       setCampaigns(cmp.campaigns || []);
       setTemplates(tpl.templates || []);
+      setSuppressions(sup.suppressions || []);
     } catch (err: any) {
       if (epoch !== loadEpochRef.current) return;
       setErrorMsg(err?.message || 'Unable to load communications data.');
@@ -227,22 +241,75 @@ export const CommunicationsWorkspace: React.FC<CommunicationsWorkspaceProps> = (
     e.preventDefault();
     if (!tplName.trim() || !tplBody.trim()) return;
     setSavingTpl(true);
+    setErrorMsg(null);
     try {
-      await api.createCommunicationTemplate({
-        name: tplName.trim(),
-        channelType: tplChannel,
-        purpose: tplPurpose,
-        providerTemplateName: tplProviderName.trim() || null,
-        bodyTemplate: tplBody.trim(),
-      });
+      if (editingTplId) {
+        await api.updateCommunicationTemplate(editingTplId, {
+          name: tplName.trim(),
+          purpose: tplPurpose,
+          templateScope: tplScope,
+          providerTemplateName: tplProviderName.trim() || null,
+          subjectTemplate: tplSubject.trim() || null,
+          bodyTemplate: tplBody.trim(),
+        });
+        setNotice('Template updated cleanly.');
+        setEditingTplId(null);
+      } else {
+        await api.createCommunicationTemplate({
+          name: tplName.trim(),
+          channelType: tplChannel,
+          templateScope: tplScope,
+          purpose: tplPurpose,
+          providerTemplateName: tplProviderName.trim() || null,
+          subjectTemplate: tplSubject.trim() || null,
+          bodyTemplate: tplBody.trim(),
+        });
+        setNotice(
+          tplScope === 'WHATSAPP_PROVIDER_TEMPLATE'
+            ? 'WhatsApp provider template saved as Draft. Provider approval & Meta template slug are required before automated WhatsApp Cloud API delivery.'
+            : 'Internal CRM template saved and ready for bulk updates & manual delivery preparation.'
+        );
+      }
       setTplName('');
       setTplProviderName('');
-      setNotice('Message template saved as Draft. Approve it before using in WhatsApp campaigns.');
+      setTplSubject('');
+      setTplPreview(null);
       await loadAll();
     } catch (err: any) {
       setErrorMsg(err?.message || 'Failed to save template.');
     } finally {
       setSavingTpl(false);
+    }
+  };
+
+  const handlePreviewTemplate = async () => {
+    setErrorMsg(null);
+    try {
+      const res = await api.previewCommunicationTemplate({
+        subjectTemplate: tplSubject.trim() || null,
+        bodyTemplate: tplBody,
+      });
+      setTplPreview(res.preview);
+    } catch (err: any) {
+      setErrorMsg(err?.message || 'Unable to preview template.');
+    }
+  };
+
+  const handleAddSuppression = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!supContact.trim()) return;
+    setErrorMsg(null);
+    try {
+      await api.addCommunicationSuppression({
+        channelType: supChannel,
+        contact: supContact.trim(),
+        reason: supReason.trim() || 'CUSTOMER_OPT_OUT',
+      });
+      setSupContact('');
+      setNotice('Recipient added to organization suppression list and will be excluded from future campaigns.');
+      await loadAll();
+    } catch (err: any) {
+      setErrorMsg(err?.message || 'Unable to add suppression entry.');
     }
   };
 
@@ -545,6 +612,44 @@ export const CommunicationsWorkspace: React.FC<CommunicationsWorkspaceProps> = (
               </div>
             ))
           )}
+
+          {/* Phase 6 — Organization Opt-Out & Blocked Contact Suppression List */}
+          <div style={{ marginTop: '0.75rem', paddingTop: '0.85rem', borderTop: '1px solid var(--border-subtle)', display: 'flex', flexDirection: 'column', gap: '0.65rem' }}>
+            <h4 style={{ margin: 0, color: '#fff' }}>Suppression &amp; Opt-Out Exclusion List ({suppressions.length})</h4>
+            <form onSubmit={handleAddSuppression} style={{ display: 'flex', gap: '0.5rem', flexWrap: 'wrap' }}>
+              <select value={supChannel} onChange={e => setSupChannel(e.target.value as any)} style={{ padding: '0.5rem', borderRadius: 'var(--radius-sm)', background: 'var(--bg-surface-raised)', border: '1px solid var(--border-medium)', color: '#fff' }}>
+                <option value="WHATSAPP_OFFICIAL">WhatsApp</option>
+                <option value="EMAIL_SMTP">Email</option>
+                <option value="SMS_DLT">SMS</option>
+              </select>
+              <input type="text" required value={supContact} onChange={e => setSupContact(e.target.value)} placeholder="+919876543210 or user@domain.com" style={{ flex: '1 1 200px', padding: '0.5rem 0.7rem', borderRadius: 'var(--radius-sm)', background: 'var(--bg-surface-raised)', border: '1px solid var(--border-medium)', color: '#fff' }} />
+              <select value={supReason} onChange={e => setSupReason(e.target.value as any)} style={{ padding: '0.5rem', borderRadius: 'var(--radius-sm)', background: 'var(--bg-surface-raised)', border: '1px solid var(--border-medium)', color: '#fff' }}>
+                <option value="OPT_OUT">Customer Opt-Out</option>
+                <option value="UNSUBSCRIBE">Unsubscribed</option>
+                <option value="HARD_BOUNCE">Hard Bounce</option>
+                <option value="SPAM_COMPLAINT">Spam Complaint</option>
+                <option value="ADMIN_SUPPRESSED">Admin Suppressed</option>
+              </select>
+              <button type="submit" className="btn btn-secondary btn-sm">Add Suppression</button>
+            </form>
+            {suppressions.map(s => (
+              <div key={s.id} style={{ background: 'var(--bg-surface-raised)', border: '1px solid var(--border-subtle)', borderRadius: 'var(--radius-sm)', padding: '0.6rem 0.8rem', display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '0.5rem', flexWrap: 'wrap' }}>
+                <div style={{ fontSize: '0.8rem', color: '#e2e8f0' }}>
+                  <strong>{s.masked_contact}</strong> · {s.channel_type} · <span style={{ color: '#fca5a5' }}>{s.reason}</span>
+                </div>
+                <button
+                  type="button"
+                  className="btn btn-secondary btn-sm"
+                  onClick={async () => {
+                    await api.removeCommunicationSuppression(s.id);
+                    await loadAll();
+                  }}
+                >
+                  Remove
+                </button>
+              </div>
+            ))}
+          </div>
         </div>
       )}
 
@@ -552,18 +657,47 @@ export const CommunicationsWorkspace: React.FC<CommunicationsWorkspaceProps> = (
       {subTab === 'TEMPLATES' && (
         <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(300px, 1fr))', gap: '1rem' }}>
           <form onSubmit={handleCreateTemplate} style={{ background: 'var(--bg-surface)', border: '1px solid var(--border-medium)', borderRadius: 'var(--radius-md)', padding: '1.15rem', display: 'flex', flexDirection: 'column', gap: '0.75rem' }}>
-            <h4 style={{ margin: 0, color: '#fff' }}>New Message Template</h4>
+            <h4 style={{ margin: 0, color: '#fff' }}>{editingTplId ? 'Edit Message Template' : 'New Reusable Template'}</h4>
             <input type="text" required value={tplName} onChange={e => setTplName(e.target.value)} placeholder="Template name" style={{ padding: '0.6rem 0.8rem', borderRadius: 'var(--radius-sm)', background: 'var(--bg-surface-raised)', border: '1px solid var(--border-medium)', color: '#fff' }} />
-            <select value={tplChannel} onChange={e => setTplChannel(e.target.value as any)} style={{ padding: '0.6rem 0.8rem', borderRadius: 'var(--radius-sm)', background: 'var(--bg-surface-raised)', border: '1px solid var(--border-medium)', color: '#fff' }}>
-              <option value="WHATSAPP_OFFICIAL">Official WhatsApp</option>
+            <select value={tplChannel} onChange={e => setTplChannel(e.target.value as any)} disabled={Boolean(editingTplId)} style={{ padding: '0.6rem 0.8rem', borderRadius: 'var(--radius-sm)', background: 'var(--bg-surface-raised)', border: '1px solid var(--border-medium)', color: '#fff' }}>
+              <option value="WHATSAPP_OFFICIAL">WhatsApp</option>
+              <option value="BULK_UPDATE">Bulk Customer Update</option>
               <option value="EMAIL_SMTP">Company Email</option>
+              <option value="SMS_DLT">SMS (DLT)</option>
+            </select>
+            <select value={tplScope} onChange={e => setTplScope(e.target.value as any)} style={{ padding: '0.6rem 0.8rem', borderRadius: 'var(--radius-sm)', background: 'var(--bg-surface-raised)', border: '1px solid var(--border-medium)', color: '#fff' }}>
+              <option value="INTERNAL_CRM">Internal CRM Template (Updates &amp; Manual Delivery)</option>
+              <option value="WHATSAPP_PROVIDER_TEMPLATE">WhatsApp Business Provider Template (Requires Meta/BSP Approval)</option>
             </select>
             <select value={tplPurpose} onChange={e => setTplPurpose(e.target.value)} style={{ padding: '0.6rem 0.8rem', borderRadius: 'var(--radius-sm)', background: 'var(--bg-surface-raised)', border: '1px solid var(--border-medium)', color: '#fff' }}>
               {PURPOSES.map(p => <option key={p.value} value={p.value}>{p.label}</option>)}
             </select>
-            <input type="text" value={tplProviderName} onChange={e => setTplProviderName(e.target.value)} placeholder="Official WhatsApp template slug (optional)" style={{ padding: '0.6rem 0.8rem', borderRadius: 'var(--radius-sm)', background: 'var(--bg-surface-raised)', border: '1px solid var(--border-medium)', color: '#fff' }} />
+            <input type="text" value={tplSubject} onChange={e => setTplSubject(e.target.value)} placeholder="Optional Title / Subject" style={{ padding: '0.6rem 0.8rem', borderRadius: 'var(--radius-sm)', background: 'var(--bg-surface-raised)', border: '1px solid var(--border-medium)', color: '#fff' }} />
+            {tplScope === 'WHATSAPP_PROVIDER_TEMPLATE' && (
+              <input type="text" value={tplProviderName} onChange={e => setTplProviderName(e.target.value)} placeholder="Meta / BSP Approved Template Slug (required for automated WA)" style={{ padding: '0.6rem 0.8rem', borderRadius: 'var(--radius-sm)', background: 'var(--bg-surface-raised)', border: '1px solid var(--border-medium)', color: '#fff' }} />
+            )}
             <textarea required rows={4} value={tplBody} onChange={e => setTplBody(e.target.value)} style={{ padding: '0.6rem 0.8rem', borderRadius: 'var(--radius-sm)', background: 'var(--bg-surface-raised)', border: '1px solid var(--border-medium)', color: '#fff' }} />
-            <button type="submit" className="btn btn-primary btn-sm" disabled={savingTpl}>{savingTpl ? 'Saving…' : 'Save Template'}</button>
+            <div style={{ display: 'flex', gap: '0.45rem', flexWrap: 'wrap' }}>
+              <button type="button" className="btn btn-secondary btn-sm" onClick={() => void handlePreviewTemplate()}>Preview &amp; Validate</button>
+              <button type="submit" className="btn btn-primary btn-sm" disabled={savingTpl}>{savingTpl ? 'Saving…' : editingTplId ? 'Save Changes' : 'Save Template'}</button>
+              {editingTplId && (
+                <button type="button" className="btn btn-secondary btn-sm" onClick={() => { setEditingTplId(null); setTplName(''); setTplSubject(''); setTplProviderName(''); }}>Cancel Edit</button>
+              )}
+            </div>
+            {tplPreview && (
+              <div style={{ padding: '0.65rem 0.8rem', borderRadius: 8, background: '#0f172a', border: tplPreview.validation?.valid ? '1px solid rgba(52,211,153,0.4)' : '1px solid rgba(248,113,113,0.45)', fontSize: '0.77rem' }}>
+                {!tplPreview.validation?.valid ? (
+                  <div style={{ color: '#fca5a5' }}>
+                    Validation issues: {(tplPreview.validation?.unknownVariables || []).map((v: string) => `Unknown {{${v}}}`).join(', ')} {(tplPreview.validation?.unsafeFindings || []).map((f: any) => f.reason).join('; ')}
+                  </div>
+                ) : (
+                  <>
+                    <div style={{ color: '#34d399', fontWeight: 600, marginBottom: 4 }}>Template Validated (Sample Render):</div>
+                    <div style={{ color: '#e2e8f0', whiteSpace: 'pre-wrap' }}>{tplPreview.renderedBody}</div>
+                  </>
+                )}
+              </div>
+            )}
           </form>
 
           <div style={{ background: 'var(--bg-surface)', border: '1px solid var(--border-medium)', borderRadius: 'var(--radius-md)', padding: '1.15rem', display: 'flex', flexDirection: 'column', gap: '0.7rem' }}>
@@ -575,12 +709,59 @@ export const CommunicationsWorkspace: React.FC<CommunicationsWorkspaceProps> = (
                 <div key={t.id} style={{ background: 'var(--bg-surface-raised)', border: '1px solid var(--border-subtle)', borderRadius: 'var(--radius-sm)', padding: '0.75rem' }}>
                   <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '0.5rem', flexWrap: 'wrap' }}>
                     <strong style={{ color: '#fff', fontSize: '0.88rem' }}>{t.name}</strong>
-                    <span style={{ fontSize: '0.72rem', fontWeight: 700, color: t.approval_status === 'APPROVED' ? '#34d399' : '#fbbf24' }}>{t.approval_status}</span>
+                    <div style={{ display: 'flex', gap: '0.35rem', alignItems: 'center', flexWrap: 'wrap' }}>
+                      <span style={{ fontSize: '0.68rem', padding: '0.12rem 0.45rem', borderRadius: 999, background: t.template_scope === 'WHATSAPP_PROVIDER_TEMPLATE' ? 'rgba(56,189,248,0.16)' : 'rgba(148,163,184,0.16)', color: t.template_scope === 'WHATSAPP_PROVIDER_TEMPLATE' ? '#7dd3fc' : '#cbd5e1' }}>
+                        {t.template_scope === 'WHATSAPP_PROVIDER_TEMPLATE' ? 'WhatsApp Provider Template' : 'Internal CRM Template'}
+                      </span>
+                      <span style={{ fontSize: '0.72rem', fontWeight: 700, color: t.approval_status === 'APPROVED' ? '#34d399' : '#fbbf24' }}>{t.approval_status}</span>
+                    </div>
                   </div>
-                  <div style={{ fontSize: '0.78rem', color: 'var(--text-secondary)', marginTop: '0.35rem' }}>{t.body_template}</div>
-                  {t.approval_status !== 'APPROVED' && (
-                    <button className="btn btn-primary btn-sm" style={{ marginTop: '0.45rem' }} onClick={() => handleApproveTemplate(t.id, 'APPROVED')}>Mark Approved</button>
-                  )}
+                  <div style={{ fontSize: '0.78rem', color: 'var(--text-secondary)', marginTop: '0.35rem', whiteSpace: 'pre-wrap' }}>{t.body_template}</div>
+                  <div style={{ display: 'flex', gap: '0.4rem', flexWrap: 'wrap', marginTop: '0.5rem' }}>
+                    <button
+                      type="button"
+                      className="btn btn-secondary btn-sm"
+                      onClick={() => {
+                        setEditingTplId(t.id);
+                        setTplName(t.name);
+                        setTplChannel(t.channel_type);
+                        setTplScope(t.template_scope || 'INTERNAL_CRM');
+                        setTplPurpose(t.purpose);
+                        setTplSubject(t.subject_template || '');
+                        setTplProviderName(t.provider_template_name || '');
+                        setTplBody(t.body_template || '');
+                      }}
+                    >
+                      Edit
+                    </button>
+                    <button
+                      type="button"
+                      className="btn btn-secondary btn-sm"
+                      onClick={async () => {
+                        await api.duplicateCommunicationTemplate(t.id);
+                        setNotice(`Duplicated template "${t.name}".`);
+                        await loadAll();
+                      }}
+                    >
+                      Duplicate
+                    </button>
+                    <button
+                      type="button"
+                      className="btn btn-secondary btn-sm"
+                      onClick={async () => {
+                        await api.archiveCommunicationTemplate(t.id, true);
+                        setNotice(`Archived template "${t.name}".`);
+                        await loadAll();
+                      }}
+                    >
+                      Archive
+                    </button>
+                    {t.template_scope === 'WHATSAPP_PROVIDER_TEMPLATE' && t.provider_template_name && t.approval_status !== 'APPROVED' && (
+                      <button type="button" className="btn btn-primary btn-sm" onClick={() => handleApproveTemplate(t.id, 'APPROVED')}>
+                        Mark Provider Approved
+                      </button>
+                    )}
+                  </div>
                 </div>
               ))
             )}

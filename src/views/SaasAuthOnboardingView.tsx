@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   ArrowLeft,
   Building2,
@@ -40,6 +40,8 @@ export const SaasAuthOnboardingView: React.FC<SaasAuthOnboardingViewProps> = ({
   const [isLoading, setIsLoading] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [infoMsg, setInfoMsg] = useState<string | null>(null);
+  const [retryCooldownSec, setRetryCooldownSec] = useState(0);
+  const submitInFlightRef = useRef(false);
 
   // Login / Register fields
   const [identifier, setIdentifier] = useState('');
@@ -79,6 +81,14 @@ export const SaasAuthOnboardingView: React.FC<SaasAuthOnboardingViewProps> = ({
   useEffect(() => {
     setMode(initialMode);
   }, [initialMode]);
+
+  useEffect(() => {
+    if (retryCooldownSec <= 0) return;
+    const timer = window.setInterval(() => {
+      setRetryCooldownSec(prev => (prev > 1 ? prev - 1 : 0));
+    }, 1000);
+    return () => window.clearInterval(timer);
+  }, [retryCooldownSec > 0]);
 
   useEffect(() => {
     if (mode === 'workspace-select' && isSignedIn) {
@@ -131,6 +141,8 @@ export const SaasAuthOnboardingView: React.FC<SaasAuthOnboardingViewProps> = ({
 
   const handleLogin = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (submitInFlightRef.current || retryCooldownSec > 0) return;
+    submitInFlightRef.current = true;
     setIsLoading(true);
     setErrorMsg(null);
     setInfoMsg(null);
@@ -151,8 +163,15 @@ export const SaasAuthOnboardingView: React.FC<SaasAuthOnboardingViewProps> = ({
       }
       routeAfterAuth(res.organizations || []);
     } catch (err: any) {
-      setErrorMsg(err?.message || 'Invalid email or password.');
+      if (err?.status === 429 && typeof err?.retryAfterSeconds === 'number' && err.retryAfterSeconds > 0) {
+        const waitSec = Math.min(300, Math.max(1, Math.ceil(err.retryAfterSeconds)));
+        setRetryCooldownSec(waitSec);
+        setErrorMsg(`${err?.message || 'Too many sign-in attempts.'} Please wait ${waitSec}s before trying again.`);
+      } else {
+        setErrorMsg(err?.message || 'Invalid email or password.');
+      }
     } finally {
+      submitInFlightRef.current = false;
       setIsLoading(false);
     }
   };
@@ -424,8 +443,12 @@ export const SaasAuthOnboardingView: React.FC<SaasAuthOnboardingViewProps> = ({
                 </div>
               </label>
 
-              <button type="submit" className="btn btn-primary" disabled={isLoading}>
-                {isLoading ? 'Signing in...' : 'Sign In'}
+              <button type="submit" className="btn btn-primary" disabled={isLoading || retryCooldownSec > 0}>
+                {isLoading
+                  ? 'Signing in...'
+                  : retryCooldownSec > 0
+                    ? `Please wait (${retryCooldownSec}s)`
+                    : 'Sign In'}
               </button>
 
               <div style={{ display: 'flex', justifyContent: 'space-between', flexWrap: 'wrap', gap: '0.6rem', fontSize: '0.82rem', paddingTop: '0.35rem' }}>

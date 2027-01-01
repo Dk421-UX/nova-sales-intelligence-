@@ -3,6 +3,7 @@ import { z } from 'zod';
 import { authenticateToken, AuthRequest } from '../middleware/auth.ts';
 import { rateLimit, validateBody } from '../middleware/security.ts';
 import { communicationRepository } from '../repositories/communicationRepository.ts';
+import { SUPPORTED_TEMPLATE_VARIABLES } from '../services/communications/templateRegistry.ts';
 import { TenantDomainError } from '../services/tenant/types.ts';
 import { withSaasTenant } from './saasApi.ts';
 
@@ -31,7 +32,7 @@ const consentSchema = z.object({
 }).strict();
 
 const templateSchema = z.object({
-  channelType: z.enum(['WHATSAPP_OFFICIAL', 'EMAIL_SMTP']),
+  channelType: z.enum(['WHATSAPP_OFFICIAL', 'EMAIL_SMTP', 'BULK_UPDATE', 'SMS_DLT']),
   purpose: z.enum([
     'RELATIONSHIP_MAINTENANCE',
     'NEW_PROJECT_ANNOUNCEMENT',
@@ -42,11 +43,37 @@ const templateSchema = z.object({
     'FEEDBACK_REQUEST',
   ]),
   name: z.string().trim().min(2).max(140),
+  templateScope: z.enum(['INTERNAL_CRM', 'WHATSAPP_PROVIDER_TEMPLATE']).optional(),
   providerTemplateName: z.string().trim().max(140).nullable().optional(),
   languageCode: z.string().trim().min(2).max(16).optional(),
   approvalStatus: z.enum(['DRAFT', 'APPROVED', 'REJECTED']).optional(),
   subjectTemplate: z.string().trim().max(200).nullable().optional(),
-  bodyTemplate: z.string().trim().min(10).max(4000),
+  bodyTemplate: z.string().trim().min(5).max(4000),
+}).strict();
+
+const updateTemplateSchema = z.object({
+  name: z.string().trim().min(2).max(140).optional(),
+  purpose: z.enum([
+    'RELATIONSHIP_MAINTENANCE',
+    'NEW_PROJECT_ANNOUNCEMENT',
+    'PROJECT_UPDATE',
+    'ENQUIRY_FOLLOWUP',
+    'SERVICE_UPDATE',
+    'EVENT_INVITATION',
+    'FEEDBACK_REQUEST',
+  ]).optional(),
+  templateScope: z.enum(['INTERNAL_CRM', 'WHATSAPP_PROVIDER_TEMPLATE']).optional(),
+  providerTemplateName: z.string().trim().max(140).nullable().optional(),
+  languageCode: z.string().trim().min(2).max(16).optional(),
+  approvalStatus: z.enum(['DRAFT', 'APPROVED', 'REJECTED']).optional(),
+  subjectTemplate: z.string().trim().max(200).nullable().optional(),
+  bodyTemplate: z.string().trim().min(5).max(4000).optional(),
+}).strict();
+
+const previewTemplateSchema = z.object({
+  subjectTemplate: z.string().trim().max(200).nullable().optional(),
+  bodyTemplate: z.string().trim().min(1).max(4000),
+  sampleValues: z.record(z.string(), z.string().nullable()).optional(),
 }).strict();
 
 const campaignSchema = z.object({
@@ -131,12 +158,29 @@ communicationRouter.put('/consents/:customerId', authenticateToken, withSaasTena
   }
 });
 
+communicationRouter.get('/templates/variables', authenticateToken, withSaasTenant('org:read'), (_req: AuthRequest, res: Response) => {
+  res.json({ success: true, variables: SUPPORTED_TEMPLATE_VARIABLES });
+});
+
 communicationRouter.get('/templates', authenticateToken, withSaasTenant('org:read'), async (req: AuthRequest, res: Response) => {
   try {
-    const templates = await communicationRepository.listTemplates(req.tenantContext!);
+    const templates = await communicationRepository.listTemplates(req.tenantContext!, {
+      includeArchived: String(req.query.includeArchived || '').toLowerCase() === 'true',
+      channelType: typeof req.query.channelType === 'string' ? req.query.channelType : undefined,
+      templateScope: typeof req.query.templateScope === 'string' ? req.query.templateScope : undefined,
+    });
     res.json({ success: true, templates });
   } catch (err) {
     handleCommError(res, err, 'Failed to load message templates.');
+  }
+});
+
+communicationRouter.post('/templates/preview', authenticateToken, withSaasTenant('org:read'), validateBody(previewTemplateSchema), async (req: AuthRequest, res: Response) => {
+  try {
+    const preview = await communicationRepository.previewTemplate(req.tenantContext!, req.body);
+    res.json({ success: true, preview });
+  } catch (err) {
+    handleCommError(res, err, 'Failed to preview template.');
   }
 });
 
@@ -148,6 +192,51 @@ communicationRouter.post('/templates', authenticateToken, withSaasTenant('proper
     handleCommError(res, err, 'Failed to create message template.');
   }
 });
+
+communicationRouter.put(
+  '/templates/:templateId',
+  authenticateToken,
+  withSaasTenant('properties:write'),
+  validateBody(updateTemplateSchema),
+  async (req: AuthRequest, res: Response) => {
+    try {
+      const template = await communicationRepository.updateTemplate(req.tenantContext!, String(req.params.templateId), req.body);
+      res.json({ success: true, template });
+    } catch (err) {
+      handleCommError(res, err, 'Failed to update message template.');
+    }
+  }
+);
+
+communicationRouter.post(
+  '/templates/:templateId/duplicate',
+  authenticateToken,
+  withSaasTenant('properties:write'),
+  validateBody(z.object({ name: z.string().trim().min(2).max(140).optional() }).strict()),
+  async (req: AuthRequest, res: Response) => {
+    try {
+      const template = await communicationRepository.duplicateTemplate(req.tenantContext!, String(req.params.templateId), req.body?.name);
+      res.status(201).json({ success: true, template });
+    } catch (err) {
+      handleCommError(res, err, 'Failed to duplicate message template.');
+    }
+  }
+);
+
+communicationRouter.post(
+  '/templates/:templateId/archive',
+  authenticateToken,
+  withSaasTenant('properties:write'),
+  validateBody(z.object({ archived: z.boolean().default(true) }).strict()),
+  async (req: AuthRequest, res: Response) => {
+    try {
+      const template = await communicationRepository.setTemplateArchived(req.tenantContext!, String(req.params.templateId), Boolean(req.body.archived));
+      res.json({ success: true, template });
+    } catch (err) {
+      handleCommError(res, err, 'Failed to update template archival status.');
+    }
+  }
+);
 
 communicationRouter.patch(
   '/templates/:templateId',

@@ -8,6 +8,7 @@ import { z } from 'zod';
 import { authenticateToken, AuthRequest } from '../middleware/auth.ts';
 import { rateLimit, validateBody } from '../middleware/security.ts';
 import { communicationOrchestrator } from '../services/communications/communicationOrchestrator.ts';
+import { resolveWhatsAppProviderStatus } from '../services/communications/providers/whatsappProviders.ts';
 import { TenantDomainError } from '../services/tenant/types.ts';
 import { withSaasTenant } from './saasApi.ts';
 
@@ -30,16 +31,29 @@ const previewSchema = z.object({
   subjectTemplate: z.string().trim().max(200).nullable().optional(),
   bodyTemplate: z.string().trim().min(2).max(4000),
   templateId: z.string().trim().max(160).nullable().optional(),
-  customerIds: z.array(z.string().trim().min(1).max(160)).max(500).optional(),
+  customerIds: z.array(z.string().trim().min(1).max(160)).max(10000).optional(),
+  excludeCustomerIds: z.array(z.string().trim().min(1).max(160)).max(2000).optional(),
   segmentId: z.string().trim().max(160).nullable().optional(),
   audienceRule: z.string().trim().max(80).nullable().optional(),
   targetProjectId: z.string().trim().max(160).nullable().optional(),
+  targetBookingId: z.string().trim().max(160).nullable().optional(),
   targetLocation: z.string().trim().max(160).nullable().optional(),
   requirePublicUrl: z.boolean().optional(),
+  previewLimit: z.number().int().min(5).max(500).optional(),
 }).strict();
 
 const createBatchSchema = previewSchema.extend({
   name: z.string().trim().min(2).max(180),
+  batchSize: z.number().int().min(25).max(250).optional(),
+  concurrency: z.number().int().min(1).max(10).optional(),
+}).strict();
+
+const addSuppressionSchema = z.object({
+  channelType: z.enum(['WHATSAPP_OFFICIAL', 'EMAIL_SMTP', 'SMS_DLT']),
+  contact: z.string().trim().min(3).max(200),
+  customerId: z.string().trim().max(160).nullable().optional(),
+  reason: z.string().trim().min(2).max(120),
+  notes: z.string().trim().max(400).nullable().optional(),
 }).strict();
 
 const dispatchSchema = z.object({
@@ -101,16 +115,120 @@ communicationCenterRouter.post(
 );
 
 communicationCenterRouter.get(
+  '/whatsapp/provider-status',
+  authenticateToken,
+  withSaasTenant('org:read'),
+  async (req: AuthRequest, res: Response) => {
+    try {
+      const providerStatus = await resolveWhatsAppProviderStatus(req.tenantContext!);
+      res.json({ success: true, providerStatus });
+    } catch (err) {
+      handleCommCenterError(res, err, 'Failed to resolve WhatsApp provider status.');
+    }
+  }
+);
+
+communicationCenterRouter.get(
+  '/suppressions',
+  authenticateToken,
+  withSaasTenant('org:read'),
+  async (req: AuthRequest, res: Response) => {
+    try {
+      const channelType = typeof req.query.channelType === 'string' ? req.query.channelType : undefined;
+      const suppressions = await communicationOrchestrator.listSuppressions(req.tenantContext!, channelType);
+      res.json({ success: true, suppressions });
+    } catch (err) {
+      handleCommCenterError(res, err, 'Failed to load suppression list.');
+    }
+  }
+);
+
+communicationCenterRouter.post(
+  '/suppressions',
+  authenticateToken,
+  withSaasTenant('properties:write'),
+  validateBody(addSuppressionSchema),
+  async (req: AuthRequest, res: Response) => {
+    try {
+      const suppression = await communicationOrchestrator.addSuppression(req.tenantContext!, req.body);
+      res.status(201).json({ success: true, suppression });
+    } catch (err) {
+      handleCommCenterError(res, err, 'Failed to add recipient to suppression list.');
+    }
+  }
+);
+
+communicationCenterRouter.delete(
+  '/suppressions/:suppressionId',
+  authenticateToken,
+  withSaasTenant('properties:write'),
+  async (req: AuthRequest, res: Response) => {
+    try {
+      const result = await communicationOrchestrator.removeSuppression(
+        req.tenantContext!,
+        String(req.params.suppressionId)
+      );
+      res.json({ success: true, ...result });
+    } catch (err) {
+      handleCommCenterError(res, err, 'Failed to remove suppression record.');
+    }
+  }
+);
+
+communicationCenterRouter.get(
   '/batches/:batchId',
   authenticateToken,
   withSaasTenant('org:read'),
   async (req: AuthRequest, res: Response) => {
     try {
-      const detail = await communicationOrchestrator.getBatchDetail(req.tenantContext!, String(req.params.batchId));
+      const detail = await communicationOrchestrator.getBatchDetail(req.tenantContext!, String(req.params.batchId), {
+        limit: req.query.limit ? Number(req.query.limit) : 250,
+        offset: req.query.offset ? Number(req.query.offset) : 0,
+        status: typeof req.query.status === 'string' ? req.query.status : undefined,
+      });
       if (!detail) return res.status(404).json({ error: 'Communication batch not found.' });
       res.json({ success: true, ...detail });
     } catch (err) {
       handleCommCenterError(res, err, 'Failed to load communication batch details.');
+    }
+  }
+);
+
+communicationCenterRouter.post(
+  '/batches/:batchId/retry-failed',
+  authenticateToken,
+  withSaasTenant('projects:write'),
+  rateLimit('comm-center-retry', 15, 60_000),
+  async (req: AuthRequest, res: Response) => {
+    try {
+      const result = await communicationOrchestrator.retryFailedBatchItems(
+        req.tenantContext!,
+        String(req.params.batchId)
+      );
+      res.json({ success: true, ...result });
+    } catch (err) {
+      handleCommCenterError(res, err, 'Failed to retry failed recipients.');
+    }
+  }
+);
+
+communicationCenterRouter.get(
+  '/batches/:batchId/export.csv',
+  authenticateToken,
+  withSaasTenant('org:read'),
+  rateLimit('comm-center-export', 20, 60_000),
+  async (req: AuthRequest, res: Response) => {
+    try {
+      const exported = await communicationOrchestrator.exportBatchAsSafeCsv(
+        req.tenantContext!,
+        String(req.params.batchId)
+      );
+      res.setHeader('Content-Type', 'text/csv; charset=utf-8');
+      res.setHeader('Content-Disposition', `attachment; filename="${exported.filename}"`);
+      res.setHeader('Cache-Control', 'no-store, private');
+      res.send(exported.csv);
+    } catch (err) {
+      handleCommCenterError(res, err, 'Failed to export communication batch CSV.');
     }
   }
 );

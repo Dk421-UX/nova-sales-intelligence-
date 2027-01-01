@@ -405,3 +405,169 @@ export function getHttpObservabilitySnapshot(): HttpObservabilitySnapshot {
 export function resetHttpObservabilityForTests(): void {
   httpTelemetry = createEmptyHttpTelemetry();
 }
+
+// ---------------------------------------------------------------------------
+// Phase 6 — Bounded In-Memory Auth & Rate-Limit Observability (zero PII)
+// ---------------------------------------------------------------------------
+
+export type AuthObservabilityEventType =
+  | 'login_success'
+  | 'login_failure'
+  | 'refresh_attempt'
+  | 'refresh_success'
+  | 'refresh_failure'
+  | 'duplicate_refresh_prevented'
+  | 'session_restoration_failure'
+  | 'rate_limited_429';
+
+export type AuthRateLimitCategory = 'login' | 'refresh' | 'auth' | 'other';
+
+interface AuthTelemetryState {
+  startedAt: string;
+  loginSuccess: number;
+  loginFailure: number;
+  loginRateLimited429: number;
+  refreshAttempts: number;
+  refreshSuccess: number;
+  refreshFailures: number;
+  refreshRateLimited429: number;
+  duplicateRefreshPrevented: number;
+  sessionRestorationFailures: number;
+  totalAuth429: number;
+  rateLimit429ByPolicy: Record<string, number>;
+  totalLatencyMs: number;
+  latencySamples: number;
+  ring: number[];
+  ringCursor: number;
+  ringCount: number;
+}
+
+const MAX_TRACKED_POLICIES = 40;
+
+function createEmptyAuthTelemetry(): AuthTelemetryState {
+  return {
+    startedAt: new Date().toISOString(),
+    loginSuccess: 0,
+    loginFailure: 0,
+    loginRateLimited429: 0,
+    refreshAttempts: 0,
+    refreshSuccess: 0,
+    refreshFailures: 0,
+    refreshRateLimited429: 0,
+    duplicateRefreshPrevented: 0,
+    sessionRestorationFailures: 0,
+    totalAuth429: 0,
+    rateLimit429ByPolicy: {},
+    totalLatencyMs: 0,
+    latencySamples: 0,
+    ring: new Array<number>(LATENCY_RING_CAPACITY).fill(0),
+    ringCursor: 0,
+    ringCount: 0,
+  };
+}
+
+let authTelemetry = createEmptyAuthTelemetry();
+
+export function recordAuthObservabilityEvent(
+  type: AuthObservabilityEventType,
+  opts?: { durationMs?: number; policyName?: string; category?: AuthRateLimitCategory }
+): void {
+  if (type === 'login_success') authTelemetry.loginSuccess++;
+  else if (type === 'login_failure') authTelemetry.loginFailure++;
+  else if (type === 'refresh_attempt') authTelemetry.refreshAttempts++;
+  else if (type === 'refresh_success') authTelemetry.refreshSuccess++;
+  else if (type === 'refresh_failure') authTelemetry.refreshFailures++;
+  else if (type === 'duplicate_refresh_prevented') authTelemetry.duplicateRefreshPrevented++;
+  else if (type === 'session_restoration_failure') authTelemetry.sessionRestorationFailures++;
+  else if (type === 'rate_limited_429') {
+    const policy = String(opts?.policyName || 'unknown').slice(0, 64);
+    const cat = opts?.category || 'other';
+    if (cat === 'login') {
+      authTelemetry.loginRateLimited429++;
+      authTelemetry.totalAuth429++;
+    } else if (cat === 'refresh') {
+      authTelemetry.refreshRateLimited429++;
+      authTelemetry.totalAuth429++;
+    } else if (cat === 'auth') {
+      authTelemetry.totalAuth429++;
+    }
+    if (
+      Object.prototype.hasOwnProperty.call(authTelemetry.rateLimit429ByPolicy, policy) ||
+      Object.keys(authTelemetry.rateLimit429ByPolicy).length < MAX_TRACKED_POLICIES
+    ) {
+      authTelemetry.rateLimit429ByPolicy[policy] = (authTelemetry.rateLimit429ByPolicy[policy] || 0) + 1;
+    }
+  }
+
+  if (typeof opts?.durationMs === 'number' && Number.isFinite(opts.durationMs) && opts.durationMs >= 0) {
+    authTelemetry.totalLatencyMs += opts.durationMs;
+    authTelemetry.latencySamples++;
+    authTelemetry.ring[authTelemetry.ringCursor] = opts.durationMs;
+    authTelemetry.ringCursor = (authTelemetry.ringCursor + 1) % LATENCY_RING_CAPACITY;
+    if (authTelemetry.ringCount < LATENCY_RING_CAPACITY) {
+      authTelemetry.ringCount++;
+    }
+  }
+}
+
+export interface AuthObservabilitySnapshot {
+  startedAt: string;
+  loginSuccess: number;
+  loginFailure: number;
+  loginRateLimited429: number;
+  refreshAttempts: number;
+  refreshSuccess: number;
+  refreshFailures: number;
+  refreshRateLimited429: number;
+  duplicateRefreshPrevented: number;
+  sessionRestorationFailures: number;
+  totalAuth429: number;
+  rateLimit429ByPolicy: Record<string, number>;
+  avgAuthLatencyMs: number;
+  p50AuthLatencyMs: number;
+  p95AuthLatencyMs: number;
+  p99AuthLatencyMs: number;
+  sampleWindowSize: number;
+}
+
+export function getAuthObservabilitySnapshot(): AuthObservabilitySnapshot {
+  const count = authTelemetry.ringCount;
+  let p50 = 0;
+  let p95 = 0;
+  let p99 = 0;
+  if (count > 0) {
+    const sorted = authTelemetry.ring.slice(0, count).sort((a, b) => a - b);
+    const p50Idx = Math.min(sorted.length - 1, Math.floor(sorted.length * 0.5));
+    const p95Idx = Math.min(sorted.length - 1, Math.floor(sorted.length * 0.95));
+    const p99Idx = Math.min(sorted.length - 1, Math.floor(sorted.length * 0.99));
+    p50 = Math.round(sorted[p50Idx] * 10) / 10;
+    p95 = Math.round(sorted[p95Idx] * 10) / 10;
+    p99 = Math.round(sorted[p99Idx] * 10) / 10;
+  }
+  const avg = authTelemetry.latencySamples > 0
+    ? Math.round((authTelemetry.totalLatencyMs / authTelemetry.latencySamples) * 10) / 10
+    : 0;
+  return {
+    startedAt: authTelemetry.startedAt,
+    loginSuccess: authTelemetry.loginSuccess,
+    loginFailure: authTelemetry.loginFailure,
+    loginRateLimited429: authTelemetry.loginRateLimited429,
+    refreshAttempts: authTelemetry.refreshAttempts,
+    refreshSuccess: authTelemetry.refreshSuccess,
+    refreshFailures: authTelemetry.refreshFailures,
+    refreshRateLimited429: authTelemetry.refreshRateLimited429,
+    duplicateRefreshPrevented: authTelemetry.duplicateRefreshPrevented,
+    sessionRestorationFailures: authTelemetry.sessionRestorationFailures,
+    totalAuth429: authTelemetry.totalAuth429,
+    rateLimit429ByPolicy: { ...authTelemetry.rateLimit429ByPolicy },
+    avgAuthLatencyMs: avg,
+    p50AuthLatencyMs: p50,
+    p95AuthLatencyMs: p95,
+    p99AuthLatencyMs: p99,
+    sampleWindowSize: count,
+  };
+}
+
+export function resetAuthObservabilityForTests(): void {
+  authTelemetry = createEmptyAuthTelemetry();
+}

@@ -180,9 +180,12 @@ async function request<T = any>(
     const contentType = res.headers.get('content-type') || '';
 
     // Respect HTTP 429 Retry-After / exponential backoff + jitter ONLY for safe idempotent GET requests
+    // (never blindly retry auth endpoints or state-mutating POST/PUT/PATCH/DELETE calls).
     const methodUpper = (options.method || 'GET').toUpperCase();
+    const isAuthPath = endpoint.startsWith('/saas/auth/') || endpoint.startsWith('/crm/auth/');
     if (
       methodUpper === 'GET' &&
+      !isAuthPath &&
       retryCount < MAX_SAFE_GET_RETRIES &&
       (res.status === 429 || res.status === 502 || res.status === 503 || res.status === 504)
     ) {
@@ -237,6 +240,16 @@ async function request<T = any>(
         err.data = data;
         err.code = data?.code || data?.error?.code;
         err.retryable = typeof data?.retryable === 'boolean' ? data.retryable : res.status >= 500 || res.status === 429;
+        const headerRetryAfter = res.headers.get('retry-after');
+        const parsedRetrySec =
+          typeof data?.retryAfterSeconds === 'number' && Number.isFinite(data.retryAfterSeconds) && data.retryAfterSeconds > 0
+            ? Math.ceil(data.retryAfterSeconds)
+            : headerRetryAfter && Number.isFinite(Number(headerRetryAfter)) && Number(headerRetryAfter) > 0
+              ? Math.ceil(Number(headerRetryAfter))
+              : undefined;
+        if (parsedRetrySec !== undefined) {
+          err.retryAfterSeconds = parsedRetrySec;
+        }
         err.correlationId = data?.correlationId || data?.error?.correlationId;
         err.requiresMapping = data?.requiresMapping;
         err.availableHeaders = data?.availableHeaders;
@@ -250,6 +263,18 @@ async function request<T = any>(
     const rawText = await res.text().catch(() => '');
     console.error(`[API Error] Non-JSON response from ${url} [Status ${res.status}]:`, rawText.slice(0, 200));
 
+    if (res.status === 429) {
+      const headerRetryAfter = res.headers.get('retry-after');
+      const retrySec = headerRetryAfter && Number.isFinite(Number(headerRetryAfter)) && Number(headerRetryAfter) > 0
+        ? Math.ceil(Number(headerRetryAfter))
+        : 15;
+      const rateErr: any = new Error(`Too many requests. Please wait ${retrySec}s and try again.`);
+      rateErr.status = 429;
+      rateErr.code = 'RATE_LIMIT_EXCEEDED';
+      rateErr.retryable = true;
+      rateErr.retryAfterSeconds = retrySec;
+      throw rateErr;
+    }
     if (res.status === 404) {
       throw new Error(`API endpoint '${endpoint}' not found (HTTP 404).`);
     }
@@ -2204,11 +2229,36 @@ export const api = {
     );
   },
 
-  async listCommunicationTemplates() {
+  async getCommunicationTemplateVariables() {
+    return request<{ success: boolean; variables: Array<{ key: string; label: string; description: string; sampleValue: string; category: string }> }>(
+      '/crm/communications/templates/variables',
+      { headers: getCrmHeaders() },
+      'Failed to load supported template variables'
+    );
+  },
+
+  async listCommunicationTemplates(opts?: { includeArchived?: boolean; channelType?: string; templateScope?: string }) {
+    const params = new URLSearchParams();
+    if (opts?.includeArchived) params.set('includeArchived', 'true');
+    if (opts?.channelType) params.set('channelType', opts.channelType);
+    if (opts?.templateScope) params.set('templateScope', opts.templateScope);
+    const qs = params.toString();
     return request<{ success: boolean; templates: any[] }>(
-      '/crm/communications/templates',
+      `/crm/communications/templates${qs ? `?${qs}` : ''}`,
       { headers: getCrmHeaders() },
       'Failed to load message templates'
+    );
+  },
+
+  async previewCommunicationTemplate(payload: { subjectTemplate?: string | null; bodyTemplate: string; sampleValues?: Record<string, string | null> }) {
+    return request<{ success: boolean; preview: any }>(
+      '/crm/communications/templates/preview',
+      {
+        method: 'POST',
+        headers: getCrmHeaders({ 'Content-Type': 'application/json' }),
+        body: JSON.stringify(payload),
+      },
+      'Failed to preview template'
     );
   },
 
@@ -2221,6 +2271,42 @@ export const api = {
         body: JSON.stringify(payload),
       },
       'Failed to create template'
+    );
+  },
+
+  async updateCommunicationTemplate(templateId: string, payload: any) {
+    return request<{ success: boolean; template: any }>(
+      `/crm/communications/templates/${encodeURIComponent(templateId)}`,
+      {
+        method: 'PUT',
+        headers: getCrmHeaders({ 'Content-Type': 'application/json' }),
+        body: JSON.stringify(payload),
+      },
+      'Failed to update template'
+    );
+  },
+
+  async duplicateCommunicationTemplate(templateId: string, name?: string) {
+    return request<{ success: boolean; template: any }>(
+      `/crm/communications/templates/${encodeURIComponent(templateId)}/duplicate`,
+      {
+        method: 'POST',
+        headers: getCrmHeaders({ 'Content-Type': 'application/json' }),
+        body: JSON.stringify(name ? { name } : {}),
+      },
+      'Failed to duplicate template'
+    );
+  },
+
+  async archiveCommunicationTemplate(templateId: string, archived = true) {
+    return request<{ success: boolean; template: any }>(
+      `/crm/communications/templates/${encodeURIComponent(templateId)}/archive`,
+      {
+        method: 'POST',
+        headers: getCrmHeaders({ 'Content-Type': 'application/json' }),
+        body: JSON.stringify({ archived }),
+      },
+      'Failed to update template archive status'
     );
   },
 
@@ -3390,9 +3476,10 @@ export const api = {
     );
   },
 
-  async listCommunicationSuppressions() {
+  async listCommunicationSuppressions(channelType?: string) {
+    const qs = channelType ? `?channelType=${encodeURIComponent(channelType)}` : '';
     return request<{ success: boolean; suppressions: any[] }>(
-      '/crm/execution/suppressions',
+      `/crm/comm-center/suppressions${qs}`,
       { headers: getCrmHeaders() },
       'Failed to load suppression list'
     );
@@ -4019,6 +4106,20 @@ export const api = {
       'Unable to resume campaign.'
     );
   },
+  async getBusinessUpdateCapabilities() {
+    return request<{ success: boolean; noExternalApiReady: boolean; supportedVariables: any[]; capabilities: Record<string, any> }>(
+      '/crm/updates/capabilities',
+      { headers: getCrmHeaders() },
+      'Unable to load bulk update capabilities.'
+    );
+  },
+  async retryFailedBusinessUpdate(updateId: string) {
+    return request<{ success: boolean; updateId: string; requeuedCount: number }>(
+      `/crm/updates/${encodeURIComponent(updateId)}/retry-failed`,
+      { method: 'POST', headers: getCrmHeaders({ 'Content-Type': 'application/json' }), body: '{}' },
+      'Unable to retry failed deliveries.'
+    );
+  },
   async getBusinessUpdateAnalytics(updateId: string) {
     return request<{ success: boolean; analytics: any }>(
       `/crm/updates/${encodeURIComponent(updateId)}/analytics`,
@@ -4062,6 +4163,13 @@ export const api = {
     );
   },
   // Universal Communication Center & Bulk Relationship URL Distribution (/api/crm/comm-center/*)
+  async getWhatsAppProviderStatus() {
+    return request<{ success: boolean; providerStatus: any }>(
+      '/crm/comm-center/whatsapp/provider-status',
+      { headers: getCrmHeaders() },
+      'Unable to load WhatsApp provider status.'
+    );
+  },
   async previewCommunicationDistribution(payload: {
     channel: 'WHATSAPP_MESSENGER' | 'WHATSAPP_CLOUD_API' | 'SMS' | 'EMAIL';
     deliveryMode?: 'MANUAL_ASSISTED' | 'AUTOMATED_PROVIDER';
@@ -4070,11 +4178,14 @@ export const api = {
     bodyTemplate: string;
     templateId?: string | null;
     customerIds?: string[];
+    excludeCustomerIds?: string[];
     segmentId?: string | null;
     audienceRule?: string | null;
     targetProjectId?: string | null;
+    targetBookingId?: string | null;
     targetLocation?: string | null;
     requirePublicUrl?: boolean;
+    previewLimit?: number;
   }) {
     return request<{ success: boolean; preview: any }>(
       '/crm/comm-center/preview',
@@ -4098,23 +4209,74 @@ export const api = {
     bodyTemplate: string;
     templateId?: string | null;
     customerIds?: string[];
+    excludeCustomerIds?: string[];
     segmentId?: string | null;
     audienceRule?: string | null;
     targetProjectId?: string | null;
+    targetBookingId?: string | null;
     targetLocation?: string | null;
     requirePublicUrl?: boolean;
+    batchSize?: number;
+    concurrency?: number;
   }) {
-    return request<{ success: boolean; batch: any; items: any[]; publicUrlWarning?: string | null }>(
+    return request<{ success: boolean; batch: any; items: any[]; totalItemsCount?: number; hasMoreItems?: boolean; publicUrlWarning?: string | null }>(
       '/crm/comm-center/batches',
       { method: 'POST', headers: getCrmHeaders({ 'Content-Type': 'application/json' }), body: JSON.stringify(payload) },
       'Unable to create communication batch.'
     );
   },
-  async getCommunicationBatchDetail(batchId: string) {
-    return request<{ success: boolean; batch: any; items: any[] }>(
-      `/crm/comm-center/batches/${encodeURIComponent(batchId)}`,
+  async getCommunicationBatchDetail(batchId: string, opts?: { limit?: number; offset?: number; status?: string }) {
+    const params = new URLSearchParams();
+    if (opts?.limit) params.set('limit', String(opts.limit));
+    if (opts?.offset) params.set('offset', String(opts.offset));
+    if (opts?.status) params.set('status', opts.status);
+    const qs = params.toString();
+    return request<{ success: boolean; batch: any; items: any[]; totalItemsCount?: number; hasMoreItems?: boolean }>(
+      `/crm/comm-center/batches/${encodeURIComponent(batchId)}${qs ? `?${qs}` : ''}`,
       { headers: getCrmHeaders() },
       'Unable to load communication batch details.'
+    );
+  },
+  async retryFailedCommunicationBatch(batchId: string) {
+    return request<{ success: boolean; batch: any; requeuedCount: number }>(
+      `/crm/comm-center/batches/${encodeURIComponent(batchId)}/retry-failed`,
+      { method: 'POST', headers: getCrmHeaders({ 'Content-Type': 'application/json' }), body: '{}' },
+      'Unable to retry failed recipients.'
+    );
+  },
+  async exportCommunicationBatchCsv(batchId: string): Promise<{ csv: string; filename: string }> {
+    const res = await fetch(resolveApiUrl(`/crm/comm-center/batches/${encodeURIComponent(batchId)}/export.csv`), {
+      method: 'GET',
+      headers: getCrmHeaders(),
+      credentials: 'include',
+      cache: 'no-store',
+    });
+    if (!res.ok) {
+      throw new Error(`Unable to export batch CSV (HTTP ${res.status}).`);
+    }
+    const cd = res.headers.get('content-disposition') || '';
+    const match = cd.match(/filename="([^"]+)"/i);
+    const filename = match ? match[1] : `viyaan-whatsapp-batch-${batchId}.csv`;
+    return { csv: await res.text(), filename };
+  },
+  async addCommunicationSuppression(payload: {
+    channelType: 'WHATSAPP_OFFICIAL' | 'EMAIL_SMTP' | 'SMS_DLT';
+    contact: string;
+    customerId?: string | null;
+    reason: string;
+    notes?: string | null;
+  }) {
+    return request<{ success: boolean; suppression: any }>(
+      '/crm/comm-center/suppressions',
+      { method: 'POST', headers: getCrmHeaders({ 'Content-Type': 'application/json' }), body: JSON.stringify(payload) },
+      'Unable to add suppression entry.'
+    );
+  },
+  async removeCommunicationSuppression(suppressionId: string) {
+    return request<{ success: boolean; deleted: boolean }>(
+      `/crm/comm-center/suppressions/${encodeURIComponent(suppressionId)}`,
+      { method: 'DELETE', headers: getCrmHeaders() },
+      'Unable to remove suppression entry.'
     );
   },
   async dispatchCommunicationBatch(batchId: string, confirmed: boolean, resumeOnly = false) {

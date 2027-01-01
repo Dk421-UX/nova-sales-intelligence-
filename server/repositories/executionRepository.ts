@@ -1950,6 +1950,30 @@ export const executionRepository = {
           }
         }
 
+        // Phase 6: Propagate verified provider delivery/read/failure webhooks to outbox + WhatsApp distribution batches
+        if (
+          ev.providerMessageId &&
+          (ev.normalizedStatus === 'DELIVERED' ||
+            ev.normalizedStatus === 'READ' ||
+            ['FAILED', 'BOUNCED', 'REJECTED', 'COMPLAINED'].includes(ev.normalizedStatus))
+        ) {
+          try {
+            const { universalCommEngine } = await import('../services/communications/universalCommEngine.ts');
+            const mappedStatus: 'DELIVERED' | 'READ' | 'FAILED' =
+              ev.normalizedStatus === 'DELIVERED'
+                ? 'DELIVERED'
+                : ev.normalizedStatus === 'READ'
+                  ? 'READ'
+                  : 'FAILED';
+            await universalCommEngine.applyDeliveryWebhook(ctx.organizationId, {
+              providerMessageId: ev.providerMessageId,
+              providerEventId: ev.providerEventId,
+              status: mappedStatus,
+              detail: ev.errorMessage || `Provider reported ${ev.normalizedStatus}`,
+            });
+          } catch {}
+        }
+
         const contactForSuppress = item?.recipient_contact || ev.recipientHint;
         if (ev.suppressRecipient && contactForSuppress) {
           await this.addSuppression(ctx, {

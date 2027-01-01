@@ -3219,4 +3219,52 @@ export function runMigrations(db: DatabaseType = getDb()) {
     applyM49();
     console.log('[Migration] Applied: 049_customer_relationship_space_2_0');
   }
+
+  // Migration 050: Phase 6 — Enterprise Communication Scale, Reusable Template Lifecycle & Chunked WhatsApp Distribution
+  const m50Exists = db.prepare('SELECT 1 FROM schema_migrations WHERE version = 50').get();
+  if (!m50Exists) {
+    const safeAlter50 = (sql: string) => {
+      try {
+        db.exec(sql);
+      } catch {
+        // Column may already exist
+      }
+    };
+    const applyM50 = db.transaction(() => {
+      safeAlter50(`ALTER TABLE comm_templates ADD COLUMN template_scope TEXT NOT NULL DEFAULT 'INTERNAL_CRM';`);
+      safeAlter50(`ALTER TABLE comm_templates ADD COLUMN is_archived INTEGER NOT NULL DEFAULT 0;`);
+      safeAlter50(`ALTER TABLE comm_templates ADD COLUMN archived_at TEXT;`);
+      safeAlter50(`ALTER TABLE comm_distribution_batches ADD COLUMN batch_size INTEGER NOT NULL DEFAULT 100;`);
+      safeAlter50(`ALTER TABLE comm_distribution_batches ADD COLUMN concurrency INTEGER NOT NULL DEFAULT 4;`);
+      safeAlter50(`ALTER TABLE comm_distribution_batches ADD COLUMN materialization_status TEXT NOT NULL DEFAULT 'COMPLETED';`);
+      safeAlter50(`ALTER TABLE comm_distribution_batches ADD COLUMN materialization_cursor INTEGER NOT NULL DEFAULT 0;`);
+      safeAlter50(`ALTER TABLE comm_distribution_batches ADD COLUMN config_json TEXT NOT NULL DEFAULT '{}';`);
+      safeAlter50(`ALTER TABLE comm_distribution_batches ADD COLUMN provider_mode TEXT NOT NULL DEFAULT 'MANUAL_DELIVERY';`);
+      safeAlter50(`ALTER TABLE comm_distribution_batches ADD COLUMN worker_claimed_at TEXT;`);
+      safeAlter50(`ALTER TABLE comm_distribution_items ADD COLUMN retry_count INTEGER NOT NULL DEFAULT 0;`);
+      safeAlter50(`ALTER TABLE comm_distribution_items ADD COLUMN last_error_code TEXT;`);
+
+      db.exec(`
+        CREATE INDEX IF NOT EXISTS idx_sq_comm_templates_org_scope
+          ON comm_templates (organization_id, template_scope, is_archived, updated_at DESC);
+
+        CREATE INDEX IF NOT EXISTS idx_sq_bud_org_update_status
+          ON business_update_deliveries (organization_id, update_id, delivery_status);
+
+        CREATE INDEX IF NOT EXISTS idx_sq_cdi_org_batch_retry
+          ON comm_distribution_items (organization_id, batch_id, status, updated_at);
+
+        CREATE INDEX IF NOT EXISTS idx_sq_cdb_org_mat_status
+          ON comm_distribution_batches (organization_id, status, materialization_status);
+      `);
+
+      db.prepare('INSERT INTO schema_migrations (version, name, applied_at) VALUES (?, ?, ?)').run(
+        50,
+        '050_phase6_communication_scale',
+        new Date().toISOString()
+      );
+    });
+    applyM50();
+    console.log('[Migration] Applied: 050_phase6_communication_scale');
+  }
 }

@@ -132,9 +132,11 @@ const createUpdateSchema = z.object({
   attachmentName: z.string().trim().max(180).nullable().optional(),
   audienceRule: audienceEnum.optional(),
   targetCustomerId: z.string().trim().max(160).nullable().optional(),
-  targetCustomerIds: z.array(z.string().trim().min(1).max(160)).max(2000).optional(),
+  targetCustomerIds: z.array(z.string().trim().min(1).max(160)).max(10000).optional(),
+  excludeCustomerIds: z.array(z.string().trim().min(1).max(160)).max(2000).optional(),
   targetSegmentId: z.string().trim().max(160).nullable().optional(),
   targetProjectId: z.string().trim().max(160).nullable().optional(),
+  targetBookingId: z.string().trim().max(160).nullable().optional(),
   targetLocation: z.string().trim().max(160).nullable().optional(),
   routingMode: routingModeEnum.optional(),
   destinationUrl: z.string().trim().max(500).nullable().optional(),
@@ -145,6 +147,8 @@ const createUpdateSchema = z.object({
   expiresAt: z.string().trim().max(64).nullable().optional(),
   idempotencyKey: z.string().trim().min(4).max(160).nullable().optional(),
   recallPolicy: recallPolicySchema.nullable().optional(),
+  batchSize: z.number().int().min(25).max(250).optional(),
+  concurrency: z.number().int().min(1).max(10).optional(),
 }).strict();
 
 const previewSchema = z.object({
@@ -160,9 +164,11 @@ const previewSchema = z.object({
     .optional(),
   audienceRule: audienceEnum,
   targetCustomerId: z.string().trim().max(160).nullable().optional(),
-  targetCustomerIds: z.array(z.string().trim().min(1).max(160)).max(2000).optional(),
+  targetCustomerIds: z.array(z.string().trim().min(1).max(160)).max(10000).optional(),
+  excludeCustomerIds: z.array(z.string().trim().min(1).max(160)).max(2000).optional(),
   targetSegmentId: z.string().trim().max(160).nullable().optional(),
   targetProjectId: z.string().trim().max(160).nullable().optional(),
+  targetBookingId: z.string().trim().max(160).nullable().optional(),
   targetLocation: z.string().trim().max(160).nullable().optional(),
   routingMode: routingModeEnum.optional(),
   destinationUrl: z.string().trim().max(500).nullable().optional(),
@@ -274,6 +280,15 @@ businessUpdateRouter.get('/channel-readiness', authenticateToken, withSaasTenant
   }
 });
 
+businessUpdateRouter.get('/capabilities', authenticateToken, withSaasTenant('org:read'), async (req: AuthRequest, res: Response) => {
+  try {
+    const matrix = await businessUpdateService.getCapabilityMatrix(req.tenantContext!);
+    res.json({ success: true, ...matrix });
+  } catch (err) {
+    handleUpdateError(req, res, err, 'Failed to load bulk update capability matrix.');
+  }
+});
+
 businessUpdateRouter.get('/:updateId', authenticateToken, withSaasTenant('org:read'), async (req: AuthRequest, res: Response) => {
   try {
     const detail = await businessUpdateService.getUpdateWithDeliveries(req.tenantContext!, String(req.params.updateId));
@@ -330,6 +345,15 @@ businessUpdateRouter.post('/:updateId/resume', authenticateToken, withSaasTenant
     res.json({ success: true, ...result });
   } catch (err) {
     handleUpdateError(req, res, err, 'Failed to resume campaign.');
+  }
+});
+
+businessUpdateRouter.post('/:updateId/retry-failed', authenticateToken, withSaasTenant('projects:write'), rateLimit('business-updates-retry', 15, 60_000), async (req: AuthRequest, res: Response) => {
+  try {
+    const result = await businessUpdateService.retryFailedDeliveries(req.tenantContext!, String(req.params.updateId));
+    res.json({ success: true, ...result });
+  } catch (err) {
+    handleUpdateError(req, res, err, 'Failed to requeue failed campaign deliveries.');
   }
 });
 

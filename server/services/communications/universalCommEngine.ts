@@ -2636,18 +2636,19 @@ export const universalCommEngine = {
   },
 
   /**
-   * Applies a verified provider delivery webhook with replay protection (`providerEventId`).
-   * Transitions SENT -> DELIVERED or FAILED.
+   * Applies a verified provider delivery/read webhook with replay protection (`providerEventId`).
+   * Transitions SENT -> DELIVERED -> READ or FAILED while keeping states strictly distinct.
    */
   async applyDeliveryWebhook(
     organizationId: string,
     input: {
       providerMessageId: string;
       providerEventId: string;
-      status: 'DELIVERED' | 'FAILED';
+      status: 'DELIVERED' | 'READ' | 'FAILED';
       detail?: string | null;
     }
   ): Promise<{ applied: boolean; duplicate: boolean; messageId: string | null }> {
+    const outboxTargetStatus = input.status === 'READ' ? 'DELIVERED' : input.status;
     if (isPostgresEnabled()) {
       return withPostgresTransaction(
         { tenantContext: { source: 'system', organizationId } },
@@ -2670,9 +2671,9 @@ export const universalCommEngine = {
           const now = new Date().toISOString();
           await db.query(
             `UPDATE comm_outbox_messages
-             SET status = $1, delivered_at = CASE WHEN $1 = 'DELIVERED' THEN $2::timestamptz ELSE delivered_at END, updated_at = $2::timestamptz
+             SET status = $1, delivered_at = CASE WHEN $1 = 'DELIVERED' THEN COALESCE(delivered_at, $2::timestamptz) ELSE delivered_at END, updated_at = $2::timestamptz
              WHERE id = $3 AND organization_id = $4::uuid`,
-            [input.status, now, msg.id, organizationId]
+            [outboxTargetStatus, now, msg.id, organizationId]
           );
           await db.query(
             `INSERT INTO comm_outbox_events (id, organization_id, message_id, previous_status, new_status, event_source, provider_event_id, detail, metadata_json, created_at)
@@ -2692,11 +2693,11 @@ export const universalCommEngine = {
             `UPDATE business_update_deliveries
              SET delivery_status = $1, error_message = CASE WHEN $1 = 'FAILED' THEN $2 ELSE error_message END, updated_at = $3::timestamptz
              WHERE organization_id = $4::uuid AND outbox_message_id = $5`,
-            [input.status, input.detail || null, now, organizationId, msg.id]
+            [outboxTargetStatus, input.detail || null, now, organizationId, msg.id]
           );
           await db.query(
             `UPDATE comm_distribution_items
-             SET status = $1, delivered_at = CASE WHEN $1 = 'DELIVERED' THEN $2::timestamptz ELSE delivered_at END,
+             SET status = $1, delivered_at = CASE WHEN $1 IN ('DELIVERED', 'READ') THEN COALESCE(delivered_at, $2::timestamptz) ELSE delivered_at END,
                  error_message = CASE WHEN $1 = 'FAILED' THEN $3 ELSE error_message END, updated_at = $2::timestamptz
              WHERE organization_id = $4::uuid AND outbox_message_id = $5`,
             [input.status, now, input.detail || null, organizationId, msg.id]
@@ -2745,9 +2746,9 @@ export const universalCommEngine = {
     db.transaction(() => {
       db.prepare(
         `UPDATE comm_outbox_messages
-         SET status = ?, delivered_at = CASE WHEN ? = 'DELIVERED' THEN ? ELSE delivered_at END, updated_at = ?
+         SET status = ?, delivered_at = CASE WHEN ? = 'DELIVERED' THEN COALESCE(delivered_at, ?) ELSE delivered_at END, updated_at = ?
          WHERE id = ? AND organization_id = ?`
-      ).run(input.status, input.status, now, now, msg.id, organizationId);
+      ).run(outboxTargetStatus, outboxTargetStatus, now, now, msg.id, organizationId);
 
       recordEventSqlite(db, {
         organizationId,
@@ -2765,11 +2766,11 @@ export const universalCommEngine = {
           `UPDATE business_update_deliveries
            SET delivery_status = ?, error_message = CASE WHEN ? = 'FAILED' THEN ? ELSE error_message END, updated_at = ?
            WHERE organization_id = ? AND outbox_message_id = ?`
-        ).run(input.status, input.status, input.detail || null, now, organizationId, msg.id);
+        ).run(outboxTargetStatus, outboxTargetStatus, input.detail || null, now, organizationId, msg.id);
 
         db.prepare(
           `UPDATE comm_distribution_items
-           SET status = ?, delivered_at = CASE WHEN ? = 'DELIVERED' THEN ? ELSE delivered_at END,
+           SET status = ?, delivered_at = CASE WHEN ? IN ('DELIVERED', 'READ') THEN COALESCE(delivered_at, ?) ELSE delivered_at END,
                error_message = CASE WHEN ? = 'FAILED' THEN ? ELSE error_message END, updated_at = ?
            WHERE organization_id = ? AND outbox_message_id = ?`
         ).run(input.status, input.status, now, input.status, input.detail || null, now, organizationId, msg.id);

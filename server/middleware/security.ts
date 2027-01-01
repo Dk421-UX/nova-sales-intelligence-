@@ -2,6 +2,7 @@ import crypto from 'crypto';
 import os from 'os';
 import { NextFunction, Request, Response } from 'express';
 import { ZodType } from 'zod';
+import { AuthRateLimitCategory, recordAuthObservabilityEvent } from '../utils/observability.ts';
 
 type Bucket = { count: number; resetAt: number; lastLoggedAt?: number; suppressedLogCount?: number };
 const buckets = new Map<string, Bucket>();
@@ -20,6 +21,7 @@ export type RateLimitKeyStrategy =
   | 'user'
   | 'user_or_tenant'
   | 'login_account'
+  | 'email_or_ip'
   | 'refresh_session'
   | 'space_session';
 
@@ -31,12 +33,19 @@ export interface RateLimitOptions {
    * - `user`: trusted authenticated `req.user.id` (falls back to IP if unauthenticated).
    * - `user_or_tenant`: trusted `org:<orgId>:user:<userId>` when available.
    * - `login_account`: `ip + hashed normalized login identifier` (strictly for brute-force protection).
+   * - `email_or_ip`: `ip + hashed normalized email/identifier` for register/password-reset/verification flows.
    * - `refresh_session`: hashed HttpOnly `viyaan_refresh_token` cookie when present; falls back to IP.
    * - `space_session`: hashed HttpOnly `viyaan_space_session` cookie or `/r/:token` hash; falls back to IP.
    */
   keyStrategy?: RateLimitKeyStrategy;
-  /** When true (e.g. login brute-force protection), successful responses (<400) release the slot. */
+  /** When true (e.g. per-account login brute-force), successful responses (<400) release the slot. */
   skipSuccessfulRequests?: boolean;
+  /**
+   * When true (e.g. shared NAT IP password-spray guard), requests are checked against prior failures
+   * on entry and ONLY failed responses (>=400 and !=429) increment the bucket on finish.
+   * Prevents 100+ simultaneous legitimate logins from a shared office NAT IP from colliding in-flight.
+   */
+  onlyCountFailures?: boolean;
   /** Optional custom safe message for HTTP 429 responses. */
   message?: string;
 }
@@ -120,13 +129,13 @@ function resolveRateLimitBucketKey(
     return { key: `${name}:ip:${clientIp}`, resolvedStrategy: 'ip', authenticated, userId, organizationId };
   }
 
-  if (strategy === 'login_account') {
+  if (strategy === 'login_account' || strategy === 'email_or_ip') {
     const body = req.body && typeof req.body === 'object' ? req.body : {};
-    const rawId = String(body.identifier || body.username || body.email || '').trim().toLowerCase();
+    const rawId = String(body.identifier || body.username || body.email || body.token || '').trim().toLowerCase();
     const acctPart = rawId ? hashIdentifier(rawId) : 'anon';
     return {
-      key: `${name}:ip:${clientIp}:acct:${acctPart}`,
-      resolvedStrategy: 'login_account',
+      key: `${name}:ip:${clientIp}:${strategy === 'email_or_ip' ? 'id' : 'acct'}:${acctPart}`,
+      resolvedStrategy: strategy,
       authenticated,
       userId,
       organizationId,
@@ -216,9 +225,18 @@ function pruneExpiredBuckets(now: number): void {
   }
 }
 
+function classifyRateLimitCategory(policyName: string): AuthRateLimitCategory {
+  const lower = policyName.toLowerCase();
+  if (lower.includes('login')) return 'login';
+  if (lower.includes('refresh')) return 'refresh';
+  if (/(register|forgot|reset_password|verify_email|change_password|onboard)/.test(lower)) return 'auth';
+  return 'other';
+}
+
 export function rateLimit(name: string, max: number, windowMs: number, options: RateLimitOptions = {}) {
   const strategy: RateLimitKeyStrategy = options.keyStrategy || 'auto';
   const skipSuccessful = Boolean(options.skipSuccessfulRequests);
+  const onlyCountFailures = Boolean(options.onlyCountFailures);
   const userMessage = options.message || 'Too many requests. Please try again shortly.';
 
   return (req: Request, res: Response, next: NextFunction) => {
@@ -226,7 +244,78 @@ export function rateLimit(name: string, max: number, windowMs: number, options: 
     pruneExpiredBuckets(now);
     const resolved = resolveRateLimitBucketKey(name, req, strategy);
     const existing = buckets.get(resolved.key);
-    const bucket = !existing || existing.resetAt <= now ? { count: 0, resetAt: now + windowMs } : existing;
+    const activeExisting = existing && existing.resetAt > now ? existing : null;
+
+    if (onlyCountFailures) {
+      const currentCount = activeExisting ? activeExisting.count : 0;
+      const resetAt = activeExisting ? activeExisting.resetAt : now + windowMs;
+      const retryAfterSeconds = Math.max(1, Math.ceil((resetAt - now) / 1000));
+      res.setHeader('RateLimit-Limit', String(max));
+      res.setHeader('RateLimit-Remaining', String(Math.max(0, max - currentCount)));
+      res.setHeader('RateLimit-Reset', String(retryAfterSeconds));
+
+      if (currentCount >= max && activeExisting) {
+        res.setHeader('Retry-After', String(retryAfterSeconds));
+        recordAuthObservabilityEvent('rate_limited_429', {
+          policyName: name,
+          category: classifyRateLimitCategory(name),
+        });
+        const event: RateLimitTelemetryEvent = {
+          timestamp: new Date(now).toISOString(),
+          requestId: typeof (req as any).requestId === 'string' ? (req as any).requestId : null,
+          endpoint: sanitizeEndpointForLogs(req),
+          method: req.method || 'GET',
+          authenticated: resolved.authenticated,
+          userId: resolved.userId,
+          organizationId: resolved.organizationId,
+          policyName: name,
+          keyStrategy: resolved.resolvedStrategy,
+          requestCount: currentCount,
+          limit: max,
+          windowMs,
+          retryAfterSeconds,
+          instanceId: INSTANCE_ID,
+        };
+        recentRateLimitEvents.push(event);
+        if (recentRateLimitEvents.length > MAX_TELEMETRY_EVENTS) {
+          recentRateLimitEvents.shift();
+        }
+        if (!activeExisting.lastLoggedAt || now - activeExisting.lastLoggedAt >= LOG_SUPPRESSION_WINDOW_MS) {
+          const suppressed = activeExisting.suppressedLogCount || 0;
+          activeExisting.lastLoggedAt = now;
+          activeExisting.suppressedLogCount = 0;
+          console.warn('[RateLimit] HTTP 429 throttled', {
+            ...event,
+            ...(suppressed > 0 ? { suppressedSinceLastLog: suppressed } : {}),
+          });
+        } else {
+          activeExisting.suppressedLogCount = (activeExisting.suppressedLogCount || 0) + 1;
+        }
+        return res.status(429).json({
+          success: false,
+          error: {
+            code: 'RATE_LIMIT_EXCEEDED',
+            message: userMessage,
+          },
+          retryAfterSeconds,
+        });
+      }
+
+      if (typeof (res as any).once === 'function') {
+        res.once('finish', () => {
+          if (res.statusCode >= 400 && res.statusCode !== 429) {
+            const finishNow = Date.now();
+            const curr = buckets.get(resolved.key);
+            const bucket = !curr || curr.resetAt <= finishNow ? { count: 0, resetAt: finishNow + windowMs } : curr;
+            bucket.count += 1;
+            buckets.set(resolved.key, bucket);
+          }
+        });
+      }
+      return next();
+    }
+
+    const bucket = !activeExisting ? { count: 0, resetAt: now + windowMs } : activeExisting;
     bucket.count += 1;
     buckets.set(resolved.key, bucket);
 
@@ -237,6 +326,10 @@ export function rateLimit(name: string, max: number, windowMs: number, options: 
 
     if (bucket.count > max) {
       res.setHeader('Retry-After', String(retryAfterSeconds));
+      recordAuthObservabilityEvent('rate_limited_429', {
+        policyName: name,
+        category: classifyRateLimitCategory(name),
+      });
       const event: RateLimitTelemetryEvent = {
         timestamp: new Date(now).toISOString(),
         requestId: typeof (req as any).requestId === 'string' ? (req as any).requestId : null,

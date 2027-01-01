@@ -7,6 +7,7 @@ import { isPostgresEnabled } from '../db/postgres/pool.ts';
 import { withPostgresTransaction } from '../db/postgres/transaction.ts';
 import { authenticateToken, AuthRequest, optionalAuth, requirePermission, resolveTenantContext, revokeSessionTokenAsync } from '../middleware/auth.ts';
 import { rateLimit, validateBody } from '../middleware/security.ts';
+import { recordAuthObservabilityEvent } from '../utils/observability.ts';
 import {
   deleteTenantLogoObject,
   getTenantLogoObject,
@@ -257,17 +258,26 @@ saasRouter.post('/auth/logout-all', authenticateToken, async (req: AuthRequest, 
 });
 
 // Rotate persistent refresh session and mint fresh short-lived access JWT (15m).
-// Dual-layer protection: per-session limit prevents infinite refresh loops while the higher
-// office-IP ceiling allows 100+ concurrent authenticated users behind shared NAT/CGNAT IPs.
+// Triple-layer NAT-safe protection:
+// 1) Per-session limit prevents infinite refresh loops from a single browser/device.
+// 2) Failure-only per-IP limit stops forged/stale token spraying without penalizing legitimate NAT users.
+// 3) High per-IP volumetric ceiling protects against DoS while allowing 100+ simultaneous office users.
 saasRouter.post(
   '/auth/refresh',
   rateLimit('auth_refresh_session', Number(process.env.REFRESH_SESSION_RATE_LIMIT || 30), 15 * 60_000, {
     keyStrategy: 'refresh_session',
   }),
-  rateLimit('auth_refresh_ip', Number(process.env.REFRESH_IP_RATE_LIMIT || 300), 15 * 60_000, {
+  rateLimit('auth_refresh_ip_failures', Number(process.env.REFRESH_IP_FAILURE_LIMIT || 60), 15 * 60_000, {
+    keyStrategy: 'ip',
+    onlyCountFailures: true,
+    message: 'Too many invalid session refresh attempts from this network. Please sign in again shortly.',
+  }),
+  rateLimit('auth_refresh_ip_burst', Number(process.env.REFRESH_IP_RATE_LIMIT || 600), 15 * 60_000, {
     keyStrategy: 'ip',
   }),
   async (req: Request, res: Response) => {
+  const startedNs = process.hrtime.bigint();
+  recordAuthObservabilityEvent('refresh_attempt');
   try {
     const rawRefresh = extractCookieValue(req.headers.cookie, 'viyaan_refresh_token') || (typeof req.body?.refreshToken === 'string' ? req.body.refreshToken : '');
     const rotated = await rotateRefreshSession(rawRefresh, {
@@ -276,6 +286,8 @@ saasRouter.post(
     });
     const issued = await issueAccessTokenForSubject(rotated.userId);
     res.setHeader('Set-Cookie', buildRefreshCookieHeader(rotated.nextSession.refreshToken, config.nodeEnv === 'production'));
+    const durationMs = Number(process.hrtime.bigint() - startedNs) / 1_000_000;
+    recordAuthObservabilityEvent('refresh_success', { durationMs });
     res.json({
       success: true,
       token: issued.token,
@@ -286,6 +298,9 @@ saasRouter.post(
       organizations: issued.organizations,
     });
   } catch (err) {
+    const durationMs = Number(process.hrtime.bigint() - startedNs) / 1_000_000;
+    recordAuthObservabilityEvent('refresh_failure', { durationMs });
+    recordAuthObservabilityEvent('session_restoration_failure');
     res.setHeader('Set-Cookie', buildClearRefreshCookieHeader(config.nodeEnv === 'production'));
     handleSaasError(res, err, 'Session refresh failed.');
   }
@@ -320,7 +335,20 @@ saasRouter.post(
 });
 
 // Authentication & Registration
-saasRouter.post('/auth/register', rateLimit('register', 20, 15 * 60_000), validateBody(registerSchema), async (req: Request, res: Response) => {
+saasRouter.post(
+  '/auth/register',
+  rateLimit('auth_register_ip_burst', Number(process.env.REGISTER_IP_BURST_LIMIT || 120), 15 * 60_000, {
+    keyStrategy: 'ip',
+  }),
+  rateLimit('auth_register_ip_failures', Number(process.env.REGISTER_IP_FAILURE_LIMIT || 30), 15 * 60_000, {
+    keyStrategy: 'ip',
+    onlyCountFailures: true,
+  }),
+  validateBody(registerSchema),
+  rateLimit('register_identity', 10, 15 * 60_000, {
+    keyStrategy: 'email_or_ip',
+  }),
+  async (req: Request, res: Response) => {
   try {
     const result = await registerIndividualUser(req.body);
     const refresh = await issueRefreshSession(result.user.authSubject, null, { userAgent: req.headers['user-agent'], ip: req.ip });
@@ -331,10 +359,21 @@ saasRouter.post('/auth/register', rateLimit('register', 20, 15 * 60_000), valida
   }
 });
 
+// Triple-layer NAT-safe login protection:
+// 1) Volumetric IP DoS ceiling (600/15m) allows 100+ simultaneous legitimate logins behind shared office NAT.
+// 2) Failure-only IP spray guard (60/15m, onlyCountFailures: true) blocks credential stuffing across accounts
+//    without ever throttling legitimate in-flight concurrent logins on the same IP.
+// 3) Per-account+IP brute-force guard (10/15m, skipSuccessfulRequests: true) blocks targeted password guessing
+//    without affecting any other colleague on the same network.
 saasRouter.post(
   '/auth/login',
-  rateLimit('auth_login_ip', Number(process.env.LOGIN_IP_RATE_LIMIT || 120), 15 * 60_000, {
+  rateLimit('auth_login_ip_burst', Number(process.env.LOGIN_IP_RATE_LIMIT || 600), 15 * 60_000, {
     keyStrategy: 'ip',
+  }),
+  rateLimit('auth_login_ip_failures', Number(process.env.LOGIN_IP_FAILURE_LIMIT || 60), 15 * 60_000, {
+    keyStrategy: 'ip',
+    onlyCountFailures: true,
+    message: 'Too many failed sign-in attempts from this network. Please wait a few minutes and try again.',
   }),
   validateBody(loginSchema),
   rateLimit('auth_login_failures', Number(process.env.LOGIN_RATE_LIMIT || 10), 15 * 60_000, {
@@ -343,12 +382,17 @@ saasRouter.post(
     message: 'Too many failed sign-in attempts. Please wait a few minutes and try again.',
   }),
   async (req: Request, res: Response) => {
+  const startedNs = process.hrtime.bigint();
   try {
     const result = await authenticateIndividualUser(req.body);
     const refresh = await issueRefreshSession(result.user.authSubject, result.organizations?.[0]?.organizationId || null, { userAgent: req.headers['user-agent'], ip: req.ip });
     res.setHeader('Set-Cookie', buildRefreshCookieHeader(refresh.refreshToken, config.nodeEnv === 'production'));
+    const durationMs = Number(process.hrtime.bigint() - startedNs) / 1_000_000;
+    recordAuthObservabilityEvent('login_success', { durationMs });
     res.json({ success: true, ...result, refreshToken: refresh.refreshToken, accessTokenExpiresIn: config.accessTokenExpiresIn });
   } catch (err) {
+    const durationMs = Number(process.hrtime.bigint() - startedNs) / 1_000_000;
+    recordAuthObservabilityEvent('login_failure', { durationMs });
     handleSaasError(res, err, 'Login failed.');
   }
 });
@@ -375,7 +419,12 @@ saasRouter.get(
   }
 });
 
-saasRouter.post('/auth/verify-email', rateLimit('verify_email', 15, 15 * 60_000), validateBody(z.object({ token: z.string().trim().min(10).max(256) }).strict()), async (req: Request, res: Response) => {
+saasRouter.post(
+  '/auth/verify-email',
+  rateLimit('verify_email_ip_burst', 120, 15 * 60_000, { keyStrategy: 'ip' }),
+  validateBody(z.object({ token: z.string().trim().min(10).max(256) }).strict()),
+  rateLimit('verify_email_identity', 15, 15 * 60_000, { keyStrategy: 'email_or_ip', onlyCountFailures: true }),
+  async (req: Request, res: Response) => {
   try {
     const result = await verifyUserEmailToken(req.body.token);
     res.json({ success: true, ...result });
@@ -384,7 +433,12 @@ saasRouter.post('/auth/verify-email', rateLimit('verify_email', 15, 15 * 60_000)
   }
 });
 
-saasRouter.post('/auth/forgot-password', rateLimit('forgot', 10, 15 * 60_000), validateBody(z.object({ email: z.string().trim().email().max(254) }).strict()), async (req: Request, res: Response) => {
+saasRouter.post(
+  '/auth/forgot-password',
+  rateLimit('forgot_ip_burst', 120, 15 * 60_000, { keyStrategy: 'ip' }),
+  validateBody(z.object({ email: z.string().trim().email().max(254) }).strict()),
+  rateLimit('forgot_identity', 10, 15 * 60_000, { keyStrategy: 'email_or_ip' }),
+  async (req: Request, res: Response) => {
   try {
     const result = await initiatePasswordReset(req.body.email);
     res.json({ success: true, ...result });
@@ -393,7 +447,12 @@ saasRouter.post('/auth/forgot-password', rateLimit('forgot', 10, 15 * 60_000), v
   }
 });
 
-saasRouter.post('/auth/reset-password', rateLimit('reset_password', 15, 15 * 60_000), validateBody(z.object({ token: z.string().trim().min(10).max(256), newPassword: z.string().min(8).max(256) }).strict()), async (req: Request, res: Response) => {
+saasRouter.post(
+  '/auth/reset-password',
+  rateLimit('reset_password_ip_burst', 120, 15 * 60_000, { keyStrategy: 'ip' }),
+  validateBody(z.object({ token: z.string().trim().min(10).max(256), newPassword: z.string().min(8).max(256) }).strict()),
+  rateLimit('reset_password_identity', 15, 15 * 60_000, { keyStrategy: 'email_or_ip', onlyCountFailures: true }),
+  async (req: Request, res: Response) => {
   try {
     const result = await completePasswordReset(req.body);
     res.json({ success: true, ...result });

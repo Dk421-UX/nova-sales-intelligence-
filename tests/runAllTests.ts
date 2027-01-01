@@ -969,6 +969,10 @@ async function runSuite() {
   const { runViyaanMasterUpgradeTests } = await import('./viyaanMasterUpgradeTests.ts');
   await runViyaanMasterUpgradeTests(assert);
 
+  // Test Group 55: Phase 6 — Enterprise Login Reliability, High-Volume Bulk Updates (10k Scale) & WhatsApp Bulk Engine
+  const { runPhase6EnterpriseCommunicationTests } = await import('./phase6EnterpriseCommunicationTests.ts');
+  await runPhase6EnterpriseCommunicationTests(assert);
+
   // -------------------------------------------------------------
   // SUMMARY & CLEANUP
   // -------------------------------------------------------------

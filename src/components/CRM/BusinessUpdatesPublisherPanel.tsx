@@ -40,14 +40,15 @@ const AUDIENCE_OPTIONS: Array<{ value: string; label: string }> = [
 
 const PERSONALIZATION_TOKENS = [
   '{{customer_name}}',
-  '{{business_name}}',
+  '{{company_name}}',
   '{{project_name}}',
+  '{{booking_reference}}',
+  '{{customer_portal_url}}',
   '{{purchase_amount}}',
   '{{last_purchase_date}}',
   '{{customer_city}}',
   '{{campaign_name}}',
   '{{relationship_space_url}}',
-  '{{business_update_url}}',
 ];
 
 export const BusinessUpdatesPublisherPanel: React.FC<BusinessUpdatesPublisherPanelProps> = ({
@@ -63,8 +64,14 @@ export const BusinessUpdatesPublisherPanel: React.FC<BusinessUpdatesPublisherPan
   const [category, setCategory] = useState('PROJECT_UPDATE');
   const [audienceRule, setAudienceRule] = useState('ALL_ELIGIBLE');
   const [targetProjectId, setTargetProjectId] = useState('');
+  const [targetBookingId, setTargetBookingId] = useState('');
   const [targetLocation, setTargetLocation] = useState('');
   const [selectedIdsText, setSelectedIdsText] = useState('');
+  const [excludedIdsText, setExcludedIdsText] = useState('');
+  const [batchSize, setBatchSize] = useState(100);
+  const [concurrency, setConcurrency] = useState(4);
+  const [savedTemplates, setSavedTemplates] = useState<any[]>([]);
+  const [capabilities, setCapabilities] = useState<any | null>(null);
   const [imageUrl, setImageUrl] = useState('');
   const [imageUploading, setImageUploading] = useState(false);
   const [destinationUrl, setDestinationUrl] = useState('');
@@ -131,6 +138,14 @@ export const BusinessUpdatesPublisherPanel: React.FC<BusinessUpdatesPublisherPan
       .then(res => setChannelReadiness(res.readiness || null))
       .catch(() => setChannelReadiness(null));
     api
+      .getBusinessUpdateCapabilities()
+      .then(res => setCapabilities(res.capabilities || null))
+      .catch(() => setCapabilities(null));
+    api
+      .listCommunicationTemplates()
+      .then(res => setSavedTemplates(res.templates || []))
+      .catch(() => setSavedTemplates([]));
+    api
       .v1GetWorkerHealth()
       .then(res => setWorkerHealth(res.workerHealth || null))
       .catch(() => setWorkerHealth(null));
@@ -152,14 +167,23 @@ export const BusinessUpdatesPublisherPanel: React.FC<BusinessUpdatesPublisherPan
             .filter(Boolean)
         : undefined;
 
+    const excludeCustomerIds = excludedIdsText
+      .split(/[\s,]+/)
+      .map(s => s.trim())
+      .filter(Boolean);
+
     return {
       title: title.trim(),
       message: message.trim(),
       category,
       audienceRule,
       targetProjectId: audienceRule === 'PROJECT_INTEREST' ? targetProjectId || null : null,
+      targetBookingId: targetBookingId.trim() || null,
       targetLocation: audienceRule === 'LOCATION' ? targetLocation.trim() || null : null,
       ...(targetCustomerIds ? { targetCustomerIds } : {}),
+      ...(excludeCustomerIds.length > 0 ? { excludeCustomerIds } : {}),
+      batchSize,
+      concurrency,
       routingMode,
       imageUrl: imageUrl.trim() || null,
       destinationUrl: destinationUrl.trim() || null,
@@ -576,6 +600,73 @@ export const BusinessUpdatesPublisherPanel: React.FC<BusinessUpdatesPublisherPan
           )}
         </div>
 
+        {/* Phase 6: Reusable Template Picker, Exclusions & Batch Execution Controls */}
+        <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(190px, 1fr))', gap: '0.5rem' }}>
+          <select
+            value=""
+            onChange={e => {
+              const found = savedTemplates.find(t => t.id === e.target.value);
+              if (found) {
+                if (found.subject_template) setTitle(found.subject_template);
+                else if (!title.trim()) setTitle(found.name);
+                setMessage(found.body_template || '');
+                setNotice(`Loaded template "${found.name}".`);
+              }
+            }}
+            aria-label="Apply reusable update template"
+          >
+            <option value="">Apply Saved Template ({savedTemplates.length})…</option>
+            {savedTemplates.map(t => (
+              <option key={t.id} value={t.id}>
+                {t.name} [{t.template_scope === 'WHATSAPP_PROVIDER_TEMPLATE' ? 'WA Approved' : 'Internal CRM'}]
+              </option>
+            ))}
+          </select>
+          <input
+            type="text"
+            value={targetBookingId}
+            onChange={e => setTargetBookingId(e.target.value)}
+            placeholder="Optional Booking / Plot Ref Filter"
+          />
+          <input
+            type="text"
+            value={excludedIdsText}
+            onChange={e => setExcludedIdsText(e.target.value)}
+            placeholder="Exclude Customer IDs (comma-separated)"
+          />
+          <div style={{ display: 'flex', gap: '0.4rem', alignItems: 'center' }}>
+            <label style={{ fontSize: '0.72rem', color: '#94a3b8', display: 'flex', alignItems: 'center', gap: 4 }}>
+              Batch:
+              <input
+                type="number"
+                min={25}
+                max={250}
+                value={batchSize}
+                onChange={e => setBatchSize(Math.max(25, Math.min(250, Number(e.target.value) || 100)))}
+                style={{ width: 64 }}
+              />
+            </label>
+            <label style={{ fontSize: '0.72rem', color: '#94a3b8', display: 'flex', alignItems: 'center', gap: 4 }}>
+              Workers:
+              <input
+                type="number"
+                min={1}
+                max={10}
+                value={concurrency}
+                onChange={e => setConcurrency(Math.max(1, Math.min(10, Number(e.target.value) || 4)))}
+                style={{ width: 52 }}
+              />
+            </label>
+          </div>
+        </div>
+
+        {capabilities && (
+          <div style={{ padding: '0.55rem 0.8rem', borderRadius: 8, background: 'rgba(16,185,129,0.08)', border: '1px solid rgba(16,185,129,0.25)', fontSize: '0.74rem', color: '#a7f3d0' }}>
+            <strong>No-External-API Mode Ready:</strong> In-App Relationship Space delivery, reusable templates, personalized portal links, async queues, progress tracking, and retries work with zero external credentials.
+            {' '}Browser Push: <strong>{capabilities.browserPush?.available ? 'Configured' : 'Not Configured'}</strong> · WhatsApp API: <strong>{capabilities.whatsappAutomated?.available ? 'Official API Ready' : 'Manual Delivery Only'}</strong> · Email: <strong>{capabilities.emailDelivery?.available ? 'Configured' : 'Not Configured'}</strong>.
+          </div>
+        )}
+
         {/* Personalization Variable Chips */}
         <div style={{ display: 'flex', gap: '0.35rem', flexWrap: 'wrap', alignItems: 'center' }}>
           <span style={{ fontSize: '0.72rem', color: '#94a3b8' }}>Variables:</span>
@@ -771,6 +862,8 @@ export const BusinessUpdatesPublisherPanel: React.FC<BusinessUpdatesPublisherPan
             {[
               { label: 'Audience Matched', val: selectedAnalytics.funnel.audienceMatched },
               { label: 'Queued', val: selectedAnalytics.funnel.queued },
+              { label: 'Processing / Retrying', val: `${selectedAnalytics.funnel.processing ?? 0} / ${selectedAnalytics.funnel.retrying ?? 0}` },
+              { label: 'Completion %', val: `${selectedAnalytics.funnel.completionPercent ?? 0}%` },
               { label: 'Provider Accepted', val: selectedAnalytics.funnel.providerAccepted },
               { label: 'Provider Delivered', val: selectedAnalytics.funnel.providerDelivered },
               { label: 'Push SW Received', val: selectedAnalytics.funnel.pushSwReceived },
@@ -874,6 +967,23 @@ export const BusinessUpdatesPublisherPanel: React.FC<BusinessUpdatesPublisherPan
                     }}
                   >
                     <PlayCircle size={12} /> Resume
+                  </button>
+                )}
+                {(u.status === 'PUBLISHED' || u.status === 'PAUSED') && (
+                  <button
+                    type="button"
+                    className="btn btn-secondary btn-sm"
+                    onClick={async () => {
+                      const r = await api.retryFailedBusinessUpdate(u.id);
+                      setNotice(
+                        r.requeuedCount > 0
+                          ? `Requeued ${r.requeuedCount} failed delivery(ies) safely.`
+                          : 'No failed deliveries to retry for this campaign.'
+                      );
+                      await loadUpdates();
+                    }}
+                  >
+                    <RefreshCw size={12} /> Retry Failed
                   </button>
                 )}
                 {(u.status === 'PUBLISHED' || u.status === 'PAUSED' || u.status === 'SCHEDULED') && (

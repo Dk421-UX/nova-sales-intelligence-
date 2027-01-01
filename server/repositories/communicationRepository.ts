@@ -14,6 +14,13 @@ import {
   CommunicationPurpose,
   generateGroundedPersonalizedMessage,
 } from '../services/communications/personalizer.ts';
+import {
+  assertValidTemplateContent,
+  buildSampleTemplateRenderValues,
+  renderStrictTemplateText,
+  SUPPORTED_TEMPLATE_VARIABLES,
+  validateTemplateContent,
+} from '../services/communications/templateRegistry.ts';
 
 function parseJsonSafe<T>(val: unknown, fallback: T): T {
   if (val && typeof val === 'object') return val as T;
@@ -309,28 +316,61 @@ export const communicationRepository = {
       .get(ctx.organizationId, customerId, input.channelType);
   },
 
-  async listTemplates(ctx: ScopeContext) {
+  async listTemplates(ctx: ScopeContext, opts: { includeArchived?: boolean; channelType?: string; templateScope?: string } = {}) {
     assertStaffContext(ctx);
+    const includeArchived = Boolean(opts.includeArchived);
+    let rows: any[] = [];
     if (isPostgresEnabled()) {
-      return runScopedRead(ctx, async db => {
+      rows = await runScopedRead(ctx, async db => {
         const res = await db.query<any>(
           `SELECT * FROM comm_templates WHERE organization_id = $1 ORDER BY updated_at DESC`,
           [ctx.organizationId]
         );
         return res.rows;
       });
+    } else {
+      rows = getDb()
+        .prepare(`SELECT * FROM comm_templates WHERE organization_id = ? ORDER BY updated_at DESC`)
+        .all(ctx.organizationId) as any[];
     }
-    return getDb()
-      .prepare(`SELECT * FROM comm_templates WHERE organization_id = ? ORDER BY updated_at DESC`)
-      .all(ctx.organizationId);
+    return rows
+      .map(r => {
+        const validation = validateTemplateContent({
+          subject: r.subject_template || null,
+          body: String(r.body_template || ''),
+        });
+        const scope =
+          r.template_scope ||
+          (r.channel_type === 'WHATSAPP_OFFICIAL' && r.provider_template_name
+            ? 'WHATSAPP_PROVIDER_TEMPLATE'
+            : 'INTERNAL_CRM');
+        return {
+          ...r,
+          template_scope: scope,
+          is_archived: Boolean(r.is_archived),
+          archived_at: r.archived_at ?? null,
+          variables_used: validation.variablesUsed,
+          provider_send_eligible:
+            scope === 'WHATSAPP_PROVIDER_TEMPLATE' &&
+            String(r.approval_status || '').toUpperCase() === 'APPROVED' &&
+            Boolean(String(r.provider_template_name || '').trim()),
+        };
+      })
+      .filter(r => {
+        if (!includeArchived && r.is_archived) return false;
+        if (opts.channelType && String(r.channel_type) !== opts.channelType) return false;
+        if (opts.templateScope && String(r.template_scope) !== opts.templateScope) return false;
+        return true;
+      });
   },
 
   async createTemplate(
     ctx: ScopeContext,
     input: {
-      channelType: CommChannelType;
+      channelType: CommChannelType | 'BULK_UPDATE' | 'SMS_DLT';
       purpose: CommunicationPurpose;
       name: string;
+      templateScope?: 'INTERNAL_CRM' | 'WHATSAPP_PROVIDER_TEMPLATE';
       providerTemplateName?: string | null;
       languageCode?: string;
       approvalStatus?: 'DRAFT' | 'APPROVED' | 'REJECTED';
@@ -339,59 +379,327 @@ export const communicationRepository = {
     }
   ) {
     assertStaffContext(ctx);
+    assertValidTemplateContent({
+      subject: input.subjectTemplate ?? null,
+      body: input.bodyTemplate,
+    });
+
     const id = `tpl_${crypto.randomBytes(6).toString('hex')}`;
     const actor = getActor(ctx);
     const now = new Date().toISOString();
-    const status = input.approvalStatus || 'DRAFT';
+    const templateScope: 'INTERNAL_CRM' | 'WHATSAPP_PROVIDER_TEMPLATE' =
+      input.templateScope === 'WHATSAPP_PROVIDER_TEMPLATE' ||
+      (input.channelType === 'WHATSAPP_OFFICIAL' && Boolean(input.providerTemplateName?.trim()))
+        ? 'WHATSAPP_PROVIDER_TEMPLATE'
+        : 'INTERNAL_CRM';
+    // Never treat an internal CRM template as provider-approved for WhatsApp Cloud API.
+    // A WhatsApp provider template requires an explicit providerTemplateName to be marked APPROVED.
+    const requestedStatus = input.approvalStatus || 'DRAFT';
+    const status =
+      templateScope === 'WHATSAPP_PROVIDER_TEMPLATE' && requestedStatus === 'APPROVED' && !input.providerTemplateName?.trim()
+        ? 'DRAFT'
+        : requestedStatus;
 
     if (isPostgresEnabled()) {
       return runScopedWrite(ctx, async db => {
-        const res = await db.query<any>(
-          `INSERT INTO comm_templates (
-             id, organization_id, channel_type, purpose, name, provider_template_name,
-             language_code, approval_status, subject_template, body_template, created_by, created_at, updated_at
-           ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, now(), now())
-           RETURNING *`,
-          [
-            id,
-            ctx.organizationId,
-            input.channelType,
-            input.purpose,
-            input.name.trim(),
-            input.providerTemplateName?.trim() || null,
-            input.languageCode || 'en',
-            status,
-            input.subjectTemplate?.trim() || null,
-            input.bodyTemplate.trim(),
-            actor,
-          ]
-        );
-        return res.rows[0];
+        try {
+          await db.query(`SAVEPOINT sp_tpl_create_p6`);
+          const res = await db.query<any>(
+            `INSERT INTO comm_templates (
+               id, organization_id, channel_type, purpose, name, template_scope, provider_template_name,
+               language_code, approval_status, subject_template, body_template, is_archived, created_by, created_at, updated_at
+             ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, false, $12, now(), now())
+             RETURNING *`,
+            [
+              id,
+              ctx.organizationId,
+              input.channelType,
+              input.purpose,
+              input.name.trim(),
+              templateScope,
+              input.providerTemplateName?.trim() || null,
+              input.languageCode || 'en',
+              status,
+              input.subjectTemplate?.trim() || null,
+              input.bodyTemplate.trim(),
+              actor,
+            ]
+          );
+          await db.query(`RELEASE SAVEPOINT sp_tpl_create_p6`);
+          return res.rows[0];
+        } catch (err: any) {
+          if (err?.code !== '42703' && err?.code !== '23514') throw err;
+          await db.query(`ROLLBACK TO SAVEPOINT sp_tpl_create_p6`);
+          const fallbackChannel =
+            input.channelType === 'WHATSAPP_OFFICIAL' || input.channelType === 'EMAIL_SMTP'
+              ? input.channelType
+              : 'EMAIL_SMTP';
+          const res = await db.query<any>(
+            `INSERT INTO comm_templates (
+               id, organization_id, channel_type, purpose, name, provider_template_name,
+               language_code, approval_status, subject_template, body_template, created_by, created_at, updated_at
+             ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, now(), now())
+             RETURNING *`,
+            [
+              id,
+              ctx.organizationId,
+              fallbackChannel,
+              input.purpose,
+              input.name.trim(),
+              input.providerTemplateName?.trim() || null,
+              input.languageCode || 'en',
+              status,
+              input.subjectTemplate?.trim() || null,
+              input.bodyTemplate.trim(),
+              actor,
+            ]
+          );
+          return { ...res.rows[0], template_scope: templateScope, is_archived: false };
+        }
       });
     }
 
     const db = getDb();
-    db.prepare(
-      `INSERT INTO comm_templates (
-         id, organization_id, channel_type, purpose, name, provider_template_name,
-         language_code, approval_status, subject_template, body_template, created_by, created_at, updated_at
-       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
-    ).run(
-      id,
-      ctx.organizationId,
-      input.channelType,
-      input.purpose,
-      input.name.trim(),
-      input.providerTemplateName?.trim() || null,
-      input.languageCode || 'en',
-      status,
-      input.subjectTemplate?.trim() || null,
-      input.bodyTemplate.trim(),
-      actor,
-      now,
-      now
-    );
+    try {
+      db.prepare(
+        `INSERT INTO comm_templates (
+           id, organization_id, channel_type, purpose, name, template_scope, provider_template_name,
+           language_code, approval_status, subject_template, body_template, is_archived, created_by, created_at, updated_at
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?)`
+      ).run(
+        id,
+        ctx.organizationId,
+        input.channelType,
+        input.purpose,
+        input.name.trim(),
+        templateScope,
+        input.providerTemplateName?.trim() || null,
+        input.languageCode || 'en',
+        status,
+        input.subjectTemplate?.trim() || null,
+        input.bodyTemplate.trim(),
+        actor,
+        now,
+        now
+      );
+    } catch {
+      db.prepare(
+        `INSERT INTO comm_templates (
+           id, organization_id, channel_type, purpose, name, provider_template_name,
+           language_code, approval_status, subject_template, body_template, created_by, created_at, updated_at
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      ).run(
+        id,
+        ctx.organizationId,
+        input.channelType,
+        input.purpose,
+        input.name.trim(),
+        input.providerTemplateName?.trim() || null,
+        input.languageCode || 'en',
+        status,
+        input.subjectTemplate?.trim() || null,
+        input.bodyTemplate.trim(),
+        actor,
+        now,
+        now
+      );
+    }
     return db.prepare(`SELECT * FROM comm_templates WHERE organization_id = ? AND id = ?`).get(ctx.organizationId, id);
+  },
+
+  async updateTemplate(
+    ctx: ScopeContext,
+    templateId: string,
+    patch: {
+      name?: string;
+      purpose?: CommunicationPurpose;
+      templateScope?: 'INTERNAL_CRM' | 'WHATSAPP_PROVIDER_TEMPLATE';
+      providerTemplateName?: string | null;
+      languageCode?: string;
+      approvalStatus?: 'DRAFT' | 'APPROVED' | 'REJECTED';
+      subjectTemplate?: string | null;
+      bodyTemplate?: string;
+    }
+  ) {
+    assertStaffContext(ctx);
+    const now = new Date().toISOString();
+
+    const loadExisting = async (): Promise<any> => {
+      if (isPostgresEnabled()) {
+        return runScopedRead(ctx, async db => {
+          const r = await db.query<any>(
+            `SELECT * FROM comm_templates WHERE organization_id = $1 AND id = $2 LIMIT 1`,
+            [ctx.organizationId, templateId]
+          );
+          return r.rows[0] || null;
+        });
+      }
+      return getDb()
+        .prepare(`SELECT * FROM comm_templates WHERE organization_id = ? AND id = ?`)
+        .get(ctx.organizationId, templateId);
+    };
+
+    const existing = await loadExisting();
+    if (!existing) throw new TenantDomainError(404, 'TEMPLATE_NOT_FOUND', 'Template not found.');
+
+    const nextSubject = patch.subjectTemplate !== undefined ? patch.subjectTemplate : existing.subject_template;
+    const nextBody = patch.bodyTemplate !== undefined ? patch.bodyTemplate : String(existing.body_template || '');
+    assertValidTemplateContent({ subject: nextSubject, body: nextBody });
+
+    const nextName = patch.name !== undefined ? patch.name.trim() : String(existing.name);
+    const nextPurpose = patch.purpose ?? existing.purpose;
+    const nextProviderName =
+      patch.providerTemplateName !== undefined ? patch.providerTemplateName?.trim() || null : existing.provider_template_name;
+    const nextLang = patch.languageCode ?? existing.language_code ?? 'en';
+    const nextScope: 'INTERNAL_CRM' | 'WHATSAPP_PROVIDER_TEMPLATE' =
+      patch.templateScope ?? existing.template_scope ?? (nextProviderName ? 'WHATSAPP_PROVIDER_TEMPLATE' : 'INTERNAL_CRM');
+    const nextStatus = patch.approvalStatus ?? existing.approval_status ?? 'DRAFT';
+    if (nextScope === 'WHATSAPP_PROVIDER_TEMPLATE' && nextStatus === 'APPROVED' && !nextProviderName) {
+      throw new TenantDomainError(
+        400,
+        'PROVIDER_TEMPLATE_NAME_REQUIRED',
+        'A verified Meta/BSP provider template name is required before marking a WhatsApp template APPROVED.'
+      );
+    }
+
+    if (isPostgresEnabled()) {
+      return runScopedWrite(ctx, async db => {
+        try {
+          await db.query(`SAVEPOINT sp_tpl_upd_p6`);
+          const res = await db.query<any>(
+            `UPDATE comm_templates
+                SET name = $3, purpose = $4, template_scope = $5, provider_template_name = $6,
+                    language_code = $7, approval_status = $8, subject_template = $9, body_template = $10, updated_at = now()
+              WHERE organization_id = $1 AND id = $2 RETURNING *`,
+            [ctx.organizationId, templateId, nextName, nextPurpose, nextScope, nextProviderName, nextLang, nextStatus, nextSubject?.trim() || null, nextBody.trim()]
+          );
+          await db.query(`RELEASE SAVEPOINT sp_tpl_upd_p6`);
+          return res.rows[0];
+        } catch (err: any) {
+          if (err?.code !== '42703') throw err;
+          await db.query(`ROLLBACK TO SAVEPOINT sp_tpl_upd_p6`);
+          const res = await db.query<any>(
+            `UPDATE comm_templates
+                SET name = $3, purpose = $4, provider_template_name = $5,
+                    language_code = $6, approval_status = $7, subject_template = $8, body_template = $9, updated_at = now()
+              WHERE organization_id = $1 AND id = $2 RETURNING *`,
+            [ctx.organizationId, templateId, nextName, nextPurpose, nextProviderName, nextLang, nextStatus, nextSubject?.trim() || null, nextBody.trim()]
+          );
+          return { ...res.rows[0], template_scope: nextScope };
+        }
+      });
+    }
+
+    const db = getDb();
+    try {
+      db.prepare(
+        `UPDATE comm_templates
+            SET name = ?, purpose = ?, template_scope = ?, provider_template_name = ?,
+                language_code = ?, approval_status = ?, subject_template = ?, body_template = ?, updated_at = ?
+          WHERE organization_id = ? AND id = ?`
+      ).run(nextName, nextPurpose, nextScope, nextProviderName, nextLang, nextStatus, nextSubject?.trim() || null, nextBody.trim(), now, ctx.organizationId, templateId);
+    } catch {
+      db.prepare(
+        `UPDATE comm_templates
+            SET name = ?, purpose = ?, provider_template_name = ?,
+                language_code = ?, approval_status = ?, subject_template = ?, body_template = ?, updated_at = ?
+          WHERE organization_id = ? AND id = ?`
+      ).run(nextName, nextPurpose, nextProviderName, nextLang, nextStatus, nextSubject?.trim() || null, nextBody.trim(), now, ctx.organizationId, templateId);
+    }
+    return db.prepare(`SELECT * FROM comm_templates WHERE organization_id = ? AND id = ?`).get(ctx.organizationId, templateId);
+  },
+
+  async duplicateTemplate(ctx: ScopeContext, templateId: string, customName?: string) {
+    assertStaffContext(ctx);
+    const list = await this.listTemplates(ctx, { includeArchived: true });
+    const src = list.find(t => String(t.id) === templateId);
+    if (!src) throw new TenantDomainError(404, 'TEMPLATE_NOT_FOUND', 'Source template not found.');
+    const copyName = (customName?.trim() || `${src.name} (Copy)`).slice(0, 140);
+    return this.createTemplate(ctx, {
+      channelType: src.channel_type,
+      purpose: src.purpose,
+      name: copyName,
+      templateScope: src.template_scope || 'INTERNAL_CRM',
+      providerTemplateName: null, // Cloned template always resets provider approval to DRAFT
+      languageCode: src.language_code || 'en',
+      approvalStatus: 'DRAFT',
+      subjectTemplate: src.subject_template || null,
+      bodyTemplate: String(src.body_template || ''),
+    });
+  },
+
+  async setTemplateArchived(ctx: ScopeContext, templateId: string, archived: boolean) {
+    assertStaffContext(ctx);
+    const now = new Date().toISOString();
+    if (isPostgresEnabled()) {
+      return runScopedWrite(ctx, async db => {
+        try {
+          await db.query(`SAVEPOINT sp_tpl_arch_p6`);
+          const res = await db.query<any>(
+            `UPDATE comm_templates
+                SET is_archived = $3, archived_at = $4::timestamptz, updated_at = now()
+              WHERE organization_id = $1 AND id = $2 RETURNING *`,
+            [ctx.organizationId, templateId, archived, archived ? now : null]
+          );
+          await db.query(`RELEASE SAVEPOINT sp_tpl_arch_p6`);
+          if (!res.rows[0]) throw new TenantDomainError(404, 'TEMPLATE_NOT_FOUND', 'Template not found.');
+          return res.rows[0];
+        } catch (err: any) {
+          if (err?.code !== '42703') throw err;
+          await db.query(`ROLLBACK TO SAVEPOINT sp_tpl_arch_p6`);
+          throw new TenantDomainError(503, 'SCHEMA_MIGRATION_PENDING', 'Template archival requires migration 0047.');
+        }
+      });
+    }
+    const db = getDb();
+    const info = db
+      .prepare(`UPDATE comm_templates SET is_archived = ?, archived_at = ?, updated_at = ? WHERE organization_id = ? AND id = ?`)
+      .run(archived ? 1 : 0, archived ? now : null, now, ctx.organizationId, templateId);
+    if (!info.changes) throw new TenantDomainError(404, 'TEMPLATE_NOT_FOUND', 'Template not found.');
+    return db.prepare(`SELECT * FROM comm_templates WHERE organization_id = ? AND id = ?`).get(ctx.organizationId, templateId);
+  },
+
+  async previewTemplate(
+    ctx: ScopeContext,
+    input: { subjectTemplate?: string | null; bodyTemplate: string; sampleValues?: Record<string, string | null> }
+  ) {
+    assertStaffContext(ctx);
+    const validation = validateTemplateContent({
+      subject: input.subjectTemplate ?? null,
+      body: input.bodyTemplate,
+    });
+    let companyName = 'Your Company';
+    if (isPostgresEnabled()) {
+      companyName = await runScopedRead(ctx, async db => {
+        const r = await db.query<{ display_name: string }>(`SELECT display_name FROM organizations WHERE id = $1::uuid`, [ctx.organizationId]);
+        return String(r.rows[0]?.display_name || 'Your Company');
+      });
+    } else {
+      const r = getDb().prepare(`SELECT display_name FROM saas_organizations WHERE id = ?`).get(ctx.organizationId) as any;
+      companyName = String(r?.display_name || 'Your Company');
+    }
+
+    const baseSample = buildSampleTemplateRenderValues(companyName);
+    const mergedValues = {
+      ...baseSample,
+      ...(input.sampleValues?.customer_name ? { customerName: input.sampleValues.customer_name } : {}),
+      ...(input.sampleValues?.project_name ? { projectName: input.sampleValues.project_name } : {}),
+      ...(input.sampleValues?.booking_reference ? { bookingReference: input.sampleValues.booking_reference } : {}),
+      ...(input.sampleValues?.customer_portal_url ? { customerPortalUrl: input.sampleValues.customer_portal_url } : {}),
+    };
+
+    const renderedSubject = input.subjectTemplate
+      ? renderStrictTemplateText(input.subjectTemplate, mergedValues, { strict: false }).rendered
+      : null;
+    const renderedBodyRes = renderStrictTemplateText(input.bodyTemplate, mergedValues, { strict: false });
+
+    return {
+      validation,
+      renderedSubject,
+      renderedBody: renderedBodyRes.rendered,
+      missingVariables: renderedBodyRes.missingVariables,
+      supportedVariables: SUPPORTED_TEMPLATE_VARIABLES,
+    };
   },
 
   async updateTemplateStatus(ctx: ScopeContext, templateId: string, approvalStatus: 'DRAFT' | 'APPROVED' | 'REJECTED') {

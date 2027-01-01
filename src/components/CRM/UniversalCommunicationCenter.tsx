@@ -36,6 +36,7 @@ const STATUS_STYLE: Record<string, { label: string; color: string; bg: string }>
   EXCLUDED: { label: 'Excluded', color: '#94a3b8', bg: 'rgba(148,163,184,0.16)' },
   QUEUED: { label: 'Queued', color: '#fbbf24', bg: 'rgba(251,191,36,0.14)' },
   PROCESSING: { label: 'Processing', color: '#a78bfa', bg: 'rgba(167,139,250,0.14)' },
+  RETRYING: { label: 'Retrying', color: '#f59e0b', bg: 'rgba(245,158,11,0.16)' },
   MANUAL_COMPOSER_OPENED: { label: 'Composer Opened (Not Sent)', color: '#fbbf24', bg: 'rgba(251,191,36,0.16)' },
   MANUALLY_CONFIRMED_SENT: { label: 'Employee Confirmed Sent', color: '#34d399', bg: 'rgba(16,185,129,0.16)' },
   PROVIDER_ACCEPTED: { label: 'Provider Accepted', color: '#38bdf8', bg: 'rgba(56,189,248,0.16)' },
@@ -49,7 +50,7 @@ const STATUS_STYLE: Record<string, { label: string; color: string; bg: string }>
 };
 
 const DEFAULT_BODY_TEMPLATE =
-  'Hello {{customer_name}},\n\nYour personal space with {{company_name}} is ready.\n\nYou can use your private link to view your relationship updates and relevant information:\n\n{{relationship_space_url}}\n\nPlease save this link for future reference.';
+  'Hello {{customer_name}},\n\nWelcome to {{company_name}}.\n\nYour personal customer portal is ready.\n\nYou can access your projects, bookings, documents and updates using the secure link below:\n\n{{customer_portal_url}}\n\nThank you,\n{{company_name}}';
 
 function computeClientSmsMetrics(text: string): { chars: number; segments: number; encoding: string } {
   const isGsm = /^[\r\n @£$¥èéùìòÇØøÅåΔ_ΦΓΛΩΠΨΣΘΞÆæßÉ!"#¤%&'()*+,\-./0-9:;<=>?¡A-ZÄÖÑÜ§¿a-zäöñüà^{}\\[~\]|€]*$/.test(text);
@@ -104,7 +105,14 @@ export const UniversalCommunicationCenter: React.FC<UniversalCommunicationCenter
   const [segmentId, setSegmentId] = useState('');
   const [segments, setSegments] = useState<any[]>([]);
   const [targetProjectId, setTargetProjectId] = useState('');
+  const [targetBookingId, setTargetBookingId] = useState('');
   const [targetLocation, setTargetLocation] = useState('');
+  const [excludedIdsText, setExcludedIdsText] = useState('');
+  const [batchSize, setBatchSize] = useState(100);
+  const [concurrency, setConcurrency] = useState(4);
+  const [selectedTemplateId, setSelectedTemplateId] = useState('');
+  const [savedTemplates, setSavedTemplates] = useState<any[]>([]);
+  const [waProviderStatus, setWaProviderStatus] = useState<any | null>(null);
   const [subjectTemplate, setSubjectTemplate] = useState('Your personal space with {{company_name}} is ready');
   const [bodyTemplate, setBodyTemplate] = useState(DEFAULT_BODY_TEMPLATE);
   const [allowLocalPreview, setAllowLocalPreview] = useState(false);
@@ -141,12 +149,24 @@ export const UniversalCommunicationCenter: React.FC<UniversalCommunicationCenter
       .listCustomerSegments()
       .then(res => setSegments(res.segments || []))
       .catch(() => setSegments([]));
+    api
+      .getWhatsAppProviderStatus()
+      .then(res => setWaProviderStatus(res.providerStatus || null))
+      .catch(() => setWaProviderStatus(null));
+    api
+      .listCommunicationTemplates()
+      .then(res => setSavedTemplates(res.templates || []))
+      .catch(() => setSavedTemplates([]));
   }, [organizationId]);
 
   const buildRequestPayload = (overrideChannel?: CommChannel) => {
     const ch = overrideChannel || channel;
     const mode: DeliveryMode =
       ch === 'WHATSAPP_MESSENGER' ? 'MANUAL_ASSISTED' : ch === 'WHATSAPP_CLOUD_API' ? 'AUTOMATED_PROVIDER' : deliveryMode;
+    const excludeCustomerIds = excludedIdsText
+      .split(/[\s,]+/)
+      .map(s => s.trim())
+      .filter(Boolean);
     return {
       name: batchName.trim() || 'Relationship Space Distribution',
       channel: ch,
@@ -154,12 +174,17 @@ export const UniversalCommunicationCenter: React.FC<UniversalCommunicationCenter
       purpose,
       subjectTemplate: ch === 'EMAIL' ? subjectTemplate.trim() : null,
       bodyTemplate: bodyTemplate.trim(),
+      templateId: selectedTemplateId || null,
       customerIds: preselectedCustomerIds.length > 0 ? preselectedCustomerIds : undefined,
+      excludeCustomerIds: excludeCustomerIds.length > 0 ? excludeCustomerIds : undefined,
       segmentId: preselectedCustomerIds.length === 0 && audienceRule === 'SAVED_SEGMENT' ? segmentId || null : null,
       audienceRule: preselectedCustomerIds.length > 0 || audienceRule === 'SAVED_SEGMENT' ? undefined : audienceRule,
       targetProjectId: audienceRule === 'PROJECT_INTEREST' ? targetProjectId || null : null,
+      targetBookingId: targetBookingId.trim() || null,
       targetLocation: audienceRule === 'LOCATION' ? targetLocation.trim() || null : null,
       requirePublicUrl: !allowLocalPreview,
+      batchSize,
+      concurrency,
     };
   };
 
@@ -440,6 +465,32 @@ export const UniversalCommunicationCenter: React.FC<UniversalCommunicationCenter
           </div>
         )}
 
+        {waProviderStatus && (
+          <div
+            style={{
+              padding: '0.6rem 0.85rem',
+              borderRadius: 8,
+              background: waProviderStatus.automatedDeliveryAvailable ? 'rgba(16,185,129,0.1)' : 'rgba(251,191,36,0.1)',
+              border: waProviderStatus.automatedDeliveryAvailable ? '1px solid rgba(16,185,129,0.35)' : '1px solid rgba(251,191,36,0.35)',
+              color: waProviderStatus.automatedDeliveryAvailable ? '#6ee7b7' : '#fde68a',
+              fontSize: '0.78rem',
+              display: 'flex',
+              justifyContent: 'space-between',
+              alignItems: 'center',
+              flexWrap: 'wrap',
+              gap: '0.5rem',
+            }}
+          >
+            <div>
+              <strong>WhatsApp Mode: {waProviderStatus.label}</strong>
+              {!waProviderStatus.automatedDeliveryAvailable && (
+                <span> — Prepared messages &amp; CSV exports are strictly labeled MANUAL DELIVERY and are never marked sent automatically.</span>
+              )}
+            </div>
+            <span style={{ fontSize: '0.72rem', opacity: 0.9 }}>{waProviderStatus.displayName}</span>
+          </div>
+        )}
+
         {/* Channel Selector */}
         <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(180px, 1fr))', gap: '0.55rem' }}>
           {[
@@ -515,6 +566,62 @@ export const UniversalCommunicationCenter: React.FC<UniversalCommunicationCenter
           {preselectedCustomerIds.length === 0 && audienceRule === 'LOCATION' && (
             <input type="text" value={targetLocation} onChange={e => setTargetLocation(e.target.value)} placeholder="City / Location…" />
           )}
+          <select
+            value={selectedTemplateId}
+            onChange={e => {
+              const id = e.target.value;
+              setSelectedTemplateId(id);
+              const found = savedTemplates.find(t => t.id === id);
+              if (found) {
+                setBodyTemplate(found.body_template || bodyTemplate);
+                if (found.subject_template) setSubjectTemplate(found.subject_template);
+              }
+            }}
+            aria-label="Select saved template"
+          >
+            <option value="">Custom Message (or Pick Template)…</option>
+            {savedTemplates.map(t => (
+              <option key={t.id} value={t.id}>
+                {t.name} [{t.template_scope === 'WHATSAPP_PROVIDER_TEMPLATE' ? `WA Provider: ${t.approval_status}` : 'Internal CRM'}]
+              </option>
+            ))}
+          </select>
+          <input
+            type="text"
+            value={targetBookingId}
+            onChange={e => setTargetBookingId(e.target.value)}
+            placeholder="Optional Booking / Plot Ref Filter"
+          />
+          <input
+            type="text"
+            value={excludedIdsText}
+            onChange={e => setExcludedIdsText(e.target.value)}
+            placeholder="Exclude Customer IDs (comma-separated)"
+          />
+          <div style={{ display: 'flex', gap: '0.4rem', alignItems: 'center' }}>
+            <label style={{ fontSize: '0.72rem', color: '#94a3b8', display: 'flex', alignItems: 'center', gap: 4 }}>
+              Batch:
+              <input
+                type="number"
+                min={25}
+                max={250}
+                value={batchSize}
+                onChange={e => setBatchSize(Math.max(25, Math.min(250, Number(e.target.value) || 100)))}
+                style={{ width: 64 }}
+              />
+            </label>
+            <label style={{ fontSize: '0.72rem', color: '#94a3b8', display: 'flex', alignItems: 'center', gap: 4 }}>
+              Concurrency:
+              <input
+                type="number"
+                min={1}
+                max={10}
+                value={concurrency}
+                onChange={e => setConcurrency(Math.max(1, Math.min(10, Number(e.target.value) || 4)))}
+                style={{ width: 52 }}
+              />
+            </label>
+          </div>
         </div>
 
         {channel === 'EMAIL' && (
@@ -533,7 +640,7 @@ export const UniversalCommunicationCenter: React.FC<UniversalCommunicationCenter
                 '{{customer_name}}',
                 '{{company_name}}',
                 '{{project_name}}',
-                '{{relationship_space_url}}',
+                '{{customer_portal_url}}',
                 '{{booking_reference}}',
               ].map(v => (
                 <button key={v} type="button" className="btn btn-secondary btn-sm" style={{ fontSize: '0.7rem', padding: '0.2rem 0.45rem' }} onClick={() => insertVariable(v)}>
@@ -680,6 +787,48 @@ export const UniversalCommunicationCenter: React.FC<UniversalCommunicationCenter
                   {activeBatchDetail.batch.status === 'PAUSED' ? <><Play size={12} /> Resume Batch</> : <><Pause size={12} /> Pause Batch</>}
                 </button>
               )}
+              <button
+                type="button"
+                className="btn btn-secondary btn-sm"
+                disabled={working}
+                onClick={async () => {
+                  try {
+                    const { csv, filename } = await api.exportCommunicationBatchCsv(activeBatchDetail.batch.id);
+                    const blob = new Blob([csv], { type: 'text/csv;charset=utf-8;' });
+                    const url = URL.createObjectURL(blob);
+                    const a = document.createElement('a');
+                    a.href = url;
+                    a.download = filename;
+                    document.body.appendChild(a);
+                    a.click();
+                    a.remove();
+                    URL.revokeObjectURL(url);
+                    setNotice(`Exported ${filename} (formula-safe CSV; prepared messages are NOT marked sent).`);
+                  } catch (err: any) {
+                    setError(err?.message || 'Unable to export CSV.');
+                  }
+                }}
+              >
+                Export Safe CSV
+              </button>
+              {(activeMetrics.failed || 0) > 0 && (
+                <button
+                  type="button"
+                  className="btn btn-secondary btn-sm"
+                  disabled={working}
+                  onClick={async () => {
+                    try {
+                      const res = await api.retryFailedCommunicationBatch(activeBatchDetail.batch.id);
+                      setNotice(`Requeued ${res.requeuedCount} failed recipient(s).`);
+                      await openBatch(activeBatchDetail.batch.id);
+                    } catch (err: any) {
+                      setError(err?.message || 'Unable to retry failed items.');
+                    }
+                  }}
+                >
+                  <RefreshCw size={12} /> Retry Failed
+                </button>
+              )}
               <button type="button" className="btn btn-secondary btn-sm" onClick={() => void openBatch(activeBatchDetail.batch.id)}>
                 <RefreshCw size={12} /> Refresh
               </button>
@@ -695,11 +844,12 @@ export const UniversalCommunicationCenter: React.FC<UniversalCommunicationCenter
               { label: 'Total', val: activeMetrics.totalRecipients, color: '#fff' },
               { label: 'Eligible', val: activeMetrics.eligible, color: '#38bdf8' },
               { label: 'Excluded', val: activeMetrics.excluded, color: '#94a3b8' },
-              { label: 'Processed', val: activeMetrics.processed, color: '#e2e8f0' },
+              { label: 'Queued / Retrying', val: `${activeMetrics.queued ?? 0} / ${activeMetrics.retrying ?? 0}`, color: '#fbbf24' },
+              { label: 'Batch Progress', val: activeMetrics.totalBatches ? `${activeMetrics.currentBatch}/${activeMetrics.totalBatches} (${activeMetrics.completionPercent ?? 0}%)` : `${activeMetrics.completionPercent ?? 0}%`, color: '#e2e8f0' },
               { label: 'Composer Opened', val: activeMetrics.composerOpened, color: '#fbbf24' },
               { label: 'Manually Confirmed', val: activeMetrics.manuallyConfirmed, color: '#34d399' },
               { label: 'Provider Accepted', val: activeMetrics.providerAccepted, color: '#38bdf8' },
-              { label: 'Delivered', val: activeMetrics.delivered, color: '#22c55e' },
+              { label: 'Delivered / Read', val: `${activeMetrics.delivered} / ${activeMetrics.read ?? 0}`, color: '#22c55e' },
               { label: 'Failed', val: activeMetrics.failed, color: '#f87171' },
               { label: 'Skipped', val: activeMetrics.skipped, color: '#cbd5e1' },
             ].map(m => (

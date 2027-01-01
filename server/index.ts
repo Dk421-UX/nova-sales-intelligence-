@@ -52,6 +52,7 @@ import { resolveSafeFilePath } from './services/storage/fileSecurity.ts';
 import { createCorsMiddleware } from './utils/corsPolicy.ts';
 import {
   classifyOperationalError,
+  getAuthObservabilitySnapshot,
   getHttpObservabilitySnapshot,
   logOperationalEvent,
   recordHttpRequestMetric,
@@ -304,6 +305,7 @@ app.get(['/api/health', '/health'], async (req, res) => {
       },
       connectRealtime: getConnectRealtimeStats(),
       httpMetrics: getHttpObservabilitySnapshot(),
+      authMetrics: getAuthObservabilitySnapshot(),
       requestId: (req as any).requestId || null,
     });
   } catch (err: any) {

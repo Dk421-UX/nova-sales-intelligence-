@@ -41,8 +41,22 @@ const UniversalCommunicationCenter = lazy(() =>
 const CampaignWizardPanel = lazy(() =>
   import('./CampaignWizardPanel.tsx').then(m => ({ default: m.CampaignWizardPanel }))
 );
+const CommunicationsWorkspace = lazy(() =>
+  import('./CommunicationsWorkspace.tsx').then(m => ({ default: m.CommunicationsWorkspace }))
+);
 
-export type CampaignsHubTab = 'OVERVIEW' | 'WIZARD' | 'COMM_CENTER' | 'UPDATES' | 'STUDIO' | 'AUDIENCE' | 'APPROVALS' | 'DELIVERY' | 'PERFORMANCE';
+export type CampaignsHubTab =
+  | 'OVERVIEW'
+  | 'UPDATES'
+  | 'COMM_CENTER'
+  | 'TEMPLATES'
+  | 'WIZARD'
+  | 'STUDIO'
+  | 'AUDIENCE'
+  | 'PREFERENCES'
+  | 'APPROVALS'
+  | 'DELIVERY'
+  | 'PERFORMANCE';
 
 interface CampaignsHubWorkspaceProps {
   organizationId: string;
@@ -168,17 +182,19 @@ export const CampaignsHubWorkspace: React.FC<CampaignsHubWorkspaceProps> = ({
 
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: '1rem', minWidth: 0, width: '100%' }}>
-      {/* Unified Campaigns Navigation */}
-      <div className="viyaan-subtabs" role="tablist" aria-label="Campaigns Workspace Sections">
+      {/* Unified Communication Centre Navigation */}
+      <div className="viyaan-subtabs" role="tablist" aria-label="Unified Communication Centre Sections">
         {[
-          { key: 'OVERVIEW' as CampaignsHubTab, label: 'Campaign Overview', icon: LayoutDashboard },
-          { key: 'WIZARD' as CampaignsHubTab, label: 'Guided Campaign Wizard', icon: Sparkles },
-          { key: 'COMM_CENTER' as CampaignsHubTab, label: 'Communication Center', icon: Megaphone },
-          { key: 'UPDATES' as CampaignsHubTab, label: 'Customer Updates', icon: Sparkles },
-          { key: 'STUDIO' as CampaignsHubTab, label: 'Campaign Studio', icon: Megaphone },
+          { key: 'OVERVIEW' as CampaignsHubTab, label: 'Overview', icon: LayoutDashboard },
+          { key: 'UPDATES' as CampaignsHubTab, label: 'Send Update', icon: Sparkles },
+          { key: 'COMM_CENTER' as CampaignsHubTab, label: 'WhatsApp Campaigns', icon: Megaphone },
+          { key: 'TEMPLATES' as CampaignsHubTab, label: 'Templates', icon: ClipboardCheck },
+          { key: 'DELIVERY' as CampaignsHubTab, label: 'Delivery Reports', icon: Activity },
+          { key: 'PREFERENCES' as CampaignsHubTab, label: 'Preferences & Suppressions', icon: ShieldCheck },
+          { key: 'WIZARD' as CampaignsHubTab, label: 'Guided Wizard', icon: Sparkles },
+          { key: 'STUDIO' as CampaignsHubTab, label: 'Campaign History', icon: Megaphone },
           { key: 'AUDIENCE' as CampaignsHubTab, label: 'Audience', icon: Users },
           { key: 'APPROVALS' as CampaignsHubTab, label: 'Approvals', icon: ClipboardCheck },
-          { key: 'DELIVERY' as CampaignsHubTab, label: 'Delivery & Activity', icon: Activity },
           { key: 'PERFORMANCE' as CampaignsHubTab, label: 'Performance', icon: BarChart3 },
         ].map(t => {
           const Icon = t.icon;
@@ -364,8 +380,34 @@ export const CampaignsHubWorkspace: React.FC<CampaignsHubWorkspaceProps> = ({
 
       {/* ==================== TAB: CUSTOMER UPDATES PUBLISHER ==================== */}
       {tab === 'UPDATES' && (
-        <LazyBoundary label="Customer Updates">
+        <LazyBoundary label="Send Update">
           <BusinessUpdatesPublisherPanel key={`ch-upd-${organizationId}`} organizationId={organizationId} projects={projects} />
+        </LazyBoundary>
+      )}
+
+      {/* ==================== TAB: REUSABLE TEMPLATES ==================== */}
+      {tab === 'TEMPLATES' && (
+        <LazyBoundary label="Templates">
+          <CommunicationsWorkspace
+            key={`ch-tpl-${organizationId}`}
+            organizationId={organizationId}
+            projects={projects}
+            initialSubTab="TEMPLATES"
+            isAdmin={isAdmin}
+          />
+        </LazyBoundary>
+      )}
+
+      {/* ==================== TAB: CUSTOMER PREFERENCES & SUPPRESSIONS ==================== */}
+      {tab === 'PREFERENCES' && (
+        <LazyBoundary label="Preferences & Suppressions">
+          <CommunicationsWorkspace
+            key={`ch-pref-${organizationId}`}
+            organizationId={organizationId}
+            projects={projects}
+            initialSubTab="CONSENTS"
+            isAdmin={isAdmin}
+          />
         </LazyBoundary>
       )}
 

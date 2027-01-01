@@ -32,14 +32,23 @@ const positiveInt = (value: string | undefined, fallback: number) => {
   const parsed = Number.parseInt(value || '', 10);
   return Number.isInteger(parsed) && parsed > 0 ? parsed : fallback;
 };
-const parseTrustProxyHops = (value: string | undefined): number => {
-  const raw = String(value || '').trim().toLowerCase();
-  if (!raw || raw === 'false' || raw === '0') return 0;
+export const parseTrustProxyHops = (value: string | undefined, isProduction = false): number => {
+  const raw = String(value ?? '').trim().toLowerCase();
+  if (!raw) {
+    // Behind Render / Vercel reverse proxies in production, defaulting to 1 trusted hop
+    // ensures Express req.ip resolves the real client IP instead of collapsing all users
+    // onto the reverse proxy's internal IP (which triggers global HTTP 429s).
+    return isProduction ? 1 : 0;
+  }
+  if (raw === 'false' || raw === '0') return 0;
   if (raw === 'true') return 1;
   const parsed = Number.parseInt(raw, 10);
   return Number.isInteger(parsed) && parsed > 0 ? Math.min(parsed, 5) : 0;
 };
-const trustProxyHops = parseTrustProxyHops(process.env.TRUST_PROXY);
+const trustProxyHops = parseTrustProxyHops(
+  process.env.TRUST_PROXY !== undefined ? process.env.TRUST_PROXY : process.env.TRUST_PROXY_HOPS,
+  nodeEnv === 'production'
+);
 
 export const config = {
   port: parseInt(process.env.PORT || '3001', 10),

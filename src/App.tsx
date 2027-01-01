@@ -1,6 +1,7 @@
 import React, { useState, useEffect, useCallback, lazy } from 'react';
 import { Project } from './types/models.ts';
 import { api } from './services/api.ts';
+import { AUTH_SESSION_EXPIRED_EVENT } from './services/authRefresh.ts';
 import { Header, Footer } from './components/Header.tsx';
 import { LazyBoundary } from './components/CRM/LazyBoundary.tsx';
 import {
@@ -93,7 +94,22 @@ export const App: React.FC = () => {
       setRoute(parsed);
     };
     window.addEventListener('popstate', handlePopState);
-    return () => window.removeEventListener('popstate', handlePopState);
+    const handleSessionExpired = () => {
+      api.clearWorkspaceState();
+      setRoute(prev => {
+        if (prev.view === 'crm' || prev.view === 'workspaces') {
+          const loginRoute: ParsedAppRoute = { view: 'auth', authMode: 'login' };
+          navigateToRoute(loginRoute, true);
+          return loginRoute;
+        }
+        return prev;
+      });
+    };
+    window.addEventListener(AUTH_SESSION_EXPIRED_EVENT, handleSessionExpired);
+    return () => {
+      window.removeEventListener('popstate', handlePopState);
+      window.removeEventListener(AUTH_SESSION_EXPIRED_EVENT, handleSessionExpired);
+    };
   }, []);
 
   const loadPublicProjects = useCallback(async () => {

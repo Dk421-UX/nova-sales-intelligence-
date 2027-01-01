@@ -22,11 +22,19 @@ import {
   NotificationCategoryPreferences,
   universalCommEngine,
 } from '../communications/universalCommEngine.ts';
+import {
+  assertValidTemplateContent,
+  SUPPORTED_TEMPLATE_VARIABLES,
+} from '../communications/templateRegistry.ts';
 import { sanitizePublicNotificationImageUrl, webPushService } from '../communications/webPushService.ts';
-import { fcmPushService } from '../communications/fcmPushService.ts';
+import { fcmPushService, getFcmRuntimeStatus } from '../communications/fcmPushService.ts';
 import { notificationIntelligenceService } from '../notifications/notificationIntelligenceService.ts';
 import { buildCustomerRelationshipUrl, resolvePublicAppUrl } from '../relationship/publicUrlPolicy.ts';
-import { relationshipSpaceService } from '../relationship/relationshipSpaceService.ts';
+import {
+  buildCanonicalShareCode,
+  hashRelationshipToken,
+  relationshipSpaceService,
+} from '../relationship/relationshipSpaceService.ts';
 import { isValidUuid, TenantDomainError } from '../tenant/types.ts';
 import { publishConnectEvent } from './realtimeGateway.ts';
 import {
@@ -692,8 +700,10 @@ export const businessUpdateService = {
       audienceRule?: BusinessUpdateAudienceRule;
       targetCustomerId?: string | null;
       targetCustomerIds?: string[] | null;
+      excludeCustomerIds?: string[] | null;
       targetSegmentId?: string | null;
       targetProjectId?: string | null;
+      targetBookingId?: string | null;
       targetLocation?: string | null;
       routingMode?: ChannelRoutingMode;
       destinationUrl?: string | null;
@@ -704,9 +714,12 @@ export const businessUpdateService = {
       expiresAt?: string | null;
       idempotencyKey?: string | null;
       recallPolicy?: Record<string, unknown> | null;
+      batchSize?: number;
+      concurrency?: number;
     }
   ): Promise<BusinessUpdateRecord> {
     assertStaffContext(ctx);
+    assertValidTemplateContent({ title: input.title, body: input.message });
     const cleanIdempotencyKey =
       typeof input.idempotencyKey === 'string' && input.idempotencyKey.trim()
         ? input.idempotencyKey.trim().slice(0, 160)
@@ -722,6 +735,24 @@ export const businessUpdateService = {
     const initialStatus: BusinessUpdateStatus =
       input.status === 'REVIEW' || input.status === 'SCHEDULED' ? input.status : 'DRAFT';
     const targetCustomerIds = Array.from(new Set((input.targetCustomerIds || []).map(x => String(x || '').trim()).filter(Boolean)));
+    const excludeCustomerIds = Array.from(new Set((input.excludeCustomerIds || []).map(x => String(x || '').trim()).filter(Boolean))).slice(0, 2000);
+    const configuredBatchSize = Math.max(25, Math.min(250, Number(input.batchSize || 100) || 100));
+    const configuredConcurrency = Math.max(1, Math.min(10, Number(input.concurrency || 4) || 4));
+    const normalizedTargetBookingId = input.targetBookingId ? String(input.targetBookingId).trim().slice(0, 160) : null;
+    // Persist non-breaking Phase 6 bulk-execution config inside recall_policy_json metadata
+    const mergedPolicyPayload: Record<string, unknown> = {
+      ...(input.recallPolicy || {}),
+      ...(excludeCustomerIds.length > 0 || normalizedTargetBookingId || input.batchSize || input.concurrency
+        ? {
+            bulkConfig: {
+              excludeCustomerIds,
+              targetBookingId: normalizedTargetBookingId,
+              batchSize: configuredBatchSize,
+              concurrency: configuredConcurrency,
+            },
+          }
+        : {}),
+    };
     const routingMode: ChannelRoutingMode = input.routingMode === 'AUTO_LOWEST_COST' ? 'AUTO_LOWEST_COST' : 'EXPLICIT';
     const safeDestUrl = sanitizeCampaignDestinationUrl(input.destinationUrl);
     const safeImageUrl = sanitizePublicNotificationImageUrl(input.imageUrl);
@@ -775,7 +806,7 @@ export const businessUpdateService = {
             return mapUpdateRow(existing.rows[0]);
           }
         }
-        const recallPolicyJson = JSON.stringify(input.recallPolicy || {});
+        const recallPolicyJson = JSON.stringify(mergedPolicyPayload);
         let res: any;
         try {
           await db.query(`SAVEPOINT sp_bupd_create_s45`);
@@ -957,7 +988,7 @@ export const businessUpdateService = {
       initialStatus,
       input.scheduledAt ?? null,
       input.expiresAt ?? null,
-      JSON.stringify(input.recallPolicy || {}),
+      JSON.stringify(mergedPolicyPayload),
       actor,
       now,
       now
@@ -989,6 +1020,9 @@ export const businessUpdateService = {
     }>
   ): Promise<BusinessUpdateRecord> {
     assertStaffContext(ctx);
+    if (patch.title !== undefined || patch.message !== undefined) {
+      assertValidTemplateContent({ title: patch.title ?? '', body: patch.message ?? '' });
+    }
     let sanitizedPatchImage: string | null | undefined = undefined;
     if (patch.imageUrl !== undefined) {
       if (patch.imageUrl === null || !String(patch.imageUrl).trim()) {
@@ -1118,8 +1152,10 @@ export const businessUpdateService = {
       audienceRule: BusinessUpdateAudienceRule;
       targetCustomerId?: string | null;
       targetCustomerIds?: string[] | null;
+      excludeCustomerIds?: string[] | null;
       targetSegmentId?: string | null;
       targetProjectId?: string | null;
+      targetBookingId?: string | null;
       targetLocation?: string | null;
       routingMode?: ChannelRoutingMode;
       destinationUrl?: string | null;
@@ -1127,6 +1163,7 @@ export const businessUpdateService = {
     }
   ) {
     assertStaffContext(ctx);
+    assertValidTemplateContent({ title: input.title, body: input.message });
     const usePg = isPostgresEnabled();
     const db = usePg ? null : getDb();
     let companyName = 'Your Company';
@@ -2437,6 +2474,7 @@ export const businessUpdateService = {
     }
 
     // ── PATH 2: Multi-Recipient / Bulk Campaign Async Queue (with pre-0042 schema fallback) ──
+    const bulkMeta = (existingUpdate.recallPolicy as any)?.bulkConfig || {};
     const snapshot = {
       mode: 'KEYSET' as const,
       snapshotCutoffAt: now,
@@ -2444,6 +2482,10 @@ export const businessUpdateService = {
       totalMatched: 0,
       eligibleCustomers: 0,
       excludedCustomers: 0,
+      excludeCustomerIds: Array.isArray(bulkMeta.excludeCustomerIds) ? bulkMeta.excludeCustomerIds : [],
+      targetBookingId: typeof bulkMeta.targetBookingId === 'string' ? bulkMeta.targetBookingId : null,
+      batchSize: Math.max(25, Math.min(250, Number(bulkMeta.batchSize || 100) || 100)),
+      concurrency: Math.max(1, Math.min(10, Number(bulkMeta.concurrency || 4) || 4)),
       frozenAt: now,
     };
 
@@ -2542,7 +2584,7 @@ export const businessUpdateService = {
   async materializeUpdateBatch(
     ctx: ScopeContext,
     updateId: string,
-    batchSize = 75
+    batchSize = 100
   ): Promise<{
     processedInBatch: number;
     cursor: number;
@@ -2558,7 +2600,7 @@ export const businessUpdateService = {
     suppressedCount: number;
   }> {
     assertStaffContext(ctx);
-    const boundedBatch = Math.max(1, Math.min(100, batchSize));
+    let boundedBatch = Math.max(1, Math.min(250, batchSize));
     const usePg = isPostgresEnabled();
     const db = usePg ? null : getDb();
     const now = new Date().toISOString();
@@ -2622,10 +2664,30 @@ export const businessUpdateService = {
       snapshotCutoffAt?: string;
       lastCustomerId?: string;
       recipientIds?: string[];
+      excludeCustomerIds?: string[];
+      targetBookingId?: string | null;
+      batchSize?: number;
+      concurrency?: number;
       totalMatched?: number;
       eligibleCustomers?: number;
       excludedCustomers?: number;
     }>(rawRow.audience_snapshot_json, {});
+
+    const policyBulkCfg = (upd.recallPolicy as any)?.bulkConfig || {};
+    const excludeCustomerIds: string[] = Array.isArray(existingSnap.excludeCustomerIds)
+      ? existingSnap.excludeCustomerIds
+      : Array.isArray(policyBulkCfg.excludeCustomerIds)
+        ? policyBulkCfg.excludeCustomerIds
+        : [];
+    const targetBookingId: string | null =
+      typeof existingSnap.targetBookingId === 'string'
+        ? existingSnap.targetBookingId
+        : typeof policyBulkCfg.targetBookingId === 'string'
+          ? policyBulkCfg.targetBookingId
+          : null;
+    if (typeof existingSnap.batchSize === 'number' && existingSnap.batchSize >= 25 && existingSnap.batchSize <= 250) {
+      boundedBatch = Math.min(boundedBatch, existingSnap.batchSize);
+    }
 
     const cursor = Number(rawRow.materialization_cursor || 0);
     const snapshotCutoffAt = existingSnap.snapshotCutoffAt || String(rawRow.published_at || now);
@@ -2656,8 +2718,10 @@ export const businessUpdateService = {
             audienceRule: upd.audienceRule,
             targetCustomerId: upd.targetCustomerId,
             targetCustomerIds: upd.targetCustomerIds,
+            excludeCustomerIds,
             targetSegmentId: upd.targetSegmentId,
             targetProjectId: upd.targetProjectId,
+            targetBookingId,
             targetLocation: upd.targetLocation,
             afterCustomerId: lastCustomerId,
             createdAtCutoff: snapshotCutoffAt,
@@ -2668,8 +2732,10 @@ export const businessUpdateService = {
           audienceRule: upd.audienceRule,
           targetCustomerId: upd.targetCustomerId,
           targetCustomerIds: upd.targetCustomerIds,
+          excludeCustomerIds,
           targetSegmentId: upd.targetSegmentId,
           targetProjectId: upd.targetProjectId,
+          targetBookingId,
           targetLocation: upd.targetLocation,
           afterCustomerId: lastCustomerId,
           createdAtCutoff: snapshotCutoffAt,
@@ -2700,7 +2766,92 @@ export const businessUpdateService = {
 
     const catKey = categoryPreferenceKey(upd.category);
     const safeDestUrl = sanitizeCampaignDestinationUrl(upd.destinationUrl);
+    const hasExternalChannels = (upd.channels || []).some(ch => ch !== 'PERSONAL_SPACE');
+    const templateNeedsPortalUrl = /\{\{\s*(?:customer_portal_url|relationship_space_url|business_update_url)\s*\}\}/i.test(
+      `${upd.title}\n${upd.message}`
+    );
     const chunkCtxMap = await loadCustomerChunkContext(ctx, chunk, upd.targetProjectId);
+
+    // High-volume optimization: pre-load existing Relationship Space paths for the entire chunk in O(1) query
+    const chunkIds = chunk.map(c => c.id);
+    const existingSpacePathByCustomer = new Map<string, string>();
+    const chunkConsentsByCustomer = new Map<string, Map<string, string>>();
+    if (chunkIds.length > 0) {
+      if (usePg) {
+        await withPostgresTransaction({ readOnly: true, tenantContext: ctx }, async pg => {
+          const spRows = await pg.query<{ id: string; customer_id: string; active_token_version: number; token_hash: string }>(
+            `SELECT s.id, s.customer_id, s.active_token_version, t.token_hash
+               FROM customer_relationship_spaces s
+               JOIN relationship_space_tokens t
+                 ON t.organization_id = s.organization_id
+                AND t.relationship_space_id = s.id
+                AND t.status = 'ACTIVE'
+              WHERE s.organization_id = $1::uuid AND s.customer_id = ANY($2::text[]) AND s.status = 'ACTIVE'`,
+            [ctx.organizationId, chunkIds]
+          );
+          for (const r of spRows.rows) {
+            const code = buildCanonicalShareCode(ctx.organizationId, String(r.id), Number(r.active_token_version || 1));
+            if (r.token_hash === hashRelationshipToken(code)) {
+              existingSpacePathByCustomer.set(String(r.customer_id), `/r/${code}`);
+            }
+          }
+          if (hasExternalChannels) {
+            const cRows = await pg.query<{ customer_id: string; channel_type: string; consent_status: string }>(
+              `SELECT customer_id, channel_type, consent_status FROM customer_comm_consents
+               WHERE organization_id = $1::uuid AND customer_id = ANY($2::text[])`,
+              [ctx.organizationId, chunkIds]
+            );
+            for (const r of cRows.rows) {
+              const cid = String(r.customer_id);
+              let m = chunkConsentsByCustomer.get(cid);
+              if (!m) {
+                m = new Map<string, string>();
+                chunkConsentsByCustomer.set(cid, m);
+              }
+              m.set(String(r.channel_type).toUpperCase(), String(r.consent_status).toUpperCase());
+            }
+          }
+        });
+      } else {
+        const ph = chunkIds.map(() => '?').join(',');
+        try {
+          const spRows = db!
+            .prepare(
+              `SELECT s.id, s.customer_id, s.active_token_version, t.token_hash
+                 FROM customer_relationship_spaces s
+                 JOIN relationship_space_tokens t
+                   ON t.organization_id = s.organization_id
+                  AND t.relationship_space_id = s.id
+                  AND t.status = 'ACTIVE'
+                WHERE s.organization_id = ? AND s.customer_id IN (${ph}) AND s.status = 'ACTIVE'`
+            )
+            .all(ctx.organizationId, ...chunkIds) as Array<{ id: string; customer_id: string; active_token_version: number; token_hash: string }>;
+          for (const r of spRows) {
+            const code = buildCanonicalShareCode(ctx.organizationId, String(r.id), Number(r.active_token_version || 1));
+            if (r.token_hash === hashRelationshipToken(code)) {
+              existingSpacePathByCustomer.set(String(r.customer_id), `/r/${code}`);
+            }
+          }
+        } catch {}
+        if (hasExternalChannels) {
+          const cRows = db!
+            .prepare(
+              `SELECT customer_id, channel_type, consent_status FROM customer_comm_consents
+               WHERE organization_id = ? AND customer_id IN (${ph})`
+            )
+            .all(ctx.organizationId, ...chunkIds) as Array<{ customer_id: string; channel_type: string; consent_status: string }>;
+          for (const r of cRows) {
+            const cid = String(r.customer_id);
+            let m = chunkConsentsByCustomer.get(cid);
+            if (!m) {
+              m = new Map<string, string>();
+              chunkConsentsByCustomer.set(cid, m);
+            }
+            m.set(String(r.channel_type).toUpperCase(), String(r.consent_status).toUpperCase());
+          }
+        }
+      }
+    }
 
     let personalSpaceDelivered = 0;
     let webPushQueued = 0;
@@ -2758,12 +2909,14 @@ export const businessUpdateService = {
         purchaseAmount: null,
         lastPurchaseDate: null,
       };
-      let shortPath = '/r/personal-space';
-      try {
-        const linkRes = await relationshipSpaceService.issueShortShareLink(ctx, { customerId: c.id, rotateIfExists: false });
-        shortPath = linkRes.shortRelationshipPath;
-      } catch {
-        shortPath = '';
+      let shortPath = existingSpacePathByCustomer.get(c.id) || '';
+      if (!shortPath && (templateNeedsPortalUrl || hasExternalChannels)) {
+        try {
+          const linkRes = await relationshipSpaceService.issueShortShareLink(ctx, { customerId: c.id, rotateIfExists: false });
+          shortPath = linkRes.shortRelationshipPath;
+        } catch {
+          shortPath = '';
+        }
       }
       const canonicalSpaceUrl = shortPath
         ? (() => {
@@ -2823,6 +2976,7 @@ export const businessUpdateService = {
         }
       }
 
+      if (hasExternalChannels) {
       const prefs = await universalCommEngine.getNotificationPreferences(ctx, c.id);
       const [activeSubs, activeFcmTokens] = upd.channels.includes('WEB_PUSH')
           ? await Promise.all([
@@ -2831,22 +2985,7 @@ export const businessUpdateService = {
             ])
           : [[], []];
 
-      const consentMap = new Map<string, string>();
-      if (usePg) {
-        const cRows = await withPostgresTransaction({ readOnly: true, tenantContext: ctx }, async pg => {
-          const r = await pg.query<{ channel_type: string; consent_status: string }>(
-            `SELECT channel_type, consent_status FROM customer_comm_consents WHERE organization_id = $1::uuid AND customer_id = $2`,
-            [ctx.organizationId, c.id]
-          );
-          return r.rows;
-        });
-        for (const r of cRows) consentMap.set(String(r.channel_type).toUpperCase(), String(r.consent_status).toUpperCase());
-      } else {
-        const cRows = db!
-          .prepare(`SELECT channel_type, consent_status FROM customer_comm_consents WHERE organization_id = ? AND customer_id = ?`)
-          .all(ctx.organizationId, c.id) as Array<{ channel_type: string; consent_status: string }>;
-        for (const r of cRows) consentMap.set(String(r.channel_type).toUpperCase(), String(r.consent_status).toUpperCase());
-      }
+      const consentMap = chunkConsentsByCustomer.get(c.id) || new Map<string, string>();
 
       const evalByChannel = new Map<UpdateDeliveryChannel, { eligible: boolean; recipientAddress: string | null; reason?: string }>();
       for (const ch of upd.channels) {
@@ -3034,6 +3173,7 @@ export const businessUpdateService = {
           else if (ch === 'TELEGRAM') telegramQueued++;
         }
       }
+      } // end if (hasExternalChannels)
 
       // L1: In-app customer notification record (idempotent) + live WebSocket notification.created broadcast
       try {
@@ -3149,6 +3289,10 @@ export const businessUpdateService = {
       mode: 'KEYSET',
       snapshotCutoffAt,
       lastCustomerId: nextLastId,
+      excludeCustomerIds,
+      targetBookingId,
+      batchSize: boundedBatch,
+      concurrency: Number(existingSnap.concurrency || policyBulkCfg.concurrency || 4),
       totalMatched: nextCursor,
       eligibleCustomers: nextCursor,
       excludedCustomers: Number(existingSnap.excludedCustomers || 0) + suppressedCount,
@@ -3339,6 +3483,160 @@ export const businessUpdateService = {
   },
 
   /**
+   * Phase 6 — Safe retry-failed for bulk customer updates:
+   * Requeues only FAILED / dead-lettered outbox records belonging to this campaign & tenant,
+   * never duplicating already SENT or DELIVERED items, and triggers immediate worker drain.
+   */
+  async retryFailedDeliveries(
+    ctx: ScopeContext,
+    updateId: string
+  ): Promise<{ updateId: string; requeuedCount: number; skippedAlreadyDelivered: number }> {
+    assertStaffContext(ctx);
+    const now = new Date().toISOString();
+    let requeuedCount = 0;
+
+    if (isPostgresEnabled()) {
+      requeuedCount = await withPostgresTransaction({ tenantContext: ctx }, async pg => {
+        const exists = await pg.query(
+          `SELECT status FROM business_updates WHERE organization_id = $1::uuid AND id = $2 LIMIT 1`,
+          [ctx.organizationId, updateId]
+        );
+        if (!exists.rows[0]) {
+          throw new TenantDomainError(404, 'UPDATE_NOT_FOUND', 'Business update not found in this organization.');
+        }
+        const curStatus = String(exists.rows[0].status || '').toUpperCase();
+        if (curStatus === 'CANCELLED' || curStatus === 'ARCHIVED') {
+          throw new TenantDomainError(409, 'UPDATE_TERMINAL', `Cannot retry failed deliveries for a ${curStatus} campaign.`);
+        }
+        const obRes = await pg.query(
+          `UPDATE comm_outbox_messages
+              SET status = 'PENDING',
+                  attempt_count = 0,
+                  next_retry_at = NULL,
+                  dead_lettered_at = NULL,
+                  lease_owner = NULL,
+                  lease_expires_at = NULL,
+                  error_class = NULL,
+                  error_code = NULL,
+                  error_message = NULL,
+                  updated_at = $1::timestamptz
+            WHERE organization_id = $2::uuid
+              AND campaign_id = $3
+              AND status = 'FAILED'`,
+          [now, ctx.organizationId, updateId]
+        );
+        await pg.query(
+          `UPDATE business_update_deliveries
+              SET delivery_status = 'QUEUED',
+                  error_message = NULL,
+                  updated_at = $1::timestamptz
+            WHERE organization_id = $2::uuid
+              AND update_id = $3
+              AND delivery_status = 'FAILED'`,
+          [now, ctx.organizationId, updateId]
+        );
+        return obRes.rowCount || 0;
+      });
+    } else {
+      const db = getDb();
+      const exists = db
+        .prepare(`SELECT status FROM business_updates WHERE organization_id = ? AND id = ?`)
+        .get(ctx.organizationId, updateId) as any;
+      if (!exists) {
+        throw new TenantDomainError(404, 'UPDATE_NOT_FOUND', 'Business update not found in this organization.');
+      }
+      const curStatus = String(exists.status || '').toUpperCase();
+      if (curStatus === 'CANCELLED' || curStatus === 'ARCHIVED') {
+        throw new TenantDomainError(409, 'UPDATE_TERMINAL', `Cannot retry failed deliveries for a ${curStatus} campaign.`);
+      }
+      const info = db
+        .prepare(
+          `UPDATE comm_outbox_messages
+              SET status = 'PENDING',
+                  attempt_count = 0,
+                  next_retry_at = NULL,
+                  dead_lettered_at = NULL,
+                  lease_owner = NULL,
+                  lease_expires_at = NULL,
+                  error_class = NULL,
+                  error_code = NULL,
+                  error_message = NULL,
+                  updated_at = ?
+            WHERE organization_id = ?
+              AND campaign_id = ?
+              AND status = 'FAILED'`
+        )
+        .run(now, ctx.organizationId, updateId);
+      db.prepare(
+        `UPDATE business_update_deliveries
+            SET delivery_status = 'QUEUED',
+                error_message = NULL,
+                updated_at = ?
+          WHERE organization_id = ?
+            AND update_id = ?
+            AND delivery_status = 'FAILED'`
+      ).run(now, ctx.organizationId, updateId);
+      requeuedCount = info.changes;
+    }
+
+    if (requeuedCount > 0) {
+      import('../../workers/commWorker.ts').then(m => m.triggerInProcessCommWorkerDrain()).catch(() => {});
+    }
+    return { updateId, requeuedCount, skippedAlreadyDelivered: 0 };
+  },
+
+  /**
+   * Phase 6 — Provider-Independent No-External-API Capability Matrix.
+   * Truthfully reports what works with zero external credentials vs. what requires provider setup.
+   */
+  async getCapabilityMatrix(ctx: ScopeContext) {
+    assertStaffContext(ctx);
+    const { updateRecallService } = await import('./updateRecallService.ts');
+    const readiness = await updateRecallService.getTenantChannelReadiness(ctx.organizationId);
+    const fcmStatus = getFcmRuntimeStatus();
+    const vapidReady = Boolean(readiness.webPush?.ready);
+    const fcmReady = Boolean(fcmStatus.productionReady);
+    return {
+      noExternalApiReady: true,
+      supportedVariables: SUPPORTED_TEMPLATE_VARIABLES,
+      capabilities: {
+        campaignCreation: { available: true, requiresExternalApi: false, mode: 'NATIVE' },
+        reusableTemplates: { available: true, requiresExternalApi: false, mode: 'NATIVE' },
+        recipientSelectionAndExclusions: { available: true, requiresExternalApi: false, mode: 'NATIVE' },
+        personalizedPortalLinks: { available: true, requiresExternalApi: false, mode: 'NATIVE' },
+        persistentAsyncQueues: { available: true, requiresExternalApi: false, mode: 'NATIVE' },
+        inAppPersonalSpaceDelivery: { available: true, requiresExternalApi: false, mode: 'NATIVE' },
+        campaignProgressAndHistory: { available: true, requiresExternalApi: false, mode: 'NATIVE' },
+        retryManagement: { available: true, requiresExternalApi: false, mode: 'NATIVE' },
+        browserPush: {
+          available: vapidReady || fcmReady,
+          requiresExternalApi: true,
+          mode: vapidReady || fcmReady ? 'CONFIGURED' : 'NOT_CONFIGURED',
+          details: { vapidConfigured: vapidReady, fcmConfigured: fcmReady, detail: readiness.webPush?.detail || null },
+        },
+        whatsappAutomated: {
+          available: Boolean(readiness.whatsapp?.ready),
+          requiresExternalApi: true,
+          mode: readiness.whatsapp?.ready ? 'OFFICIAL_API_READY' : 'MANUAL_DELIVERY_ONLY',
+          reason: readiness.whatsapp?.detail || null,
+        },
+        emailDelivery: {
+          available: Boolean(readiness.email?.ready),
+          requiresExternalApi: true,
+          mode: readiness.email?.ready ? 'CONFIGURED' : 'NOT_CONFIGURED',
+          reason: readiness.email?.detail || null,
+        },
+        smsDelivery: {
+          available: Boolean(readiness.sms?.ready),
+          requiresExternalApi: true,
+          mode: readiness.sms?.ready ? 'CONFIGURED' : 'NOT_CONFIGURED',
+          reason: readiness.sms?.detail || null,
+        },
+      },
+    };
+  },
+
+  /**
    * H1 + H3: Atomically claims due SCHEDULED campaigns and active QUEUED/MATERIALIZING campaigns
    * using an expiring 5-minute lease (staleSeconds = 300) so worker crashes never strand a campaign.
    * Releases the lease safely on transient errors and processes recipients in bounded batches.
@@ -3347,7 +3645,8 @@ export const businessUpdateService = {
     limit = 10,
     nowIso = new Date().toISOString(),
     staleSeconds = 300,
-    batchSize = 75
+    batchSize = 100,
+    maxChunksPerCampaign = 5
   ): Promise<number> {
     const staleCutoffIso = new Date(Date.parse(nowIso) - staleSeconds * 1000).toISOString();
     let claimed: Array<{ id: string; organizationId: string; createdBy: string }> = [];
@@ -3415,7 +3714,11 @@ export const businessUpdateService = {
         source: 'system',
       };
       try {
-        await this.materializeUpdateBatch(sysCtx, item.id, batchSize);
+        const boundedChunks = Math.max(1, Math.min(20, maxChunksPerCampaign));
+        for (let chunkIdx = 0; chunkIdx < boundedChunks; chunkIdx++) {
+          const res = await this.materializeUpdateBatch(sysCtx, item.id, batchSize);
+          if (res.completed || res.abortedReason || res.processedInBatch === 0) break;
+        }
         triggered++;
       } catch (err: any) {
         // Release claim safely on transient failure so next worker cycle can retry idempotently

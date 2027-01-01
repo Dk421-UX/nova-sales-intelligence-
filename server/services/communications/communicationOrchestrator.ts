@@ -18,10 +18,19 @@ import { isPostgresEnabled } from '../../db/postgres/pool.ts';
 import { withPostgresTransaction } from '../../db/postgres/transaction.ts';
 import type { DbExecutor } from '../../db/postgres/types.ts';
 import { assertStaffContext, ScopeContext } from '../../repositories/types.ts';
-import { renderPersonalizedUpdateText } from '../connect/businessUpdateService.ts';
 import { isLocalhostOrigin as isLocalhostOriginCanonical, validatePublicOrigin } from '../relationship/publicUrlPolicy.ts';
-import { relationshipSpaceService } from '../relationship/relationshipSpaceService.ts';
+import {
+  buildCanonicalShareCode,
+  hashRelationshipToken,
+  relationshipSpaceService,
+} from '../relationship/relationshipSpaceService.ts';
 import { isValidUuid, TenantDomainError } from '../tenant/types.ts';
+import { resolveWhatsAppProviderStatus } from './providers/whatsappProviders.ts';
+import {
+  assertValidTemplateContent,
+  escapeCsvFormulaCell,
+  renderStrictTemplateText,
+} from './templateRegistry.ts';
 import { UniversalCommChannel, universalCommEngine } from './universalCommEngine.ts';
 
 export type CommCenterChannel = 'WHATSAPP_MESSENGER' | 'WHATSAPP_CLOUD_API' | 'SMS' | 'EMAIL';
@@ -33,6 +42,7 @@ export type DistributionItemStatus =
   | 'EXCLUDED'
   | 'QUEUED'
   | 'PROCESSING'
+  | 'RETRYING'
   | 'MANUAL_COMPOSER_OPENED'
   | 'MANUALLY_CONFIRMED_SENT'
   | 'PROVIDER_ACCEPTED'
@@ -48,6 +58,9 @@ export interface DistributionBatchMetrics {
   totalRecipients: number;
   eligible: number;
   excluded: number;
+  queued: number;
+  processing: number;
+  retrying: number;
   processed: number;
   composerOpened: number;
   manuallyConfirmed: number;
@@ -59,6 +72,11 @@ export interface DistributionBatchMetrics {
   skipped: number;
   cancelled: number;
   remaining: number;
+  batchSize: number;
+  concurrency: number;
+  currentBatch: number;
+  totalBatches: number;
+  completionPercent: number;
 }
 
 export interface PreviewExclusionSummary {
@@ -118,6 +136,10 @@ export interface DistributionBatchRecord {
   totalRecipients: number;
   eligibleCount: number;
   excludedCount: number;
+  batchSize: number;
+  concurrency: number;
+  providerMode: string;
+  materializationStatus: string;
   statusBreakdown: Record<string, number>;
   metrics: DistributionBatchMetrics;
   pausedAt: string | null;
@@ -262,26 +284,53 @@ async function resolveTargetCustomersPg(
   organizationId: string,
   input: {
     customerIds?: string[];
+    excludeCustomerIds?: string[];
     segmentId?: string | null;
     audienceRule?: string | null;
     targetProjectId?: string | null;
+    targetBookingId?: string | null;
     targetLocation?: string | null;
   }
 ): Promise<Array<{ id: string; customer_name: string; city: string | null }>> {
+  const excludedSet = new Set(
+    (input.excludeCustomerIds || []).map(s => String(s || '').trim()).filter(Boolean)
+  );
+  const filterExcluded = (rows: Array<{ id: string; customer_name: string; city: string | null }>) =>
+    excludedSet.size > 0 ? rows.filter(r => !excludedSet.has(r.id)) : rows;
+
   const dedupedIds = Array.isArray(input.customerIds)
-    ? Array.from(new Set(input.customerIds.map(s => String(s || '').trim()).filter(Boolean)))
+    ? Array.from(new Set(input.customerIds.map(s => String(s || '').trim()).filter(Boolean))).filter(id => !excludedSet.has(id))
     : [];
 
   if (dedupedIds.length > 0) {
-    const res = await db.query<{ id: string; customer_name: string; city: string | null }>(
-      `SELECT id, customer_name, city FROM customers
-       WHERE organization_id = $1::uuid AND id = ANY($2::text[])
-         AND COALESCE(customer_status, 'ACTIVE') NOT IN ('MERGED', 'DELETED') AND deleted_at IS NULL
-       ORDER BY customer_name ASC`,
-      [organizationId, dedupedIds]
-    );
-    const foundMap = new Map(res.rows.map(r => [r.id, r]));
+    const foundMap = new Map<string, { id: string; customer_name: string; city: string | null }>();
+    for (let i = 0; i < dedupedIds.length; i += 500) {
+      const slice = dedupedIds.slice(i, i + 500);
+      const res = await db.query<{ id: string; customer_name: string; city: string | null }>(
+        `SELECT id, customer_name, city FROM customers
+         WHERE organization_id = $1::uuid AND id = ANY($2::text[])
+           AND COALESCE(customer_status, 'ACTIVE') NOT IN ('MERGED', 'DELETED') AND deleted_at IS NULL
+         ORDER BY customer_name ASC`,
+        [organizationId, slice]
+      );
+      for (const r of res.rows) foundMap.set(r.id, r);
+    }
     return dedupedIds.map(id => foundMap.get(id) || { id, customer_name: 'Unknown Customer', city: null });
+  }
+
+  if (input.targetBookingId && String(input.targetBookingId).trim()) {
+    const bId = String(input.targetBookingId).trim();
+    const res = await db.query<{ id: string; customer_name: string; city: string | null }>(
+      `SELECT DISTINCT c.id, c.customer_name, c.city
+       FROM customers c
+       JOIN customer_purchases cp ON cp.organization_id = c.organization_id AND cp.customer_id = c.id
+       WHERE c.organization_id = $1::uuid
+         AND COALESCE(c.customer_status, 'ACTIVE') NOT IN ('MERGED', 'DELETED') AND c.deleted_at IS NULL
+         AND (cp.id = $2 OR LOWER(COALESCE(cp.unit_number_raw, '')) = LOWER($2))
+       ORDER BY c.customer_name ASC LIMIT 10000`,
+      [organizationId, bId]
+    );
+    return filterExcluded(res.rows);
   }
 
   if (input.segmentId) {
@@ -292,10 +341,10 @@ async function resolveTargetCustomersPg(
          JOIN customers c ON c.id = m.customer_id AND c.organization_id = m.organization_id
          WHERE m.organization_id = $1::uuid AND m.segment_id = $2
            AND COALESCE(c.customer_status, 'ACTIVE') NOT IN ('MERGED', 'DELETED') AND c.deleted_at IS NULL
-         ORDER BY c.customer_name ASC`,
+         ORDER BY c.customer_name ASC LIMIT 10000`,
         [organizationId, input.segmentId]
       );
-      if (segRes.rows.length > 0) return segRes.rows;
+      if (segRes.rows.length > 0) return filterExcluded(segRes.rows);
     } catch {}
   }
 
@@ -318,10 +367,10 @@ async function resolveTargetCustomersPg(
            OR EXISTS (SELECT 1 FROM matching_recommendation_feedback mf WHERE mf.organization_id = c.organization_id AND mf.customer_id = c.id AND mf.feedback_status IN ('INTERESTED', 'SHORTLISTED', 'SITE_VISIT_SCHEDULED'))
            OR EXISTS (SELECT 1 FROM customer_preferences pf WHERE pf.organization_id = c.organization_id AND pf.customer_id = c.id AND ($2 = '' OR LOWER(COALESCE(pf.notes,'')) LIKE LOWER($3)))
          )
-       ORDER BY c.customer_name ASC`,
+       ORDER BY c.customer_name ASC LIMIT 10000`,
       [organizationId, pid, like]
     );
-    return res.rows;
+    return filterExcluded(res.rows);
   }
 
   if (rule === 'EXISTING_BUYERS') {
@@ -330,10 +379,10 @@ async function resolveTargetCustomersPg(
        FROM customers c
        JOIN customer_purchases p ON p.organization_id = c.organization_id AND p.customer_id = c.id
        WHERE c.organization_id = $1::uuid AND COALESCE(c.customer_status, 'ACTIVE') NOT IN ('MERGED', 'DELETED') AND c.deleted_at IS NULL
-       ORDER BY c.customer_name ASC`,
+       ORDER BY c.customer_name ASC LIMIT 10000`,
       [organizationId]
     );
-    return res.rows;
+    return filterExcluded(res.rows);
   }
 
   if (rule === 'OVERDUE_FOLLOWUPS') {
@@ -343,10 +392,10 @@ async function resolveTargetCustomersPg(
        JOIN customer_followups f ON f.organization_id = c.organization_id AND f.customer_id = c.id
        WHERE c.organization_id = $1::uuid AND COALESCE(c.customer_status, 'ACTIVE') NOT IN ('MERGED', 'DELETED') AND c.deleted_at IS NULL
          AND UPPER(f.status) IN ('OPEN', 'PENDING') AND f.due_at < $2::timestamptz
-       ORDER BY c.customer_name ASC`,
+       ORDER BY c.customer_name ASC LIMIT 10000`,
       [organizationId, nowIso]
     );
-    return res.rows;
+    return filterExcluded(res.rows);
   }
 
   if (rule === 'LOCATION' && input.targetLocation?.trim()) {
@@ -354,48 +403,75 @@ async function resolveTargetCustomersPg(
       `SELECT id, customer_name, city FROM customers
        WHERE organization_id = $1::uuid AND COALESCE(customer_status, 'ACTIVE') NOT IN ('MERGED', 'DELETED') AND deleted_at IS NULL
          AND LOWER(COALESCE(city, '')) LIKE LOWER($2)
-       ORDER BY customer_name ASC`,
+       ORDER BY customer_name ASC LIMIT 10000`,
       [organizationId, `%${input.targetLocation.trim()}%`]
     );
-    return res.rows;
+    return filterExcluded(res.rows);
   }
 
   const res = await db.query(
     `SELECT id, customer_name, city FROM customers
      WHERE organization_id = $1::uuid AND COALESCE(customer_status, 'ACTIVE') NOT IN ('MERGED', 'DELETED') AND deleted_at IS NULL
-     ORDER BY customer_name ASC LIMIT 500`,
+     ORDER BY customer_name ASC LIMIT 10000`,
     [organizationId]
   );
-  return res.rows;
+  return filterExcluded(res.rows);
 }
 
 function resolveTargetCustomers(
   organizationId: string,
   input: {
     customerIds?: string[];
+    excludeCustomerIds?: string[];
     segmentId?: string | null;
     audienceRule?: string | null;
     targetProjectId?: string | null;
+    targetBookingId?: string | null;
     targetLocation?: string | null;
   }
 ): Array<{ id: string; customer_name: string; city: string | null }> {
   const db = getDb();
+  const excludedSet = new Set(
+    (input.excludeCustomerIds || []).map(s => String(s || '').trim()).filter(Boolean)
+  );
+  const filterExcluded = (rows: Array<{ id: string; customer_name: string; city: string | null }>) =>
+    excludedSet.size > 0 ? rows.filter(r => !excludedSet.has(r.id)) : rows;
+
   const dedupedIds = Array.isArray(input.customerIds)
-    ? Array.from(new Set(input.customerIds.map(s => String(s || '').trim()).filter(Boolean)))
+    ? Array.from(new Set(input.customerIds.map(s => String(s || '').trim()).filter(Boolean))).filter(id => !excludedSet.has(id))
     : [];
 
   if (dedupedIds.length > 0) {
-    const placeholders = dedupedIds.map(() => '?').join(',');
+    const foundMap = new Map<string, { id: string; customer_name: string; city: string | null }>();
+    for (let i = 0; i < dedupedIds.length; i += 400) {
+      const slice = dedupedIds.slice(i, i + 400);
+      const placeholders = slice.map(() => '?').join(',');
+      const rows = db
+        .prepare(
+          `SELECT id, customer_name, city FROM customers
+           WHERE organization_id = ? AND id IN (${placeholders}) AND COALESCE(customer_status, 'ACTIVE') NOT IN ('MERGED', 'DELETED') AND deleted_at IS NULL
+           ORDER BY customer_name ASC`
+        )
+        .all(organizationId, ...slice) as Array<{ id: string; customer_name: string; city: string | null }>;
+      for (const r of rows) foundMap.set(r.id, r);
+    }
+    // Preserve missing/deleted/cross-tenant customerIds as explicit sentinel entries so validation never silently drops them
+    return dedupedIds.map(id => foundMap.get(id) || { id, customer_name: 'Unknown Customer', city: null });
+  }
+
+  if (input.targetBookingId && String(input.targetBookingId).trim()) {
+    const bId = String(input.targetBookingId).trim();
     const rows = db
       .prepare(
-        `SELECT id, customer_name, city FROM customers
-         WHERE organization_id = ? AND id IN (${placeholders}) AND COALESCE(customer_status, 'ACTIVE') NOT IN ('MERGED', 'DELETED') AND deleted_at IS NULL
-         ORDER BY customer_name ASC`
+        `SELECT DISTINCT c.id, c.customer_name, c.city
+         FROM customers c
+         JOIN customer_purchases cp ON cp.organization_id = c.organization_id AND cp.customer_id = c.id
+         WHERE c.organization_id = ? AND COALESCE(c.customer_status, 'ACTIVE') NOT IN ('MERGED', 'DELETED') AND c.deleted_at IS NULL
+           AND (cp.id = ? OR LOWER(COALESCE(cp.unit_number_raw, '')) = LOWER(?))
+         ORDER BY c.customer_name ASC LIMIT 10000`
       )
-      .all(organizationId, ...dedupedIds) as Array<{ id: string; customer_name: string; city: string | null }>;
-    // Preserve missing/deleted/cross-tenant customerIds as explicit sentinel entries so validation never silently drops them
-    const foundMap = new Map(rows.map(r => [r.id, r]));
-    return dedupedIds.map(id => foundMap.get(id) || { id, customer_name: 'Unknown Customer', city: null });
+      .all(organizationId, bId, bId) as any[];
+    return filterExcluded(rows);
   }
 
   if (input.segmentId) {
@@ -406,10 +482,10 @@ function resolveTargetCustomers(
            FROM customer_segment_members m
            JOIN customers c ON c.id = m.customer_id AND c.organization_id = m.organization_id
            WHERE m.organization_id = ? AND m.segment_id = ? AND COALESCE(c.customer_status, 'ACTIVE') NOT IN ('MERGED', 'DELETED') AND c.deleted_at IS NULL
-           ORDER BY c.customer_name ASC`
+           ORDER BY c.customer_name ASC LIMIT 10000`
         )
         .all(organizationId, input.segmentId) as any[];
-      if (segRows.length > 0) return segRows;
+      if (segRows.length > 0) return filterExcluded(segRows);
     } catch {}
   }
 
@@ -420,64 +496,74 @@ function resolveTargetCustomers(
     const pid = String(input.targetProjectId || '').trim();
     const pr = pid ? (db.prepare(`SELECT name FROM projects WHERE organization_id = ? AND id = ?`).get(organizationId, pid) as any) : null;
     const pname = pr?.name || pid;
-    return db
-      .prepare(
-        `SELECT DISTINCT c.id, c.customer_name, c.city
-         FROM customers c
-         WHERE c.organization_id = ? AND COALESCE(c.customer_status, 'ACTIVE') NOT IN ('MERGED', 'DELETED') AND c.deleted_at IS NULL
-           AND (
-             EXISTS (SELECT 1 FROM customer_purchases cp WHERE cp.organization_id = c.organization_id AND cp.customer_id = c.id AND (? = '' OR cp.project_id = ? OR LOWER(COALESCE(cp.project_name_raw,'')) LIKE LOWER(?)))
-             OR EXISTS (SELECT 1 FROM matching_recommendation_feedback mf WHERE mf.organization_id = c.organization_id AND mf.customer_id = c.id AND mf.feedback_status IN ('INTERESTED', 'SHORTLISTED', 'SITE_VISIT_SCHEDULED'))
-             OR EXISTS (SELECT 1 FROM customer_preferences pf WHERE pf.organization_id = c.organization_id AND pf.customer_id = c.id AND (? = '' OR LOWER(COALESCE(pf.notes,'')) LIKE LOWER(?)))
-           )
-         ORDER BY c.customer_name ASC`
-      )
-      .all(organizationId, pid, pid, `%${pname}%`, pid, `%${pname}%`) as any[];
+    return filterExcluded(
+      db
+        .prepare(
+          `SELECT DISTINCT c.id, c.customer_name, c.city
+           FROM customers c
+           WHERE c.organization_id = ? AND COALESCE(c.customer_status, 'ACTIVE') NOT IN ('MERGED', 'DELETED') AND c.deleted_at IS NULL
+             AND (
+               EXISTS (SELECT 1 FROM customer_purchases cp WHERE cp.organization_id = c.organization_id AND cp.customer_id = c.id AND (? = '' OR cp.project_id = ? OR LOWER(COALESCE(cp.project_name_raw,'')) LIKE LOWER(?)))
+               OR EXISTS (SELECT 1 FROM matching_recommendation_feedback mf WHERE mf.organization_id = c.organization_id AND mf.customer_id = c.id AND mf.feedback_status IN ('INTERESTED', 'SHORTLISTED', 'SITE_VISIT_SCHEDULED'))
+               OR EXISTS (SELECT 1 FROM customer_preferences pf WHERE pf.organization_id = c.organization_id AND pf.customer_id = c.id AND (? = '' OR LOWER(COALESCE(pf.notes,'')) LIKE LOWER(?)))
+             )
+           ORDER BY c.customer_name ASC LIMIT 10000`
+        )
+        .all(organizationId, pid, pid, `%${pname}%`, pid, `%${pname}%`) as any[]
+    );
   }
 
   if (rule === 'EXISTING_BUYERS') {
-    return db
-      .prepare(
-        `SELECT DISTINCT c.id, c.customer_name, c.city
-         FROM customers c
-         JOIN customer_purchases p ON p.organization_id = c.organization_id AND p.customer_id = c.id
-         WHERE c.organization_id = ? AND COALESCE(c.customer_status, 'ACTIVE') NOT IN ('MERGED', 'DELETED') AND c.deleted_at IS NULL
-         ORDER BY c.customer_name ASC`
-      )
-      .all(organizationId) as any[];
+    return filterExcluded(
+      db
+        .prepare(
+          `SELECT DISTINCT c.id, c.customer_name, c.city
+           FROM customers c
+           JOIN customer_purchases p ON p.organization_id = c.organization_id AND p.customer_id = c.id
+           WHERE c.organization_id = ? AND COALESCE(c.customer_status, 'ACTIVE') NOT IN ('MERGED', 'DELETED') AND c.deleted_at IS NULL
+           ORDER BY c.customer_name ASC LIMIT 10000`
+        )
+        .all(organizationId) as any[]
+    );
   }
 
   if (rule === 'OVERDUE_FOLLOWUPS') {
-    return db
-      .prepare(
-        `SELECT DISTINCT c.id, c.customer_name, c.city
-         FROM customers c
-         JOIN customer_followups f ON f.organization_id = c.organization_id AND f.customer_id = c.id
-         WHERE c.organization_id = ? AND COALESCE(c.customer_status, 'ACTIVE') NOT IN ('MERGED', 'DELETED') AND c.deleted_at IS NULL
-           AND UPPER(f.status) IN ('OPEN', 'PENDING') AND f.due_at < ?
-         ORDER BY c.customer_name ASC`
-      )
-      .all(organizationId, nowIso) as any[];
+    return filterExcluded(
+      db
+        .prepare(
+          `SELECT DISTINCT c.id, c.customer_name, c.city
+           FROM customers c
+           JOIN customer_followups f ON f.organization_id = c.organization_id AND f.customer_id = c.id
+           WHERE c.organization_id = ? AND COALESCE(c.customer_status, 'ACTIVE') NOT IN ('MERGED', 'DELETED') AND c.deleted_at IS NULL
+             AND UPPER(f.status) IN ('OPEN', 'PENDING') AND f.due_at < ?
+           ORDER BY c.customer_name ASC LIMIT 10000`
+        )
+        .all(organizationId, nowIso) as any[]
+    );
   }
 
   if (rule === 'LOCATION' && input.targetLocation?.trim()) {
-    return db
+    return filterExcluded(
+      db
+        .prepare(
+          `SELECT id, customer_name, city FROM customers
+           WHERE organization_id = ? AND COALESCE(customer_status, 'ACTIVE') NOT IN ('MERGED', 'DELETED') AND deleted_at IS NULL
+             AND LOWER(COALESCE(city, '')) LIKE LOWER(?)
+           ORDER BY customer_name ASC LIMIT 10000`
+        )
+        .all(organizationId, `%${input.targetLocation.trim()}%`) as any[]
+    );
+  }
+
+  return filterExcluded(
+    db
       .prepare(
         `SELECT id, customer_name, city FROM customers
          WHERE organization_id = ? AND COALESCE(customer_status, 'ACTIVE') NOT IN ('MERGED', 'DELETED') AND deleted_at IS NULL
-           AND LOWER(COALESCE(city, '')) LIKE LOWER(?)
-         ORDER BY customer_name ASC`
+         ORDER BY customer_name ASC LIMIT 10000`
       )
-      .all(organizationId, `%${input.targetLocation.trim()}%`) as any[];
-  }
-
-  return db
-    .prepare(
-      `SELECT id, customer_name, city FROM customers
-       WHERE organization_id = ? AND COALESCE(customer_status, 'ACTIVE') NOT IN ('MERGED', 'DELETED') AND deleted_at IS NULL
-       ORDER BY customer_name ASC LIMIT 500`
-    )
-    .all(organizationId) as any[];
+      .all(organizationId) as any[]
+  );
 }
 
 function computeBatchMetrics(r: any, b: Record<string, number>): DistributionBatchMetrics {
@@ -490,14 +576,26 @@ function computeBatchMetrics(r: any, b: Record<string, number>): DistributionBat
   const suppressed = Number(b.SUPPRESSED || 0);
   const skipped = Number(b.SKIPPED || 0);
   const cancelled = Number(b.CANCELLED || 0);
-  const queued = Number(b.QUEUED || 0) + Number(b.PROCESSING || 0);
+  const queued = Number(b.QUEUED || 0);
+  const processing = Number(b.PROCESSING || 0);
+  const retrying = Number(b.RETRYING || 0);
   const ready = Number(b.ELIGIBLE || 0);
-  const processed = composerOpened + manuallyConfirmed + providerAccepted + delivered + read + failed + suppressed + skipped + cancelled + queued;
-  const remaining = ready + composerOpened;
+  const terminalDone = manuallyConfirmed + providerAccepted + delivered + read + failed + suppressed + skipped + cancelled;
+  const processed = composerOpened + terminalDone + queued + processing + retrying;
+  const remaining = ready + composerOpened + queued + processing + retrying;
+  const eligible = Number(r.eligible_count || 0);
+  const batchSize = Math.max(25, Math.min(250, Number(r.batch_size || 100) || 100));
+  const concurrency = Math.max(1, Math.min(10, Number(r.concurrency || 4) || 4));
+  const totalBatches = eligible > 0 ? Math.max(1, Math.ceil(eligible / batchSize)) : 0;
+  const currentBatch = eligible > 0 ? Math.min(totalBatches, Math.max(1, Math.ceil((terminalDone + 1) / batchSize))) : 0;
+  const completionPercent = eligible > 0 ? Math.min(100, Math.round((terminalDone / eligible) * 100)) : 100;
   return {
     totalRecipients: Number(r.total_recipients || 0),
-    eligible: Number(r.eligible_count || 0),
+    eligible,
     excluded: Number(r.excluded_count || 0),
+    queued,
+    processing,
+    retrying,
     processed,
     composerOpened,
     manuallyConfirmed,
@@ -509,17 +607,23 @@ function computeBatchMetrics(r: any, b: Record<string, number>): DistributionBat
     skipped,
     cancelled,
     remaining,
+    batchSize,
+    concurrency,
+    currentBatch,
+    totalBatches,
+    completionPercent,
   };
 }
 
 function mapBatchRow(r: any, statusBreakdown: Record<string, number> = {}): DistributionBatchRecord {
+  const deliveryMode = r.delivery_mode as CommDeliveryMode;
   return {
     id: String(r.id),
     organizationId: String(r.organization_id),
     name: String(r.name),
     purpose: r.purpose as CommDistributionPurpose,
     channel: r.channel as CommCenterChannel,
-    deliveryMode: r.delivery_mode as CommDeliveryMode,
+    deliveryMode,
     subjectTemplate: r.subject_template ?? null,
     bodyTemplate: String(r.body_template),
     templateId: r.template_id ?? null,
@@ -529,6 +633,10 @@ function mapBatchRow(r: any, statusBreakdown: Record<string, number> = {}): Dist
     totalRecipients: Number(r.total_recipients || 0),
     eligibleCount: Number(r.eligible_count || 0),
     excludedCount: Number(r.excluded_count || 0),
+    batchSize: Math.max(25, Math.min(250, Number(r.batch_size || 100) || 100)),
+    concurrency: Math.max(1, Math.min(10, Number(r.concurrency || 4) || 4)),
+    providerMode: String(r.provider_mode || (deliveryMode === 'AUTOMATED_PROVIDER' ? 'OFFICIAL_CLOUD_API' : 'MANUAL_DELIVERY')),
+    materializationStatus: String(r.materialization_status || 'COMPLETED'),
     statusBreakdown,
     metrics: computeBatchMetrics(r, statusBreakdown),
     pausedAt: r.paused_at ?? null,
@@ -658,16 +766,20 @@ export const communicationOrchestrator = {
       bodyTemplate: string;
       templateId?: string | null;
       customerIds?: string[];
+      excludeCustomerIds?: string[];
       segmentId?: string | null;
       audienceRule?: string | null;
       targetProjectId?: string | null;
+      targetBookingId?: string | null;
       targetLocation?: string | null;
       publicBaseUrlOverride?: string | null;
       requirePublicUrl?: boolean;
+      previewLimit?: number;
     }
   ): Promise<{
     channel: CommCenterChannel;
     deliveryMode: CommDeliveryMode;
+    providerMode: string;
     publicUrlConfigured: boolean;
     publicUrlWarning: string | null;
     totalRequested: number;
@@ -676,19 +788,35 @@ export const communicationOrchestrator = {
     exclusionSummary: PreviewExclusionSummary;
     duplicateRecipientWarnings: DuplicateRecipientWarning[];
     recipients: ValidatedRecipientPreview[];
+    recipientsTruncated: boolean;
     urlIsolationVerified: boolean;
   }> {
     assertStaffContext(ctx);
+    assertValidTemplateContent({
+      subject: input.subjectTemplate ?? null,
+      body: input.bodyTemplate,
+    });
     const usePg = isPostgresEnabled();
     const db = usePg ? null : getDb();
     const deliveryMode = defaultDeliveryModeForChannel(input.channel, input.deliveryMode);
     const purpose: CommDistributionPurpose = input.purpose || 'RELATIONSHIP_URL_SHARE';
     const { origin, warning: publicUrlWarning } = resolvePublicOrigin(input.publicBaseUrlOverride);
-    const bodyNeedsUrl = /\{\{\s*relationship_space_url\s*\}\}/i.test(input.bodyTemplate) || purpose === 'RELATIONSHIP_URL_SHARE';
+    const bodyNeedsUrl =
+      /\{\{\s*(?:relationship_space_url|customer_portal_url)\s*\}\}/i.test(input.bodyTemplate) ||
+      purpose === 'RELATIONSHIP_URL_SHARE';
     const requirePublicUrl = input.requirePublicUrl !== false;
 
     const aliases = consentChannelAliases(input.channel);
     const isEmail = input.channel === 'EMAIL';
+
+    const waStatus =
+      input.channel === 'WHATSAPP_CLOUD_API' || input.channel === 'WHATSAPP_MESSENGER'
+        ? await resolveWhatsAppProviderStatus(ctx).catch(() => null)
+        : null;
+    const providerMode =
+      deliveryMode === 'MANUAL_ASSISTED'
+        ? 'MANUAL_DELIVERY'
+        : waStatus?.providerMode || 'OFFICIAL_CLOUD_API';
 
     let companyName = 'Your Company';
     let targetProjectName: string | null = null;
@@ -718,15 +846,35 @@ export const communicationOrchestrator = {
           }
         } catch {}
         if (input.channel === 'WHATSAPP_CLOUD_API' && input.templateId) {
-          const tRes = await pg.query<{ approval_status?: string }>(
-            `SELECT approval_status FROM comm_templates WHERE organization_id = $1::uuid AND id = $2`,
-            [ctx.organizationId, input.templateId]
-          );
-          const tpl = tRes.rows[0];
+          let tpl: { approval_status?: string; template_scope?: string; provider_template_name?: string | null; channel_type?: string } | undefined;
+          try {
+            await pg.query(`SAVEPOINT sp_tpl_chk_p6`);
+            const tRes = await pg.query<any>(
+              `SELECT approval_status, template_scope, provider_template_name, channel_type FROM comm_templates WHERE organization_id = $1::uuid AND id = $2`,
+              [ctx.organizationId, input.templateId]
+            );
+            tpl = tRes.rows[0];
+            await pg.query(`RELEASE SAVEPOINT sp_tpl_chk_p6`);
+          } catch (err: any) {
+            if (err?.code !== '42703') throw err;
+            await pg.query(`ROLLBACK TO SAVEPOINT sp_tpl_chk_p6`);
+            const tRes = await pg.query<any>(
+              `SELECT approval_status, provider_template_name, channel_type FROM comm_templates WHERE organization_id = $1::uuid AND id = $2`,
+              [ctx.organizationId, input.templateId]
+            );
+            tpl = tRes.rows[0];
+          }
           if (!tpl) {
             templateUnapprovedReason = 'Selected WhatsApp template was not found in this organization.';
           } else if (String(tpl.approval_status || '').toUpperCase() !== 'APPROVED') {
-            templateUnapprovedReason = `WhatsApp template is '${tpl.approval_status || 'DRAFT'}' and must be APPROVED before automated sending.`;
+            templateUnapprovedReason =
+              String(tpl.template_scope || '').toUpperCase() === 'INTERNAL_CRM'
+                ? `Internal CRM template is '${tpl.approval_status || 'DRAFT'}' and must be an APPROVED WhatsApp provider template before automated sending.`
+                : `WhatsApp template is '${tpl.approval_status || 'DRAFT'}' and must be APPROVED before automated sending.`;
+          } else if (String(tpl.channel_type || 'WHATSAPP_OFFICIAL').toUpperCase() !== 'WHATSAPP_OFFICIAL') {
+            templateUnapprovedReason = 'Selected template is an internal CRM/non-WhatsApp template and cannot be dispatched via WhatsApp Cloud API.';
+          } else if (String(tpl.template_scope || '').toUpperCase() === 'WHATSAPP_PROVIDER_TEMPLATE' && !String(tpl.provider_template_name || '').trim()) {
+            templateUnapprovedReason = 'Approved WhatsApp provider template is missing a verified Meta/BSP provider_template_name.';
           }
         }
       });
@@ -751,13 +899,27 @@ export const communicationOrchestrator = {
         }
       } catch {}
       if (input.channel === 'WHATSAPP_CLOUD_API' && input.templateId) {
-        const tpl = db!
-          .prepare(`SELECT approval_status FROM comm_templates WHERE organization_id = ? AND id = ?`)
-          .get(ctx.organizationId, input.templateId) as { approval_status?: string } | undefined;
+        let tpl: { approval_status?: string; template_scope?: string; provider_template_name?: string | null; channel_type?: string } | undefined;
+        try {
+          tpl = db!
+            .prepare(`SELECT approval_status, template_scope, provider_template_name, channel_type FROM comm_templates WHERE organization_id = ? AND id = ?`)
+            .get(ctx.organizationId, input.templateId) as any;
+        } catch {
+          tpl = db!
+            .prepare(`SELECT approval_status, provider_template_name, channel_type FROM comm_templates WHERE organization_id = ? AND id = ?`)
+            .get(ctx.organizationId, input.templateId) as any;
+        }
         if (!tpl) {
           templateUnapprovedReason = 'Selected WhatsApp template was not found in this organization.';
         } else if (String(tpl.approval_status || '').toUpperCase() !== 'APPROVED') {
-          templateUnapprovedReason = `WhatsApp template is '${tpl.approval_status || 'DRAFT'}' and must be APPROVED before automated sending.`;
+          templateUnapprovedReason =
+            String(tpl.template_scope || '').toUpperCase() === 'INTERNAL_CRM'
+              ? `Internal CRM template is '${tpl.approval_status || 'DRAFT'}' and must be an APPROVED WhatsApp provider template before automated sending.`
+              : `WhatsApp template is '${tpl.approval_status || 'DRAFT'}' and must be APPROVED before automated sending.`;
+        } else if (String(tpl.channel_type || 'WHATSAPP_OFFICIAL').toUpperCase() !== 'WHATSAPP_OFFICIAL') {
+          templateUnapprovedReason = 'Selected template is an internal CRM/non-WhatsApp template and cannot be dispatched via WhatsApp Cloud API.';
+        } else if (String(tpl.template_scope || '').toUpperCase() === 'WHATSAPP_PROVIDER_TEMPLATE' && !String(tpl.provider_template_name || '').trim()) {
+          templateUnapprovedReason = 'Approved WhatsApp provider template is missing a verified Meta/BSP provider_template_name.';
         }
       }
     }
@@ -774,252 +936,336 @@ export const communicationOrchestrator = {
       other: 0,
     };
     const recipients: ValidatedRecipientPreview[] = [];
+    const contactTypes = isEmail ? ['EMAIL', 'ALTERNATE_EMAIL'] : ['PHONE', 'ALTERNATE_PHONE'];
 
-    for (const c of candidates) {
-      const contactTypes = isEmail ? ['EMAIL', 'ALTERNATE_EMAIL'] : ['PHONE', 'ALTERNATE_PHONE'];
-      let custCheck: { id: string; customer_name: string; city: string | null; customer_status?: string; deleted_at?: string | null } | undefined;
-      let contactVal: string | undefined;
-      let consentStatus: string | undefined;
-      let purch: any = null;
+    // High-volume O(N/200) chunked batch loading — eliminates 4*N sequential DB queries for 2,000-10,000 recipients
+    const CHUNK_SIZE = 200;
+    for (let offset = 0; offset < candidates.length; offset += CHUNK_SIZE) {
+      const slice = candidates.slice(offset, offset + CHUNK_SIZE);
+      const sliceIds = slice.map(c => c.id);
+      const custById = new Map<string, { id: string; customer_name: string; city: string | null; customer_status?: string; deleted_at?: string | null }>();
+      const contactByCust = new Map<string, string>();
+      const consentByCust = new Map<string, string>();
+      const purchByCust = new Map<string, any>();
+      const existingSpaceByCust = new Map<string, { id: string; shortCode: string }>();
 
       if (usePg) {
-        const snap = await withPostgresTransaction({ tenantContext: ctx }, async pg => {
-          const cRes = await pg.query<any>(
-            `SELECT id, customer_name, city, customer_status, deleted_at FROM customers WHERE organization_id = $1::uuid AND id = $2`,
-            [ctx.organizationId, c.id]
-          );
-          const customer = cRes.rows[0];
-          if (!customer) return { customer: undefined, ct: undefined, cs: undefined, p: null };
-          const ctRes = await pg.query<{ val?: string }>(
-            `SELECT COALESCE(normalized_value, raw_value) AS val FROM customer_contacts
-             WHERE organization_id = $1::uuid AND customer_id = $2 AND contact_type = ANY($3::text[])
-             ORDER BY is_primary DESC, created_at ASC LIMIT 1`,
-            [ctx.organizationId, customer.id, contactTypes]
-          );
-          const csRes = await pg.query<{ consent_status?: string }>(
-            `SELECT consent_status FROM customer_comm_consents
-             WHERE organization_id = $1::uuid AND customer_id = $2 AND channel_type = ANY($3::text[])
-             ORDER BY updated_at DESC LIMIT 1`,
-            [ctx.organizationId, customer.id, aliases]
-          );
-          const pRes = await pg.query<any>(
-            `SELECT project_name_raw, property_number_raw, purchase_reference FROM customer_purchases
-             WHERE organization_id = $1::uuid AND customer_id = $2
-             ORDER BY COALESCE(purchase_date::timestamptz, created_at) DESC LIMIT 1`,
-            [ctx.organizationId, customer.id]
-          );
-          return { customer, ct: ctRes.rows[0]?.val, cs: csRes.rows[0]?.consent_status, p: pRes.rows[0] || null };
-        });
-        custCheck = snap.customer;
-        contactVal = snap.ct;
-        consentStatus = snap.cs;
-        purch = snap.p;
-      } else {
-        custCheck = db!
-          .prepare(`SELECT id, customer_name, city, customer_status, deleted_at FROM customers WHERE organization_id = ? AND id = ?`)
-          .get(ctx.organizationId, c.id) as any;
-        if (custCheck) {
-          const ct = db!
-            .prepare(
-              `SELECT COALESCE(normalized_value, raw_value) AS val FROM customer_contacts
-               WHERE organization_id = ? AND customer_id = ? AND contact_type IN (${contactTypes.map(() => '?').join(',')})
-               ORDER BY is_primary DESC, created_at ASC LIMIT 1`
-            )
-            .get(ctx.organizationId, custCheck.id, ...contactTypes) as { val?: string } | undefined;
-          contactVal = ct?.val;
-          const consent = db!
-            .prepare(
-              `SELECT consent_status FROM customer_comm_consents
-               WHERE organization_id = ? AND customer_id = ? AND channel_type IN (${aliases.map(() => '?').join(',')})
-               ORDER BY updated_at DESC LIMIT 1`
-            )
-            .get(ctx.organizationId, custCheck.id, ...aliases) as { consent_status?: string } | undefined;
-          consentStatus = consent?.consent_status;
-          purch = db!
-            .prepare(
-              `SELECT project_name_raw, property_number_raw, purchase_reference FROM customer_purchases
-               WHERE organization_id = ? AND customer_id = ?
-               ORDER BY COALESCE(purchase_date, created_at) DESC LIMIT 1`
-            )
-            .get(ctx.organizationId, custCheck.id) as any;
-        }
-      }
-
-      const isDeleted = Boolean(custCheck && (String(custCheck.customer_status || '').toUpperCase() === 'DELETED' || custCheck.deleted_at));
-      const isMerged = Boolean(custCheck && String(custCheck.customer_status || '').toUpperCase() === 'MERGED');
-      if (!custCheck || isDeleted || isMerged) {
-        exclusionSummary.deletedOrUnavailable += 1;
-        recipients.push({
-          customerId: c.id,
-          customerName: custCheck?.customer_name || c.customer_name,
-          city: null,
-          eligible: false,
-          exclusionReason: isDeleted
-            ? 'Customer has been deleted and cannot receive communications.'
-            : 'Customer not found in this organization or has been merged.',
-          recipientAddress: null,
-          displayAddress: null,
-          relationshipSpaceId: null,
-          relationshipSpacePath: null,
-          relationshipSpaceUrl: null,
-          renderedSubject: null,
-          renderedBody: '',
-          composerUrl: null,
-          smsMetrics: null,
-          missingVariables: [],
-        });
-        continue;
-      }
-
-      // 1. Contact resolution & validation
-      let recipientAddress: string | null = null;
-      let displayAddress: string | null = null;
-      let exclusionReason: string | null = null;
-
-      if (isEmail) {
-        const emailVal = String(contactVal || '').trim();
-        if (!emailVal) {
-          exclusionReason = 'Missing email address.';
-          exclusionSummary.missingContact += 1;
-        } else if (!EMAIL_RE.test(emailVal)) {
-          exclusionReason = 'Invalid email address format.';
-          exclusionSummary.invalidContact += 1;
-        } else {
-          recipientAddress = emailVal.toLowerCase();
-          displayAddress = emailVal;
-        }
-      } else {
-        const rawPhoneStr = String(contactVal || '').trim();
-        const norm = normalizeInternationalPhone(rawPhoneStr);
-        if (!rawPhoneStr) {
-          exclusionReason = 'Missing phone number.';
-          exclusionSummary.missingContact += 1;
-        } else if (!norm.valid || !norm.displayE164) {
-          exclusionReason = 'Invalid international phone number.';
-          exclusionSummary.invalidContact += 1;
-        } else {
-          recipientAddress = norm.displayE164;
-          displayAddress = norm.displayE164;
-        }
-      }
-
-      if (recipientAddress) {
-        const key = recipientAddress.toLowerCase();
-        const arr = addressToCustomers.get(key) || [];
-        arr.push({ id: custCheck.id, name: custCheck.customer_name });
-        addressToCustomers.set(key, arr);
-      }
-
-      // 2. Suppression & Consent checks
-      if (!exclusionReason && (suppressedCustomerIds.has(custCheck.id) || (recipientAddress && suppressedContacts.has(recipientAddress.toLowerCase())))) {
-        exclusionReason = 'Recipient is on the organization suppression list.';
-        exclusionSummary.suppressed += 1;
-      }
-
-      if (!exclusionReason) {
-        const cs = String(consentStatus || '').toUpperCase();
-        if (cs === 'OPTED_OUT' || cs === 'SUPPRESSED') {
-          exclusionReason = `Customer has opted out of ${isEmail ? 'email' : input.channel === 'SMS' ? 'SMS' : 'WhatsApp'} communications.`;
-          exclusionSummary.missingConsent += 1;
-        } else if (deliveryMode === 'AUTOMATED_PROVIDER' && (purpose === 'CAMPAIGN' || input.channel === 'WHATSAPP_CLOUD_API') && cs !== 'OPTED_IN') {
-          exclusionReason = 'Explicit customer opt-in consent is required for automated provider delivery.';
-          exclusionSummary.missingConsent += 1;
-        }
-      }
-
-      if (!exclusionReason && templateUnapprovedReason) {
-        exclusionReason = templateUnapprovedReason;
-        exclusionSummary.other += 1;
-      }
-
-      // 3. Resolve Permanent Relationship Space URL (retrieves existing, NEVER rotates on resend!)
-      let spaceId: string | null = null;
-      let spacePath: string | null = null;
-      let spaceUrl: string | null = null;
-
-      if (!exclusionReason) {
-        try {
-          const linkRes = await relationshipSpaceService.issueShortShareLink(ctx, {
-            customerId: custCheck.id,
-            rotateIfExists: false,
-          });
-          spaceId = linkRes.space.id;
-          spacePath = linkRes.shortRelationshipPath;
-          if (origin) {
-            spaceUrl = `${origin}${spacePath}`;
-          } else if (bodyNeedsUrl && requirePublicUrl) {
-            exclusionReason =
-              config.nodeEnv === 'production'
-                ? 'Customer portal domain is not configured yet. Ask your workspace administrator to enable your live HTTPS domain before sending portal links.'
-                : 'Public customer domain (PUBLIC_APP_URL) is not configured; localhost links cannot be sent to customers.';
-            exclusionSummary.revokedOrUnavailableSpace += 1;
-          } else {
-            spaceUrl = spacePath;
+        await withPostgresTransaction({ readOnly: true, tenantContext: ctx }, async pg => {
+          const [cRes, ctRes, csRes, pRes, spRes] = await Promise.all([
+            pg.query<any>(
+              `SELECT id, customer_name, city, customer_status, deleted_at FROM customers
+               WHERE organization_id = $1::uuid AND id = ANY($2::text[])`,
+              [ctx.organizationId, sliceIds]
+            ),
+            pg.query<{ customer_id: string; val: string }>(
+              `SELECT DISTINCT ON (customer_id) customer_id, COALESCE(normalized_value, raw_value) AS val
+               FROM customer_contacts
+               WHERE organization_id = $1::uuid AND customer_id = ANY($2::text[]) AND contact_type = ANY($3::text[])
+               ORDER BY customer_id, is_primary DESC, created_at ASC`,
+              [ctx.organizationId, sliceIds, contactTypes]
+            ),
+            pg.query<{ customer_id: string; consent_status: string }>(
+              `SELECT DISTINCT ON (customer_id) customer_id, consent_status
+               FROM customer_comm_consents
+               WHERE organization_id = $1::uuid AND customer_id = ANY($2::text[]) AND channel_type = ANY($3::text[])
+               ORDER BY customer_id, updated_at DESC`,
+              [ctx.organizationId, sliceIds, aliases]
+            ),
+            pg.query<any>(
+              `SELECT DISTINCT ON (customer_id) customer_id, project_name_raw, property_number_raw, purchase_reference
+               FROM customer_purchases
+               WHERE organization_id = $1::uuid AND customer_id = ANY($2::text[])
+               ORDER BY customer_id, COALESCE(purchase_date::timestamptz, created_at) DESC`,
+              [ctx.organizationId, sliceIds]
+            ),
+            pg.query<{ id: string; customer_id: string; active_token_version: number; token_hash: string }>(
+              `SELECT s.id, s.customer_id, s.active_token_version, t.token_hash
+                 FROM customer_relationship_spaces s
+                 JOIN relationship_space_tokens t
+                   ON t.organization_id = s.organization_id
+                  AND t.relationship_space_id = s.id
+                  AND t.status = 'ACTIVE'
+                WHERE s.organization_id = $1::uuid AND s.customer_id = ANY($2::text[]) AND s.status = 'ACTIVE'`,
+              [ctx.organizationId, sliceIds]
+            ),
+          ]);
+          for (const r of cRes.rows) custById.set(String(r.id), r);
+          for (const r of ctRes.rows) if (r.val) contactByCust.set(String(r.customer_id), String(r.val));
+          for (const r of csRes.rows) if (r.consent_status) consentByCust.set(String(r.customer_id), String(r.consent_status));
+          for (const r of pRes.rows) purchByCust.set(String(r.customer_id), r);
+          for (const r of spRes.rows) {
+            const code = buildCanonicalShareCode(ctx.organizationId, String(r.id), Number(r.active_token_version || 1));
+            if (r.token_hash === hashRelationshipToken(code)) {
+              existingSpaceByCust.set(String(r.customer_id), { id: String(r.id), shortCode: code });
+            }
           }
-        } catch (err: any) {
-          exclusionReason = err?.message || 'Customer Relationship Space is revoked or unavailable.';
-          exclusionSummary.revokedOrUnavailableSpace += 1;
+        });
+      } else {
+        const ph = sliceIds.map(() => '?').join(',');
+        const cRows = db!
+          .prepare(`SELECT id, customer_name, city, customer_status, deleted_at FROM customers WHERE organization_id = ? AND id IN (${ph})`)
+          .all(ctx.organizationId, ...sliceIds) as any[];
+        for (const r of cRows) custById.set(String(r.id), r);
+
+        const ctRows = db!
+          .prepare(
+            `SELECT customer_id, COALESCE(normalized_value, raw_value) AS val FROM customer_contacts
+             WHERE organization_id = ? AND customer_id IN (${ph}) AND contact_type IN (${contactTypes.map(() => '?').join(',')})
+             ORDER BY is_primary DESC, created_at ASC`
+          )
+          .all(ctx.organizationId, ...sliceIds, ...contactTypes) as Array<{ customer_id: string; val?: string }>;
+        for (const r of ctRows) {
+          if (r.val && !contactByCust.has(String(r.customer_id))) contactByCust.set(String(r.customer_id), String(r.val));
         }
+
+        const csRows = db!
+          .prepare(
+            `SELECT customer_id, consent_status FROM customer_comm_consents
+             WHERE organization_id = ? AND customer_id IN (${ph}) AND channel_type IN (${aliases.map(() => '?').join(',')})
+             ORDER BY updated_at DESC`
+          )
+          .all(ctx.organizationId, ...sliceIds, ...aliases) as Array<{ customer_id: string; consent_status?: string }>;
+        for (const r of csRows) {
+          if (r.consent_status && !consentByCust.has(String(r.customer_id))) consentByCust.set(String(r.customer_id), String(r.consent_status));
+        }
+
+        const pRows = db!
+          .prepare(
+            `SELECT customer_id, project_name_raw, property_number_raw, purchase_reference FROM customer_purchases
+             WHERE organization_id = ? AND customer_id IN (${ph})
+             ORDER BY COALESCE(purchase_date, created_at) DESC`
+          )
+          .all(ctx.organizationId, ...sliceIds) as any[];
+        for (const r of pRows) {
+          if (!purchByCust.has(String(r.customer_id))) purchByCust.set(String(r.customer_id), r);
+        }
+
+        try {
+          const spRows = db!
+            .prepare(
+              `SELECT s.id, s.customer_id, s.active_token_version, t.token_hash
+                 FROM customer_relationship_spaces s
+                 JOIN relationship_space_tokens t
+                   ON t.organization_id = s.organization_id
+                  AND t.relationship_space_id = s.id
+                  AND t.status = 'ACTIVE'
+                WHERE s.organization_id = ? AND s.customer_id IN (${ph}) AND s.status = 'ACTIVE'`
+            )
+            .all(ctx.organizationId, ...sliceIds) as Array<{ id: string; customer_id: string; active_token_version: number; token_hash: string }>;
+          for (const r of spRows) {
+            const code = buildCanonicalShareCode(ctx.organizationId, String(r.id), Number(r.active_token_version || 1));
+            if (r.token_hash === hashRelationshipToken(code)) {
+              existingSpaceByCust.set(String(r.customer_id), { id: String(r.id), shortCode: code });
+            }
+          }
+        } catch {}
       }
 
-      // Strict 1:1 URL isolation invariant check
-      if (!exclusionReason && spacePath) {
-        const existingOwner = seenUrls.get(spacePath);
-        if (existingOwner && existingOwner !== custCheck.id) {
-          throw new TenantDomainError(500, 'URL_ISOLATION_VIOLATION', 'Refused distribution: duplicate Relationship Space URL detected across different customers.');
+      for (const c of slice) {
+        const custCheck = custById.get(c.id);
+        const contactVal = contactByCust.get(c.id);
+        const consentStatus = consentByCust.get(c.id);
+        const purch = purchByCust.get(c.id) || null;
+
+        const isDeleted = Boolean(custCheck && (String(custCheck.customer_status || '').toUpperCase() === 'DELETED' || custCheck.deleted_at));
+        const isMerged = Boolean(custCheck && String(custCheck.customer_status || '').toUpperCase() === 'MERGED');
+        if (!custCheck || isDeleted || isMerged) {
+          exclusionSummary.deletedOrUnavailable += 1;
+          recipients.push({
+            customerId: c.id,
+            customerName: custCheck?.customer_name || c.customer_name,
+            city: null,
+            eligible: false,
+            exclusionReason: isDeleted
+              ? 'Customer has been deleted and cannot receive communications.'
+              : 'Customer not found in this organization or has been merged.',
+            recipientAddress: null,
+            displayAddress: null,
+            relationshipSpaceId: null,
+            relationshipSpacePath: null,
+            relationshipSpaceUrl: null,
+            renderedSubject: null,
+            renderedBody: '',
+            composerUrl: null,
+            smsMetrics: null,
+            missingVariables: [],
+          });
+          continue;
         }
-        seenUrls.set(spacePath, custCheck.id);
-      }
 
-      // 4. Personalize subject & body for THIS customer only
-      const projectName = targetProjectName || purch?.project_name_raw || null;
-      const bookingRef = purch?.purchase_reference || (purch?.property_number_raw ? `Unit ${purch.property_number_raw}` : null);
+        // 1. Contact resolution & validation
+        let recipientAddress: string | null = null;
+        let displayAddress: string | null = null;
+        let exclusionReason: string | null = null;
 
-      const subjRendered = input.subjectTemplate
-        ? renderPersonalizedUpdateText(input.subjectTemplate, {
+        if (isEmail) {
+          const emailVal = String(contactVal || '').trim();
+          if (!emailVal) {
+            exclusionReason = 'Missing email address.';
+            exclusionSummary.missingContact += 1;
+          } else if (!EMAIL_RE.test(emailVal)) {
+            exclusionReason = 'Invalid email address format.';
+            exclusionSummary.invalidContact += 1;
+          } else {
+            recipientAddress = emailVal.toLowerCase();
+            displayAddress = emailVal;
+          }
+        } else {
+          const rawPhoneStr = String(contactVal || '').trim();
+          const norm = normalizeInternationalPhone(rawPhoneStr);
+          if (!rawPhoneStr) {
+            exclusionReason = 'Missing phone number.';
+            exclusionSummary.missingContact += 1;
+          } else if (!norm.valid || !norm.displayE164) {
+            exclusionReason = 'Invalid international phone number.';
+            exclusionSummary.invalidContact += 1;
+          } else {
+            recipientAddress = norm.displayE164;
+            displayAddress = norm.displayE164;
+          }
+        }
+
+        if (recipientAddress) {
+          const key = recipientAddress.toLowerCase();
+          const arr = addressToCustomers.get(key) || [];
+          arr.push({ id: custCheck.id, name: custCheck.customer_name });
+          addressToCustomers.set(key, arr);
+        }
+
+        // 2. Suppression & Consent checks
+        if (!exclusionReason && (suppressedCustomerIds.has(custCheck.id) || (recipientAddress && suppressedContacts.has(recipientAddress.toLowerCase())))) {
+          exclusionReason = 'Recipient is on the organization suppression list.';
+          exclusionSummary.suppressed += 1;
+        }
+
+        if (!exclusionReason) {
+          const cs = String(consentStatus || '').toUpperCase();
+          if (cs === 'OPTED_OUT' || cs === 'SUPPRESSED') {
+            exclusionReason = `Customer has opted out of ${isEmail ? 'email' : input.channel === 'SMS' ? 'SMS' : 'WhatsApp'} communications.`;
+            exclusionSummary.missingConsent += 1;
+          } else if (deliveryMode === 'AUTOMATED_PROVIDER' && (purpose === 'CAMPAIGN' || input.channel === 'WHATSAPP_CLOUD_API') && cs !== 'OPTED_IN') {
+            exclusionReason = 'Explicit customer opt-in consent is required for automated provider delivery.';
+            exclusionSummary.missingConsent += 1;
+          }
+        }
+
+        if (!exclusionReason && templateUnapprovedReason) {
+          exclusionReason = templateUnapprovedReason;
+          exclusionSummary.other += 1;
+        }
+
+        // 3. Resolve Permanent Relationship Space URL (reuses preloaded active space or creates once, NEVER rotates on resend!)
+        let spaceId: string | null = null;
+        let spacePath: string | null = null;
+        let spaceUrl: string | null = null;
+
+        if (!exclusionReason) {
+          try {
+            const preloaded = existingSpaceByCust.get(custCheck.id);
+            if (preloaded) {
+              spaceId = preloaded.id;
+              spacePath = `/r/${preloaded.shortCode}`;
+            } else {
+              const linkRes = await relationshipSpaceService.issueShortShareLink(ctx, {
+                customerId: custCheck.id,
+                rotateIfExists: false,
+              });
+              spaceId = linkRes.space.id;
+              spacePath = linkRes.shortRelationshipPath;
+            }
+            if (origin) {
+              spaceUrl = `${origin}${spacePath}`;
+            } else if (bodyNeedsUrl && requirePublicUrl) {
+              exclusionReason =
+                config.nodeEnv === 'production'
+                  ? 'Customer portal domain is not configured yet. Ask your workspace administrator to enable your live HTTPS domain before sending portal links.'
+                  : 'Public customer domain (PUBLIC_APP_URL) is not configured; localhost links cannot be sent to customers.';
+              exclusionSummary.revokedOrUnavailableSpace += 1;
+            } else {
+              spaceUrl = spacePath;
+            }
+          } catch (err: any) {
+            exclusionReason = err?.message || 'Customer Relationship Space is revoked or unavailable.';
+            exclusionSummary.revokedOrUnavailableSpace += 1;
+          }
+        }
+
+        // Invariant: customer portal URL must NEVER be a wa.me link
+        if (!exclusionReason && spaceUrl && /(?:^https?:\/\/)?wa\.me\//i.test(spaceUrl)) {
+          throw new TenantDomainError(500, 'INVALID_PORTAL_URL', 'Refused distribution: portal URL cannot point to wa.me.');
+        }
+
+        // Strict 1:1 URL isolation invariant check
+        if (!exclusionReason && spacePath) {
+          const existingOwner = seenUrls.get(spacePath);
+          if (existingOwner && existingOwner !== custCheck.id) {
+            throw new TenantDomainError(500, 'URL_ISOLATION_VIOLATION', 'Refused distribution: duplicate Relationship Space URL detected across different customers.');
+          }
+          seenUrls.set(spacePath, custCheck.id);
+        }
+
+        // 4. Personalize subject & body for THIS customer only via strict variable registry
+        const projectName = targetProjectName || purch?.project_name_raw || null;
+        const bookingRef = purch?.purchase_reference || (purch?.property_number_raw ? `Unit ${purch.property_number_raw}` : null);
+
+        const subjRendered = input.subjectTemplate
+          ? renderStrictTemplateText(
+              input.subjectTemplate,
+              {
+                customerName: custCheck.customer_name,
+                companyName,
+                projectName,
+                customerPortalUrl: spaceUrl,
+                relationshipSpaceUrl: spaceUrl,
+                bookingReference: bookingRef,
+                customerCity: custCheck.city ?? null,
+              },
+              { strict: false }
+            )
+          : null;
+        const bodyRendered = renderStrictTemplateText(
+          input.bodyTemplate,
+          {
             customerName: custCheck.customer_name,
             companyName,
             projectName,
+            customerPortalUrl: spaceUrl,
             relationshipSpaceUrl: spaceUrl,
             bookingReference: bookingRef,
-          })
-        : null;
-      const bodyRendered = renderPersonalizedUpdateText(input.bodyTemplate, {
-        customerName: custCheck.customer_name,
-        companyName,
-        projectName,
-        relationshipSpaceUrl: spaceUrl,
-        bookingReference: bookingRef,
-      });
+            customerCity: custCheck.city ?? null,
+          },
+          { strict: false }
+        );
 
-      const missingVars = Array.from(new Set([...(subjRendered?.missingVariables || []), ...bodyRendered.missingVariables]));
-      const composerUrl =
-        !exclusionReason && deliveryMode === 'MANUAL_ASSISTED'
-          ? buildManualComposerUrl({
-              channel: input.channel,
-              recipientAddress,
-              subject: subjRendered?.rendered || null,
-              body: bodyRendered.rendered,
-            })
-          : null;
+        const missingVars = Array.from(new Set([...(subjRendered?.missingVariables || []), ...bodyRendered.missingVariables]));
+        const composerUrl =
+          !exclusionReason && deliveryMode === 'MANUAL_ASSISTED'
+            ? buildManualComposerUrl({
+                channel: input.channel,
+                recipientAddress,
+                subject: subjRendered?.rendered || null,
+                body: bodyRendered.rendered,
+              })
+            : null;
 
-      recipients.push({
-        customerId: custCheck.id,
-        customerName: custCheck.customer_name,
-        city: custCheck.city ?? null,
-        eligible: !exclusionReason,
-        exclusionReason,
-        recipientAddress,
-        displayAddress,
-        relationshipSpaceId: spaceId,
-        relationshipSpacePath: spacePath,
-        relationshipSpaceUrl: spaceUrl,
-        renderedSubject: subjRendered?.rendered || null,
-        renderedBody: bodyRendered.rendered,
-        composerUrl,
-        smsMetrics: input.channel === 'SMS' ? calculateSmsSegments(bodyRendered.rendered) : null,
-        missingVariables: missingVars,
-      });
+        recipients.push({
+          customerId: custCheck.id,
+          customerName: custCheck.customer_name,
+          city: custCheck.city ?? null,
+          eligible: !exclusionReason,
+          exclusionReason,
+          recipientAddress,
+          displayAddress,
+          relationshipSpaceId: spaceId,
+          relationshipSpacePath: spacePath,
+          relationshipSpaceUrl: spaceUrl,
+          renderedSubject: subjRendered?.rendered || null,
+          renderedBody: bodyRendered.rendered,
+          composerUrl,
+          smsMetrics: input.channel === 'SMS' ? calculateSmsSegments(bodyRendered.rendered) : null,
+          missingVariables: missingVars,
+        });
+      }
     }
 
     const duplicateRecipientWarnings: DuplicateRecipientWarning[] = [];
@@ -1034,9 +1280,12 @@ export const communicationOrchestrator = {
     }
 
     const eligibleCount = recipients.filter(r => r.eligible).length;
+    const maxReturn = typeof input.previewLimit === 'number' && input.previewLimit > 0 ? input.previewLimit : recipients.length;
+    const returnedRecipients = recipients.length > maxReturn ? recipients.slice(0, maxReturn) : recipients;
     return {
       channel: input.channel,
       deliveryMode,
+      providerMode,
       publicUrlConfigured: Boolean(origin),
       publicUrlWarning,
       totalRequested: recipients.length,
@@ -1044,15 +1293,16 @@ export const communicationOrchestrator = {
       excludedCount: recipients.length - eligibleCount,
       exclusionSummary,
       duplicateRecipientWarnings,
-      recipients,
+      recipients: returnedRecipients,
+      recipientsTruncated: recipients.length > returnedRecipients.length,
       urlIsolationVerified: true,
     };
   },
 
   /**
-   * Persists a durable Distribution Batch + per-recipient rows so both Manual Assisted
-   * (e.g. Bulk WhatsApp Messenger) and Automated Provider batches can be tracked, audited,
-   * cancelled, and resumed across sessions/restarts.
+   * Persists a durable Distribution Batch + per-recipient rows in controlled 100-row chunks
+   * (avoiding single giant transactions for 2,000-10,000 recipients) so both Manual Delivery
+   * and Automated Provider batches can be tracked, audited, exported, paused, retried, and cancelled.
    */
   async createDistributionBatch(
     ctx: ScopeContext,
@@ -1065,89 +1315,187 @@ export const communicationOrchestrator = {
       bodyTemplate: string;
       templateId?: string | null;
       customerIds?: string[];
+      excludeCustomerIds?: string[];
       segmentId?: string | null;
       audienceRule?: string | null;
       targetProjectId?: string | null;
+      targetBookingId?: string | null;
       targetLocation?: string | null;
       publicBaseUrlOverride?: string | null;
       requirePublicUrl?: boolean;
+      batchSize?: number;
+      concurrency?: number;
     }
   ): Promise<{
     batch: DistributionBatchRecord;
     items: DistributionItemRecord[];
+    totalItemsCount: number;
+    hasMoreItems: boolean;
     publicUrlWarning: string | null;
   }> {
     assertStaffContext(ctx);
-    const preview = await this.validateAndPreviewDistribution(ctx, input);
+    const preview = await this.validateAndPreviewDistribution(ctx, { ...input, previewLimit: undefined });
     const batchId = `dist_${crypto.randomUUID().slice(0, 12)}`;
     const now = new Date().toISOString();
     const actor = 'userId' in ctx && ctx.userId ? ctx.userId : 'system';
+    const configuredBatchSize = Math.max(25, Math.min(250, Number(input.batchSize || 100) || 100));
+    const configuredConcurrency = Math.max(1, Math.min(10, Number(input.concurrency || 4) || 4));
+    const configJson = JSON.stringify({
+      batchSize: configuredBatchSize,
+      concurrency: configuredConcurrency,
+      excludeCustomerIds: input.excludeCustomerIds || [],
+      targetBookingId: input.targetBookingId || null,
+      providerMode: preview.providerMode,
+    });
 
     if (isPostgresEnabled()) {
+      // 1. Insert batch header
       await withPostgresTransaction({ tenantContext: ctx }, async pg => {
-        await pg.query(
-          `INSERT INTO comm_distribution_batches (
-             id, organization_id, name, purpose, channel, delivery_mode, subject_template, body_template,
-             template_id, target_project_id, segment_id, status, total_recipients, eligible_count, excluded_count,
-             created_by, created_at, updated_at
-           ) VALUES (
-             $1, $2::uuid, $3, $4, $5, $6, $7, $8,
-             $9, $10, $11, 'READY', $12, $13, $14,
-             $15, $16::timestamptz, $16::timestamptz
-           )`,
-          [
-            batchId,
-            ctx.organizationId,
-            input.name.trim().slice(0, 180),
-            input.purpose || 'RELATIONSHIP_URL_SHARE',
-            preview.channel,
-            preview.deliveryMode,
-            input.subjectTemplate ?? null,
-            input.bodyTemplate.trim().slice(0, 4000),
-            input.templateId ?? null,
-            input.targetProjectId ?? null,
-            input.segmentId ?? null,
-            preview.totalRequested,
-            preview.eligibleCount,
-            preview.excludedCount,
-            actor,
-            now,
-          ]
-        );
-        for (const r of preview.recipients) {
+        try {
+          await pg.query(`SAVEPOINT sp_dist_batch_p6`);
           await pg.query(
-            `INSERT INTO comm_distribution_items (
-               id, organization_id, batch_id, customer_id, customer_name, recipient_address,
-               relationship_space_id, relationship_space_url, rendered_subject, rendered_body,
-               channel, delivery_mode, status, exclusion_reason, created_at, updated_at
+            `INSERT INTO comm_distribution_batches (
+               id, organization_id, name, purpose, channel, delivery_mode, subject_template, body_template,
+               template_id, target_project_id, segment_id, status, total_recipients, eligible_count, excluded_count,
+               batch_size, concurrency, provider_mode, materialization_status, materialization_cursor, config_json,
+               created_by, created_at, updated_at
              ) VALUES (
-               $1, $2::uuid, $3, $4, $5, $6,
-               $7, $8, $9, $10,
-               $11, $12, $13, $14, $15::timestamptz, $15::timestamptz
-             ) ON CONFLICT (organization_id, batch_id, customer_id) DO NOTHING`,
+               $1, $2::uuid, $3, $4, $5, $6, $7, $8,
+               $9, $10, $11, 'READY', $12, $13, $14,
+               $15, $16, $17, 'COMPLETED', $12, $18::jsonb,
+               $19, $20::timestamptz, $20::timestamptz
+             )`,
             [
-              `ditm_${crypto.randomUUID().slice(0, 12)}`,
-              ctx.organizationId,
               batchId,
-              r.customerId,
-              r.customerName,
-              r.recipientAddress,
-              r.relationshipSpaceId,
-              r.relationshipSpaceUrl,
-              r.renderedSubject,
-              r.renderedBody,
+              ctx.organizationId,
+              input.name.trim().slice(0, 180),
+              input.purpose || 'RELATIONSHIP_URL_SHARE',
               preview.channel,
               preview.deliveryMode,
-              r.eligible ? 'ELIGIBLE' : 'EXCLUDED',
-              r.exclusionReason,
+              input.subjectTemplate ?? null,
+              input.bodyTemplate.trim().slice(0, 4000),
+              input.templateId ?? null,
+              input.targetProjectId ?? null,
+              input.segmentId ?? null,
+              preview.totalRequested,
+              preview.eligibleCount,
+              preview.excludedCount,
+              configuredBatchSize,
+              configuredConcurrency,
+              preview.providerMode,
+              configJson,
+              actor,
+              now,
+            ]
+          );
+          await pg.query(`RELEASE SAVEPOINT sp_dist_batch_p6`);
+        } catch (err: any) {
+          if (err?.code !== '42703') throw err;
+          await pg.query(`ROLLBACK TO SAVEPOINT sp_dist_batch_p6`);
+          await pg.query(
+            `INSERT INTO comm_distribution_batches (
+               id, organization_id, name, purpose, channel, delivery_mode, subject_template, body_template,
+               template_id, target_project_id, segment_id, status, total_recipients, eligible_count, excluded_count,
+               created_by, created_at, updated_at
+             ) VALUES (
+               $1, $2::uuid, $3, $4, $5, $6, $7, $8,
+               $9, $10, $11, 'READY', $12, $13, $14,
+               $15, $16::timestamptz, $16::timestamptz
+             )`,
+            [
+              batchId,
+              ctx.organizationId,
+              input.name.trim().slice(0, 180),
+              input.purpose || 'RELATIONSHIP_URL_SHARE',
+              preview.channel,
+              preview.deliveryMode,
+              input.subjectTemplate ?? null,
+              input.bodyTemplate.trim().slice(0, 4000),
+              input.templateId ?? null,
+              input.targetProjectId ?? null,
+              input.segmentId ?? null,
+              preview.totalRequested,
+              preview.eligibleCount,
+              preview.excludedCount,
+              actor,
               now,
             ]
           );
         }
       });
+
+      // 2. Insert recipient items in bounded 100-row chunk transactions (never 1 giant transaction)
+      for (let i = 0; i < preview.recipients.length; i += 100) {
+        const chunk = preview.recipients.slice(i, i + 100);
+        await withPostgresTransaction({ tenantContext: ctx }, async pg => {
+          for (const r of chunk) {
+            await pg.query(
+              `INSERT INTO comm_distribution_items (
+                 id, organization_id, batch_id, customer_id, customer_name, recipient_address,
+                 relationship_space_id, relationship_space_url, rendered_subject, rendered_body,
+                 channel, delivery_mode, status, exclusion_reason, created_at, updated_at
+               ) VALUES (
+                 $1, $2::uuid, $3, $4, $5, $6,
+                 $7, $8, $9, $10,
+                 $11, $12, $13, $14, $15::timestamptz, $15::timestamptz
+               ) ON CONFLICT (organization_id, batch_id, customer_id) DO NOTHING`,
+              [
+                `ditm_${crypto.randomUUID().slice(0, 12)}`,
+                ctx.organizationId,
+                batchId,
+                r.customerId,
+                r.customerName,
+                r.recipientAddress,
+                r.relationshipSpaceId,
+                r.relationshipSpaceUrl,
+                r.renderedSubject,
+                r.renderedBody,
+                preview.channel,
+                preview.deliveryMode,
+                r.eligible ? 'ELIGIBLE' : 'EXCLUDED',
+                r.exclusionReason,
+                now,
+              ]
+            );
+          }
+        });
+      }
     } else {
       const db = getDb();
-      db.transaction(() => {
+      // 1. Insert batch header
+      try {
+        db.prepare(
+          `INSERT INTO comm_distribution_batches (
+             id, organization_id, name, purpose, channel, delivery_mode, subject_template, body_template,
+             template_id, target_project_id, segment_id, status, total_recipients, eligible_count, excluded_count,
+             batch_size, concurrency, provider_mode, materialization_status, materialization_cursor, config_json,
+             created_by, created_at, updated_at
+           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'READY', ?, ?, ?, ?, ?, ?, 'COMPLETED', ?, ?, ?, ?, ?)`
+        ).run(
+          batchId,
+          ctx.organizationId,
+          input.name.trim().slice(0, 180),
+          input.purpose || 'RELATIONSHIP_URL_SHARE',
+          preview.channel,
+          preview.deliveryMode,
+          input.subjectTemplate ?? null,
+          input.bodyTemplate.trim().slice(0, 4000),
+          input.templateId ?? null,
+          input.targetProjectId ?? null,
+          input.segmentId ?? null,
+          preview.totalRequested,
+          preview.eligibleCount,
+          preview.excludedCount,
+          configuredBatchSize,
+          configuredConcurrency,
+          preview.providerMode,
+          preview.totalRequested,
+          configJson,
+          actor,
+          now,
+          now
+        );
+      } catch {
         db.prepare(
           `INSERT INTO comm_distribution_batches (
              id, organization_id, name, purpose, channel, delivery_mode, subject_template, body_template,
@@ -1173,16 +1521,18 @@ export const communicationOrchestrator = {
           now,
           now
         );
+      }
 
-        const insItem = db.prepare(
-          `INSERT OR IGNORE INTO comm_distribution_items (
-             id, organization_id, batch_id, customer_id, customer_name, recipient_address,
-             relationship_space_id, relationship_space_url, rendered_subject, rendered_body,
-             channel, delivery_mode, status, exclusion_reason, created_at, updated_at
-           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
-        );
-
-        for (const r of preview.recipients) {
+      // 2. Insert recipient items in bounded 100-row transactions
+      const insItem = db.prepare(
+        `INSERT OR IGNORE INTO comm_distribution_items (
+           id, organization_id, batch_id, customer_id, customer_name, recipient_address,
+           relationship_space_id, relationship_space_url, rendered_subject, rendered_body,
+           channel, delivery_mode, status, exclusion_reason, created_at, updated_at
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      );
+      const insertChunkTx = db.transaction((chunk: ValidatedRecipientPreview[]) => {
+        for (const r of chunk) {
           insItem.run(
             `ditm_${crypto.randomUUID().slice(0, 12)}`,
             ctx.organizationId,
@@ -1202,13 +1552,18 @@ export const communicationOrchestrator = {
             now
           );
         }
-      })();
+      });
+      for (let i = 0; i < preview.recipients.length; i += 100) {
+        insertChunkTx(preview.recipients.slice(i, i + 100));
+      }
     }
 
-    const detail = await this.getBatchDetail(ctx, batchId);
+    const detail = await this.getBatchDetail(ctx, batchId, { limit: 250, offset: 0 });
     return {
       batch: detail!.batch,
       items: detail!.items,
+      totalItemsCount: detail!.totalItemsCount,
+      hasMoreItems: detail!.hasMoreItems,
       publicUrlWarning: preview.publicUrlWarning,
     };
   },
@@ -1410,13 +1765,377 @@ export const communicationOrchestrator = {
       );
     }
 
-    const detail = await this.getBatchDetail(ctx, batchId);
+    const detail = await this.getBatchDetail(ctx, batchId, { limit: 250, offset: 0 });
+    if (queuedCount > 0) {
+      import('../../workers/commWorker.ts').then(m => m.triggerInProcessCommWorkerDrain()).catch(() => {});
+    }
     return {
       batch: detail!.batch,
       queuedCount,
       suppressedCount,
       skippedAlreadyProcessed,
     };
+  },
+
+  /**
+   * Phase 6 — Retry ONLY failed items in a distribution batch safely.
+   * Preserves already SENT, DELIVERED, and READ items untouched.
+   */
+  async retryFailedBatchItems(
+    ctx: ScopeContext,
+    batchId: string
+  ): Promise<{ batch: DistributionBatchRecord; requeuedCount: number }> {
+    assertStaffContext(ctx);
+    const now = new Date().toISOString();
+    const usePg = isPostgresEnabled();
+    let failedItems: Array<{ id: string; customer_id: string; recipient_address: string | null; rendered_subject: string | null; rendered_body: string; outbox_message_id: string | null; retry_count?: number }> = [];
+    let batchRow: any = null;
+
+    if (usePg) {
+      const snap = await withPostgresTransaction({ tenantContext: ctx }, async pg => {
+        const bRes = await pg.query(`SELECT * FROM comm_distribution_batches WHERE organization_id = $1::uuid AND id = $2`, [ctx.organizationId, batchId]);
+        if (!bRes.rows[0]) throw new TenantDomainError(404, 'BATCH_NOT_FOUND', 'Distribution batch not found.');
+        if (bRes.rows[0].status === 'CANCELLED') {
+          throw new TenantDomainError(409, 'BATCH_CANCELLED', 'Cancelled batches cannot be retried.');
+        }
+        const fRes = await pg.query<any>(
+          `SELECT id, customer_id, recipient_address, rendered_subject, rendered_body, outbox_message_id
+             FROM comm_distribution_items
+            WHERE organization_id = $1::uuid AND batch_id = $2 AND status = 'FAILED'`,
+          [ctx.organizationId, batchId]
+        );
+        return { batch: bRes.rows[0], failed: fRes.rows };
+      });
+      batchRow = snap.batch;
+      failedItems = snap.failed;
+    } else {
+      const db = getDb();
+      batchRow = db.prepare(`SELECT * FROM comm_distribution_batches WHERE organization_id = ? AND id = ?`).get(ctx.organizationId, batchId);
+      if (!batchRow) throw new TenantDomainError(404, 'BATCH_NOT_FOUND', 'Distribution batch not found.');
+      if (batchRow.status === 'CANCELLED') {
+        throw new TenantDomainError(409, 'BATCH_CANCELLED', 'Cancelled batches cannot be retried.');
+      }
+      failedItems = db
+        .prepare(
+          `SELECT id, customer_id, recipient_address, rendered_subject, rendered_body, outbox_message_id
+             FROM comm_distribution_items
+            WHERE organization_id = ? AND batch_id = ? AND status = 'FAILED'`
+        )
+        .all(ctx.organizationId, batchId) as any[];
+    }
+
+    let requeuedCount = 0;
+    const isAutomated = batchRow.delivery_mode === 'AUTOMATED_PROVIDER';
+    const uChannel = toUniversalCommChannel(batchRow.channel as CommCenterChannel);
+
+    for (const item of failedItems) {
+      if (isAutomated && item.recipient_address) {
+        if (item.outbox_message_id) {
+          if (usePg) {
+            await withPostgresTransaction({ tenantContext: ctx }, async pg => {
+              await pg.query(
+                `UPDATE comm_outbox_messages
+                    SET status = 'PENDING', attempt_count = 0, next_retry_at = NULL, dead_lettered_at = NULL,
+                        lease_owner = NULL, lease_expires_at = NULL, error_class = NULL, error_code = NULL,
+                        error_message = NULL, updated_at = $1::timestamptz
+                  WHERE organization_id = $2::uuid AND id = $3 AND status = 'FAILED'`,
+                [now, ctx.organizationId, item.outbox_message_id]
+              );
+              try {
+                await pg.query(`SAVEPOINT sp_retry_cnt`);
+                await pg.query(
+                  `UPDATE comm_distribution_items
+                      SET status = 'QUEUED', retry_count = COALESCE(retry_count, 0) + 1, error_message = NULL, updated_at = $1::timestamptz
+                    WHERE organization_id = $2::uuid AND id = $3`,
+                  [now, ctx.organizationId, item.id]
+                );
+                await pg.query(`RELEASE SAVEPOINT sp_retry_cnt`);
+              } catch {
+                await pg.query(`ROLLBACK TO SAVEPOINT sp_retry_cnt`);
+                await pg.query(
+                  `UPDATE comm_distribution_items SET status = 'QUEUED', error_message = NULL, updated_at = $1::timestamptz WHERE organization_id = $2::uuid AND id = $3`,
+                  [now, ctx.organizationId, item.id]
+                );
+              }
+            });
+          } else {
+            const db = getDb();
+            db.prepare(
+              `UPDATE comm_outbox_messages
+                  SET status = 'PENDING', attempt_count = 0, next_retry_at = NULL, dead_lettered_at = NULL,
+                      lease_owner = NULL, lease_expires_at = NULL, error_class = NULL, error_code = NULL,
+                      error_message = NULL, updated_at = ?
+                WHERE organization_id = ? AND id = ? AND status = 'FAILED'`
+            ).run(now, ctx.organizationId, item.outbox_message_id);
+            try {
+              db.prepare(
+                `UPDATE comm_distribution_items SET status = 'QUEUED', retry_count = COALESCE(retry_count, 0) + 1, error_message = NULL, updated_at = ? WHERE organization_id = ? AND id = ?`
+              ).run(now, ctx.organizationId, item.id);
+            } catch {
+              db.prepare(
+                `UPDATE comm_distribution_items SET status = 'QUEUED', error_message = NULL, updated_at = ? WHERE organization_id = ? AND id = ?`
+              ).run(now, ctx.organizationId, item.id);
+            }
+          }
+          requeuedCount++;
+        } else {
+          const enq = await universalCommEngine.enqueueMessage(ctx, {
+            customerId: item.customer_id,
+            channel: uChannel,
+            messageCategory: batchRow.purpose === 'CAMPAIGN' ? 'CAMPAIGN' : 'RELATIONSHIP_UPDATE',
+            recipientAddress: item.recipient_address,
+            templateId: batchRow.template_id ?? null,
+            subject: item.rendered_subject ?? batchRow.name,
+            bodyText: item.rendered_body,
+            payload: { distributionBatchId: batchId, distributionItemId: item.id, purpose: batchRow.purpose },
+            idempotencyKey: `dist_retry:${batchId}:${item.customer_id}:${Date.now()}`,
+          });
+          if (!enq.suppressed) {
+            if (usePg) {
+              await withPostgresTransaction({ tenantContext: ctx }, async pg => {
+                await pg.query(
+                  `UPDATE comm_distribution_items SET status = 'QUEUED', outbox_message_id = $1, error_message = NULL, updated_at = $2::timestamptz WHERE organization_id = $3::uuid AND id = $4`,
+                  [enq.message.id, now, ctx.organizationId, item.id]
+                );
+              });
+            } else {
+              getDb()
+                .prepare(`UPDATE comm_distribution_items SET status = 'QUEUED', outbox_message_id = ?, error_message = NULL, updated_at = ? WHERE organization_id = ? AND id = ?`)
+                .run(enq.message.id, now, ctx.organizationId, item.id);
+            }
+            requeuedCount++;
+          }
+        }
+      } else if (!isAutomated) {
+        if (usePg) {
+          await withPostgresTransaction({ tenantContext: ctx }, async pg => {
+            await pg.query(
+              `UPDATE comm_distribution_items SET status = 'ELIGIBLE', error_message = NULL, updated_at = $1::timestamptz WHERE organization_id = $2::uuid AND id = $3`,
+              [now, ctx.organizationId, item.id]
+            );
+          });
+        } else {
+          getDb()
+            .prepare(`UPDATE comm_distribution_items SET status = 'ELIGIBLE', error_message = NULL, updated_at = ? WHERE organization_id = ? AND id = ?`)
+            .run(now, ctx.organizationId, item.id);
+        }
+        requeuedCount++;
+      }
+    }
+
+    if (requeuedCount > 0) {
+      if (usePg) {
+        await withPostgresTransaction({ tenantContext: ctx }, async pg => {
+          await pg.query(
+            `UPDATE comm_distribution_batches SET status = 'IN_PROGRESS', updated_at = $1::timestamptz WHERE organization_id = $2::uuid AND id = $3`,
+            [now, ctx.organizationId, batchId]
+          );
+        });
+      } else {
+        getDb()
+          .prepare(`UPDATE comm_distribution_batches SET status = 'IN_PROGRESS', updated_at = ? WHERE organization_id = ? AND id = ?`)
+          .run(now, ctx.organizationId, batchId);
+      }
+      if (isAutomated) {
+        import('../../workers/commWorker.ts').then(m => m.triggerInProcessCommWorkerDrain()).catch(() => {});
+      }
+    }
+
+    const detail = await this.getBatchDetail(ctx, batchId, { limit: 250, offset: 0 });
+    return { batch: detail!.batch, requeuedCount };
+  },
+
+  /**
+   * Phase 6 — Formula-injection-safe CSV export for MANUAL DELIVERY operator workflows.
+   * Never marks prepared records as sent; explicitly labels manual delivery mode.
+   */
+  async exportBatchAsSafeCsv(
+    ctx: ScopeContext,
+    batchId: string
+  ): Promise<{ filename: string; csv: string; rowCount: number }> {
+    assertStaffContext(ctx);
+    const detail = await this.getBatchDetail(ctx, batchId, { limit: 10000, offset: 0 });
+    if (!detail) {
+      throw new TenantDomainError(404, 'BATCH_NOT_FOUND', 'Communication batch not found.');
+    }
+    const modeLabel =
+      detail.batch.deliveryMode === 'MANUAL_ASSISTED' ? 'MANUAL_DELIVERY_NOT_SENT' : detail.batch.providerMode;
+    const headers = [
+      'customer_id',
+      'customer_name',
+      'recipient_contact',
+      'customer_portal_url',
+      'personalized_message',
+      'delivery_status',
+      'delivery_mode',
+      'exclusion_reason',
+    ];
+    const lines = [headers.join(',')];
+    for (const item of detail.items) {
+      lines.push(
+        [
+          escapeCsvFormulaCell(item.customerId),
+          escapeCsvFormulaCell(item.customerName),
+          escapeCsvFormulaCell(item.recipientAddress || ''),
+          escapeCsvFormulaCell(item.relationshipSpaceUrl || ''),
+          escapeCsvFormulaCell(item.renderedBody),
+          escapeCsvFormulaCell(item.status),
+          escapeCsvFormulaCell(modeLabel),
+          escapeCsvFormulaCell(item.exclusionReason || ''),
+        ].join(',')
+      );
+    }
+    const safeSlug = detail.batch.name
+      .toLowerCase()
+      .replace(/[^a-z0-9]+/g, '-')
+      .replace(/^-+|-+$/g, '')
+      .slice(0, 48) || batchId;
+    return {
+      filename: `viyaan-whatsapp-${safeSlug}-${batchId}.csv`,
+      csv: lines.join('\r\n') + '\r\n',
+      rowCount: detail.items.length,
+    };
+  },
+
+  /**
+   * Phase 6 — Tenant-isolated suppression list management reusing `comm_suppressions`.
+   */
+  async listSuppressions(ctx: ScopeContext, channelType?: string) {
+    assertStaffContext(ctx);
+    if (isPostgresEnabled()) {
+      return withPostgresTransaction({ readOnly: true, tenantContext: ctx }, async pg => {
+        const res = channelType
+          ? await pg.query<any>(
+              `SELECT id, customer_id, channel_type, masked_contact, reason, source, notes, created_at
+                 FROM comm_suppressions
+                WHERE organization_id = $1::uuid AND channel_type = $2
+                ORDER BY created_at DESC LIMIT 200`,
+              [ctx.organizationId, channelType]
+            )
+          : await pg.query<any>(
+              `SELECT id, customer_id, channel_type, masked_contact, reason, source, notes, created_at
+                 FROM comm_suppressions
+                WHERE organization_id = $1::uuid
+                ORDER BY created_at DESC LIMIT 200`,
+              [ctx.organizationId]
+            );
+        return res.rows;
+      });
+    }
+    const db = getDb();
+    return channelType
+      ? db
+          .prepare(
+            `SELECT id, customer_id, channel_type, masked_contact, reason, source, notes, created_at
+               FROM comm_suppressions
+              WHERE organization_id = ? AND channel_type = ?
+              ORDER BY created_at DESC LIMIT 200`
+          )
+          .all(ctx.organizationId, channelType)
+      : db
+          .prepare(
+            `SELECT id, customer_id, channel_type, masked_contact, reason, source, notes, created_at
+               FROM comm_suppressions
+              WHERE organization_id = ?
+              ORDER BY created_at DESC LIMIT 200`
+          )
+          .all(ctx.organizationId);
+  },
+
+  async addSuppression(
+    ctx: ScopeContext,
+    input: {
+      channelType: 'WHATSAPP_OFFICIAL' | 'EMAIL_SMTP' | 'SMS_DLT';
+      contact: string;
+      customerId?: string | null;
+      reason: string;
+      notes?: string | null;
+    }
+  ) {
+    assertStaffContext(ctx);
+    const id = `sup_${crypto.randomBytes(6).toString('hex')}`;
+    const now = new Date().toISOString();
+    const isEmail = input.channelType === 'EMAIL_SMTP';
+    let normalized = '';
+    if (isEmail) {
+      normalized = input.contact.trim().toLowerCase();
+      if (!EMAIL_RE.test(normalized)) {
+        throw new TenantDomainError(400, 'INVALID_EMAIL', 'Please enter a valid email address to suppress.');
+      }
+    } else {
+      const norm = normalizeInternationalPhone(input.contact);
+      if (!norm.valid || !norm.displayE164) {
+        throw new TenantDomainError(400, 'INVALID_PHONE', 'Please enter a valid phone number to suppress.');
+      }
+      normalized = norm.displayE164.toLowerCase();
+    }
+    const masked = isEmail
+      ? `${normalized.slice(0, 2)}***@${normalized.split('@')[1] || ''}`
+      : `${normalized.slice(0, 4)}****${normalized.slice(-3)}`;
+
+    const rawReason = String(input.reason || 'OPT_OUT').trim().toUpperCase();
+    const canonicalReason = (
+      ['OPT_OUT', 'UNSUBSCRIBE', 'HARD_BOUNCE', 'SPAM_COMPLAINT', 'ADMIN_SUPPRESSED'].includes(rawReason)
+        ? rawReason
+        : rawReason.includes('UNSUB')
+          ? 'UNSUBSCRIBE'
+          : rawReason.includes('BOUNCE')
+            ? 'HARD_BOUNCE'
+            : rawReason.includes('SPAM') || rawReason.includes('COMPLAINT')
+              ? 'SPAM_COMPLAINT'
+              : rawReason.includes('OPT')
+                ? 'OPT_OUT'
+                : 'ADMIN_SUPPRESSED'
+    );
+    const effectiveNotes =
+      input.notes?.trim() || (rawReason !== canonicalReason ? input.reason.trim().slice(0, 200) : null);
+
+    if (isPostgresEnabled()) {
+      return withPostgresTransaction({ tenantContext: ctx }, async pg => {
+        const res = await pg.query<any>(
+          `INSERT INTO comm_suppressions (
+             id, organization_id, customer_id, channel_type, normalized_contact, masked_contact, reason, source, notes, created_at
+           ) VALUES ($1, $2::uuid, $3, $4, $5, $6, $7, 'STAFF_ADMIN', $8, $9::timestamptz)
+           ON CONFLICT (organization_id, channel_type, normalized_contact) DO UPDATE SET
+             reason = EXCLUDED.reason, notes = EXCLUDED.notes, customer_id = COALESCE(EXCLUDED.customer_id, comm_suppressions.customer_id)
+           RETURNING id, customer_id, channel_type, masked_contact, reason, source, notes, created_at`,
+          [id, ctx.organizationId, input.customerId || null, input.channelType, normalized, masked, canonicalReason, effectiveNotes, now]
+        );
+        return res.rows[0];
+      });
+    }
+    const db = getDb();
+    db.prepare(
+      `INSERT INTO comm_suppressions (
+         id, organization_id, customer_id, channel_type, normalized_contact, masked_contact, reason, source, notes, created_at
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, 'STAFF_ADMIN', ?, ?)
+       ON CONFLICT(organization_id, channel_type, normalized_contact) DO UPDATE SET
+         reason = excluded.reason, notes = excluded.notes`
+    ).run(id, ctx.organizationId, input.customerId || null, input.channelType, normalized, masked, canonicalReason, effectiveNotes, now);
+    return db
+      .prepare(
+        `SELECT id, customer_id, channel_type, masked_contact, reason, source, notes, created_at
+           FROM comm_suppressions
+          WHERE organization_id = ? AND channel_type = ? AND normalized_contact = ?`
+      )
+      .get(ctx.organizationId, input.channelType, normalized);
+  },
+
+  async removeSuppression(ctx: ScopeContext, suppressionId: string): Promise<{ deleted: boolean }> {
+    assertStaffContext(ctx);
+    if (isPostgresEnabled()) {
+      return withPostgresTransaction({ tenantContext: ctx }, async pg => {
+        const res = await pg.query(
+          `DELETE FROM comm_suppressions WHERE organization_id = $1::uuid AND id = $2`,
+          [ctx.organizationId, suppressionId]
+        );
+        return { deleted: (res.rowCount || 0) > 0 };
+      });
+    }
+    const info = getDb()
+      .prepare(`DELETE FROM comm_suppressions WHERE organization_id = ? AND id = ?`)
+      .run(ctx.organizationId, suppressionId);
+    return { deleted: info.changes > 0 };
   },
 
   /**
@@ -1846,35 +2565,90 @@ export const communicationOrchestrator = {
     });
   },
 
-  async getBatchDetail(ctx: ScopeContext, batchId: string): Promise<{ batch: DistributionBatchRecord; items: DistributionItemRecord[] } | null> {
+  async getBatchDetail(
+    ctx: ScopeContext,
+    batchId: string,
+    opts?: { limit?: number; offset?: number; status?: string }
+  ): Promise<{
+    batch: DistributionBatchRecord;
+    items: DistributionItemRecord[];
+    totalItemsCount: number;
+    hasMoreItems: boolean;
+  } | null> {
     assertStaffContext(ctx);
+    const limit = Math.max(1, Math.min(10000, Number(opts?.limit || 500) || 500));
+    const offset = Math.max(0, Number(opts?.offset || 0) || 0);
+    const filterStatus = opts?.status ? String(opts.status).trim().toUpperCase() : null;
+
     if (isPostgresEnabled()) {
       return withPostgresTransaction({ tenantContext: ctx }, async pg => {
         const bRes = await pg.query(`SELECT * FROM comm_distribution_batches WHERE organization_id = $1::uuid AND id = $2`, [ctx.organizationId, batchId]);
         if (!bRes.rows[0]) return null;
-        const iRes = await pg.query(
-          `SELECT * FROM comm_distribution_items WHERE organization_id = $1::uuid AND batch_id = $2 ORDER BY created_at ASC`,
+        const cntRes = await pg.query<{ status: string; c: number }>(
+          `SELECT status, COUNT(*)::int AS c FROM comm_distribution_items WHERE organization_id = $1::uuid AND batch_id = $2 GROUP BY status`,
           [ctx.organizationId, batchId]
         );
         const breakdown: Record<string, number> = {};
-        for (const r of iRes.rows) breakdown[r.status] = (breakdown[r.status] || 0) + 1;
+        let totalAll = 0;
+        for (const r of cntRes.rows) {
+          breakdown[r.status] = Number(r.c || 0);
+          totalAll += Number(r.c || 0);
+        }
+        const iRes = filterStatus
+          ? await pg.query(
+              `SELECT * FROM comm_distribution_items
+                WHERE organization_id = $1::uuid AND batch_id = $2 AND status = $3
+                ORDER BY created_at ASC LIMIT $4 OFFSET $5`,
+              [ctx.organizationId, batchId, filterStatus, limit, offset]
+            )
+          : await pg.query(
+              `SELECT * FROM comm_distribution_items
+                WHERE organization_id = $1::uuid AND batch_id = $2
+                ORDER BY created_at ASC LIMIT $3 OFFSET $4`,
+              [ctx.organizationId, batchId, limit, offset]
+            );
+        const filteredTotal = filterStatus ? Number(breakdown[filterStatus] || 0) : totalAll;
         return {
           batch: mapBatchRow(bRes.rows[0], breakdown),
           items: iRes.rows.map(mapItemRow),
+          totalItemsCount: filteredTotal,
+          hasMoreItems: offset + iRes.rows.length < filteredTotal,
         };
       });
     }
     const db = getDb();
     const bRow = db.prepare(`SELECT * FROM comm_distribution_batches WHERE organization_id = ? AND id = ?`).get(ctx.organizationId, batchId);
     if (!bRow) return null;
-    const iRows = db
-      .prepare(`SELECT * FROM comm_distribution_items WHERE organization_id = ? AND batch_id = ? ORDER BY created_at ASC`)
-      .all(ctx.organizationId, batchId) as any[];
+    const cntRows = db
+      .prepare(`SELECT status, COUNT(*) AS c FROM comm_distribution_items WHERE organization_id = ? AND batch_id = ? GROUP BY status`)
+      .all(ctx.organizationId, batchId) as Array<{ status: string; c: number }>;
     const breakdown: Record<string, number> = {};
-    for (const r of iRows) breakdown[r.status] = (breakdown[r.status] || 0) + 1;
+    let totalAll = 0;
+    for (const r of cntRows) {
+      breakdown[r.status] = Number(r.c || 0);
+      totalAll += Number(r.c || 0);
+    }
+    const iRows = filterStatus
+      ? (db
+          .prepare(
+            `SELECT * FROM comm_distribution_items
+              WHERE organization_id = ? AND batch_id = ? AND status = ?
+              ORDER BY created_at ASC LIMIT ? OFFSET ?`
+          )
+          .all(ctx.organizationId, batchId, filterStatus, limit, offset) as any[])
+      : (db
+          .prepare(
+            `SELECT * FROM comm_distribution_items
+              WHERE organization_id = ? AND batch_id = ?
+              ORDER BY created_at ASC LIMIT ? OFFSET ?`
+          )
+          .all(ctx.organizationId, batchId, limit, offset) as any[]);
+    const filteredTotal = filterStatus ? Number(breakdown[filterStatus] || 0) : totalAll;
     return {
       batch: mapBatchRow(bRow, breakdown),
       items: iRows.map(mapItemRow),
+      totalItemsCount: filteredTotal,
+      hasMoreItems: offset + iRows.length < filteredTotal,
     };
   },
 

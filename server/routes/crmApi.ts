@@ -3,6 +3,7 @@ import bcrypt from 'bcryptjs';
 import jwt from 'jsonwebtoken';
 import multer from 'multer';
 import { config } from '../config.ts';
+import { recordAuthObservabilityEvent } from '../utils/observability.ts';
 import { sanitizeSvgContent } from '../utils/svgSanitizer.ts';
 import { authenticateIndividualUser, ensureLocalNovaPilotOrg } from '../services/tenant/saasAuthService.ts';
 import { buildRefreshCookieHeader, issueRefreshSession } from '../services/tenant/sessionStore.ts';
@@ -225,8 +226,13 @@ export const crmRouter = Router();
 
 crmRouter.post(
   '/auth/login',
-  rateLimit('crm_auth_login_ip', Number(process.env.LOGIN_IP_RATE_LIMIT || 120), 15 * 60_000, {
+  rateLimit('crm_auth_login_ip_burst', Number(process.env.LOGIN_IP_RATE_LIMIT || 600), 15 * 60_000, {
     keyStrategy: 'ip',
+  }),
+  rateLimit('crm_auth_login_ip_failures', Number(process.env.LOGIN_IP_FAILURE_LIMIT || 60), 15 * 60_000, {
+    keyStrategy: 'ip',
+    onlyCountFailures: true,
+    message: 'Too many failed sign-in attempts from this network. Please wait a few minutes and try again.',
   }),
   validateBody(loginSchema),
   rateLimit('crm_auth_login_failures', Number(process.env.LOGIN_RATE_LIMIT || 10), 15 * 60_000, {
@@ -235,9 +241,13 @@ crmRouter.post(
     message: 'Too many failed sign-in attempts. Please wait a few minutes and try again.',
   }),
   async (req: Request, res: Response) => {
+  const startedNs = process.hrtime.bigint();
   try {
     const { username, password } = req.body;
     if (!username || !password) {
+      recordAuthObservabilityEvent('login_failure', {
+        durationMs: Number(process.hrtime.bigint() - startedNs) / 1_000_000,
+      });
       return res.status(400).json({ error: 'Username and password are required.' });
     }
 
@@ -252,6 +262,9 @@ crmRouter.post(
         ip: req.ip,
       });
       res.setHeader('Set-Cookie', buildRefreshCookieHeader(refresh.refreshToken, config.nodeEnv === 'production'));
+      recordAuthObservabilityEvent('login_success', {
+        durationMs: Number(process.hrtime.bigint() - startedNs) / 1_000_000,
+      });
       return res.json({
         success: true,
         token: result.token,
@@ -275,6 +288,9 @@ crmRouter.post(
     `).get(cleanUsername, cleanUsername) as any;
 
     if (!user) {
+      recordAuthObservabilityEvent('login_failure', {
+        durationMs: Number(process.hrtime.bigint() - startedNs) / 1_000_000,
+      });
       return res.status(401).json({ error: 'Invalid username or password.' });
     }
 
@@ -286,6 +302,9 @@ crmRouter.post(
     }
 
     if (!isValid) {
+      recordAuthObservabilityEvent('login_failure', {
+        durationMs: Number(process.hrtime.bigint() - startedNs) / 1_000_000,
+      });
       return res.status(401).json({ error: 'Invalid username or password.' });
     }
 
@@ -300,12 +319,18 @@ crmRouter.post(
     if (!config.jwtSecret) throw new Error('Authentication is not configured.');
     const token = jwt.sign(payload, config.jwtSecret, { algorithm: 'HS256', expiresIn: config.jwtExpiresIn as jwt.SignOptions['expiresIn'] });
 
+    recordAuthObservabilityEvent('login_success', {
+      durationMs: Number(process.hrtime.bigint() - startedNs) / 1_000_000,
+    });
     res.json({
       success: true,
       token,
       user: payload
     });
   } catch (err: any) {
+    recordAuthObservabilityEvent('login_failure', {
+      durationMs: Number(process.hrtime.bigint() - startedNs) / 1_000_000,
+    });
     if (err instanceof TenantDomainError) {
       return res.status(err.statusCode).json({ error: err.message, code: err.code });
     }

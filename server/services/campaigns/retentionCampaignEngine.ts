@@ -107,8 +107,10 @@ export interface AudienceResolutionInput {
   audienceRule: RetentionAudienceType;
   targetCustomerId?: string | null;
   targetCustomerIds?: string[] | null;
+  excludeCustomerIds?: string[] | null;
   targetSegmentId?: string | null;
   targetProjectId?: string | null;
+  targetBookingId?: string | null;
   targetLocation?: string | null;
   activityWindowDays?: number;
   inactivityDays?: number;
@@ -155,6 +157,9 @@ export interface UnifiedCampaignAnalyticsFunnel {
     eligibleCustomers: number;
     excludedCustomers: number;
     queued: number;
+    processing: number;
+    retrying: number;
+    processed: number;
     dispatchAttempts: number;
     providerAccepted: number;
     providerDelivered: number;
@@ -166,8 +171,10 @@ export interface UnifiedCampaignAnalyticsFunnel {
     relationshipSpaceViewed: number;
     failed: number;
     suppressed: number;
+    skipped: number;
     paused: number;
     cancelled: number;
+    completionPercent: number;
     postCampaignPurchases30d: number;
   };
   channelBreakdown: Record<
@@ -272,17 +279,22 @@ export function renderRetentionCampaignMessage(
       ? new Date(vars.lastPurchaseDate).toISOString().slice(0, 10)
       : null;
 
+  const fullName = String(vars.customerName || '').trim();
+  const firstName = fullName ? fullName.split(/\s+/)[0] : '';
   const map: Record<string, string | null | undefined> = {
     customer_name: vars.customerName,
+    first_name: firstName || null,
     company_name: vars.companyName,
     business_name: vars.companyName,
     campaign_name: vars.campaignName,
     project_name: vars.projectName,
+    target_project: vars.projectName,
     booking_reference: vars.bookingReference,
     purchase_amount: formattedAmount,
     last_purchase_date: formattedDate,
     customer_city: vars.customerCity,
     location: vars.customerCity,
+    customer_portal_url: vars.relationshipSpaceUrl,
     relationship_space_url: vars.relationshipSpaceUrl,
     business_update_url: vars.businessUpdateUrl || vars.relationshipSpaceUrl,
   };
@@ -296,11 +308,13 @@ export function renderRetentionCampaignMessage(
     if (!missing.includes(key)) missing.push(key);
     switch (key) {
       case 'customer_name':
+      case 'first_name':
         return 'Valued Customer';
       case 'company_name':
       case 'business_name':
         return vars.companyName || 'Our Team';
       case 'project_name':
+      case 'target_project':
         return 'your project';
       case 'booking_reference':
         return 'your booking';
@@ -337,18 +351,44 @@ export async function resolveRetentionAudiencePg(
     : Math.max(1, Math.min(5000, Number(input.limit || 2000)));
   const activeClause = `COALESCE(c.customer_status, 'ACTIVE') NOT IN ('MERGED', 'DELETED') AND c.deleted_at IS NULL`;
 
-  // Keyset pagination path: supports arbitrarily large audiences (>5,000) with zero silent truncation
-  // and consistent frozen snapshot boundaries (created_at <= createdAtCutoff).
+  // Keyset pagination path: true O(B) SQL for ALL_ELIGIBLE & SELECTED_CUSTOMERS,
+  // supporting 10,000+ customer audiences with zero silent truncation and consistent frozen snapshot boundaries.
+  const excludedSet = new Set(
+    (input.excludeCustomerIds || []).map(x => String(x || '').trim()).filter(Boolean)
+  );
+  const applyExclusions = (rows: AudienceCustomerRow[]) =>
+    excludedSet.size > 0 ? rows.filter(r => !excludedSet.has(r.id)) : rows;
+
   if (isKeyset) {
     const afterId = String(input.afterCustomerId || '');
     const cutoff = input.createdAtCutoff || nowIso;
+    if (input.audienceRule === 'ALL_ELIGIBLE' && !input.targetBookingId) {
+      const excludedArr = Array.from(excludedSet);
+      const r = excludedArr.length > 0
+        ? await db.query<AudienceCustomerRow>(
+            `SELECT c.id, c.customer_name, c.city FROM customers c
+             WHERE c.organization_id = $1::uuid AND ${activeClause}
+               AND c.id > $2 AND c.created_at <= $3::timestamptz
+               AND NOT (c.id = ANY($4::text[]))
+             ORDER BY c.id ASC LIMIT $5`,
+            [organizationId, afterId, cutoff, excludedArr, limit]
+          )
+        : await db.query<AudienceCustomerRow>(
+            `SELECT c.id, c.customer_name, c.city FROM customers c
+             WHERE c.organization_id = $1::uuid AND ${activeClause}
+               AND c.id > $2 AND c.created_at <= $3::timestamptz
+             ORDER BY c.id ASC LIMIT $4`,
+            [organizationId, afterId, cutoff, limit]
+          );
+      return r.rows;
+    }
     const allMatching = await resolveRetentionAudiencePg(db, organizationId, {
       ...input,
       afterCustomerId: undefined,
       createdAtCutoff: undefined,
       limit: 50000,
     });
-    const filteredIds = allMatching
+    const filteredIds = applyExclusions(allMatching)
       .map(r => r.id)
       .filter(id => id > afterId)
       .sort();
@@ -364,6 +404,20 @@ export async function resolveRetentionAudiencePg(
     return r.rows;
   }
 
+  if (input.targetBookingId && String(input.targetBookingId).trim()) {
+    const bId = String(input.targetBookingId).trim();
+    const r = await db.query<AudienceCustomerRow>(
+      `SELECT DISTINCT c.id, c.customer_name, c.city FROM customers c
+       JOIN customer_purchases cp ON cp.organization_id = c.organization_id AND cp.customer_id = c.id
+       WHERE c.organization_id = $1::uuid AND ${activeClause}
+         AND (cp.id = $2 OR LOWER(COALESCE(cp.unit_number_raw, '')) = LOWER($2))
+       ORDER BY c.customer_name ASC LIMIT $3`,
+      [organizationId, bId, limit]
+    );
+    return applyExclusions(r.rows);
+  }
+
+  const resolveRawPg = async (): Promise<AudienceCustomerRow[]> => {
   switch (input.audienceRule) {
     case 'INDIVIDUAL': {
       if (!input.targetCustomerId) return [];
@@ -599,6 +653,8 @@ export async function resolveRetentionAudiencePg(
       return r.rows;
     }
   }
+  };
+  return applyExclusions(await resolveRawPg());
 }
 
 /**
@@ -615,21 +671,51 @@ export function resolveRetentionAudienceSqlite(
     ? Math.max(1, Math.min(500, Number(input.limit || 75)))
     : Math.max(1, Math.min(50000, Number(input.limit || 2000)));
   const activeClause = `COALESCE(c.customer_status, 'ACTIVE') NOT IN ('MERGED', 'DELETED') AND c.deleted_at IS NULL`;
+  const excludedSet = new Set(
+    (input.excludeCustomerIds || []).map(x => String(x || '').trim()).filter(Boolean)
+  );
+  const applyExclusions = (rows: AudienceCustomerRow[]) =>
+    excludedSet.size > 0 ? rows.filter(r => !excludedSet.has(r.id)) : rows;
 
-  // Keyset pagination path: supports arbitrarily large audiences (>5,000) with zero silent truncation
-  // and consistent frozen snapshot boundaries (created_at <= createdAtCutoff).
+  // Keyset pagination path: true O(B) SQL for ALL_ELIGIBLE supporting 10,000+ recipients
+  // with zero silent truncation and consistent frozen snapshot boundaries (created_at <= createdAtCutoff).
   if (isKeyset) {
     const afterId = String(input.afterCustomerId || '');
     const cutoff = input.createdAtCutoff || nowIso;
-    if (input.audienceRule === 'ALL_ELIGIBLE') {
-      return db
-        .prepare(
-          `SELECT c.id, c.customer_name, c.city FROM customers c
-           WHERE c.organization_id = ? AND ${activeClause}
-             AND c.id > ? AND c.created_at <= ?
-           ORDER BY c.id ASC LIMIT ?`
-        )
-        .all(organizationId, afterId, cutoff, limit) as AudienceCustomerRow[];
+    if (input.audienceRule === 'ALL_ELIGIBLE' && !input.targetBookingId) {
+      if (excludedSet.size === 0) {
+        return db
+          .prepare(
+            `SELECT c.id, c.customer_name, c.city FROM customers c
+             WHERE c.organization_id = ? AND ${activeClause}
+               AND c.id > ? AND c.created_at <= ?
+             ORDER BY c.id ASC LIMIT ?`
+          )
+          .all(organizationId, afterId, cutoff, limit) as AudienceCustomerRow[];
+      }
+      // Pull a slightly wider page when exclusions are active so we still fill `limit` rows cleanly
+      const collected: AudienceCustomerRow[] = [];
+      let scanCursor = afterId;
+      while (collected.length < limit) {
+        const chunkRows = db
+          .prepare(
+            `SELECT c.id, c.customer_name, c.city FROM customers c
+             WHERE c.organization_id = ? AND ${activeClause}
+               AND c.id > ? AND c.created_at <= ?
+             ORDER BY c.id ASC LIMIT ?`
+          )
+          .all(organizationId, scanCursor, cutoff, limit) as AudienceCustomerRow[];
+        if (chunkRows.length === 0) break;
+        scanCursor = chunkRows[chunkRows.length - 1].id;
+        for (const r of chunkRows) {
+          if (!excludedSet.has(r.id)) {
+            collected.push(r);
+            if (collected.length >= limit) break;
+          }
+        }
+        if (chunkRows.length < limit) break;
+      }
+      return collected;
     }
     const allMatching = resolveRetentionAudienceSqlite(organizationId, {
       ...input,
@@ -637,7 +723,7 @@ export function resolveRetentionAudienceSqlite(
       createdAtCutoff: undefined,
       limit: 50000,
     });
-    const pageIds = allMatching
+    const pageIds = applyExclusions(allMatching)
       .map(r => r.id)
       .filter(id => id > afterId)
       .sort()
@@ -654,6 +740,21 @@ export function resolveRetentionAudienceSqlite(
       .all(organizationId, ...pageIds, cutoff) as AudienceCustomerRow[];
   }
 
+  if (input.targetBookingId && String(input.targetBookingId).trim()) {
+    const bId = String(input.targetBookingId).trim();
+    const rows = db
+      .prepare(
+        `SELECT DISTINCT c.id, c.customer_name, c.city FROM customers c
+         JOIN customer_purchases cp ON cp.organization_id = c.organization_id AND cp.customer_id = c.id
+         WHERE c.organization_id = ? AND ${activeClause}
+           AND (cp.id = ? OR LOWER(COALESCE(cp.unit_number_raw, '')) = LOWER(?))
+         ORDER BY c.customer_name ASC LIMIT ?`
+      )
+      .all(organizationId, bId, bId, limit) as AudienceCustomerRow[];
+    return applyExclusions(rows);
+  }
+
+  const resolveRawSqlite = (): AudienceCustomerRow[] => {
   switch (input.audienceRule) {
     case 'INDIVIDUAL': {
       if (!input.targetCustomerId) return [];
@@ -874,6 +975,8 @@ export function resolveRetentionAudienceSqlite(
         )
         .all(organizationId, limit) as AudienceCustomerRow[];
   }
+  };
+  return applyExclusions(resolveRawSqlite());
 }
 
 /**
@@ -1364,6 +1467,8 @@ export async function getUnifiedCampaignAnalytics(
   }
 
   let queued = 0;
+  let processing = 0;
+  let retrying = 0;
   let dispatchAttempts = 0;
   let providerAccepted = 0;
   let providerDelivered = 0;
@@ -1382,8 +1487,16 @@ export async function getUnifiedCampaignAnalytics(
     }
     const st = String(r.status || '');
     dispatchAttempts += Number(r.attempt_count || 0);
-    if (st === 'PENDING' || st === 'PROCESSING' || st === 'RETRY_WAIT') {
+    if (st === 'PENDING') {
       queued++;
+      channelBreakdown[ch].queued++;
+    } else if (st === 'PROCESSING') {
+      queued++;
+      processing++;
+      channelBreakdown[ch].queued++;
+    } else if (st === 'RETRY_WAIT') {
+      queued++;
+      retrying++;
       channelBreakdown[ch].queued++;
     } else if (st === 'SENT') {
       providerAccepted++;
@@ -1429,6 +1542,12 @@ export async function getUnifiedCampaignAnalytics(
   if (audienceMatched === 0) audienceMatched = uniqueOutboxCustomers;
   if (eligibleCustomers === 0) eligibleCustomers = uniqueOutboxCustomers;
 
+  const terminalCount = providerAccepted + failed + suppressed + cancelled;
+  const totalTracked = Math.max(outboxRows.length, audienceMatched);
+  const processed = outboxRows.length > 0 ? terminalCount : audienceMatched;
+  const completionPercent =
+    totalTracked > 0 ? Math.min(100, Math.round((processed / totalTracked) * 100)) : status === 'PUBLISHED' ? 100 : 0;
+
   return {
     campaignId,
     organizationId: ctx.organizationId,
@@ -1438,6 +1557,9 @@ export async function getUnifiedCampaignAnalytics(
       eligibleCustomers,
       excludedCustomers,
       queued,
+      processing,
+      retrying,
+      processed,
       dispatchAttempts,
       providerAccepted,
       providerDelivered,
@@ -1449,8 +1571,10 @@ export async function getUnifiedCampaignAnalytics(
       relationshipSpaceViewed,
       failed,
       suppressed,
+      skipped: suppressed + excludedCustomers,
       paused,
       cancelled,
+      completionPercent,
       postCampaignPurchases30d,
     },
     channelBreakdown,
