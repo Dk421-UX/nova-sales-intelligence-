@@ -211,7 +211,10 @@ export const notificationIntelligenceService = {
       });
       if (prefs.optedOutAll && !smartDecision.mandatory) {
         fallbackReason = 'Customer opted out of all push notifications; stored in-app only.';
-      } else if (!prefs.webPushEnabled) {
+      } else if (prefs.updatedAt !== null && !prefs.webPushEnabled) {
+        // Only treat webPushEnabled=false as an opt-out when a preference record was explicitly persisted.
+        // If no preference row exists yet, an active browser subscription / FCM token IS valid opt-in consent
+        // (consistent with evaluateDeterministicSendPolicy and materializeUpdateBatch).
         fallbackReason = 'Browser notifications not enabled by customer; stored as in-app fallback.';
       } else if (catSuppression.suppressed) {
         fallbackReason = `Customer disabled optional notification category (${catSuppression.preferenceKey}); stored in-app only.`;

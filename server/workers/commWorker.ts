@@ -59,8 +59,8 @@ export class DurableCommunicationWorker {
     this.workerId = opts.workerId || `comm-worker-${crypto.randomUUID().slice(0, 8)}`;
     this.pollIntervalMs = Math.max(250, opts.pollIntervalMs ?? Number(process.env.COMM_WORKER_POLL_MS || 2000));
     this.leaseDurationMs = Math.max(5000, opts.leaseDurationMs ?? Number(process.env.COMM_WORKER_LEASE_MS || 30_000));
-    this.batchSize = Math.max(1, Math.min(50, opts.batchSize ?? Number(process.env.COMM_WORKER_BATCH_SIZE || 10)));
-    this.concurrency = Math.max(1, Math.min(20, opts.concurrency ?? Number(process.env.COMM_WORKER_CONCURRENCY || 4)));
+    this.batchSize = Math.max(1, Math.min(100, opts.batchSize ?? Number(process.env.COMM_WORKER_BATCH_SIZE || 25)));
+    this.concurrency = Math.max(1, Math.min(20, opts.concurrency ?? Number(process.env.COMM_WORKER_CONCURRENCY || 10)));
   }
 
   /**
@@ -104,10 +104,20 @@ export class DurableCommunicationWorker {
           `SELECT * FROM public.claim_comm_outbox_batch($1, $2, $3)`,
           [this.workerId, limit, leaseSeconds]
         );
+        const toIsoOrNull = (v: unknown): string | null => {
+          if (!v) return null;
+          if (v instanceof Date) return v.toISOString();
+          const s = String(v);
+          const ms = Date.parse(s);
+          return Number.isFinite(ms) ? new Date(ms).toISOString() : s;
+        };
         return res.rows.map((r: any) => ({
           id: String(r.id),
           organizationId: String(r.organization_id),
           customerId: r.customer_id ? String(r.customer_id) : null,
+          campaignId: r.campaign_id ? String(r.campaign_id) : null,
+          scheduledFor: toIsoOrNull(r.scheduled_for),
+          priority: Number(r.priority ?? 50),
           channel: r.channel,
           providerName: String(r.provider_name),
           messageCategory: r.message_category,
@@ -120,18 +130,18 @@ export class DurableCommunicationWorker {
           status: 'PROCESSING',
           attemptCount: Number(r.attempt_count || 0),
           maxAttempts: Number(r.max_attempts || 5),
-          nextRetryAt: r.next_retry_at ? String(r.next_retry_at) : null,
+          nextRetryAt: toIsoOrNull(r.next_retry_at),
           leaseOwner: this.workerId,
-          leaseExpiresAt: r.lease_expires_at ? String(r.lease_expires_at) : leaseUntil,
+          leaseExpiresAt: toIsoOrNull(r.lease_expires_at) || leaseUntil,
           providerMessageId: r.provider_message_id ?? null,
           errorClass: r.error_class ?? null,
           errorCode: r.error_code ?? null,
           errorMessage: r.error_message ?? null,
-          deadLetteredAt: r.dead_lettered_at ? String(r.dead_lettered_at) : null,
-          sentAt: r.sent_at ? String(r.sent_at) : null,
-          deliveredAt: r.delivered_at ? String(r.delivered_at) : null,
+          deadLetteredAt: toIsoOrNull(r.dead_lettered_at),
+          sentAt: toIsoOrNull(r.sent_at),
+          deliveredAt: toIsoOrNull(r.delivered_at),
           createdBy: String(r.created_by || 'system'),
-          createdAt: String(r.created_at),
+          createdAt: toIsoOrNull(r.created_at) || nowIso,
           updatedAt: nowIso,
         }));
       });
@@ -290,16 +300,22 @@ export class DurableCommunicationWorker {
     try {
       const { businessUpdateService } = await import('../services/connect/businessUpdateService.ts');
       triggered += await businessUpdateService.processDueScheduledUpdates();
-    } catch {}
+    } catch (err: any) {
+      console.error(`[CommWorker ${this.workerId}] Scheduled/async business update processing error:`, err?.message || err);
+    }
     try {
       const { campaignAutomationService } = await import('../services/intelligence/campaignAutomationService.ts');
       triggered += await campaignAutomationService.processActiveAutomations(10);
-    } catch {}
+    } catch (err: any) {
+      console.error(`[CommWorker ${this.workerId}] Active automation processing error:`, err?.message || err);
+    }
     try {
       const { updateRecallService } = await import('../services/connect/updateRecallService.ts');
       const recallRes = await updateRecallService.processDueUpdateRecalls(this.workerId, 10);
       triggered += recallRes.queued;
-    } catch {}
+    } catch (err: any) {
+      console.error(`[CommWorker ${this.workerId}] Due update recall processing error:`, err?.message || err);
+    }
     return triggered;
   }
 
@@ -307,20 +323,23 @@ export class DurableCommunicationWorker {
    * Runs one complete poll cycle: trigger due scheduled campaigns, recover expired leases,
    * claim due jobs fairly, and dispatch concurrently.
    */
-  async runOnce(opts?: { simulateFailure?: 'RETRYABLE' | 'NON_RETRYABLE' | null }): Promise<{
+  async runOnce(opts?: {
+    simulateFailure?: 'RETRYABLE' | 'NON_RETRYABLE' | null;
+    forceScheduleCheck?: boolean;
+  }): Promise<{
     recovered: number;
     claimed: number;
     sent: number;
     retried: number;
     failed: number;
-    scheduledTriggered?: number;
+    scheduledTriggered: number;
   }> {
-    const scheduledTriggered = await this.runScheduledCampaignsTick(false);
+    const scheduledTriggered = await this.runScheduledCampaignsTick(Boolean(opts?.forceScheduleCheck));
     const recovered = await this.recoverExpiredLeases();
     const availableSlots = Math.max(0, this.concurrency - this.activeJobs);
     if (availableSlots === 0) {
       await this.recordHeartbeat(this.running ? 'RUNNING' : 'DRAINING');
-      return { recovered, claimed: 0, sent: 0, retried: 0, failed: 0 };
+      return { recovered, claimed: 0, sent: 0, retried: 0, failed: 0, scheduledTriggered };
     }
 
     const batch = await this.claimNextBatch(Math.min(this.batchSize, availableSlots));
@@ -367,24 +386,54 @@ export class DurableCommunicationWorker {
     );
 
     await this.recordHeartbeat(this.running ? 'RUNNING' : 'STOPPED');
-    return { recovered, claimed: batch.length, sent, retried, failed };
+    return { recovered, claimed: batch.length, sent, retried, failed, scheduledTriggered };
   }
 
-  private drainRequested = false;
+  private drainInFlight = false;
+  private drainPending = false;
+  private pendingForceScheduleCheck = false;
 
   /**
-   * Triggers an immediate bounded cycle when new jobs are enqueued (vital for Render Free single-instance responsiveness).
+   * Triggers an immediate bounded cycle when new jobs or bulk updates are enqueued.
+   * Coalesces concurrent triggers cleanly and forces a schedule/materialization check so
+   * newly published updates are never skipped by the periodic 1500ms throttle.
    */
-  triggerImmediateDrain() {
-    if (!this.running || this.drainRequested) return;
-    this.drainRequested = true;
+  triggerImmediateDrain(opts?: { forceScheduleCheck?: boolean }) {
+    if (!this.running) return;
+    if (opts?.forceScheduleCheck !== false) {
+      this.pendingForceScheduleCheck = true;
+    }
+    if (this.drainInFlight) {
+      this.drainPending = true;
+      return;
+    }
+    this.drainInFlight = true;
     setImmediate(async () => {
-      this.drainRequested = false;
-      if (!this.running) return;
       try {
-        await this.runOnce();
+        let safetyIterations = 0;
+        const maxBurstIterations = 25;
+        do {
+          this.drainPending = false;
+          const forceSchedule = this.pendingForceScheduleCheck;
+          this.pendingForceScheduleCheck = false;
+          if (!this.running) break;
+          const res = await this.runOnce({ forceScheduleCheck: forceSchedule });
+          safetyIterations++;
+          const hasMoreWork = res.claimed > 0 || res.scheduledTriggered > 0 || res.recovered > 0;
+          if (hasMoreWork && this.running && safetyIterations < maxBurstIterations) {
+            // Brief event-loop yield so HTTP requests remain responsive while draining multi-recipient updates rapidly
+            await new Promise(r => setTimeout(r, 25));
+            this.drainPending = true;
+            if (res.scheduledTriggered > 0) this.pendingForceScheduleCheck = true;
+          }
+        } while (this.running && this.drainPending && safetyIterations < maxBurstIterations);
       } catch (err: any) {
         console.error(`[CommWorker ${this.workerId}] Immediate drain error:`, err?.message || err);
+      } finally {
+        this.drainInFlight = false;
+        if (this.running && this.drainPending) {
+          this.triggerImmediateDrain({ forceScheduleCheck: this.pendingForceScheduleCheck });
+        }
       }
     });
   }
@@ -402,13 +451,18 @@ export class DurableCommunicationWorker {
     });
     const loop = async () => {
       if (!this.running) return;
+      let hadWork = false;
       try {
-        await this.runOnce();
+        const res = await this.runOnce({ forceScheduleCheck: false });
+        hadWork = res.claimed > 0 || res.scheduledTriggered > 0 || res.recovered > 0;
       } catch (err: any) {
         console.error(`[CommWorker ${this.workerId}] Cycle error:`, err?.message || err);
       }
       if (this.running) {
-        this.timer = setTimeout(loop, this.pollIntervalMs);
+        // When active work was processed, re-poll quickly (50ms yield) so large bulk updates drain continuously;
+        // when idle, sleep the full pollIntervalMs to conserve DB connections.
+        const nextDelayMs = hadWork ? 50 : this.pollIntervalMs;
+        this.timer = setTimeout(loop, nextDelayMs);
       }
     };
     void loop();
@@ -453,34 +507,60 @@ export function isInProcessCommWorkerRunning(): boolean {
  * - Uses existing `DurableCommunicationWorker.runOnce()` with `FOR UPDATE SKIP LOCKED` / leases
  *   so multiple instances or an external worker can never duplicate delivery.
  */
-export async function runBoundedOnDemandDrainNow(opts?: { batchSize?: number }): Promise<{
+export async function runBoundedOnDemandDrainNow(opts?: {
+  batchSize?: number;
+  maxCycles?: number;
+  maxDurationMs?: number;
+}): Promise<{
   executed: boolean;
   recovered: number;
   claimed: number;
   sent: number;
   retried: number;
   failed: number;
+  scheduledTriggered: number;
 }> {
   if (onDemandDrainInFlight) {
-    return { executed: false, recovered: 0, claimed: 0, sent: 0, retried: 0, failed: 0 };
+    return { executed: false, recovered: 0, claimed: 0, sent: 0, retried: 0, failed: 0, scheduledTriggered: 0 };
   }
   onDemandDrainInFlight = true;
   lastOnDemandDrainAtMs = Date.now();
   const ephemeralWorker = new DurableCommunicationWorker({
     workerId: `ondemand-drain-${crypto.randomUUID().slice(0, 8)}`,
-    batchSize: Math.min(10, Math.max(1, opts?.batchSize ?? 10)),
-    concurrency: 4,
+    batchSize: Math.min(25, Math.max(1, opts?.batchSize ?? 25)),
+    concurrency: 10,
     leaseDurationMs: 30_000,
   });
+  const maxCycles = Math.max(1, Math.min(20, opts?.maxCycles ?? 8));
+  const deadline = Date.now() + Math.max(2000, Math.min(20_000, opts?.maxDurationMs ?? 12_000));
+  let recovered = 0;
+  let claimed = 0;
+  let sent = 0;
+  let retried = 0;
+  let failed = 0;
+  let scheduledTriggered = 0;
   try {
-    const res = await ephemeralWorker.runOnce();
+    for (let cycle = 0; cycle < maxCycles && Date.now() < deadline; cycle++) {
+      const res = await ephemeralWorker.runOnce({ forceScheduleCheck: cycle === 0 || scheduledTriggered > 0 });
+      recovered += res.recovered;
+      claimed += res.claimed;
+      sent += res.sent;
+      retried += res.retried;
+      failed += res.failed;
+      scheduledTriggered += res.scheduledTriggered;
+      if (res.claimed === 0 && res.scheduledTriggered === 0 && res.recovered === 0) {
+        break;
+      }
+      await new Promise(r => setTimeout(r, 25));
+    }
     return {
       executed: true,
-      recovered: res.recovered,
-      claimed: res.claimed,
-      sent: res.sent,
-      retried: res.retried,
-      failed: res.failed,
+      recovered,
+      claimed,
+      sent,
+      retried,
+      failed,
+      scheduledTriggered,
     };
   } finally {
     onDemandDrainInFlight = false;
@@ -489,12 +569,12 @@ export async function runBoundedOnDemandDrainNow(opts?: { batchSize?: number }):
 
 export function triggerInProcessCommWorkerDrain(): void {
   if (activeInProcessWorker?.isRunning()) {
-    activeInProcessWorker.triggerImmediateDrain();
+    activeInProcessWorker.triggerImmediateDrain({ forceScheduleCheck: true });
     return;
   }
   // Safe production safeguard: if the persistent in-process worker is disabled (`ENABLE_IN_PROCESS_COMM_WORKER=false`)
-  // and on-demand fallback is not explicitly disabled, schedule ONE bounded non-blocking lease-safe drain cycle
-  // so transactional notifications/pushes are never stranded indefinitely.
+  // and on-demand fallback is not explicitly disabled, schedule bounded non-blocking lease-safe drain cycles
+  // so transactional notifications and published updates are never stranded indefinitely.
   if (
     process.env.NODE_ENV !== 'test' &&
     process.env.COMM_DISABLE_ONDEMAND_FALLBACK !== 'true' &&
@@ -502,7 +582,7 @@ export function triggerInProcessCommWorkerDrain(): void {
     Date.now() - lastOnDemandDrainAtMs >= ON_DEMAND_DRAIN_MIN_INTERVAL_MS
   ) {
     setImmediate(() => {
-      void runBoundedOnDemandDrainNow({ batchSize: 10 }).catch(err => {
+      void runBoundedOnDemandDrainNow({ batchSize: 25, maxCycles: 8 }).catch(err => {
         console.error('[CommWorker] Bounded on-demand drain error:', err?.message || err);
       });
     });

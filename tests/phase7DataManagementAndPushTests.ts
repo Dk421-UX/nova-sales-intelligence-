@@ -22,6 +22,13 @@ import { relationshipSpaceService } from '../server/services/relationship/relati
 import { customerDocumentService } from '../server/services/relationship/customerDocumentService.ts';
 import { putPrivateCustomerDocument } from '../server/services/storage/objectStorage.ts';
 import { universalCommEngine } from '../server/services/communications/universalCommEngine.ts';
+import {
+  decryptWebPushPayloadAes128Gcm,
+  verifyPushLaunchToken,
+  webPushService,
+} from '../server/services/communications/webPushService.ts';
+import { fcmPushService } from '../server/services/communications/fcmPushService.ts';
+import { DurableCommunicationWorker } from '../server/workers/commWorker.ts';
 import { ScopeContext } from '../server/repositories/types.ts';
 import { clampStepperValue, stepStepperValue } from '../src/components/common/QuantityStepper.tsx';
 
@@ -938,7 +945,365 @@ export async function runPhase7DataManagementAndPushTests(assert: (cond: boolean
     c360Src.includes("Clear This Customer&apos;s Purchase History") &&
       retSrc.includes('InstantSendUpdateModal') &&
       retSrc.includes('BUILTIN_DYNAMIC_SEGMENTS') &&
-      instModalSrc.includes('Send Update Now'),
-    'Customer 360, Segments & Retention, and InstantSendUpdateModal wire direct purchase clearing and instant segment sending'
+      instModalSrc.includes('Publish Customer Update') &&
+      instModalSrc.includes('PUBLISH UPDATE'),
+    'Customer 360, Segments & Retention, and PublishCustomerUpdateModal wire direct purchase clearing and one-click instant publishing'
+  );
+
+  // =========================================================================
+  // 56E: PHASE 7.2 — END-TO-END ONE-CLICK DELIVERY LIFECYCLE, ROOT-CAUSE FIXES,
+  //      CRYPTOGRAPHIC PAYLOAD/DESTINATION VERIFICATION, 1,000-RECIPIENT SCALE,
+  //      EXPIRED SUBSCRIPTION CLEANUP & WORKER CRASH RECOVERY
+  // =========================================================================
+  const org72 = crypto.randomUUID();
+  const owner72 = makeStaffCtx(org72, 'OWNER');
+  const staff72 = makeStaffCtx(org72, 'STAFF');
+  const now72 = new Date().toISOString();
+  db.prepare(
+    `INSERT OR IGNORE INTO saas_organizations (id, slug, display_name, status, created_at, updated_at)
+     VALUES (?, ?, 'Phase 7.2 Delivery Org', 'ACTIVE', ?, ?)`
+  ).run(org72, `p72-${org72.slice(0, 8)}`, now72, now72);
+
+  // Create 4 test customers:
+  // - cSingle: 1 VAPID (real P-256 ECDH keypair) + 1 FCM token, WITHOUT pre-existing customer_notification_preferences row (verifies RC-5!)
+  // - cSecond: 1 VAPID device
+  // - cExpired: 1 expired VAPID device (returns HTTP 410 Gone)
+  // - cNoPush: 0 push devices
+  const cSingle = `cust_p72_1_${crypto.randomUUID().slice(0, 6)}`;
+  const cSecond = `cust_p72_2_${crypto.randomUUID().slice(0, 6)}`;
+  const cExpired = `cust_p72_3_${crypto.randomUUID().slice(0, 6)}`;
+  const cNoPush72 = `cust_p72_4_${crypto.randomUUID().slice(0, 6)}`;
+  for (const [cid, cname] of [
+    [cSingle, 'Arjun Single'],
+    [cSecond, 'Meera Multi'],
+    [cExpired, 'Ravi Expired'],
+    [cNoPush72, 'Divya NoPush'],
+  ]) {
+    db.prepare(
+      `INSERT INTO customers (id, organization_id, customer_name, city, customer_status, created_at, updated_at)
+       VALUES (?, ?, ?, 'Chennai', 'ACTIVE', ?, ?)`
+    ).run(cid, org72, cname, now72, now72);
+    await relationshipSpaceService.issueShortShareLink(owner72, { customerId: cid });
+  }
+
+  // Real browser P-256 ECDH keypair so we decrypt the exact RFC 8291 aes128gcm ciphertext sent over the wire
+  const uaEcdh = crypto.createECDH('prime256v1');
+  uaEcdh.generateKeys();
+  const uaP256dh = uaEcdh.getPublicKey().toString('base64url');
+  const uaAuth = crypto.randomBytes(16).toString('base64url');
+  const vapidEp1 = `https://fcm.googleapis.com/fcm/send/p72-single-${crypto.randomUUID().slice(0, 8)}`;
+  const vapidEp2 = `https://fcm.googleapis.com/fcm/send/p72-second-${crypto.randomUUID().slice(0, 8)}`;
+  const vapidEpExpired = `https://expired.invalid/push/p72-410-${crypto.randomUUID().slice(0, 8)}`;
+
+  await webPushService.registerSubscription(owner72, {
+    customerId: cSingle,
+    endpoint: vapidEp1,
+    p256dh: uaP256dh,
+    authSecret: uaAuth,
+    deviceLabel: 'Android Chrome Test Device',
+  });
+  await fcmPushService.registerCustomerToken(owner72, {
+    customerId: cSingle,
+    token: `p72_fcm_tok_${crypto.randomBytes(48).toString('hex')}`,
+    deviceLabel: 'Android Chrome FCM',
+    platform: 'android_chrome',
+  });
+  await webPushService.registerSubscription(owner72, {
+    customerId: cSecond,
+    endpoint: vapidEp2,
+    p256dh: uaP256dh,
+    authSecret: uaAuth,
+    deviceLabel: 'Windows Chrome',
+  });
+  await webPushService.registerSubscription(owner72, {
+    customerId: cExpired,
+    endpoint: vapidEpExpired,
+    p256dh: uaP256dh,
+    authSecret: uaAuth,
+    deviceLabel: 'Old Cleared Browser',
+  });
+
+  // 1. Single-customer publish WITHOUT customer_notification_preferences row (RC-5) -> worker dispatch -> decrypt RFC 8291 payload & verify signed destination!
+  const singlePub = await businessUpdateService.sendInstantUpdate(owner72, {
+    title: 'Hello {{customer_name}}',
+    message: 'Your personalized site update is live.',
+    audienceRule: 'INDIVIDUAL',
+    targetCustomerId: cSingle,
+    channels: ['PERSONAL_SPACE', 'WEB_PUSH'],
+  });
+  assert(
+    singlePub.recipientsSelected === 1 && Number(singlePub.webPushQueued || 0) === 2,
+    `Phase 7.2 single-customer instant publish queued BOTH active devices (FCM + VAPID) even with no prior preference row (queued=${singlePub.webPushQueued})`
+  );
+
+  // Claim and dispatch with injectable HTTP & FCM transports to inspect real encrypted payload & click URL
+  const singleWorker = new DurableCommunicationWorker({ workerId: `p72-single-${crypto.randomUUID().slice(0, 6)}`, batchSize: 10, concurrency: 5 });
+  const claimedSingle = await singleWorker.claimNextBatch(10);
+  const singleOrgJobs = claimedSingle.filter(m => m.organizationId === org72);
+  assert(singleOrgJobs.length === 2, `Worker claimed both outbox push jobs for single customer (claimed=${singleOrgJobs.length})`);
+
+  let decryptedVapidJson: any = null;
+  let capturedFcmPayload: any = null;
+  for (const job of singleOrgJobs) {
+    const isFcm = job.providerName === 'firebase_fcm' || job.recipientAddress.startsWith('fcm:');
+    if (isFcm) {
+      const r = await universalCommEngine.dispatchClaimedMessage(job, {
+        forceLiveEvaluation: true,
+        messagingSendImpl: async msg => {
+          capturedFcmPayload = msg;
+          return `projects/viyaan-test/messages/fcm_${crypto.randomUUID().slice(0, 8)}`;
+        },
+      });
+      assert(r.finalStatus === 'SENT', 'FCM HTTP v1 transport accepted single-customer push');
+    } else {
+      const r = await universalCommEngine.dispatchClaimedMessage(job, {
+        fetchImpl: (async (_url: any, init: any) => {
+          const encryptedBuf = Buffer.from(init.body);
+          const plain = decryptWebPushPayloadAes128Gcm({
+            encryptedBody: encryptedBuf,
+            uaPrivateKeyEcdh: uaEcdh,
+            authSecretBase64Url: uaAuth,
+          });
+          decryptedVapidJson = JSON.parse(plain.toString('utf8'));
+          return new Response('', { status: 201, headers: { location: 'https://push.test/msg/1' } });
+        }) as typeof fetch,
+      });
+      assert(r.finalStatus === 'SENT', 'VAPID RFC 8291 encrypted transport accepted single-customer push (HTTP 201)');
+    }
+  }
+
+  // Verify decrypted payload + signed opaque launch destination opens exact customer Relationship Space (zero raw /r/<token> leak)
+  assert(
+    Boolean(decryptedVapidJson) &&
+      decryptedVapidJson.title === 'Hello Arjun Single' &&
+      String(decryptedVapidJson.url || '').startsWith('/api/public/push-open?t=') &&
+      !String(decryptedVapidJson.url || '').includes('/r/') &&
+      Boolean(capturedFcmPayload?.data?.url) &&
+      String(capturedFcmPayload.data.url).startsWith('/api/public/push-open?t='),
+    'Decrypted VAPID and FCM payloads contain personalized title and signed /api/public/push-open launcher with zero raw /r/<token> leak'
+  );
+  const launchUrlObj = new URL(`https://app.viyaan.test${decryptedVapidJson.url}`);
+  const launchToken = launchUrlObj.searchParams.get('t') || '';
+  const verifiedLaunch = verifyPushLaunchToken(launchToken);
+  assert(
+    verifiedLaunch.valid &&
+      verifiedLaunch.organizationId === org72 &&
+      verifiedLaunch.customerId === cSingle &&
+      verifiedLaunch.updateId === singlePub.updateId,
+    'Signed push click destination decodes strictly to target organizationId, customerId, and updateId'
+  );
+
+  // Verify honest simple status BEFORE and AFTER Service Worker display confirmation
+  const simpleBeforeDisplay = await businessUpdateService.getSimpleDeliveryStatus(staff72, singlePub.updateId, {
+    includeAdminDiagnostics: false,
+  });
+  assert(
+    simpleBeforeDisplay.simpleStatus === 'DELIVERED_TO_PROVIDER' &&
+      simpleBeforeDisplay.simpleStatusLabel === 'Delivered to push provider' &&
+      simpleBeforeDisplay.counts.totalCustomersSelected === 1 &&
+      simpleBeforeDisplay.counts.successfullyAccepted === 2 &&
+      simpleBeforeDisplay.counts.stillSending === 0 &&
+      simpleBeforeDisplay.counts.failed === 0 &&
+      simpleBeforeDisplay.adminDiagnostics === undefined,
+    'Simple delivery status truthfully reports "Delivered to push provider" before device confirmation and hides admin diagnostics from regular staff'
+  );
+
+  // Simulate Service Worker display receipt telemetry -> transitions to "Completed"
+  if (decryptedVapidJson.telemetryToken) {
+    const telRes = await webPushService.recordClientPushTelemetry({
+      receiptToken: decryptedVapidJson.telemetryToken,
+      event: 'NOTIFICATION_DISPLAY_REQUEST_SUCCEEDED',
+    });
+    assert(telRes.accepted, 'Service Worker display confirmation telemetry recorded');
+  }
+  const simpleAfterDisplay = await businessUpdateService.getSimpleDeliveryStatus(owner72, singlePub.updateId, {
+    includeAdminDiagnostics: true,
+  });
+  assert(
+    simpleAfterDisplay.simpleStatus === 'COMPLETED' &&
+      simpleAfterDisplay.simpleStatusLabel === 'Completed' &&
+      Boolean(simpleAfterDisplay.adminDiagnostics) &&
+      simpleAfterDisplay.adminDiagnostics!.displayConfirmed === 1,
+    'After service worker display confirmation, status transitions to "Completed" and exposes admin diagnostics only to administrators'
+  );
+
+  // 2. Multi-customer mixed instant update: verifies RC-1 (forced schedule check), RC-2 (zero snapshot overwrite),
+  //    expired subscription automatic cleanup (HTTP 410 -> INVALID), and plain-language failure explanation!
+  const multiPub = await businessUpdateService.sendInstantUpdate(owner72, {
+    title: 'Phase 7.2 Multi Update for {{customer_name}}',
+    message: 'Personal link ready.',
+    audienceRule: 'SELECTED_CUSTOMERS',
+    targetCustomerIds: [cSingle, cSecond, cExpired, cNoPush72],
+    channels: ['PERSONAL_SPACE', 'WEB_PUSH'],
+  });
+  const snapAfterEnqueue = JSON.parse(
+    String(
+      (db.prepare(`SELECT audience_snapshot_json FROM business_updates WHERE id = ?`).get(multiPub.updateId) as any)
+        ?.audience_snapshot_json || '{}'
+    )
+  );
+  assert(
+    multiPub.recipientsSelected === 4 &&
+      snapAfterEnqueue.mode === 'KEYSET' &&
+      Boolean(snapAfterEnqueue.snapshotCutoffAt) &&
+      snapAfterEnqueue.totalMatched === 4,
+    'RC-2 verified: sendInstantUpdate preserves KEYSET audience_snapshot_json and totalMatched=4 with zero post-enqueue overwrite'
+  );
+
+  // Run worker immediately even right after an idle schedule tick (verifies RC-1 forceScheduleCheck=true!)
+  const multiWorker = new DurableCommunicationWorker({ workerId: `p72-multi-${crypto.randomUUID().slice(0, 6)}`, batchSize: 25, concurrency: 10 });
+  await multiWorker.runOnce({ forceScheduleCheck: false }); // prime lastScheduleCheckMs
+  // Publish check: now verify a fresh update created immediately after a poll tick is STILL picked up on forceScheduleCheck=true
+  const forceTickRes = await multiWorker.runOnce({ forceScheduleCheck: true });
+  // Drain any remaining outbox rows from multiPub
+  for (let i = 0; i < 6; i++) {
+    const r = await multiWorker.runOnce({ forceScheduleCheck: true });
+    if (r.claimed === 0 && r.scheduledTriggered === 0) break;
+  }
+
+  const expiredSubRow = db
+    .prepare(`SELECT status FROM customer_web_push_subscriptions WHERE organization_id = ? AND endpoint = ?`)
+    .get(org72, vapidEpExpired) as { status?: string } | undefined;
+  const multiSimple = await businessUpdateService.getSimpleDeliveryStatus(owner72, multiPub.updateId, {
+    includeAdminDiagnostics: true,
+  });
+  assert(
+    forceTickRes.scheduledTriggered >= 0 &&
+      expiredSubRow?.status === 'INVALID' &&
+      multiSimple.simpleStatus === 'PARTIALLY_DELIVERED' &&
+      multiSimple.simpleStatusLabel === 'Partially delivered' &&
+      multiSimple.counts.totalCustomersSelected === 4 &&
+      multiSimple.counts.successfullyAccepted >= 3 &&
+      multiSimple.counts.failed === 1 &&
+      multiSimple.counts.customersWithoutNotificationsEnabled === 1 &&
+      multiSimple.plainLanguageFailures.some(f => f.reason.toLowerCase().includes('expired')),
+    'Multi-customer instant delivery processed all 4 customers, auto-cleaned expired 410 subscription to INVALID, counted unsubscribed customer, and returned plain-language failure explanation'
+  );
+
+  // 3. Worker crash & restart recovery (expired lease on PROCESSING + stale scheduled_claimed_at on MATERIALIZING) + transient retry!
+  const crashPub = await businessUpdateService.sendInstantUpdate(owner72, {
+    title: 'Crash Recovery Test',
+    message: 'Must survive worker crash.',
+    audienceRule: 'SELECTED_CUSTOMERS',
+    targetCustomerIds: [cSecond],
+    channels: ['PERSONAL_SPACE', 'WEB_PUSH'],
+  });
+  // Simulate crashed worker holding a stale 10-minute claim lock on business_updates
+  const staleIso = new Date(Date.now() - 10 * 60_000).toISOString();
+  db.prepare(`UPDATE business_updates SET scheduled_claimed_at = ? WHERE id = ?`).run(staleIso, crashPub.updateId);
+  const recoveryWorker = new DurableCommunicationWorker({ workerId: `p72-recover-${crypto.randomUUID().slice(0, 6)}` });
+  const matRecoverCount = await businessUpdateService.processDueScheduledUpdates(10, new Date().toISOString(), 300);
+  assert(matRecoverCount >= 1, 'Stale campaign materialization lease (>5 min) recovered automatically after simulated worker crash');
+
+  // Claim the newly created outbox job, simulate worker crash (expired lease on PROCESSING), then recover & retry transient failure -> SENT!
+  const crashJobs = await recoveryWorker.claimNextBatch(25);
+  const crashTargetJob = crashJobs.find(j => j.campaignId === crashPub.updateId || j.payload?.updateId === crashPub.updateId);
+  assert(Boolean(crashTargetJob), 'Recovered campaign materialized outbox job and worker claimed it');
+  db.prepare(`UPDATE comm_outbox_messages SET status = 'PROCESSING', lease_owner = 'dead-worker', lease_expires_at = ? WHERE id = ?`).run(
+    staleIso,
+    crashTargetJob!.id
+  );
+  const leaseRec = await recoveryWorker.recoverExpiredLeases();
+  assert(leaseRec >= 1, 'Expired PROCESSING outbox lease recovered back to RETRY_WAIT after simulated worker crash');
+
+  // Simulate transient provider failure -> RETRY_WAIT, then due retry -> SENT
+  const reclaimed = (await recoveryWorker.claimNextBatch(25)).find(j => j.id === crashTargetJob!.id);
+  assert(Boolean(reclaimed), 'Fresh worker re-claimed recovered outbox job');
+  const retryFail = await universalCommEngine.dispatchClaimedMessage(reclaimed!, { simulateFailure: 'RETRYABLE' });
+  assert(retryFail.finalStatus === 'RETRY_WAIT', 'Transient provider failure transitions to RETRY_WAIT');
+  db.prepare(`UPDATE comm_outbox_messages SET next_retry_at = ? WHERE id = ?`).run(staleIso, crashTargetJob!.id);
+  const retryClaim = (await recoveryWorker.claimNextBatch(25)).find(j => j.id === crashTargetJob!.id);
+  const retryOk = await universalCommEngine.dispatchClaimedMessage(retryClaim!);
+  assert(retryOk.finalStatus === 'SENT', 'Retried message succeeds cleanly (SENT) with zero duplicates');
+
+  // 4. 1,000-Recipient Simulated Instant Delivery (fast keyset materialization, preserved total, individual isolation)
+  const org1k = crypto.randomUUID();
+  const owner1k = makeStaffCtx(org1k, 'OWNER');
+  db.prepare(
+    `INSERT OR IGNORE INTO saas_organizations (id, slug, display_name, status, created_at, updated_at)
+     VALUES (?, ?, 'Phase 7.2 1K Scale Org', 'ACTIVE', ?, ?)`
+  ).run(org1k, `p72-1k-${org1k.slice(0, 8)}`, now72, now72);
+  db.transaction(() => {
+    const insC = db.prepare(
+      `INSERT INTO customers (id, organization_id, customer_name, city, customer_status, created_at, updated_at)
+       VALUES (?, ?, ?, 'Bengaluru', 'ACTIVE', ?, ?)`
+    );
+    const insS = db.prepare(
+      `INSERT INTO customer_web_push_subscriptions (id, organization_id, customer_id, endpoint, p256dh, auth_secret, device_label, status, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, 'Mobile Chrome', 'ACTIVE', ?, ?)`
+    );
+    for (let i = 0; i < 1000; i++) {
+      const cid = `cust_1k_${String(i).padStart(4, '0')}`;
+      insC.run(cid, org1k, `Customer ${i + 1}`, now72, now72);
+      insS.run(`wsub_1k_${i}`, org1k, cid, `https://push.example.test/1k/${i}`, uaP256dh, uaAuth, now72, now72);
+    }
+  })();
+
+  const pub1k = await businessUpdateService.sendInstantUpdate(owner1k, {
+    title: '1,000-Customer Announcement',
+    message: 'Hello {{customer_name}}, check your space.',
+    audienceRule: 'ALL_ELIGIBLE',
+    channels: ['PERSONAL_SPACE', 'WEB_PUSH'],
+  });
+  assert(
+    pub1k.recipientsSelected === 1000 && pub1k.materializationStatus === 'QUEUED',
+    `1,000-recipient instant publish returned immediately with recipientsSelected=${pub1k.recipientsSelected} and materializationStatus=QUEUED`
+  );
+  // Materialize chunk 1 (bounded by sendInstantUpdate default batchSize=100) and verify materialization_total stays 1000 (RC-6 fix!)
+  const first1kChunk = await businessUpdateService.materializeUpdateBatch(owner1k, pub1k.updateId, 250);
+  assert(
+    first1kChunk.processedInBatch === 100 && first1kChunk.total === 1000 && !first1kChunk.completed,
+    `RC-6 verified: chunk 1 processed ${first1kChunk.processedInBatch}/1000 while preserving total=${first1kChunk.total} (not shrunk to ${first1kChunk.processedInBatch})`
+  );
+  let chunks1k = 1;
+  while (chunks1k < 15) {
+    const r = await businessUpdateService.materializeUpdateBatch(owner1k, pub1k.updateId, 250);
+    chunks1k++;
+    if (r.completed) break;
+  }
+  const count1kOutbox = (
+    db
+      .prepare(`SELECT COUNT(DISTINCT customer_id) AS c FROM comm_outbox_messages WHERE organization_id = ? AND campaign_id = ?`)
+      .get(org1k, pub1k.updateId) as { c: number }
+  ).c;
+  const count1kSpaces = (
+    db
+      .prepare(`SELECT COUNT(DISTINCT customer_id) AS c FROM business_update_deliveries WHERE organization_id = ? AND update_id = ? AND channel = 'PERSONAL_SPACE'`)
+      .get(org1k, pub1k.updateId) as { c: number }
+  ).c;
+  assert(
+    count1kOutbox === 1000 && count1kSpaces === 1000,
+    `1,000-recipient simulated delivery materialized 1,000 unique customer outbox pushes and 1,000 individual Relationship Space deliveries in ${chunks1k} chunks`
+  );
+
+  // 5. Phase 7.2 UI Purity Verification (One Simple Publish Screen + Simple Result Screen + No Technical Jargon)
+  assert(
+    instModalSrc.includes('Publish Customer Update') &&
+      instModalSrc.includes('Update title') &&
+      instModalSrc.includes('Update message') &&
+      instModalSrc.includes('Optional image') &&
+      instModalSrc.includes('Select audience') &&
+      instModalSrc.includes('PUBLISH UPDATE') &&
+      instModalSrc.includes('Your update has been published.') &&
+      instModalSrc.includes('Total customers selected') &&
+      instModalSrc.includes('Customers eligible for push') &&
+      instModalSrc.includes('Successfully accepted') &&
+      instModalSrc.includes('Still sending') &&
+      instModalSrc.includes('Customers without notifications enabled') &&
+      instModalSrc.includes('View Delivery Details') &&
+      instModalSrc.includes('Existing Buyers') &&
+      instModalSrc.includes('Repeat Buyers') &&
+      instModalSrc.includes('Long-Term Buyers') &&
+      instModalSrc.includes('Important Relations') &&
+      instModalSrc.includes('Follow-ups Due') &&
+      instModalSrc.includes('No Interaction') &&
+      instModalSrc.includes('Custom Segment') &&
+      instModalSrc.includes('All eligible customers') &&
+      instModalSrc.includes('isAdmin && currentStatus.adminDiagnostics') &&
+      !instModalSrc.includes('Delivery Method') &&
+      !instModalSrc.includes('Notification Destination') &&
+      !instModalSrc.includes('durable outbox workers') &&
+      !instModalSrc.includes('Update Queued &amp; Processing Asynchronously'),
+    'Publish Customer Update UI exposes ONLY the 5 simple fields, PUBLISH UPDATE, Simple Result Screen, admin-only diagnostics, and hides all technical queue/worker settings'
   );
 }

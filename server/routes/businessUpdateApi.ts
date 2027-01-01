@@ -496,6 +496,23 @@ businessUpdateRouter.post('/:updateId/retry-failed', authenticateToken, withSaas
   }
 });
 
+businessUpdateRouter.get('/:updateId/delivery-status', authenticateToken, withSaasTenant('org:read'), async (req: AuthRequest, res: Response) => {
+  try {
+    const perms = req.tenantContext?.permissions || [];
+    const roles = req.tenantContext?.roleKeys || [];
+    const includeAdminDiagnostics =
+      perms.includes('org:manage') || roles.some(r => ['OWNER', 'ADMIN', 'SYSTEM'].includes(String(r).toUpperCase()));
+    const deliveryStatus = await businessUpdateService.getSimpleDeliveryStatus(
+      req.tenantContext!,
+      String(req.params.updateId),
+      { includeAdminDiagnostics }
+    );
+    res.json({ success: true, deliveryStatus });
+  } catch (err) {
+    handleUpdateError(req, res, err, 'Failed to load update delivery status.');
+  }
+});
+
 businessUpdateRouter.get('/:updateId/analytics', authenticateToken, withSaasTenant('org:read'), async (req: AuthRequest, res: Response) => {
   try {
     const analytics = await businessUpdateService.getCampaignAnalytics(req.tenantContext!, String(req.params.updateId));

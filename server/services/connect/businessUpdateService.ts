@@ -2179,7 +2179,8 @@ export const businessUpdateService = {
    */
   async enqueueAsyncPublish(
     ctx: ScopeContext,
-    updateId: string
+    updateId: string,
+    opts?: { precomputedTotal?: number | null }
   ): Promise<{
     accepted: true;
     correlationId: string;
@@ -2333,6 +2334,12 @@ export const businessUpdateService = {
       const priorStatus = existingUpdate.status;
 
       // Step 1: Persist PUBLISHED status & Personal Space delivery record (schema-compatible with 0036–0043)
+      const individualSnapJson = JSON.stringify({
+        totalMatched: 1,
+        eligibleCustomers: 1,
+        excludedCustomers: 0,
+        frozenAt: now,
+      });
       const persistedUpdate = usePg
         ? await withPostgresTransaction({ tenantContext: ctx }, async pg => {
             let updRow: any;
@@ -2342,14 +2349,15 @@ export const businessUpdateService = {
                 `UPDATE business_updates
                  SET status = 'PUBLISHED',
                      published_at = COALESCE(published_at, $1::timestamptz),
+                     audience_snapshot_json = $2::jsonb,
                      materialization_cursor = 1,
                      materialization_total = 1,
                      materialization_status = 'COMPLETED',
                      scheduled_claimed_at = NULL,
                      updated_at = $1::timestamptz
-                 WHERE organization_id = $2::uuid AND id = $3
+                 WHERE organization_id = $3::uuid AND id = $4
                  RETURNING *`,
-                [now, ctx.organizationId, updateId]
+                [now, individualSnapJson, ctx.organizationId, updateId]
               );
               updRow = r.rows[0];
               await pg.query(`RELEASE SAVEPOINT sp_bupd_ind_pub`);
@@ -2393,13 +2401,14 @@ export const businessUpdateService = {
                 `UPDATE business_updates
                  SET status = 'PUBLISHED',
                      published_at = COALESCE(published_at, ?),
+                     audience_snapshot_json = ?,
                      materialization_cursor = 1,
                      materialization_total = 1,
                      materialization_status = 'COMPLETED',
                      scheduled_claimed_at = NULL,
                      updated_at = ?
                  WHERE organization_id = ? AND id = ?`
-              ).run(now, now, ctx.organizationId, updateId);
+              ).run(now, individualSnapJson, now, ctx.organizationId, updateId);
               db.prepare(
                 `INSERT OR IGNORE INTO business_update_deliveries (
                    id, organization_id, update_id, customer_id, rendered_title, rendered_body, relationship_space_url,
@@ -2656,12 +2665,16 @@ export const businessUpdateService = {
 
     // ── PATH 2: Multi-Recipient / Bulk Campaign Async Queue (with pre-0042 schema fallback) ──
     const bulkMeta = (existingUpdate.recallPolicy as any)?.bulkConfig || {};
+    const initialTotal =
+      typeof opts?.precomputedTotal === 'number' && Number.isFinite(opts.precomputedTotal) && opts.precomputedTotal > 0
+        ? Math.floor(opts.precomputedTotal)
+        : 0;
     const snapshot = {
       mode: 'KEYSET' as const,
       snapshotCutoffAt: now,
       lastCustomerId: '',
-      totalMatched: 0,
-      eligibleCustomers: 0,
+      totalMatched: initialTotal,
+      eligibleCustomers: initialTotal,
       excludedCustomers: 0,
       excludeCustomerIds: Array.isArray(bulkMeta.excludeCustomerIds) ? bulkMeta.excludeCustomerIds : [],
       targetBookingId: typeof bulkMeta.targetBookingId === 'string' ? bulkMeta.targetBookingId : null,
@@ -2683,13 +2696,13 @@ export const businessUpdateService = {
                  published_at = COALESCE(published_at, $1::timestamptz),
                  audience_snapshot_json = $2::jsonb,
                  materialization_cursor = 0,
-                 materialization_total = 0,
+                 materialization_total = $3,
                  materialization_status = 'QUEUED',
                  scheduled_claimed_at = NULL,
                  updated_at = $1::timestamptz
-             WHERE organization_id = $3::uuid AND id = $4
+             WHERE organization_id = $4::uuid AND id = $5
              RETURNING *`,
-            [now, JSON.stringify(snapshot), ctx.organizationId, updateId]
+            [now, JSON.stringify(snapshot), initialTotal, ctx.organizationId, updateId]
           );
           upd = mapUpdateRow(updRes.rows[0]);
           await pg.query(`RELEASE SAVEPOINT sp_bupd_enqueue_s3b`);
@@ -2707,12 +2720,12 @@ export const businessUpdateService = {
              published_at = COALESCE(published_at, ?),
              audience_snapshot_json = ?,
              materialization_cursor = 0,
-             materialization_total = 0,
+             materialization_total = ?,
              materialization_status = 'QUEUED',
              scheduled_claimed_at = NULL,
              updated_at = ?
          WHERE organization_id = ? AND id = ?`
-      ).run(now, JSON.stringify(snapshot), now, ctx.organizationId, updateId);
+      ).run(now, JSON.stringify(snapshot), initialTotal, now, ctx.organizationId, updateId);
       upd = mapUpdateRow(
         db.prepare(`SELECT * FROM business_updates WHERE organization_id = ? AND id = ?`).get(ctx.organizationId, updateId)
       );
@@ -2750,10 +2763,10 @@ export const businessUpdateService = {
       outboxMessageId: null,
       deliveryState: 'QUEUED',
       retryable: false,
-      totalRecipients: 0,
+      totalRecipients: initialTotal,
       materializationStatus: 'QUEUED',
       materializationCursor: 0,
-      materializationTotal: 0,
+      materializationTotal: initialTotal,
     };
   },
 
@@ -2871,7 +2884,13 @@ export const businessUpdateService = {
     }
 
     const cursor = Number(rawRow.materialization_cursor || 0);
-    const snapshotCutoffAt = existingSnap.snapshotCutoffAt || String(rawRow.published_at || now);
+    const rawPublishedIso =
+      rawRow.published_at instanceof Date
+        ? rawRow.published_at.toISOString()
+        : rawRow.published_at && !Number.isNaN(Date.parse(String(rawRow.published_at)))
+          ? new Date(Date.parse(String(rawRow.published_at))).toISOString()
+          : now;
+    const snapshotCutoffAt = existingSnap.snapshotCutoffAt || rawPublishedIso;
     const lastCustomerId = typeof existingSnap.lastCustomerId === 'string' ? existingSnap.lastCustomerId : '';
 
     // Ensure status is PUBLISHED on first tick of a SCHEDULED campaign
@@ -3372,6 +3391,7 @@ export const businessUpdateService = {
         } else {
           let firstOutboxId: string | null = null;
           let queuedAny = false;
+          let lastSuppressedMsg: string | null = null;
           for (const tok of activeFcmTokens.slice(0, 10)) {
             const enq = await universalCommEngine.enqueueMessage(ctx, {
               customerId: c.id,
@@ -3399,9 +3419,13 @@ export const businessUpdateService = {
                 mandatory: upd.priority === 'URGENT',
               },
               idempotencyKey: `bupd_fcm:${updateId}:${c.id}:${tok.id}`,
+              deferWorkerDrain: true,
             });
             if (!enq.suppressed) {
               queuedAny = true;
+              if (!firstOutboxId) firstOutboxId = enq.message.id;
+            } else {
+              lastSuppressedMsg = enq.message.errorMessage || enq.message.errorCode || 'Suppressed by notification policy';
               if (!firstOutboxId) firstOutboxId = enq.message.id;
             }
           }
@@ -3431,9 +3455,13 @@ export const businessUpdateService = {
                 mandatory: upd.priority === 'URGENT',
               },
               idempotencyKey: `bupd_push:${updateId}:${c.id}:${sub.id}`,
+              deferWorkerDrain: true,
             });
             if (!enq.suppressed) {
               queuedAny = true;
+              if (!firstOutboxId) firstOutboxId = enq.message.id;
+            } else {
+              lastSuppressedMsg = enq.message.errorMessage || enq.message.errorCode || 'Suppressed by notification policy';
               if (!firstOutboxId) firstOutboxId = enq.message.id;
             }
           }
@@ -3451,6 +3479,17 @@ export const businessUpdateService = {
             });
             webPushQueued++;
           } else {
+            await writeDelivery({
+              id: `bdel_${crypto.randomUUID().slice(0, 12)}`,
+              customerId: c.id,
+              renderedTitle: titleRendered,
+              renderedBody: bodyRendered,
+              spaceUrl: canonicalSpaceUrl || null,
+              channel: 'WEB_PUSH',
+              status: 'SUPPRESSED',
+              outboxMessageId: firstOutboxId,
+              errorMessage: lastSuppressedMsg || 'Suppressed by notification delivery policy',
+            });
             suppressedCount++;
           }
         }
@@ -3495,6 +3534,7 @@ export const businessUpdateService = {
               : {}),
           },
           idempotencyKey: `bupd_${ch === 'WHATSAPP' ? 'wa' : ch.toLowerCase()}:${updateId}:${c.id}`,
+          deferWorkerDrain: true,
         });
         if (enq.suppressed) {
           await writeDelivery({
@@ -3639,6 +3679,9 @@ export const businessUpdateService = {
     const completed = !hasMore;
     const nextMatStatus = completed ? 'COMPLETED' : 'MATERIALIZING';
     const nextLastId = chunk[chunk.length - 1]?.id || lastCustomerId;
+    const preservedTotal = completed
+      ? nextCursor
+      : Math.max(Number(existingSnap.totalMatched || rawRow.materialization_total || 0), nextCursor);
     const updatedSnapJson = JSON.stringify({
       mode: 'KEYSET',
       snapshotCutoffAt,
@@ -3647,8 +3690,8 @@ export const businessUpdateService = {
       targetBookingId,
       batchSize: boundedBatch,
       concurrency: Number(existingSnap.concurrency || policyBulkCfg.concurrency || 4),
-      totalMatched: nextCursor,
-      eligibleCustomers: nextCursor,
+      totalMatched: preservedTotal,
+      eligibleCustomers: preservedTotal,
       excludedCustomers: Number(existingSnap.excludedCustomers || 0) + suppressedCount,
       frozenAt: snapshotCutoffAt,
     });
@@ -3664,7 +3707,7 @@ export const businessUpdateService = {
                scheduled_claimed_at = NULL,
                updated_at = $5::timestamptz
            WHERE organization_id = $6::uuid AND id = $7`,
-          [updatedSnapJson, nextCursor, nextCursor, nextMatStatus, now, ctx.organizationId, updateId]
+          [updatedSnapJson, nextCursor, preservedTotal, nextMatStatus, now, ctx.organizationId, updateId]
         );
       });
     } else {
@@ -3677,7 +3720,12 @@ export const businessUpdateService = {
              scheduled_claimed_at = NULL,
              updated_at = ?
          WHERE organization_id = ? AND id = ?`
-      ).run(updatedSnapJson, nextCursor, nextCursor, nextMatStatus, now, ctx.organizationId, updateId);
+      ).run(updatedSnapJson, nextCursor, preservedTotal, nextMatStatus, now, ctx.organizationId, updateId);
+    }
+
+    // Trigger one clean, coalesced worker drain now that the chunk's outbox records are committed
+    if (webPushQueued + whatsappQueued + emailQueued + smsQueued + telegramQueued > 0 || !completed) {
+      import('../../workers/commWorker.ts').then(m => m.triggerInProcessCommWorkerDrain()).catch(() => {});
     }
 
     // L1: Emit idempotent staff completion alert when all keyset pages are materialized
@@ -3699,7 +3747,7 @@ export const businessUpdateService = {
     return {
       processedInBatch: chunk.length,
       cursor: nextCursor,
-      total: nextCursor,
+      total: preservedTotal,
       completed,
       personalSpaceDelivered,
       webPushQueued,
@@ -4007,6 +4055,20 @@ export const businessUpdateService = {
     if (isPostgresEnabled()) {
       try {
         claimed = await withPostgresTransaction({}, async pg => {
+          // Promote due SCHEDULED updates via Migration 0048 helper when present (safe savepoint for pre-0048 DBs)
+          try {
+            await pg.query(`SAVEPOINT sp_promote_due_bupd`);
+            await pg.query(`SELECT id FROM public.promote_due_scheduled_business_updates($1)`, [limit]);
+            await pg.query(`RELEASE SAVEPOINT sp_promote_due_bupd`);
+          } catch (promErr: any) {
+            try { await pg.query(`ROLLBACK TO SAVEPOINT sp_promote_due_bupd`); } catch {}
+            if (promErr?.code !== '42883') {
+              console.warn('[Scheduled Campaign Promote Warning]', {
+                pgCode: promErr?.code || null,
+                message: promErr?.message || 'promote_due_scheduled_business_updates failed',
+              });
+            }
+          }
           const r = await pg.query<{ id: string; organization_id: string; created_by: string }>(
             `SELECT id, organization_id, created_by FROM public.claim_due_scheduled_business_updates($1, $2)`,
             [limit, staleSeconds]
@@ -4017,23 +4079,43 @@ export const businessUpdateService = {
             createdBy: String(row.created_by || 'system'),
           }));
         });
-      } catch {
+      } catch (claimErr: any) {
+        console.error('[Scheduled Campaign Claim Error]', {
+          pgCode: claimErr?.code || null,
+          message: claimErr?.message || 'claim_due_scheduled_business_updates failed',
+        });
         return 0;
       }
     } else {
       const db = getDb();
       claimed = db.transaction(() => {
-        const due = db
-          .prepare(
-            `SELECT id, organization_id, created_by FROM business_updates
-             WHERE (
-                     (status = 'SCHEDULED' AND scheduled_at IS NOT NULL AND scheduled_at <= ?)
-                     OR (materialization_status IN ('QUEUED', 'MATERIALIZING') AND status NOT IN ('PAUSED', 'CANCELLED', 'ARCHIVED'))
-                   )
-               AND (scheduled_claimed_at IS NULL OR scheduled_claimed_at <= ?)
-             ORDER BY COALESCE(scheduled_at, updated_at) ASC LIMIT ?`
-          )
-          .all(nowIso, staleCutoffIso, limit) as Array<{ id: string; organization_id: string; created_by: string }>;
+        let due: Array<{ id: string; organization_id: string; created_by: string }> = [];
+        try {
+          due = db
+            .prepare(
+              `SELECT id, organization_id, created_by FROM business_updates
+               WHERE deleted_at IS NULL
+                 AND (
+                       (status = 'SCHEDULED' AND scheduled_at IS NOT NULL AND scheduled_at <= ?)
+                       OR (materialization_status IN ('QUEUED', 'MATERIALIZING') AND status NOT IN ('PAUSED', 'CANCELLED', 'ARCHIVED'))
+                     )
+                 AND (scheduled_claimed_at IS NULL OR scheduled_claimed_at <= ?)
+               ORDER BY COALESCE(scheduled_at, updated_at) ASC LIMIT ?`
+            )
+            .all(nowIso, staleCutoffIso, limit) as Array<{ id: string; organization_id: string; created_by: string }>;
+        } catch {
+          due = db
+            .prepare(
+              `SELECT id, organization_id, created_by FROM business_updates
+               WHERE (
+                       (status = 'SCHEDULED' AND scheduled_at IS NOT NULL AND scheduled_at <= ?)
+                       OR (materialization_status IN ('QUEUED', 'MATERIALIZING') AND status NOT IN ('PAUSED', 'CANCELLED', 'ARCHIVED'))
+                     )
+                 AND (scheduled_claimed_at IS NULL OR scheduled_claimed_at <= ?)
+               ORDER BY COALESCE(scheduled_at, updated_at) ASC LIMIT ?`
+            )
+            .all(nowIso, staleCutoffIso, limit) as Array<{ id: string; organization_id: string; created_by: string }>;
+        }
         const mark = db.prepare(
           `UPDATE business_updates SET scheduled_claimed_at = ?, updated_at = ?
            WHERE id = ? AND (scheduled_claimed_at IS NULL OR scheduled_claimed_at <= ?)`
@@ -4601,9 +4683,10 @@ export const businessUpdateService = {
       updateSource: 'INSTANT_UPDATE',
     } as any);
 
-    const queued = await this.enqueueAsyncPublish(ctx, created.id);
-    let recipientsSelected = Number(queued.materializationTotal || queued.totalRecipients || 0);
-    if (recipientsSelected === 0 && input.audienceRule !== 'INDIVIDUAL') {
+    // Compute audience count BEFORE enqueueAsyncPublish so audience_snapshot_json is written ONCE
+    // atomically with mode='KEYSET' + snapshotCutoffAt + totalMatched (eliminating post-enqueue race corruption).
+    let precomputedTotal = input.audienceRule === 'INDIVIDUAL' ? 1 : 0;
+    if (input.audienceRule !== 'INDIVIDUAL') {
       const matched = isPostgresEnabled()
         ? await withPostgresTransaction({ readOnly: true, tenantContext: ctx }, async pg =>
             resolveRetentionAudiencePg(pg, ctx.organizationId, {
@@ -4613,7 +4696,7 @@ export const businessUpdateService = {
               targetSegmentId: input.targetSegmentId ?? null,
               targetProjectId: input.targetProjectId ?? null,
               targetLocation: input.targetLocation ?? null,
-              limit: 10_000,
+              limit: 50_000,
             })
           )
         : resolveRetentionAudienceSqlite(ctx.organizationId, {
@@ -4623,30 +4706,16 @@ export const businessUpdateService = {
             targetSegmentId: input.targetSegmentId ?? null,
             targetProjectId: input.targetProjectId ?? null,
             targetLocation: input.targetLocation ?? null,
-            limit: 10_000,
+            limit: 50_000,
           });
-      recipientsSelected = matched.length;
-      const snap = JSON.stringify({ totalMatched: recipientsSelected, eligibleCustomers: recipientsSelected, excludedCustomers: 0 });
-      if (isPostgresEnabled()) {
-        await withPostgresTransaction({ tenantContext: ctx }, async pg => {
-          await pg.query(
-            `UPDATE business_updates
-             SET materialization_total = $1, audience_snapshot_json = $2::jsonb, updated_at = NOW()
-             WHERE organization_id = $3::uuid AND id = $4`,
-            [recipientsSelected, snap, ctx.organizationId, created.id]
-          );
-        }).catch(() => {});
-      } else {
-        try {
-          getDb()
-            .prepare(
-              `UPDATE business_updates SET materialization_total = ?, audience_snapshot_json = ?, updated_at = ?
-               WHERE organization_id = ? AND id = ?`
-            )
-            .run(recipientsSelected, snap, new Date().toISOString(), ctx.organizationId, created.id);
-        } catch {}
-      }
+      precomputedTotal = matched.length;
     }
+
+    const queued = await this.enqueueAsyncPublish(ctx, created.id, { precomputedTotal });
+    const recipientsSelected = Math.max(
+      precomputedTotal,
+      Number(queued.materializationTotal || queued.totalRecipients || 0)
+    );
     return {
       deliveryId: created.id,
       updateId: created.id,
@@ -4658,6 +4727,341 @@ export const businessUpdateService = {
       notificationId: (queued as any).notificationId ?? null,
       queuedForBackgroundProcessing: queued.materializationStatus !== 'COMPLETED',
     };
+  },
+
+  async getSimpleDeliveryStatus(
+    ctx: ScopeContext,
+    updateId: string,
+    opts?: { includeAdminDiagnostics?: boolean }
+  ): Promise<{
+    updateId: string;
+    title: string;
+    publishedAt: string | null;
+    simpleStatus:
+      | 'PUBLISHING'
+      | 'SENDING'
+      | 'DELIVERED_TO_PROVIDER'
+      | 'PARTIALLY_DELIVERED'
+      | 'COMPLETED'
+      | 'COULD_NOT_SEND';
+    simpleStatusLabel:
+      | 'Publishing'
+      | 'Sending'
+      | 'Delivered to push provider'
+      | 'Partially delivered'
+      | 'Completed'
+      | 'Could not send';
+    simpleStatusDescription: string;
+    counts: {
+      totalCustomersSelected: number;
+      customersEligibleForPush: number;
+      successfullyAccepted: number;
+      stillSending: number;
+      failed: number;
+      customersWithoutNotificationsEnabled: number;
+    };
+    plainLanguageFailures: Array<{ reason: string; hint: string; count: number }>;
+    recipientDetails: Array<{
+      customerId: string;
+      customerName: string;
+      statusLabel: string;
+      plainReason: string | null;
+      updatedAt: string;
+    }>;
+    canRetryFailed: boolean;
+    adminDiagnostics?: {
+      updateStatus: string;
+      materializationStatus: string;
+      materializationCursor: number;
+      materializationTotal: number;
+      providerAccepted: number;
+      displayConfirmed: number;
+      clicked: number;
+      expired: number;
+      retrying: number;
+      suppressed: number;
+      rawFailureCodes: Array<{ code: string; count: number }>;
+      workerStatus: string;
+      activeWorkers: number;
+      workerDiagnostic: string | null;
+    };
+  }> {
+    assertStaffContext(ctx);
+    const detail = await this.getUpdateWithDeliveries(ctx, updateId);
+    if (!detail) {
+      throw new TenantDomainError(404, 'UPDATE_NOT_FOUND', 'Customer update not found in this organization.');
+    }
+    const analytics = await getUnifiedCampaignAnalytics(ctx, updateId);
+    const fn = analytics.funnel;
+    const matStatus = String(detail.update.materializationStatus || 'COMPLETED').toUpperCase();
+    const isMaterializing = matStatus === 'QUEUED' || matStatus === 'MATERIALIZING';
+
+    const totalCustomersSelected = Math.max(
+      Number(fn.audienceMatched || 0),
+      Number(detail.update.materializationTotal || 0),
+      detail.update.audienceRule === 'INDIVIDUAL' ? 1 : 0
+    );
+    const successfullyAccepted = Number(fn.providerAccepted || 0);
+    const stillSendingOutbox = Number(fn.queued || 0);
+    const unmaterializedEstimate = isMaterializing
+      ? Math.max(0, totalCustomersSelected - Number(detail.update.materializationCursor || 0))
+      : 0;
+    const stillSending = stillSendingOutbox + unmaterializedEstimate;
+    const failed = Number(fn.failed || 0) + Number(fn.expired || 0);
+    const customersWithoutNotificationsEnabled = Number(fn.withoutActivePush || 0);
+    const pushOutboxTotal = successfullyAccepted + stillSendingOutbox + failed;
+    const customersEligibleForPush = isMaterializing
+      ? Math.max(pushOutboxTotal, Math.max(0, totalCustomersSelected - customersWithoutNotificationsEnabled))
+      : Math.max(
+          0,
+          Math.min(
+            totalCustomersSelected,
+            pushOutboxTotal > 0 ? totalCustomersSelected - customersWithoutNotificationsEnabled : 0
+          )
+        );
+
+    let simpleStatus:
+      | 'PUBLISHING'
+      | 'SENDING'
+      | 'DELIVERED_TO_PROVIDER'
+      | 'PARTIALLY_DELIVERED'
+      | 'COMPLETED'
+      | 'COULD_NOT_SEND';
+    let simpleStatusLabel:
+      | 'Publishing'
+      | 'Sending'
+      | 'Delivered to push provider'
+      | 'Partially delivered'
+      | 'Completed'
+      | 'Could not send';
+    let simpleStatusDescription: string;
+
+    if (isMaterializing && successfullyAccepted === 0 && failed === 0) {
+      simpleStatus = 'PUBLISHING';
+      simpleStatusLabel = 'Publishing';
+      simpleStatusDescription = 'Preparing your update for each selected customer and starting notification delivery.';
+    } else if (stillSending > 0 || isMaterializing) {
+      simpleStatus = 'SENDING';
+      simpleStatusLabel = 'Sending';
+      simpleStatusDescription =
+        'Sending notifications in the background. You can leave this page safely — delivery continues automatically.';
+    } else if (failed > 0 && successfullyAccepted === 0) {
+      simpleStatus = 'COULD_NOT_SEND';
+      simpleStatusLabel = 'Could not send';
+      simpleStatusDescription =
+        'Push notifications could not be accepted for the eligible devices. The update is still saved in each customer’s personal Relationship Space.';
+    } else if (failed > 0 && successfullyAccepted > 0) {
+      simpleStatus = 'PARTIALLY_DELIVERED';
+      simpleStatusLabel = 'Partially delivered';
+      simpleStatusDescription =
+        'Some notifications were accepted by customers’ push services, while others could not be delivered. Check the details below.';
+    } else if (successfullyAccepted > 0 && Number(fn.pushDisplayRequestSucceeded || 0) === 0) {
+      simpleStatus = 'DELIVERED_TO_PROVIDER';
+      simpleStatusLabel = 'Delivered to push provider';
+      simpleStatusDescription =
+        'Accepted by customers’ browser push services. Actual on-screen display depends on each customer’s device settings and network availability.';
+    } else if (successfullyAccepted > 0) {
+      simpleStatus = 'COMPLETED';
+      simpleStatusLabel = 'Completed';
+      simpleStatusDescription =
+        'Notifications were accepted by customers’ push services and device display confirmation has been received.';
+    } else {
+      simpleStatus = 'COMPLETED';
+      simpleStatusLabel = 'Completed';
+      simpleStatusDescription =
+        customersWithoutNotificationsEnabled > 0
+          ? 'Your update was saved to each customer’s personal Relationship Space. No selected customers currently have browser notifications enabled.'
+          : 'Your update has been published to each selected customer’s personal Relationship Space.';
+    }
+
+    const explainCode = (codeRaw: string): { reason: string; hint: string } => {
+      const code = String(codeRaw || '').toUpperCase();
+      if (
+        code.includes('EXPIRED') ||
+        code.includes('UNREGISTERED') ||
+        code.includes('GONE') ||
+        code.includes('410') ||
+        code.includes('404') ||
+        code.includes('TOKEN_INVALID') ||
+        code.includes('INACTIVE_OR_MISSING')
+      ) {
+        return {
+          reason: 'Browser notification permission expired or was reset on the customer’s device',
+          hint: 'The expired registration was removed automatically. The customer can re-enable alerts next time they open their Relationship Space.',
+        };
+      }
+      if (code.includes('VAPID_NOT_CONFIGURED') || code.includes('FCM_NOT_CONFIGURED')) {
+        return {
+          reason: 'Push notification service is not configured on this workspace server',
+          hint: 'Ask a workspace administrator to verify the push notification keys.',
+        };
+      }
+      if (code.includes('TIMEOUT') || code.includes('NETWORK') || code.includes('TRANSIENT') || code.includes('429') || code.includes('503') || code.includes('500')) {
+        return {
+          reason: 'Push service was temporarily busy or unreachable',
+          hint: 'Temporary issues are retried automatically, or you can retry failed deliveries.',
+        };
+      }
+      if (code.includes('QUIET_HOURS')) {
+        return {
+          reason: 'Skipped because of customer quiet hours',
+          hint: 'The update is still available inside the customer’s Relationship Space.',
+        };
+      }
+      if (code.includes('OPTED_OUT') || code.includes('SUPPRESSED') || code.includes('CONSENT')) {
+        return {
+          reason: 'Customer turned off browser notifications',
+          hint: 'The update was posted to their Relationship Space without sending an alert.',
+        };
+      }
+      if (code.includes('ENCRYPTION')) {
+        return {
+          reason: 'Device notification keys were incomplete',
+          hint: 'Ask the customer to turn notifications off and back on inside their Relationship Space.',
+        };
+      }
+      return {
+        reason: 'The customer’s push service could not accept this notification',
+        hint: 'The update is still saved in the customer’s Relationship Space.',
+      };
+    };
+
+    const groupedFailures = new Map<string, { reason: string; hint: string; count: number }>();
+    for (const item of analytics.failureReasons || []) {
+      const explained = explainCode(item.code);
+      const existing = groupedFailures.get(explained.reason);
+      if (existing) existing.count += item.count;
+      else groupedFailures.set(explained.reason, { ...explained, count: item.count });
+    }
+
+    // Build clean recipient list (prefer WEB_PUSH row per customer, fallback to PERSONAL_SPACE)
+    const customerIds = Array.from(new Set(detail.deliveries.map(d => d.customerId))).slice(0, 200);
+    const customerNameMap = new Map<string, string>();
+    if (customerIds.length > 0) {
+      if (isPostgresEnabled()) {
+        await withPostgresTransaction({ readOnly: true, tenantContext: ctx }, async pg => {
+          const r = await pg.query<{ id: string; customer_name: string }>(
+            `SELECT id, customer_name FROM customers WHERE organization_id = $1::uuid AND id = ANY($2::text[])`,
+            [ctx.organizationId, customerIds]
+          );
+          for (const row of r.rows) customerNameMap.set(String(row.id), String(row.customer_name));
+        });
+      } else {
+        const ph = customerIds.map(() => '?').join(',');
+        const rows = getDb()
+          .prepare(`SELECT id, customer_name FROM customers WHERE organization_id = ? AND id IN (${ph})`)
+          .all(ctx.organizationId, ...customerIds) as Array<{ id: string; customer_name: string }>;
+        for (const row of rows) customerNameMap.set(String(row.id), String(row.customer_name));
+      }
+    }
+
+    const bestDeliveryByCustomer = new Map<string, BusinessUpdateDeliveryRecord>();
+    for (const d of detail.deliveries) {
+      const cur = bestDeliveryByCustomer.get(d.customerId);
+      if (!cur || (cur.channel !== 'WEB_PUSH' && d.channel === 'WEB_PUSH')) {
+        bestDeliveryByCustomer.set(d.customerId, d);
+      }
+    }
+
+    const mapRecipientLabel = (d: BusinessUpdateDeliveryRecord): { statusLabel: string; plainReason: string | null } => {
+      if (d.channel !== 'WEB_PUSH') {
+        return {
+          statusLabel: 'Saved to Relationship Space',
+          plainReason: 'Customer does not have browser notifications enabled.',
+        };
+      }
+      const st = String(d.deliveryStatus || '').toUpperCase();
+      if (st === 'ACCEPTED_BY_PUSH_SERVICE' || st === 'SENT' || st === 'DELIVERED') {
+        return { statusLabel: 'Delivered to push provider', plainReason: null };
+      }
+      if (st === 'QUEUED' || st === 'PROCESSING' || st === 'CREATED') {
+        return { statusLabel: 'Sending', plainReason: null };
+      }
+      if (st === 'EXPIRED') {
+        return {
+          statusLabel: 'Could not send',
+          plainReason: 'Browser notification permission expired and was cleaned up.',
+        };
+      }
+      if (st === 'SUPPRESSED') {
+        const msg = String(d.errorMessage || '').toLowerCase();
+        if (msg.includes('quiet hours')) {
+          return { statusLabel: 'Saved to Relationship Space', plainReason: 'Paused for customer quiet hours.' };
+        }
+        return {
+          statusLabel: 'Notifications not enabled',
+          plainReason: 'Customer has not enabled browser notifications yet.',
+        };
+      }
+      return {
+        statusLabel: 'Could not send',
+        plainReason: 'The customer’s browser push service could not accept this alert.',
+      };
+    };
+
+    const recipientDetails = Array.from(bestDeliveryByCustomer.values())
+      .slice(0, 100)
+      .map(d => {
+        const mapped = mapRecipientLabel(d);
+        return {
+          customerId: d.customerId,
+          customerName: customerNameMap.get(d.customerId) || 'Customer',
+          statusLabel: mapped.statusLabel,
+          plainReason: mapped.plainReason,
+          updatedAt: d.updatedAt,
+        };
+      });
+
+    const response: any = {
+      updateId: detail.update.id,
+      title: detail.update.title,
+      publishedAt: detail.update.publishedAt,
+      simpleStatus,
+      simpleStatusLabel,
+      simpleStatusDescription,
+      counts: {
+        totalCustomersSelected,
+        customersEligibleForPush,
+        successfullyAccepted,
+        stillSending,
+        failed,
+        customersWithoutNotificationsEnabled,
+      },
+      plainLanguageFailures: Array.from(groupedFailures.values()),
+      recipientDetails,
+      canRetryFailed: Number(fn.failed || 0) > 0,
+    };
+
+    if (opts?.includeAdminDiagnostics) {
+      let workerStatus = 'UNKNOWN';
+      let activeWorkers = 0;
+      let workerDiagnostic: string | null = null;
+      try {
+        const { getWorkerHealthMetricsAsync } = await import('../../workers/commWorker.ts');
+        const wh = await getWorkerHealthMetricsAsync(ctx);
+        workerStatus = wh.workerStatus;
+        activeWorkers = wh.activeWorkers;
+        workerDiagnostic = wh.diagnosticMessage;
+      } catch {}
+      response.adminDiagnostics = {
+        updateStatus: detail.update.status,
+        materializationStatus: matStatus,
+        materializationCursor: Number(detail.update.materializationCursor || 0),
+        materializationTotal: Number(detail.update.materializationTotal || 0),
+        providerAccepted: successfullyAccepted,
+        displayConfirmed: Number(fn.pushDisplayRequestSucceeded || 0),
+        clicked: Number(fn.notificationClicked || 0),
+        expired: Number(fn.expired || 0),
+        retrying: Number(fn.retrying || 0),
+        suppressed: Number(fn.suppressed || 0),
+        rawFailureCodes: analytics.failureReasons || [],
+        workerStatus,
+        activeWorkers,
+        workerDiagnostic,
+      };
+    }
+
+    return response;
   },
 
   async listInstantUpdates(ctx: ScopeContext, limit = 25) {

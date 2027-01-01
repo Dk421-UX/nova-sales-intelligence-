@@ -1393,14 +1393,14 @@ export const Customer360Panel = React.memo<Customer360PanelProps>(props => {
 
               <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '0.5rem', flexWrap: 'wrap' }}>
                 <span style={{ fontSize: '0.72rem', color: '#94a3b8' }}>
-                  Delivers immediately to Personal Space + live notification tray, and queues Web Push if subscribed.
+                  Posts to {customer.customer_name}&apos;s personal Relationship Space and sends a browser notification if enabled.
                 </span>
                 <button
                   type="submit"
                   className="btn btn-primary btn-sm"
                   disabled={updSending || !updTitle.trim() || !updMessage.trim()}
                 >
-                  <Send size={13} /> {updSending ? 'Publishing…' : 'Publish Update & Queue Notification'}
+                  <Send size={13} /> {updSending ? 'Publishing…' : 'PUBLISH UPDATE'}
                 </button>
               </div>
             </form>

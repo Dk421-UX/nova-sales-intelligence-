@@ -356,7 +356,7 @@ export async function resolveRetentionAudiencePg(
   const isKeyset = input.afterCustomerId !== undefined || Boolean(input.createdAtCutoff);
   const limit = isKeyset
     ? Math.max(1, Math.min(500, Number(input.limit || 75)))
-    : Math.max(1, Math.min(5000, Number(input.limit || 2000)));
+    : Math.max(1, Math.min(50000, Number(input.limit || 2000)));
   const activeClause = `COALESCE(c.customer_status, 'ACTIVE') NOT IN ('MERGED', 'DELETED') AND c.deleted_at IS NULL`;
 
   // Keyset pagination path: true O(B) SQL for ALL_ELIGIBLE & SELECTED_CUSTOMERS,
@@ -1553,13 +1553,20 @@ export async function getUnifiedCampaignAnalytics(
 
   if (isPostgresEnabled()) {
     await runScopedRead(ctx, async pg => {
+      const toIso = (v: unknown): string | null => {
+        if (!v) return null;
+        if (v instanceof Date) return v.toISOString();
+        const s = String(v);
+        const ms = Date.parse(s);
+        return Number.isFinite(ms) ? new Date(ms).toISOString() : s;
+      };
       const updRes = await pg.query<any>(
         `SELECT status, published_at, audience_snapshot_json FROM business_updates WHERE organization_id = $1::uuid AND id = $2 LIMIT 1`,
         [ctx.organizationId, campaignId]
       );
       if (updRes.rows[0]) {
         status = String(updRes.rows[0].status || 'UNKNOWN');
-        publishedAt = updRes.rows[0].published_at ? String(updRes.rows[0].published_at) : null;
+        publishedAt = toIso(updRes.rows[0].published_at);
         const snap = updRes.rows[0].audience_snapshot_json;
         if (snap && typeof snap === 'object') {
           audienceMatched = Number(snap.totalMatched || 0);
@@ -1573,7 +1580,7 @@ export async function getUnifiedCampaignAnalytics(
         );
         if (cmpRes.rows[0]) {
           status = String(cmpRes.rows[0].status || 'UNKNOWN');
-          publishedAt = cmpRes.rows[0].created_at ? String(cmpRes.rows[0].created_at) : null;
+          publishedAt = toIso(cmpRes.rows[0].created_at);
         }
       }
 
@@ -1606,7 +1613,11 @@ export async function getUnifiedCampaignAnalytics(
       const noPushRes = await pg.query<{ c: string }>(
         `SELECT COUNT(*)::text AS c FROM business_update_deliveries
          WHERE organization_id = $1::uuid AND update_id = $2 AND channel = 'WEB_PUSH' AND delivery_status = 'SUPPRESSED'
-           AND (LOWER(COALESCE(error_message, '')) LIKE '%subscription%' OR LOWER(COALESCE(error_message, '')) LIKE '%no active%')`,
+           AND (
+             LOWER(COALESCE(error_message, '')) LIKE '%subscription%'
+             OR LOWER(COALESCE(error_message, '')) LIKE '%no active%'
+             OR LOWER(COALESCE(error_message, '')) LIKE '%not enabled%'
+           )`,
         [ctx.organizationId, campaignId]
       );
       withoutActivePush = Number(noPushRes.rows[0]?.c || 0);
@@ -1685,7 +1696,11 @@ export async function getUnifiedCampaignAnalytics(
       .prepare(
         `SELECT COUNT(*) AS c FROM business_update_deliveries
          WHERE organization_id = ? AND update_id = ? AND channel = 'WEB_PUSH' AND delivery_status = 'SUPPRESSED'
-           AND (LOWER(COALESCE(error_message, '')) LIKE '%subscription%' OR LOWER(COALESCE(error_message, '')) LIKE '%no active%')`
+           AND (
+             LOWER(COALESCE(error_message, '')) LIKE '%subscription%'
+             OR LOWER(COALESCE(error_message, '')) LIKE '%no active%'
+             OR LOWER(COALESCE(error_message, '')) LIKE '%not enabled%'
+           )`
       )
       .get(ctx.organizationId, campaignId) as any;
     withoutActivePush = Number(noPushRow?.c || 0);
@@ -1754,8 +1769,14 @@ export async function getUnifiedCampaignAnalytics(
       if (
         code === 'PUSH_SUBSCRIPTION_EXPIRED' ||
         code === 'FCM_TOKEN_INVALID' ||
+        code === 'FCM_TOKEN_UNREGISTERED' ||
+        code === 'FCM_UNREGISTERED' ||
+        code === 'FCM_REGISTRATION_TOKEN_NOT_REGISTERED' ||
+        code === 'FCM_TOKEN_INACTIVE_OR_MISSING' ||
         code === 'SUBSCRIPTION_GONE' ||
-        code === '410_GONE'
+        code === '410_GONE' ||
+        code === 'PUSH_HTTP_410' ||
+        code === 'PUSH_HTTP_404'
       ) {
         expired++;
       } else {

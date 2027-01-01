@@ -20,6 +20,8 @@ import { businessUpdateService } from '../../server/services/connect/businessUpd
 import { customerRepository } from '../../server/repositories/customerRepository.ts';
 import { relationshipSpaceService } from '../../server/services/relationship/relationshipSpaceService.ts';
 import { customerDocumentService } from '../../server/services/relationship/customerDocumentService.ts';
+import { webPushService } from '../../server/services/communications/webPushService.ts';
+import { DurableCommunicationWorker } from '../../server/workers/commWorker.ts';
 import { ScopeContext } from '../../server/repositories/types.ts';
 
 function assert(cond: boolean, msg: string) {
@@ -300,16 +302,98 @@ export async function runPhase7DataManagementPgTests(): Promise<void> {
     'PG16 clearPurchases cleared Org A customer purchases without deleting customer or affecting Org B'
   );
 
-  // Instant dynamic segment update (NO_INTERACTION) under FORCE RLS
-  const pgInstSeg = await businessUpdateService.sendInstantUpdate(ctxA, {
-    title: 'PG Instant Segment {{customer_name}}',
-    message: 'Check {{relationship_url}}',
-    audienceRule: 'NO_INTERACTION',
+  // Instant dynamic segment update under FORCE RLS + full Phase 7.2 worker claim & dispatch!
+  // Uses a dedicated isolated org72Pg so multi-tenant fair claiming dispatches immediately even while orgA has 150+ queued bulk rows.
+  const org72Pg = crypto.randomUUID();
+  const ctx72Pg = makePgCtx(org72Pg, 'OWNER');
+  const pgPushCustId = `pg72_push_${crypto.randomUUID().slice(0, 8)}`;
+  const pgNoPushCustId = `pg72_nopush_${crypto.randomUUID().slice(0, 8)}`;
+  await withPostgresTransaction({}, async db => {
+    await db.query(
+      `INSERT INTO organizations (id, slug, display_name, status, created_at, updated_at)
+       VALUES ($1::uuid, $2, 'PG72 Instant Org', 'ACTIVE', $3::timestamptz, $3::timestamptz)
+       ON CONFLICT (id) DO NOTHING`,
+      [org72Pg, `pg72-${org72Pg.slice(0, 8)}`, now]
+    );
+  });
+  await withPostgresTransaction({ tenantContext: ctx72Pg }, async db => {
+    await db.query(
+      `INSERT INTO customers (id, organization_id, customer_name, city, customer_status, created_at, updated_at)
+       VALUES ($1, $2::uuid, 'PG72 Push Customer', 'Chennai', 'ACTIVE', $3::timestamptz, $3::timestamptz),
+              ($4, $2::uuid, 'PG72 Space-Only Customer', 'Chennai', 'ACTIVE', $3::timestamptz, $3::timestamptz)`,
+      [pgPushCustId, org72Pg, now, pgNoPushCustId]
+    );
+  });
+  await relationshipSpaceService.issueShortShareLink(ctx72Pg, { customerId: pgPushCustId });
+  await relationshipSpaceService.issueShortShareLink(ctx72Pg, { customerId: pgNoPushCustId });
+  const pgEcdh = crypto.createECDH('prime256v1');
+  pgEcdh.generateKeys();
+  await webPushService.registerSubscription(ctx72Pg, {
+    customerId: pgPushCustId,
+    endpoint: `https://fcm.googleapis.com/fcm/send/pg72-${crypto.randomUUID().slice(0, 8)}`,
+    p256dh: pgEcdh.getPublicKey().toString('base64url'),
+    authSecret: crypto.randomBytes(16).toString('base64url'),
+    deviceLabel: 'PG16 Android Chrome',
+  });
+
+  // 1. Single-customer instant update on PG16 without prior preference row -> worker claims & dispatches -> SENT!
+  const pgInstSingle = await businessUpdateService.sendInstantUpdate(ctx72Pg, {
+    title: 'PG72 Single {{customer_name}}',
+    message: 'Check your space.',
+    audienceRule: 'INDIVIDUAL',
+    targetCustomerId: pgPushCustId,
     channels: ['PERSONAL_SPACE', 'WEB_PUSH'],
   });
   assert(
-    pgInstSeg.updateSource === 'INSTANT_UPDATE' && pgInstSeg.recipientsSelected >= 100,
-    `PG16 sendInstantUpdate resolved NO_INTERACTION segment under FORCE RLS (selected=${pgInstSeg.recipientsSelected})`
+    pgInstSingle.recipientsSelected === 1 && Number(pgInstSingle.webPushQueued || 0) === 1,
+    `PG16 Phase 7.2 single-customer instant publish queued active push without pre-existing preference row`
+  );
+
+  // 2. Multi-customer instant segment update on PG16 -> verify KEYSET snapshot preserved + worker claims via claim_due_scheduled_business_updates + dispatches!
+  const pgInstSeg = await businessUpdateService.sendInstantUpdate(ctx72Pg, {
+    title: 'PG Instant Segment {{customer_name}}',
+    message: 'Check {{relationship_url}}',
+    audienceRule: 'SELECTED_CUSTOMERS',
+    targetCustomerIds: [pgPushCustId, pgNoPushCustId],
+    channels: ['PERSONAL_SPACE', 'WEB_PUSH'],
+  });
+  const pgSnapCheck = await withPostgresTransaction({ readOnly: true, tenantContext: ctx72Pg }, async db => {
+    const r = await db.query<{ snap: any }>(`SELECT audience_snapshot_json AS snap FROM business_updates WHERE organization_id = $1::uuid AND id = $2`, [org72Pg, pgInstSeg.updateId]);
+    return r.rows[0]?.snap;
+  });
+  assert(
+    pgInstSeg.updateSource === 'INSTANT_UPDATE' &&
+      pgInstSeg.recipientsSelected === 2 &&
+      pgSnapCheck?.mode === 'KEYSET' &&
+      Number(pgSnapCheck?.totalMatched) === 2,
+    `PG16 sendInstantUpdate preserved KEYSET snapshot atomically under FORCE RLS (selected=${pgInstSeg.recipientsSelected})`
+  );
+
+  const pgWorker = new DurableCommunicationWorker({ workerId: `pg72-worker-${crypto.randomUUID().slice(0, 6)}`, batchSize: 25, concurrency: 10 });
+  let pgTotalSent = 0;
+  for (let i = 0; i < 6; i++) {
+    const tick = await pgWorker.runOnce({ forceScheduleCheck: true });
+    pgTotalSent += tick.sent;
+    const checkSeg = await businessUpdateService.getSimpleDeliveryStatus(ctx72Pg, pgInstSeg.updateId);
+    if (checkSeg.counts.stillSending === 0 && checkSeg.counts.successfullyAccepted >= 1) break;
+  }
+  const pgSingleStatus = await businessUpdateService.getSimpleDeliveryStatus(ctx72Pg, pgInstSingle.updateId, {
+    includeAdminDiagnostics: true,
+  });
+  const pgSegStatus = await businessUpdateService.getSimpleDeliveryStatus(ctx72Pg, pgInstSeg.updateId, {
+    includeAdminDiagnostics: false,
+  });
+  assert(
+    pgTotalSent >= 2 &&
+      pgSingleStatus.simpleStatus === 'DELIVERED_TO_PROVIDER' &&
+      pgSingleStatus.counts.successfullyAccepted === 1 &&
+      Boolean(pgSingleStatus.adminDiagnostics) &&
+      pgSegStatus.counts.totalCustomersSelected === 2 &&
+      pgSegStatus.counts.successfullyAccepted === 1 &&
+      pgSegStatus.counts.stillSending === 0 &&
+      pgSegStatus.counts.customersWithoutNotificationsEnabled === 1 &&
+      pgSegStatus.adminDiagnostics === undefined,
+    `PG16 DurableCommunicationWorker materialized & dispatched real PG16 outbox pushes fairly across tenants (sent=${pgTotalSent}, simpleStatus=${pgSingleStatus.simpleStatusLabel})`
   );
 
   // Admin Delete All Customers on Org A leaves Org B completely isolated

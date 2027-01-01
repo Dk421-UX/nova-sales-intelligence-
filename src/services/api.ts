@@ -5298,6 +5298,68 @@ export const api = {
       'Unable to load recent sent updates.'
     );
   },
+  async getInstantUpdateDeliveryStatus(updateId: string) {
+    return request<{
+      success: boolean;
+      deliveryStatus: {
+        updateId: string;
+        title: string;
+        publishedAt: string | null;
+        simpleStatus:
+          | 'PUBLISHING'
+          | 'SENDING'
+          | 'DELIVERED_TO_PROVIDER'
+          | 'PARTIALLY_DELIVERED'
+          | 'COMPLETED'
+          | 'COULD_NOT_SEND';
+        simpleStatusLabel:
+          | 'Publishing'
+          | 'Sending'
+          | 'Delivered to push provider'
+          | 'Partially delivered'
+          | 'Completed'
+          | 'Could not send';
+        simpleStatusDescription: string;
+        counts: {
+          totalCustomersSelected: number;
+          customersEligibleForPush: number;
+          successfullyAccepted: number;
+          stillSending: number;
+          failed: number;
+          customersWithoutNotificationsEnabled: number;
+        };
+        plainLanguageFailures: Array<{ reason: string; hint: string; count: number }>;
+        recipientDetails: Array<{
+          customerId: string;
+          customerName: string;
+          statusLabel: string;
+          plainReason: string | null;
+          updatedAt: string;
+        }>;
+        canRetryFailed: boolean;
+        adminDiagnostics?: {
+          updateStatus: string;
+          materializationStatus: string;
+          materializationCursor: number;
+          materializationTotal: number;
+          providerAccepted: number;
+          displayConfirmed: number;
+          clicked: number;
+          expired: number;
+          retrying: number;
+          suppressed: number;
+          rawFailureCodes: Array<{ code: string; count: number }>;
+          workerStatus: string;
+          activeWorkers: number;
+          workerDiagnostic: string | null;
+        };
+      };
+    }>(
+      `/crm/updates/${encodeURIComponent(updateId)}/delivery-status`,
+      { headers: getCrmHeaders() },
+      'Unable to check update delivery status.'
+    );
+  },
   async listDataManagementJobs(limit = 30) {
     return request<{ success: boolean; jobs: any[] }>(
       `/crm/data-management/jobs?limit=${limit}`,

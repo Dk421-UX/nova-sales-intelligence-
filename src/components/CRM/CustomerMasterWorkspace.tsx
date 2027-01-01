@@ -2733,14 +2733,15 @@ export const CustomerMasterWorkspace: React.FC<CustomerMasterWorkspaceProps> = (
         </div>
       )}
 
-      {/* ==================== INSTANT SEND UPDATE MODAL ==================== */}
+      {/* ==================== PUBLISH CUSTOMER UPDATE MODAL ==================== */}
       <InstantSendUpdateModal
         open={instantUpdateModal.open}
         onClose={() => setInstantUpdateModal(prev => ({ ...prev, open: false }))}
         initialTarget={instantUpdateModal.target}
         savedSegments={segments}
+        isAdmin={isAdmin}
         onSent={res => {
-          setNoticeMsg(`Instant update queued for ${res.recipientsSelected.toLocaleString()} recipient(s) (ID: ${res.updateId}).`);
+          setNoticeMsg(`Your update has been published to ${res.recipientsSelected.toLocaleString()} customer${res.recipientsSelected === 1 ? '' : 's'}.`);
         }}
       />
 

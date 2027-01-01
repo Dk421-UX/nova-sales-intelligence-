@@ -275,6 +275,7 @@ export const CustomersHubWorkspace: React.FC<CustomersHubWorkspaceProps> = ({
             key={`cust-ret-${organizationId}`}
             organizationId={organizationId}
             dataVersion={dataVersion}
+            isAdmin={isAdmin}
           />
         </LazyBoundary>
       )}
@@ -284,6 +285,7 @@ export const CustomersHubWorkspace: React.FC<CustomersHubWorkspaceProps> = ({
         onClose={() => setCohortInstantModal(prev => ({ ...prev, open: false }))}
         initialTarget={cohortInstantModal.target}
         savedSegments={hubSavedSegments}
+        isAdmin={isAdmin}
       />
     </div>
   );

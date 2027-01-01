@@ -31,7 +31,11 @@ const FOLLOWUP_BADGE: Record<string, { color: string; bg: string }> = {
   CANCELLED: { color: '#94a3b8', bg: 'rgba(148,163,184,0.14)' },
 };
 
-export const CustomerRetentionWorkspace: React.FC<{ organizationId: string; dataVersion?: number }> = ({ organizationId, dataVersion = 0 }) => {
+export const CustomerRetentionWorkspace: React.FC<{
+  organizationId: string;
+  dataVersion?: number;
+  isAdmin?: boolean;
+}> = ({ organizationId, dataVersion = 0, isAdmin = false }) => {
   const [subTab, setSubTab] = useState<RetentionSubTab>('overview');
   const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
@@ -1194,8 +1198,9 @@ export const CustomerRetentionWorkspace: React.FC<{ organizationId: string; data
         onClose={() => setSegmentUpdateModal(prev => ({ ...prev, open: false }))}
         initialTarget={segmentUpdateModal.target}
         savedSegments={segments}
+        isAdmin={isAdmin}
         onSent={res => {
-          setNotice(`Instant segment update queued for ${res.recipientsSelected.toLocaleString()} customer(s) (ID: ${res.updateId}).`);
+          setNotice(`Your update has been published to ${res.recipientsSelected.toLocaleString()} customer${res.recipientsSelected === 1 ? '' : 's'}.`);
         }}
       />
     </div>
