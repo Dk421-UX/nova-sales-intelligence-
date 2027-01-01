@@ -894,7 +894,13 @@ export const BusinessUpdatesPublisherPanel: React.FC<BusinessUpdatesPublisherPan
         ) : updates.length === 0 ? (
           <div style={{ color: '#94a3b8', fontSize: '0.84rem' }}>No retention campaigns or customer updates created yet.</div>
         ) : (
-          updates.map(u => (
+          updates.map(u => {
+            const materializationState = String(u.materializationStatus || '').toUpperCase();
+            const displayStatus =
+              u.status === 'PUBLISHED' && (materializationState === 'QUEUED' || materializationState === 'MATERIALIZING')
+                ? 'MAKING AVAILABLE'
+                : u.status;
+            return (
             <div
               key={u.id}
               style={{
@@ -913,7 +919,7 @@ export const BusinessUpdatesPublisherPanel: React.FC<BusinessUpdatesPublisherPan
                 <div style={{ display: 'flex', gap: '0.45rem', alignItems: 'center', flexWrap: 'wrap' }}>
                   <strong style={{ color: '#fff', fontSize: '0.9rem' }}>{u.title}</strong>
                   <span style={{ fontSize: '0.7rem', padding: '0.1rem 0.45rem', borderRadius: 999, background: 'rgba(56,189,248,0.16)', color: '#7dd3fc' }}>
-                    {u.status}
+                    {displayStatus}
                   </span>
                   <span style={{ fontSize: '0.72rem', color: '#94a3b8' }}>
                     {u.audienceRule} · {(u.channels || []).join(', ')}
@@ -1010,7 +1016,8 @@ export const BusinessUpdatesPublisherPanel: React.FC<BusinessUpdatesPublisherPan
                 )}
               </div>
             </div>
-          ))
+            );
+          })
         )}
       </div>
     </div>

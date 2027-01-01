@@ -2752,7 +2752,13 @@ export const businessUpdateService = {
       };
     }
 
-    import('../../workers/commWorker.ts').then(m => m.triggerInProcessCommWorkerDrain()).catch(() => {});
+    import('../../workers/commWorker.ts')
+      .then(m => m.triggerInProcessCommWorkerDrain())
+      .catch(err => console.error('[BusinessUpdate] Unable to trigger materialization worker drain', {
+        updateId,
+        organizationId: ctx.organizationId,
+        message: err instanceof Error ? err.message : 'unknown worker trigger error',
+      }));
 
     return {
       accepted: true,
@@ -4084,7 +4090,7 @@ export const businessUpdateService = {
           pgCode: claimErr?.code || null,
           message: claimErr?.message || 'claim_due_scheduled_business_updates failed',
         });
-        return 0;
+        throw claimErr;
       }
     } else {
       const db = getDb();

@@ -276,6 +276,15 @@ export const CustomerRelationshipSpaceView: React.FC<CustomerRelationshipSpaceVi
   const [notificationsLoaded, setNotificationsLoaded] = useState(false);
   const [savingPrefs, setSavingPrefs] = useState(false);
 
+  const applyLoadedOverview = useCallback((ov: any) => {
+    setOverview(ov);
+    const dash = ov?.dashboard || null;
+    setDashboard(dash);
+    if (dash?.vapidPublicKey) setVapidPublicKey(dash.vapidPublicKey);
+    if (typeof dash?.activePushDeviceCount === 'number') setActiveDeviceCount(dash.activePushDeviceCount);
+    if (dash?.notificationPreferences) setPrefs(dash.notificationPreferences);
+  }, []);
+
   // Persistent Notification Center state (pure reducer — StrictMode & cross-tab safe)
   const [notifState, dispatchNotif] = useReducer(
     customerNotificationReducer,
@@ -645,15 +654,6 @@ export const CustomerRelationshipSpaceView: React.FC<CustomerRelationshipSpaceVi
     setSessionSignedOut(false);
     dispatchNotif({ type: 'RESET' });
 
-    const applyLoadedOverview = (ov: any) => {
-      setOverview(ov);
-      const dash = ov?.dashboard || null;
-      setDashboard(dash);
-      if (dash?.vapidPublicKey) setVapidPublicKey(dash.vapidPublicKey);
-      if (typeof dash?.activePushDeviceCount === 'number') setActiveDeviceCount(dash.activePushDeviceCount);
-      if (dash?.notificationPreferences) setPrefs(dash.notificationPreferences);
-    };
-
     (async () => {
       try {
         if (initialToken) {
@@ -715,7 +715,46 @@ export const CustomerRelationshipSpaceView: React.FC<CustomerRelationshipSpaceVi
     return () => {
       active = false;
     };
-  }, [initialToken, initialOrgSlug]);
+  }, [applyLoadedOverview, initialToken, initialOrgSlug]);
+
+  // Relationship Space is backed by the authoritative customer feed, not by push state.
+  // Refresh on focus/visibility return and at a deliberately low polling frequency so a
+  // customer who was offline, or who opened the page before bulk materialization finished,
+  // sees the update without clearing storage or signing out.
+  useEffect(() => {
+    if (!overview || !spaceTarget) return;
+    let active = true;
+    let refreshInFlight = false;
+    const refreshOverview = async () => {
+      if (!active || refreshInFlight) return;
+      refreshInFlight = true;
+      try {
+        const res = typeof spaceTarget === 'object'
+          ? await api.getSpaceSessionOverview(spaceTarget.sessionOrgSlug)
+          : await api.getPublicRelationshipSpace(spaceTarget);
+        if (active && res?.overview) applyLoadedOverview(res.overview);
+      } catch {
+        // Preserve the current view during transient offline/session failures; the next
+        // focus or interval refresh will retry against the authoritative API.
+      } finally {
+        refreshInFlight = false;
+      }
+    };
+    const refreshWhenVisible = () => {
+      if (typeof document === 'undefined' || document.visibilityState === 'visible') {
+        void refreshOverview();
+      }
+    };
+    window.addEventListener('focus', refreshWhenVisible);
+    document.addEventListener('visibilitychange', refreshWhenVisible);
+    const timer = window.setInterval(refreshOverview, 30_000);
+    return () => {
+      active = false;
+      window.removeEventListener('focus', refreshWhenVisible);
+      document.removeEventListener('visibilitychange', refreshWhenVisible);
+      window.clearInterval(timer);
+    };
+  }, [applyLoadedOverview, overview, spaceTarget]);
 
   // Refresh notifications once overview & spaceTarget are ready
   useEffect(() => {

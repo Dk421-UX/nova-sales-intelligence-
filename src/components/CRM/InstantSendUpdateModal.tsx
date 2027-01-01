@@ -523,6 +523,16 @@ export const PublishCustomerUpdateModal: React.FC<InstantSendUpdateModalProps> =
     currentStatus?.simpleStatusDescription ||
     'Preparing your update for each selected customer and starting notification delivery.';
   const pillStyle = statusPillColors(activeSimpleStatus);
+  const resultHeadline =
+    activeSimpleStatus === 'PUBLISHING'
+      ? 'Publishing update…'
+      : activeSimpleStatus === 'SENDING'
+        ? 'Sending notifications…'
+        : activeSimpleStatus === 'PARTIALLY_DELIVERED'
+          ? 'Update available; some notifications need attention'
+          : activeSimpleStatus === 'COULD_NOT_SEND'
+            ? 'Update available; notifications could not be sent'
+            : 'Your update is available to customers';
   const counts = currentStatus?.counts || {
     totalCustomersSelected: publishedResult?.initialRecipients ?? matchedCount,
     customersEligibleForPush: pushReadyCount,
@@ -761,7 +771,7 @@ export const PublishCustomerUpdateModal: React.FC<InstantSendUpdateModalProps> =
                   <div style={{ display: 'flex', alignItems: 'center', gap: '0.55rem' }}>
                     <CheckCircle2 size={21} color={pillStyle.color} />
                     <h4 style={{ margin: 0, fontSize: '1.04rem', fontWeight: 700, color: '#fff' }}>
-                      Your update has been published.
+                      {resultHeadline}
                     </h4>
                   </div>
                   <span
