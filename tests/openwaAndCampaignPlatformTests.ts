@@ -42,7 +42,13 @@ import {
   MetaCloudAPIProvider,
   OpenWAGatewayProvider,
   resolveWhatsAppProviderStatus,
+  setPreferredWhatsAppProvider,
 } from '../server/services/communications/providers/whatsappProviders.ts';
+import {
+  formatDeliveryStatusLabel,
+  formatOpenWASessionLabel,
+  formatWhatsAppModeLabel,
+} from '../src/utils/businessLanguage.ts';
 import { businessUpdateService } from '../server/services/connect/businessUpdateService.ts';
 import { relationshipSpaceService } from '../server/services/relationship/relationshipSpaceService.ts';
 import { DurableCommunicationWorker } from '../server/workers/commWorker.ts';
@@ -390,6 +396,101 @@ export async function runOpenwaAndCampaignPlatformTests(
         dashB.whatsappOpenwa.totalBatches === 0 &&
         dashB.whatsappAutomated.totalBatches === 0,
       '58C: 5-panel dashboard strictly separates OpenWA vs Meta vs Manual vs Space vs Push and isolates tenants'
+    );
+
+    // =========================================================================
+    // 58D — Complete Production Transformation Verification
+    // (React #310 Hooks Guard, PG Query Serialization, Live Connectivity & Preferred Provider, Simplified UI)
+    // =========================================================================
+    // 1. Live OpenWA verification distinguishes Gateway Offline vs Gateway Online / QR Ready vs Account Ready
+    const mockFetchOffline: typeof fetch = (async () => {
+      throw new Error('ECONNREFUSED');
+    }) as any;
+    const statusOffline = await resolveWhatsAppProviderStatus(ctxA, { verifyLive: true, fetchImpl: mockFetchOffline });
+    assert(
+      statusOffline.openwaConfigured === true &&
+        statusOffline.openwaGatewayConnected === false &&
+        statusOffline.openwaAccountConnected === false,
+      '58D: Live WhatsApp status never assumes OpenWA is connected when gateway is unreachable'
+    );
+
+    const mockFetchQrOnly: typeof fetch = (async (url: string) => {
+      if (String(url).includes('/health')) return new Response(JSON.stringify({ ok: true }), { status: 200 });
+      return new Response(JSON.stringify({ status: 'qr_ready' }), { status: 200 });
+    }) as any;
+    const statusQrOnly = await resolveWhatsAppProviderStatus(ctxA, { verifyLive: true, fetchImpl: mockFetchQrOnly });
+    assert(
+      statusQrOnly.openwaGatewayConnected === true &&
+        statusQrOnly.openwaAccountConnected === false &&
+        statusQrOnly.openwaSessionState === 'qr_ready',
+      '58D: Live WhatsApp status clearly separates gateway connected from WhatsApp account not linked (qr_ready)'
+    );
+
+    const mockFetchReady: typeof fetch = (async (url: string) => {
+      if (String(url).includes('/health')) return new Response(JSON.stringify({ ok: true }), { status: 200 });
+      return new Response(JSON.stringify({ status: 'ready', phone: '919876543210' }), { status: 200 });
+    }) as any;
+    await setPreferredWhatsAppProvider(ctxA, 'openwa_gateway');
+    const statusReadyPreferred = await resolveWhatsAppProviderStatus(ctxA, { verifyLive: true, fetchImpl: mockFetchReady });
+    assert(
+      statusReadyPreferred.openwaGatewayConnected === true &&
+        statusReadyPreferred.openwaAccountConnected === true &&
+        statusReadyPreferred.preferredProviderId === 'openwa_gateway' &&
+        statusReadyPreferred.activeProviderId === 'openwa_gateway',
+      '58D: Live verified OpenWA account reports connected and respects administrator preferred WhatsApp provider'
+    );
+
+    // 2. React Error #310 Hooks-After-Early-Return Guard on CustomerRelationshipSpaceView.tsx
+    const repoRoot = process.cwd();
+    const relSpaceSrc = fs.readFileSync(
+      path.join(repoRoot, 'src/components/Portal/CustomerRelationshipSpaceView.tsx'),
+      'utf8'
+    );
+    const loadingReturnIdx = relSpaceSrc.indexOf('if (loading) {');
+    const afterEarlyReturns = loadingReturnIdx >= 0 ? relSpaceSrc.slice(loadingReturnIdx) : '';
+    const hookAfterEarlyReturnMatch = afterEarlyReturns.match(
+      /^\s{2}(?:const\s+\[[^\]]+\]\s*=\s*)?(?:useState|useEffect|useMemo|useCallback|useRef|useReducer|useLayoutEffect)\s*(?:<[^>]*>)?\s*\(/m
+    );
+    assert(
+      loadingReturnIdx > 0 &&
+        !hookAfterEarlyReturnMatch &&
+        !relSpaceSrc.includes('Transport: <strong') &&
+        !relSpaceSrc.includes('pushDiag.activeCodes.map'),
+      '58D: CustomerRelationshipSpaceView invokes all React hooks unconditionally before early returns (no React #310) and hides internal diagnostics from customers'
+    );
+
+    // 3. PostgreSQL per-client FIFO serialization & N+1 batching verification
+    const txSrc = fs.readFileSync(path.join(repoRoot, 'server/db/postgres/transaction.ts'), 'utf8');
+    const salesSrc = fs.readFileSync(path.join(repoRoot, 'server/services/intelligence/salesIntelligenceService.ts'), 'utf8');
+    const bupdSrc = fs.readFileSync(path.join(repoRoot, 'server/services/connect/businessUpdateService.ts'), 'utf8');
+    assert(
+      txSrc.includes('queryChain') &&
+        /await queryChain;\r?\n\s*await client\.query\('COMMIT'\)/.test(txSrc) &&
+        /await queryChain;\r?\n\s*await client\.query\('ROLLBACK'\)/.test(txSrc) &&
+        !salesSrc.includes('await Promise.all([') &&
+        bupdSrc.includes('WHERE organization_id = $1::uuid AND update_id = ANY($2::text[])'),
+      '58D: PostgreSQL transaction serializes per-client queries, salesIntelligence avoids same-client Promise.all, and listInstantUpdates batches analytics'
+    );
+
+    // 4. Simplified Navigation, 5-Step Bulk Campaign Wizard, 4-Tab Settings, and Business Language Helpers
+    const commSettingsSrc = fs.readFileSync(path.join(repoRoot, 'src/components/CRM/CommunicationSettingsPanel.tsx'), 'utf8');
+    const commCenterSrc = fs.readFileSync(path.join(repoRoot, 'src/components/CRM/UniversalCommunicationCenter.tsx'), 'utf8');
+    assert(
+      formatDeliveryStatusLabel('MATERIALIZING') === 'Preparing updates' &&
+        formatDeliveryStatusLabel('FAILED') === 'Message failed' &&
+        formatDeliveryStatusLabel('RETRY_WAIT') === 'Try again soon' &&
+        formatWhatsAppModeLabel('WHATSAPP_OPENWA') === 'OpenWA WhatsApp' &&
+        formatOpenWASessionLabel('ready').connected === true &&
+        formatOpenWASessionLabel('qr_ready').connected === false &&
+        commSettingsSrc.includes("label: 'WhatsApp'") &&
+        commSettingsSrc.includes("label: 'SMS'") &&
+        commSettingsSrc.includes("label: 'Email'") &&
+        commSettingsSrc.includes("label: 'Notifications'") &&
+        commCenterSrc.includes('Step 1 — Choose Customers') &&
+        commCenterSrc.includes('Step 2 — Write a Message') &&
+        commCenterSrc.includes('Step 3 — Choose How to Send') &&
+        commCenterSrc.includes('Step 4 — Review &amp; Send Campaign'),
+      '58D: Business language helpers, 4-area Communication Settings, and 5-step Bulk WhatsApp Campaign wizard verified'
     );
   } finally {
     resetOpenWACircuitForTests();

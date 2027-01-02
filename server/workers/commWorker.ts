@@ -301,6 +301,8 @@ export class DurableCommunicationWorker {
   }
 
   private lastScheduleCheckMs = 0;
+  private lastLeaseRecoveryMs = 0;
+  private lastHeartbeatWriteMs = 0;
 
   /**
    * Atomically claims and triggers due SCHEDULED campaigns/business updates and Stage 3E active automations.
@@ -308,7 +310,8 @@ export class DurableCommunicationWorker {
    */
   async runScheduledCampaignsTick(force = false): Promise<number> {
     const nowMs = Date.now();
-    if (!force && nowMs - this.lastScheduleCheckMs < 1500) return 0;
+    const minIntervalMs = process.env.NODE_ENV === 'test' ? 1500 : 10_000;
+    if (!force && nowMs - this.lastScheduleCheckMs < minIntervalMs) return 0;
     this.lastScheduleCheckMs = nowMs;
     let triggered = 0;
     try {
@@ -350,15 +353,20 @@ export class DurableCommunicationWorker {
   }> {
     const scheduledTriggered = await this.runScheduledCampaignsTick(Boolean(opts?.forceScheduleCheck));
     let recovered = 0;
-    try {
-      recovered = await this.recoverExpiredLeases();
-    } catch (err: any) {
-      const classified = classifyOperationalError(err, 500);
-      logOperationalEvent('error', 'comm_worker.lease_recovery_error', {
-        workerId: this.workerId,
-        category: classified.category,
-        message: err instanceof Error ? err.message : 'Unknown error',
-      });
+    const nowMs = Date.now();
+    const leaseRecoveryMinMs = process.env.NODE_ENV === 'test' ? 0 : 15_000;
+    if (opts?.forceScheduleCheck || nowMs - this.lastLeaseRecoveryMs >= leaseRecoveryMinMs) {
+      this.lastLeaseRecoveryMs = nowMs;
+      try {
+        recovered = await this.recoverExpiredLeases();
+      } catch (err: any) {
+        const classified = classifyOperationalError(err, 500);
+        logOperationalEvent('error', 'comm_worker.lease_recovery_error', {
+          workerId: this.workerId,
+          category: classified.category,
+          message: err instanceof Error ? err.message : 'Unknown error',
+        });
+      }
     }
     const availableSlots = Math.max(0, this.concurrency - this.activeJobs);
     if (availableSlots === 0) {
@@ -430,7 +438,12 @@ export class DurableCommunicationWorker {
       })
     );
 
-    await this.recordHeartbeat(this.running ? 'RUNNING' : 'STOPPED');
+    const hbMinMs = process.env.NODE_ENV === 'test' ? 0 : 30_000;
+    const didWork = batch.length > 0 || recovered > 0 || scheduledTriggered > 0;
+    if (didWork || !this.running || Date.now() - this.lastHeartbeatWriteMs >= hbMinMs) {
+      this.lastHeartbeatWriteMs = Date.now();
+      await this.recordHeartbeat(this.running ? 'RUNNING' : 'STOPPED');
+    }
     return { recovered, claimed: batch.length, sent, retried, failed, scheduledTriggered };
   }
 

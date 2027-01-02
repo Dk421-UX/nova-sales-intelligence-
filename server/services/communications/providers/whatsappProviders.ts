@@ -15,9 +15,11 @@ import { assertSsrfSafeOutboundUrl, validateOutboundUrlSyntax } from '../../../u
 import { MetaWhatsAppProvider } from './adapters.ts';
 import {
   checkOpenWAGatewayHealth,
+  getOpenWASessionStatus,
   OPENWA_EXPERIMENTAL_DISCLAIMER,
   OpenWAGatewayCommunicationAdapter,
 } from './openwaGatewayService.ts';
+import { decryptProviderSecret } from './credentialVault.ts';
 import { DecryptedProviderRuntimeConfig, NormalizedWebhookEvent, SubmitMessageResponse } from './types.ts';
 
 export type WhatsAppProviderId = 'meta_whatsapp_cloud' | 'openwa_gateway' | 'approved_third_party_bsp' | 'manual_delivery';
@@ -1021,11 +1023,17 @@ export function getWhatsAppProvider(providerId: WhatsAppProviderId): WhatsAppPro
 
 export interface TenantWhatsAppProviderStatus {
   activeProviderId: WhatsAppProviderId;
+  preferredProviderId: WhatsAppProviderId | null;
   providerMode: WhatsAppOperationalMode;
   displayName: string;
   automatedDeliveryAvailable: boolean;
   metaConfigured: boolean;
+  metaVerified: boolean;
   openwaConfigured: boolean;
+  openwaGatewayConnected: boolean;
+  openwaAccountConnected: boolean;
+  openwaSessionState: string | null;
+  openwaHealthDetail: string | null;
   openwaExperimentalNotice: string;
   manualFallbackAvailable: true;
   label: string;
@@ -1036,14 +1044,74 @@ export interface TenantWhatsAppProviderStatus {
     displayName: string;
     deliveryMode: WhatsAppDeliveryMode;
     configured: boolean;
+    connected: boolean;
+    statusLabel: string;
     experimentalUnofficial?: boolean;
   }>;
 }
 
 /**
- * Resolves the tenant's true WhatsApp delivery posture without exposing credentials or secrets.
+ * Saves the tenant's preferred WhatsApp provider choice in existing provider metadata
+ * without ever silently switching in-flight campaigns.
  */
-export async function resolveWhatsAppProviderStatus(ctx: ScopeContext): Promise<TenantWhatsAppProviderStatus> {
+export async function setPreferredWhatsAppProvider(
+  ctx: ScopeContext,
+  preferredProviderId: 'meta_whatsapp_cloud' | 'openwa_gateway' | 'manual_delivery'
+): Promise<{ preferredProviderId: WhatsAppProviderId }> {
+  assertStaffContext(ctx);
+  if (isPostgresEnabled()) {
+    await runScopedRead(ctx, async () => {}); // validate context before write
+    const { runScopedWrite } = await import('../../../repositories/types.ts');
+    await runScopedWrite(ctx, async pg => {
+      const existing = await pg.query<{ id: string; metadata_json: any }>(
+        `SELECT id, metadata_json FROM comm_provider_configs
+          WHERE organization_id = $1::uuid
+            AND channel_type IN ('WHATSAPP_OFFICIAL', 'WHATSAPP', 'WHATSAPP_OPENWA')`,
+        [ctx.organizationId]
+      );
+      for (const row of existing.rows) {
+        const meta = row.metadata_json && typeof row.metadata_json === 'object' ? { ...row.metadata_json } : {};
+        meta.preferredWhatsAppProvider = preferredProviderId;
+        await pg.query(
+          `UPDATE comm_provider_configs SET metadata_json = $1::jsonb, updated_at = NOW()
+            WHERE organization_id = $2::uuid AND id = $3`,
+          [JSON.stringify(meta), ctx.organizationId, row.id]
+        );
+      }
+    });
+  } else {
+    const db = getDb();
+    const rows = db
+      .prepare(
+        `SELECT id, metadata_json FROM comm_provider_configs
+          WHERE organization_id = ? AND channel_type IN ('WHATSAPP_OFFICIAL', 'WHATSAPP', 'WHATSAPP_OPENWA')`
+      )
+      .all(ctx.organizationId) as Array<{ id: string; metadata_json: string | null }>;
+    const upd = db.prepare(
+      `UPDATE comm_provider_configs SET metadata_json = ?, updated_at = ? WHERE organization_id = ? AND id = ?`
+    );
+    const now = new Date().toISOString();
+    for (const row of rows) {
+      let meta: Record<string, any> = {};
+      try {
+        if (row.metadata_json) meta = JSON.parse(row.metadata_json);
+      } catch {}
+      meta.preferredWhatsAppProvider = preferredProviderId;
+      upd.run(JSON.stringify(meta), now, ctx.organizationId, row.id);
+    }
+  }
+  return { preferredProviderId };
+}
+
+/**
+ * Resolves the tenant's true WhatsApp delivery posture without exposing credentials or secrets.
+ * When `opts.verifyLive` is true, actively checks OpenWA gateway health & WhatsApp account
+ * session state instead of assuming connected from saved config alone.
+ */
+export async function resolveWhatsAppProviderStatus(
+  ctx: ScopeContext,
+  opts?: { verifyLive?: boolean; fetchImpl?: typeof fetch }
+): Promise<TenantWhatsAppProviderStatus> {
   assertStaffContext(ctx);
   let dbProviderRow: any = null;
   let openwaProviderRow: any = null;
@@ -1051,36 +1119,41 @@ export async function resolveWhatsAppProviderStatus(ctx: ScopeContext): Promise<
 
   if (isPostgresEnabled()) {
     await runScopedRead(ctx, async pg => {
-      try {
-        const pRes = await pg.query<any>(
-          `SELECT provider_name, is_enabled, sender_identifier, sender_verified, encrypted_secret, metadata_json
-             FROM comm_provider_configs
-            WHERE organization_id = $1::uuid AND channel_type IN ('WHATSAPP_OFFICIAL', 'WHATSAPP')
-            ORDER BY is_enabled DESC, updated_at DESC LIMIT 1`,
-          [ctx.organizationId]
-        );
-        dbProviderRow = pRes.rows[0] || null;
-      } catch {}
-      try {
-        const oRes = await pg.query<any>(
-          `SELECT provider_name, is_enabled, sender_identifier, endpoint_url, encrypted_secret, metadata_json
-             FROM comm_provider_configs
-            WHERE organization_id = $1::uuid AND channel_type = 'WHATSAPP_OPENWA'
-            LIMIT 1`,
-          [ctx.organizationId]
-        );
-        openwaProviderRow = oRes.rows[0] || null;
-      } catch {}
-      try {
-        const cRes = await pg.query<any>(
-          `SELECT provider_name, is_enabled, sender_identifier, business_account_id
-             FROM organization_comm_channels
-            WHERE organization_id = $1::uuid AND channel_type = 'WHATSAPP_OFFICIAL'
-            LIMIT 1`,
-          [ctx.organizationId]
-        );
-        orgChannelRow = cRes.rows[0] || null;
-      } catch {}
+      const safeRow = async (sp: string, sql: string, params: unknown[]) => {
+        try {
+          await pg.query(`SAVEPOINT ${sp}`);
+          const res = await pg.query<any>(sql, params);
+          await pg.query(`RELEASE SAVEPOINT ${sp}`);
+          return res.rows[0] || null;
+        } catch {
+          try { await pg.query(`ROLLBACK TO SAVEPOINT ${sp}`); } catch {}
+          return null;
+        }
+      };
+      dbProviderRow = await safeRow(
+        'sp_wa_meta_cfg',
+        `SELECT provider_name, is_enabled, sender_identifier, sender_verified, encrypted_secret, metadata_json
+           FROM comm_provider_configs
+          WHERE organization_id = $1::uuid AND channel_type IN ('WHATSAPP_OFFICIAL', 'WHATSAPP')
+          ORDER BY is_enabled DESC, updated_at DESC LIMIT 1`,
+        [ctx.organizationId]
+      );
+      openwaProviderRow = await safeRow(
+        'sp_wa_openwa_cfg',
+        `SELECT provider_name, is_enabled, sender_identifier, endpoint_url, encrypted_secret, metadata_json
+           FROM comm_provider_configs
+          WHERE organization_id = $1::uuid AND channel_type = 'WHATSAPP_OPENWA'
+          LIMIT 1`,
+        [ctx.organizationId]
+      );
+      orgChannelRow = await safeRow(
+        'sp_wa_org_chan',
+        `SELECT provider_name, is_enabled, sender_identifier, business_account_id
+           FROM organization_comm_channels
+          WHERE organization_id = $1::uuid AND channel_type = 'WHATSAPP_OFFICIAL'
+          LIMIT 1`,
+        [ctx.organizationId]
+      );
     });
   } else {
     const db = getDb();
@@ -1125,6 +1198,25 @@ export async function resolveWhatsAppProviderStatus(ctx: ScopeContext): Promise<
           : dbProviderRow.metadata_json;
     } catch {}
   }
+  let openwaMetadata: Record<string, any> = {};
+  if (openwaProviderRow?.metadata_json) {
+    try {
+      openwaMetadata =
+        typeof openwaProviderRow.metadata_json === 'string'
+          ? JSON.parse(openwaProviderRow.metadata_json)
+          : openwaProviderRow.metadata_json;
+    } catch {}
+  }
+
+  const rawPreferred = String(
+    openwaMetadata?.preferredWhatsAppProvider || metadata?.preferredWhatsAppProvider || ''
+  ).trim();
+  const preferredProviderId: WhatsAppProviderId | null =
+    rawPreferred === 'meta_whatsapp_cloud' ||
+    rawPreferred === 'openwa_gateway' ||
+    rawPreferred === 'manual_delivery'
+      ? (rawPreferred as WhatsAppProviderId)
+      : null;
 
   const hasEnvMeta = Boolean(
     String(process.env.WHATSAPP_ACCESS_TOKEN || '').trim() &&
@@ -1141,6 +1233,7 @@ export async function resolveWhatsAppProviderStatus(ctx: ScopeContext): Promise<
     orgChannelRow && Boolean(orgChannelRow.is_enabled) && Boolean(orgChannelRow.sender_identifier) && hasEnvMeta
   );
   const metaConfigured = hasDbMeta || hasChannelMeta;
+  const metaVerified = metaConfigured && Boolean(dbProviderRow?.sender_verified || hasChannelMeta);
 
   const openwaConfigured = Boolean(
     openwaProviderRow &&
@@ -1151,6 +1244,50 @@ export async function resolveWhatsAppProviderStatus(ctx: ScopeContext): Promise<
       Boolean(openwaProviderRow.sender_identifier)
   );
 
+  // Verify actual live OpenWA gateway health & WhatsApp account connection when requested
+  let openwaGatewayConnected = false;
+  let openwaAccountConnected = false;
+  let openwaSessionState: string | null = openwaConfigured ? 'unverified' : null;
+  let openwaHealthDetail: string | null = openwaConfigured
+    ? 'Saved credentials found — click Test Connection to verify gateway and WhatsApp account.'
+    : null;
+
+  if (openwaConfigured && opts?.verifyLive) {
+    try {
+      const secretPlain = openwaProviderRow.encrypted_secret
+        ? decryptProviderSecret(String(openwaProviderRow.encrypted_secret))
+        : String(process.env.OPENWA_API_KEY || '');
+      const probeCfg = {
+        organizationId: ctx.organizationId,
+        endpointUrl: String(openwaProviderRow.endpoint_url || process.env.OPENWA_GATEWAY_URL || ''),
+        secretValue: secretPlain,
+        senderIdentifier: String(openwaProviderRow.sender_identifier || ''),
+        metadata: openwaMetadata,
+      };
+      const health = await checkOpenWAGatewayHealth(probeCfg, opts.fetchImpl);
+      openwaGatewayConnected = Boolean(health.healthy);
+      openwaHealthDetail = health.detail;
+      if (health.reachable) {
+        const sess = await getOpenWASessionStatus(probeCfg, opts.fetchImpl).catch(() => null);
+        openwaSessionState = sess?.state || 'unknown';
+        openwaAccountConnected = sess?.state === 'ready';
+        if (openwaGatewayConnected && !openwaAccountConnected) {
+          openwaHealthDetail =
+            sess?.state === 'qr_ready'
+              ? 'Gateway reachable — scan the QR code in Settings to link your WhatsApp account.'
+              : `Gateway reachable, but WhatsApp account is ${sess?.state || 'not connected'}.`;
+        }
+      } else {
+        openwaSessionState = 'disconnected';
+      }
+    } catch {
+      openwaGatewayConnected = false;
+      openwaAccountConnected = false;
+      openwaSessionState = 'disconnected';
+      openwaHealthDetail = 'Unable to verify OpenWA gateway connectivity.';
+    }
+  }
+
   const bspEndpoint = String(metadata?.endpointUrl || '').trim();
   const bspConfigured = Boolean(
     dbProviderRow &&
@@ -1160,22 +1297,105 @@ export async function resolveWhatsAppProviderStatus(ctx: ScopeContext): Promise<
       !String(dbProviderRow.provider_name || '').includes('meta')
   );
 
+  const openwaStatusLabel = !openwaConfigured
+    ? 'Not connected'
+    : opts?.verifyLive
+      ? openwaAccountConnected
+        ? 'OpenWA connected'
+        : openwaGatewayConnected
+          ? 'Gateway online — scan QR to link WhatsApp'
+          : 'Gateway offline'
+      : 'Configured (verify connection)';
+
   const availableProviders = [
-    { providerId: 'meta_whatsapp_cloud' as WhatsAppProviderId, displayName: getWhatsAppProvider('meta_whatsapp_cloud').displayName, deliveryMode: 'AUTOMATED_PROVIDER' as WhatsAppDeliveryMode, configured: metaConfigured, experimentalUnofficial: false },
-    { providerId: 'openwa_gateway' as WhatsAppProviderId, displayName: getWhatsAppProvider('openwa_gateway').displayName, deliveryMode: 'AUTOMATED_PROVIDER' as WhatsAppDeliveryMode, configured: openwaConfigured, experimentalUnofficial: true },
-    { providerId: 'approved_third_party_bsp' as WhatsAppProviderId, displayName: getWhatsAppProvider('approved_third_party_bsp').displayName, deliveryMode: 'AUTOMATED_PROVIDER' as WhatsAppDeliveryMode, configured: bspConfigured, experimentalUnofficial: false },
-    { providerId: 'manual_delivery' as WhatsAppProviderId, displayName: getWhatsAppProvider('manual_delivery').displayName, deliveryMode: 'MANUAL_ASSISTED' as WhatsAppDeliveryMode, configured: true, experimentalUnofficial: false },
+    {
+      providerId: 'meta_whatsapp_cloud' as WhatsAppProviderId,
+      displayName: 'Official WhatsApp (Meta)',
+      deliveryMode: 'AUTOMATED_PROVIDER' as WhatsAppDeliveryMode,
+      configured: metaConfigured,
+      connected: metaConfigured,
+      statusLabel: metaConfigured ? 'Official WhatsApp connected' : 'Not connected',
+      experimentalUnofficial: false,
+    },
+    {
+      providerId: 'openwa_gateway' as WhatsAppProviderId,
+      displayName: 'OpenWA WhatsApp',
+      deliveryMode: 'AUTOMATED_PROVIDER' as WhatsAppDeliveryMode,
+      configured: openwaConfigured,
+      connected: opts?.verifyLive ? openwaAccountConnected : openwaConfigured,
+      statusLabel: openwaStatusLabel,
+      experimentalUnofficial: true,
+    },
+    {
+      providerId: 'approved_third_party_bsp' as WhatsAppProviderId,
+      displayName: 'Approved WhatsApp Partner',
+      deliveryMode: 'AUTOMATED_PROVIDER' as WhatsAppDeliveryMode,
+      configured: bspConfigured,
+      connected: bspConfigured,
+      statusLabel: bspConfigured ? 'Connected' : 'Not connected',
+      experimentalUnofficial: false,
+    },
+    {
+      providerId: 'manual_delivery' as WhatsAppProviderId,
+      displayName: 'Manual WhatsApp',
+      deliveryMode: 'MANUAL_ASSISTED' as WhatsAppDeliveryMode,
+      configured: true,
+      connected: true,
+      statusLabel: 'Manual WhatsApp available',
+      experimentalUnofficial: false,
+    },
   ];
 
-  if (metaConfigured) {
+  // Respect administrator's explicit preferred provider when that provider is actually configured
+  const chooseOpenwaFirst =
+    preferredProviderId === 'openwa_gateway' && openwaConfigured && (!opts?.verifyLive || openwaAccountConnected || !metaConfigured);
+  const chooseManualExplicit = preferredProviderId === 'manual_delivery';
+
+  if (chooseOpenwaFirst) {
+    const provider = getWhatsAppProvider('openwa_gateway');
+    return {
+      activeProviderId: 'openwa_gateway',
+      preferredProviderId,
+      providerMode: 'OPENWA_GATEWAY',
+      displayName: provider.displayName,
+      automatedDeliveryAvailable: true,
+      metaConfigured,
+      metaVerified,
+      openwaConfigured: true,
+      openwaGatewayConnected,
+      openwaAccountConnected,
+      openwaSessionState,
+      openwaHealthDetail,
+      openwaExperimentalNotice: OPENWA_EXPERIMENTAL_DISCLAIMER,
+      manualFallbackAvailable: true,
+      label: opts?.verifyLive
+        ? openwaAccountConnected
+          ? 'OpenWA connected'
+          : openwaGatewayConnected
+            ? 'OpenWA gateway online — WhatsApp account not linked'
+            : 'OpenWA configured — gateway unreachable'
+        : 'OpenWA Gateway Ready (Experimental / Unofficial)',
+      capabilities: provider.getCapabilities(),
+      missingRequirements: [],
+      availableProviders,
+    };
+  }
+
+  if (metaConfigured && !chooseManualExplicit) {
     const provider = getWhatsAppProvider('meta_whatsapp_cloud');
     return {
       activeProviderId: 'meta_whatsapp_cloud',
+      preferredProviderId,
       providerMode: 'OFFICIAL_CLOUD_API',
       displayName: provider.displayName,
       automatedDeliveryAvailable: true,
       metaConfigured: true,
+      metaVerified,
       openwaConfigured,
+      openwaGatewayConnected,
+      openwaAccountConnected,
+      openwaSessionState,
+      openwaHealthDetail,
       openwaExperimentalNotice: OPENWA_EXPERIMENTAL_DISCLAIMER,
       manualFallbackAvailable: true,
       label: 'Official WhatsApp Cloud API Ready',
@@ -1185,15 +1405,21 @@ export async function resolveWhatsAppProviderStatus(ctx: ScopeContext): Promise<
     };
   }
 
-  if (bspConfigured) {
+  if (bspConfigured && !chooseManualExplicit) {
     const provider = getWhatsAppProvider('approved_third_party_bsp');
     return {
       activeProviderId: 'approved_third_party_bsp',
+      preferredProviderId,
       providerMode: 'APPROVED_BSP',
       displayName: provider.displayName,
       automatedDeliveryAvailable: true,
       metaConfigured: false,
+      metaVerified: false,
       openwaConfigured,
+      openwaGatewayConnected,
+      openwaAccountConnected,
+      openwaSessionState,
+      openwaHealthDetail,
       openwaExperimentalNotice: OPENWA_EXPERIMENTAL_DISCLAIMER,
       manualFallbackAvailable: true,
       label: 'Approved WhatsApp BSP Ready',
@@ -1203,18 +1429,30 @@ export async function resolveWhatsAppProviderStatus(ctx: ScopeContext): Promise<
     };
   }
 
-  if (openwaConfigured) {
+  if (openwaConfigured && !chooseManualExplicit) {
     const provider = getWhatsAppProvider('openwa_gateway');
     return {
       activeProviderId: 'openwa_gateway',
+      preferredProviderId,
       providerMode: 'OPENWA_GATEWAY',
       displayName: provider.displayName,
       automatedDeliveryAvailable: true,
       metaConfigured: false,
+      metaVerified: false,
       openwaConfigured: true,
+      openwaGatewayConnected,
+      openwaAccountConnected,
+      openwaSessionState,
+      openwaHealthDetail,
       openwaExperimentalNotice: OPENWA_EXPERIMENTAL_DISCLAIMER,
       manualFallbackAvailable: true,
-      label: 'OpenWA Gateway Ready (Experimental / Unofficial)',
+      label: opts?.verifyLive
+        ? openwaAccountConnected
+          ? 'OpenWA connected'
+          : openwaGatewayConnected
+            ? 'OpenWA gateway online — WhatsApp account not linked'
+            : 'OpenWA configured — gateway unreachable'
+        : 'OpenWA Gateway Ready (Experimental / Unofficial)',
       capabilities: provider.getCapabilities(),
       missingRequirements: [],
       availableProviders,
@@ -1224,20 +1462,26 @@ export async function resolveWhatsAppProviderStatus(ctx: ScopeContext): Promise<
   const manual = getWhatsAppProvider('manual_delivery');
   const missingRequirements: string[] = [];
   if (!String(process.env.WHATSAPP_ACCESS_TOKEN || '').trim() && !dbProviderRow?.encrypted_secret) {
-    missingRequirements.push('WhatsApp Cloud API access token or OpenWA Gateway API key');
+    missingRequirements.push('Official WhatsApp access token or OpenWA Gateway key');
   }
   if (!String(process.env.WHATSAPP_PHONE_NUMBER_ID || '').trim() && !dbProviderRow?.sender_identifier && !orgChannelRow?.sender_identifier) {
-    missingRequirements.push('Verified WhatsApp Phone Number ID / OpenWA Session ID');
+    missingRequirements.push('WhatsApp Phone Number ID or OpenWA Session ID');
   }
-  missingRequirements.push('Meta-approved provider message template for official outbound campaigns');
+  missingRequirements.push('Approved WhatsApp message template for official bulk campaigns');
 
   return {
     activeProviderId: 'manual_delivery',
+    preferredProviderId,
     providerMode: 'MANUAL_DELIVERY',
     displayName: manual.displayName,
-    automatedDeliveryAvailable: false,
-    metaConfigured: false,
-    openwaConfigured: false,
+    automatedDeliveryAvailable: metaConfigured || openwaConfigured,
+    metaConfigured,
+    metaVerified,
+    openwaConfigured,
+    openwaGatewayConnected,
+    openwaAccountConnected,
+    openwaSessionState,
+    openwaHealthDetail,
     openwaExperimentalNotice: OPENWA_EXPERIMENTAL_DISCLAIMER,
     manualFallbackAvailable: true,
     label: 'MANUAL DELIVERY (No Automated WhatsApp API Configured)',

@@ -216,6 +216,7 @@ export const CustomerRelationshipSpaceView: React.FC<CustomerRelationshipSpaceVi
   // Opaque UI storage scope key (never stores the raw customer token in localStorage)
   const spaceScopeKey = sessionOrgSlug ? `org_${sessionOrgSlug}` : fallbackToken ? `tok_${fallbackToken.slice(-12)}` : 'space';
 
+  const [reloadNonce, setReloadNonce] = useState(0);
   const [overview, setOverview] = useState<any | null>(null);
   const [dashboard, setDashboard] = useState<any | null>(null);
   const [loading, setLoading] = useState(true);
@@ -743,7 +744,7 @@ export const CustomerRelationshipSpaceView: React.FC<CustomerRelationshipSpaceVi
     return () => {
       active = false;
     };
-  }, [applyLoadedOverview, initialToken, initialOrgSlug]);
+  }, [applyLoadedOverview, initialToken, initialOrgSlug, reloadNonce]);
 
   // Visibility-aware, debounced background refresh of the authoritative Relationship Space feed.
   // Skips polling while the tab is hidden or offline, never resets on overview reference updates,
@@ -1638,10 +1639,108 @@ export const CustomerRelationshipSpaceView: React.FC<CustomerRelationshipSpaceVi
     }
   };
 
+  const vapidReady = Boolean(vapidPublicKey && vapidPublicKey.trim().length >= 80 && (pushDiagnostics ? pushDiagnostics.vapidReady : true));
+  const pushTransportReady = useFcmMode || vapidReady;
+  const pushDiag = deriveWebPushDiagnosticState({
+    browserSupported,
+    permission: browserPermission,
+    serviceWorkerActive: swActive,
+    thisDeviceSubscribed,
+    webPushEnabled: Boolean(prefs?.webPushEnabled),
+    optedOutAll: Boolean(prefs?.optedOutAll),
+    syncFailed: pushSyncFailed,
+    vapidReady: pushTransportReady,
+    serverDiagnostics: pushDiagnostics,
+  });
+  const pushActive = useFcmMode
+    ? activationState === 'ACTIVE' && thisDeviceSubscribed && !prefs?.optedOutAll
+    : pushDiag.setupStatus === 'SUBSCRIPTION_ACTIVE';
+  const twelveStateDiag = resolveTwelveStatePushStatus({
+    permission: browserPermission,
+    thisDeviceSubscribed: pushActive,
+    server: pushDiagnostics,
+  });
+  const promptView = resolveSmartNotificationPromptView({
+    diagnostics: pushDiag,
+    browserSupported,
+    permission: browserPermission,
+    vapidReady: pushTransportReady,
+    requiresHomeScreenInstall: iosPushGuidance.requiresHomeScreenInstall,
+    dismissedForSession: inviteDismissed,
+    thisDeviceSubscribed: pushActive,
+    activeDeviceCount,
+    optedOutAll: Boolean(prefs?.optedOutAll),
+    syncFailed: pushSyncFailed,
+    isReconciling: pushWorking,
+    reconciliationCompleted: pushReconciliationDone || browserPermission !== 'granted',
+    serverDiagnostics: pushDiagnostics,
+  });
+  const persistentPushState = resolvePersistentNotificationState({
+    browserSupported,
+    permission: browserPermission,
+    thisDeviceSubscribed: pushActive,
+    optedOutAll: Boolean(prefs?.optedOutAll),
+    syncFailed: pushSyncFailed,
+    isReconciling: pushWorking,
+    reconciliationCompleted: pushReconciliationDone || browserPermission !== 'granted',
+    serverDiagnostics: pushDiagnostics,
+  });
+  // Executed unconditionally before any early returns to satisfy React Rules of Hooks (prevents React error #310).
+  useEffect(() => {
+    if (!spaceScopeKey || !notificationsLoaded || !overview) return;
+    writePersistentNotificationUiState(spaceScopeKey, {
+      lastState: persistentPushState,
+      ...(persistentPushState === 'SUBSCRIPTION_ACTIVE'
+        ? { lastActivatedAt: new Date().toISOString(), inviteDismissed: false }
+        : {}),
+    });
+  }, [spaceScopeKey, notificationsLoaded, overview, persistentPushState]);
+
+  const friendlyPushStatusLabel = pushActive
+    ? 'Notifications active on this device'
+    : browserPermission === 'denied'
+      ? 'Blocked in browser settings'
+      : !browserSupported
+        ? 'Not supported on this browser'
+        : prefs?.optedOutAll
+          ? 'Notifications paused'
+          : pushSyncFailed
+            ? 'Needs attention'
+            : 'Not enabled yet';
+
   if (loading) {
     return (
-      <div style={{ minHeight: '100vh', display: 'flex', alignItems: 'center', justifyContent: 'center', padding: '1.5rem', color: '#cbd5e1', background: '#070b14' }}>
-        Loading your personal space...
+      <div
+        style={{
+          minHeight: '100vh',
+          display: 'flex',
+          alignItems: 'center',
+          justifyContent: 'center',
+          padding: '1.5rem',
+          color: '#cbd5e1',
+          background: '#070b14',
+        }}
+      >
+        <div
+          className="card"
+          style={{
+            maxWidth: 420,
+            width: '100%',
+            padding: '1.75rem',
+            borderRadius: 16,
+            textAlign: 'center',
+            display: 'flex',
+            flexDirection: 'column',
+            alignItems: 'center',
+            gap: '0.75rem',
+          }}
+        >
+          <RefreshCw size={24} color="#38bdf8" className="spin" aria-hidden="true" />
+          <strong style={{ color: '#fff', fontSize: '1rem' }}>Opening your personal space…</strong>
+          <span style={{ fontSize: '0.84rem', color: '#94a3b8' }}>
+            Loading your latest updates, projects, and documents.
+          </span>
+        </div>
       </div>
     );
   }
@@ -1691,10 +1790,19 @@ export const CustomerRelationshipSpaceView: React.FC<CustomerRelationshipSpaceVi
             {error || 'This personal link may have been refreshed or revoked. Please open the latest link shared with you by the company.'}
           </p>
           <div style={{ display: 'flex', gap: '0.5rem', flexWrap: 'wrap', justifyContent: 'center', marginTop: '0.35rem' }}>
-            {rb?.slug && (
+            {!sessionSignedOut && (
               <button
                 type="button"
                 className="btn btn-primary btn-sm"
+                onClick={() => setReloadNonce(n => n + 1)}
+              >
+                <RefreshCw size={13} /> Try Again
+              </button>
+            )}
+            {rb?.slug && (
+              <button
+                type="button"
+                className="btn btn-secondary btn-sm"
                 onClick={() => onOpenPortal(rb.slug)}
               >
                 Open {rb.shortName || rb.displayName} Portal
@@ -1746,27 +1854,6 @@ export const CustomerRelationshipSpaceView: React.FC<CustomerRelationshipSpaceVi
       : privateDocuments.filter(d => String(d.category || 'OTHER').toUpperCase() === docCategoryFilter);
   const unreadUpdateCount = updates.filter(u => u.isPublishedUpdate && !u.viewedAt && !u.acknowledgedAt).length;
   const latestUpdate = updates[0] || null;
-  const vapidReady = Boolean(vapidPublicKey && vapidPublicKey.trim().length >= 80 && (pushDiagnostics ? pushDiagnostics.vapidReady : true));
-  const pushTransportReady = useFcmMode || vapidReady;
-  const pushDiag = deriveWebPushDiagnosticState({
-    browserSupported,
-    permission: browserPermission,
-    serviceWorkerActive: swActive,
-    thisDeviceSubscribed,
-    webPushEnabled: Boolean(prefs?.webPushEnabled),
-    optedOutAll: Boolean(prefs?.optedOutAll),
-    syncFailed: pushSyncFailed,
-    vapidReady: pushTransportReady,
-    serverDiagnostics: pushDiagnostics,
-  });
-  const pushActive = useFcmMode
-    ? activationState === 'ACTIVE' && thisDeviceSubscribed && !prefs?.optedOutAll
-    : pushDiag.setupStatus === 'SUBSCRIPTION_ACTIVE';
-  const twelveStateDiag = resolveTwelveStatePushStatus({
-    permission: browserPermission,
-    thisDeviceSubscribed: pushActive,
-    server: pushDiagnostics,
-  });
   const handleCustomerPrivateDocumentAction = async (doc: any, mode: 'view' | 'download') => {
     if (!spaceTarget || !doc?.id) return;
     setDocBusyId(doc.id);
@@ -1796,45 +1883,11 @@ export const CustomerRelationshipSpaceView: React.FC<CustomerRelationshipSpaceVi
       setDocBusyId(null);
     }
   };
-  const promptView = resolveSmartNotificationPromptView({
-    diagnostics: pushDiag,
-    browserSupported,
-    permission: browserPermission,
-    vapidReady: pushTransportReady,
-    requiresHomeScreenInstall: iosPushGuidance.requiresHomeScreenInstall,
-    dismissedForSession: inviteDismissed,
-    thisDeviceSubscribed: pushActive,
-    activeDeviceCount,
-    optedOutAll: Boolean(prefs?.optedOutAll),
-    syncFailed: pushSyncFailed,
-    isReconciling: pushWorking,
-    reconciliationCompleted: pushReconciliationDone || browserPermission !== 'granted',
-    serverDiagnostics: pushDiagnostics,
-  });
-  const persistentPushState = resolvePersistentNotificationState({
-    browserSupported,
-    permission: browserPermission,
-    thisDeviceSubscribed: pushActive,
-    optedOutAll: Boolean(prefs?.optedOutAll),
-    syncFailed: pushSyncFailed,
-    isReconciling: pushWorking,
-    reconciliationCompleted: pushReconciliationDone || browserPermission !== 'granted',
-    serverDiagnostics: pushDiagnostics,
-  });
-  useEffect(() => {
-    if (!spaceScopeKey || !notificationsLoaded) return;
-    writePersistentNotificationUiState(spaceScopeKey, {
-      lastState: persistentPushState,
-      ...(persistentPushState === 'SUBSCRIPTION_ACTIVE'
-        ? { lastActivatedAt: new Date().toISOString(), inviteDismissed: false }
-        : {}),
-    });
-  }, [spaceScopeKey, notificationsLoaded, persistentPushState]);
   const enableButtonBusyLabel =
     activationState === 'PERMISSION_REQUESTED'
       ? 'Requesting permission…'
       : activationState === 'TOKEN_REGISTERING'
-        ? 'Registering device…'
+        ? 'Activating…'
         : activationState === 'ACTIVATING'
           ? 'Activating…'
           : 'Enabling…';
@@ -2308,32 +2361,11 @@ export const CustomerRelationshipSpaceView: React.FC<CustomerRelationshipSpaceVi
                   · {currentDeviceLabel}
                   {activeDeviceCount > 1 ? ` (${activeDeviceCount} devices)` : ''}
                 </span>
-                {pushDiag.deliveryStatus !== 'NONE' && (
-                  <span
-                    style={{
-                      fontSize: '0.66rem',
-                      fontWeight: 600,
-                      padding: '0.1rem 0.44rem',
-                      borderRadius: 999,
-                      background:
-                        pushDiag.deliveryStatus === 'DELIVERY_FAILED'
-                          ? 'rgba(239,68,68,0.16)'
-                          : 'rgba(16,185,129,0.14)',
-                      color: pushDiag.deliveryStatus === 'DELIVERY_FAILED' ? '#fca5a5' : '#6ee7b7',
-                      border: `1px solid ${pushDiag.deliveryStatus === 'DELIVERY_FAILED' ? 'rgba(239,68,68,0.34)' : 'rgba(16,185,129,0.3)'}`,
-                    }}
-                  >
-                    {pushDiag.deliveryStatus}
-                  </span>
-                )}
               </div>
               {pushMessage && (
                 <span style={{ fontSize: '0.78rem', color: pushMessageTone === 'success' ? '#6ee7b7' : '#fde68a' }}>
                   {pushMessage}
                 </span>
-              )}
-              {!pushMessage && pushDiag.deliveryNote && (
-                <span style={{ fontSize: '0.74rem', color: '#94a3b8' }}>{pushDiag.deliveryNote}</span>
               )}
             </div>
             <button
@@ -2419,7 +2451,7 @@ export const CustomerRelationshipSpaceView: React.FC<CustomerRelationshipSpaceVi
                     border: '1px solid rgba(239,68,68,0.35)',
                   }}
                 >
-                  PERMISSION_DENIED
+                  Blocked in browser
                 </span>
               </div>
               <div style={{ display: 'flex', gap: '0.45rem', flexWrap: 'wrap' }}>
@@ -2488,12 +2520,12 @@ export const CustomerRelationshipSpaceView: React.FC<CustomerRelationshipSpaceVi
           style={{ display: 'flex', gap: '0.45rem', flexWrap: 'wrap' }}
         >
           {[
-            { id: 'updates', label: unreadUpdateCount > 0 ? `My Updates (${unreadUpdateCount} new)` : updates.length > 0 ? `My Updates (${updates.length})` : 'My Updates', icon: Sparkles },
+            { id: 'updates', label: unreadUpdateCount > 0 ? `Home & Updates (${unreadUpdateCount} new)` : 'Home & Updates', icon: Sparkles },
+            { id: 'projects', label: projects.length > 0 ? `Projects (${projects.length})` : 'Projects', icon: Building2 },
+            { id: 'bookings', label: bookings.length > 0 ? `Bookings (${bookings.length})` : 'Bookings', icon: Calendar },
+            { id: 'documents', label: totalDocumentsCount > 0 ? `Documents (${totalDocumentsCount})` : 'Documents', icon: FileText },
             { id: 'activity', label: activityTimeline.length > 0 ? `Activity (${activityTimeline.length})` : 'Activity', icon: Activity },
-            { id: 'projects', label: projects.length > 0 ? `My Projects (${projects.length})` : 'My Projects', icon: Building2 },
-            { id: 'bookings', label: bookings.length > 0 ? `My Bookings & Purchases (${bookings.length})` : 'My Bookings & Purchases', icon: Calendar },
-            { id: 'documents', label: totalDocumentsCount > 0 ? `My Documents (${totalDocumentsCount})` : 'My Documents', icon: FileText },
-            { id: 'contact', label: 'Contact the Company', icon: MessageSquare },
+            { id: 'contact', label: 'Contact', icon: MessageSquare },
             { id: 'notifications', label: unreadCount > 0 ? `Notifications (${unreadCount})` : 'Notifications', icon: Bell },
             { id: 'settings', label: 'Settings', icon: Settings },
           ].map(item => {
@@ -2512,20 +2544,148 @@ export const CustomerRelationshipSpaceView: React.FC<CustomerRelationshipSpaceVi
           })}
         </nav>
 
-        {/* SECTION: My Updates */}
+        {/* SECTION: Home & Updates */}
         {activeSection === 'updates' && (
-          <div style={{ display: 'flex', flexDirection: 'column', gap: '0.9rem' }}>
-            {spaceTarget && (
-              <CustomerPersonalQrCard
-                spaceTarget={spaceTarget}
-                brandColor={brandColor}
-                compact
-                onOpenSettingsQr={() => setActiveSection('settings')}
-              />
+          <div style={{ display: 'flex', flexDirection: 'column', gap: '1rem' }}>
+            {/* Clean At-a-Glance Customer Overview Cards */}
+            <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(185px, 1fr))', gap: '0.75rem' }}>
+              {[
+                {
+                  id: 'projects' as SpaceSection,
+                  label: 'Projects & Bookings',
+                  value: `${projects.length + bookings.length}`,
+                  sub: bookings[0]?.projectOrGroupName || projects[0]?.title || 'View details',
+                  icon: Building2,
+                },
+                {
+                  id: 'updates' as SpaceSection,
+                  label: 'Company Updates',
+                  value: `${updates.length}`,
+                  sub: unreadUpdateCount > 0 ? `${unreadUpdateCount} unread` : 'All caught up',
+                  icon: Sparkles,
+                },
+                {
+                  id: 'documents' as SpaceSection,
+                  label: 'Important Documents',
+                  value: `${totalDocumentsCount}`,
+                  sub: totalDocumentsCount > 0 ? 'Ready to view or download' : 'None shared yet',
+                  icon: FileText,
+                },
+                {
+                  id: 'activity' as SpaceSection,
+                  label: 'Recent Activity',
+                  value: `${activityTimeline.length}`,
+                  sub: activityTimeline[0]?.title ? String(activityTimeline[0].title).slice(0, 32) : 'Timeline & history',
+                  icon: Activity,
+                },
+              ].map(tile => {
+                const Icon = tile.icon;
+                return (
+                  <button
+                    key={tile.id}
+                    type="button"
+                    className="card"
+                    onClick={() => setActiveSection(tile.id)}
+                    style={{
+                      padding: '0.95rem 1.05rem',
+                      borderRadius: 14,
+                      textAlign: 'left',
+                      cursor: 'pointer',
+                      display: 'flex',
+                      flexDirection: 'column',
+                      gap: '0.32rem',
+                    }}
+                  >
+                    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', color: brandTextSecondary, fontSize: '0.76rem', fontWeight: 600 }}>
+                      <span>{tile.label}</span>
+                      <Icon size={15} color={brandColor} aria-hidden="true" />
+                    </div>
+                    <div style={{ fontSize: '1.35rem', fontWeight: 700, color: brandTextPrimary }}>{tile.value}</div>
+                    <div style={{ fontSize: '0.76rem', color: brandTextSecondary, whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>
+                      {tile.sub}
+                    </div>
+                  </button>
+                );
+              })}
+            </div>
+
+            {/* Active Project or Booking Highlight */}
+            {(bookings.length > 0 || projects.length > 0) && (
+              <section className="card" style={{ padding: '1.2rem 1.35rem', borderRadius: 14, display: 'flex', flexDirection: 'column', gap: '0.75rem' }}>
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '0.5rem', flexWrap: 'wrap' }}>
+                  <h2 style={{ margin: 0, fontSize: '1.02rem', color: '#fff' }}>Your Project &amp; Booking Summary</h2>
+                  <button
+                    type="button"
+                    className="btn btn-secondary btn-sm"
+                    onClick={() => setActiveSection(bookings.length > 0 ? 'bookings' : 'projects')}
+                  >
+                    View All
+                  </button>
+                </div>
+                <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(240px, 1fr))', gap: '0.75rem' }}>
+                  {bookings.slice(0, 2).map(pb => (
+                    <div
+                      key={pb.id}
+                      style={{
+                        padding: '0.9rem 1rem',
+                        borderRadius: 12,
+                        background: 'rgba(15,23,42,0.75)',
+                        border: '1px solid rgba(148,163,184,0.16)',
+                        display: 'flex',
+                        flexDirection: 'column',
+                        gap: '0.3rem',
+                      }}
+                    >
+                      <div style={{ display: 'flex', justifyContent: 'space-between', gap: 8, alignItems: 'center' }}>
+                        <strong style={{ color: '#fff', fontSize: '0.92rem' }}>
+                          {pb.projectOrGroupName}{pb.referenceLabel ? ` · ${pb.referenceLabel}` : ''}
+                        </strong>
+                        <span style={{ fontSize: '0.7rem', fontWeight: 700, padding: '0.14rem 0.5rem', borderRadius: 999, background: 'rgba(52,211,153,0.16)', color: '#34d399' }}>
+                          {String(pb.status || 'Active').replace(/_/g, ' ')}
+                        </span>
+                      </div>
+                      <span style={{ fontSize: '0.78rem', color: '#94a3b8' }}>
+                        {pb.purchaseReference ? `Ref: ${pb.purchaseReference} · ` : ''}
+                        {pb.purchaseDate ? `Booked ${pb.purchaseDate}` : 'Booking confirmed'}
+                      </span>
+                    </div>
+                  ))}
+                  {bookings.length === 0 && projects.slice(0, 2).map(pr => (
+                    <div
+                      key={pr.id}
+                      style={{
+                        padding: '0.9rem 1rem',
+                        borderRadius: 12,
+                        background: 'rgba(15,23,42,0.75)',
+                        border: '1px solid rgba(148,163,184,0.16)',
+                        display: 'flex',
+                        flexDirection: 'column',
+                        gap: '0.35rem',
+                      }}
+                    >
+                      <div style={{ display: 'flex', justifyContent: 'space-between', gap: 8, alignItems: 'center' }}>
+                        <strong style={{ color: '#fff', fontSize: '0.92rem' }}>{pr.title}</strong>
+                        <span style={{ fontSize: '0.7rem', fontWeight: 700, padding: '0.14rem 0.5rem', borderRadius: 999, background: 'rgba(52,211,153,0.16)', color: '#34d399' }}>
+                          {String(pr.status || 'Active').replace(/_/g, ' ')}
+                        </span>
+                      </div>
+                      <span style={{ fontSize: '0.78rem', color: '#94a3b8' }}>
+                        {[pr.location, pr.city].filter(Boolean).join(', ') || org.displayName}
+                      </span>
+                      {typeof pr.progressPercent === 'number' && (
+                        <div style={{ height: 6, borderRadius: 999, background: 'rgba(148,163,184,0.2)', overflow: 'hidden', marginTop: 2 }}>
+                          <div style={{ width: `${Math.max(0, Math.min(100, pr.progressPercent))}%`, height: '100%', background: brandColor }} />
+                        </div>
+                      )}
+                    </div>
+                  ))}
+                </div>
+              </section>
             )}
+
             <section className="card" style={{ padding: '1.35rem', borderRadius: 14, display: 'flex', flexDirection: 'column', gap: '0.85rem' }}>
               <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '0.5rem', flexWrap: 'wrap' }}>
-                <h2 style={{ margin: 0, fontSize: '1.08rem', color: '#fff' }}>My Updates</h2>
+                <h2 style={{ margin: 0, fontSize: '1.08rem', color: '#fff' }}>Latest Company Updates</h2>
                 <button
                   type="button"
                   className="btn btn-secondary btn-sm"
@@ -2660,6 +2820,97 @@ export const CustomerRelationshipSpaceView: React.FC<CustomerRelationshipSpaceVi
               })
             )}
           </section>
+
+            {/* Quick Documents & Contact Summary on Home */}
+            {(privateDocuments.length > 0 || documents.length > 0) && (
+              <section className="card" style={{ padding: '1.2rem 1.35rem', borderRadius: 14, display: 'flex', flexDirection: 'column', gap: '0.7rem' }}>
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '0.5rem', flexWrap: 'wrap' }}>
+                  <h2 style={{ margin: 0, fontSize: '1.02rem', color: '#fff' }}>Important Documents</h2>
+                  <button type="button" className="btn btn-secondary btn-sm" onClick={() => setActiveSection('documents')}>
+                    All Documents ({totalDocumentsCount})
+                  </button>
+                </div>
+                <div style={{ display: 'flex', flexDirection: 'column', gap: '0.5rem' }}>
+                  {privateDocuments.slice(0, 3).map(doc => (
+                    <div
+                      key={doc.id}
+                      style={{
+                        padding: '0.75rem 0.9rem',
+                        borderRadius: 10,
+                        background: 'rgba(15,23,42,0.75)',
+                        border: '1px solid rgba(148,163,184,0.16)',
+                        display: 'flex',
+                        justifyContent: 'space-between',
+                        alignItems: 'center',
+                        gap: '0.6rem',
+                        flexWrap: 'wrap',
+                      }}
+                    >
+                      <div>
+                        <strong style={{ color: '#fff', fontSize: '0.88rem' }}>{doc.title}</strong>
+                        <div style={{ fontSize: '0.75rem', color: '#94a3b8' }}>
+                          {doc.originalFilename || String(doc.category || 'Document').replace(/_/g, ' ')}
+                        </div>
+                      </div>
+                      {doc.canDownload && (
+                        <button
+                          type="button"
+                          className="btn btn-secondary btn-sm"
+                          disabled={docBusyId === doc.id}
+                          onClick={() => void handleCustomerPrivateDocumentAction(doc, 'view')}
+                        >
+                          <Download size={13} /> Open
+                        </button>
+                      )}
+                    </div>
+                  ))}
+                  {privateDocuments.length === 0 && documents.slice(0, 3).map(doc => (
+                    <div
+                      key={doc.id}
+                      style={{
+                        padding: '0.75rem 0.9rem',
+                        borderRadius: 10,
+                        background: 'rgba(15,23,42,0.75)',
+                        border: '1px solid rgba(148,163,184,0.16)',
+                        display: 'flex',
+                        justifyContent: 'space-between',
+                        alignItems: 'center',
+                        gap: '0.6rem',
+                        flexWrap: 'wrap',
+                      }}
+                    >
+                      <strong style={{ color: '#fff', fontSize: '0.88rem' }}>{doc.title}</strong>
+                      <a href={doc.url} target="_blank" rel="noopener noreferrer" className="btn btn-secondary btn-sm" style={{ textDecoration: 'none' }}>
+                        <Download size={13} /> Open
+                      </a>
+                    </div>
+                  ))}
+                </div>
+              </section>
+            )}
+
+            {/* Quick Company Contact Bar */}
+            <section className="card" style={{ padding: '1.1rem 1.35rem', borderRadius: 14, display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '0.75rem' }}>
+              <div>
+                <strong style={{ color: '#fff', fontSize: '0.96rem', display: 'block' }}>Need help from {org.displayName}?</strong>
+                <span style={{ fontSize: '0.82rem', color: '#94a3b8' }}>Reach our team anytime by phone, email, or a direct message.</span>
+              </div>
+              <div style={{ display: 'flex', gap: '0.5rem', flexWrap: 'wrap' }}>
+                {org.supportPhone && (
+                  <a href={`tel:${org.supportPhone}`} className="btn btn-secondary btn-sm" style={{ textDecoration: 'none' }}>
+                    <Phone size={13} /> Call
+                  </a>
+                )}
+                {org.supportEmail && (
+                  <a href={`mailto:${org.supportEmail}`} className="btn btn-secondary btn-sm" style={{ textDecoration: 'none' }}>
+                    <Mail size={13} /> Email
+                  </a>
+                )}
+                <button type="button" className="btn btn-primary btn-sm" onClick={() => setActiveSection('contact')}>
+                  <MessageSquare size={13} /> Send a Message
+                </button>
+              </div>
+            </section>
           </div>
         )}
 
@@ -3751,86 +4002,28 @@ export const CustomerRelationshipSpaceView: React.FC<CustomerRelationshipSpaceVi
                 </div>
               </div>
 
-              <div style={{ display: 'flex', gap: '0.4rem', flexWrap: 'wrap', alignItems: 'center' }}>
+              <div style={{ display: 'flex', gap: '0.45rem', flexWrap: 'wrap', alignItems: 'center' }}>
                 <span
                   style={{
-                    fontSize: '0.7rem',
-                    fontWeight: 700,
-                    padding: '0.14rem 0.55rem',
+                    fontSize: '0.74rem',
+                    fontWeight: 600,
+                    padding: '0.18rem 0.6rem',
                     borderRadius: 999,
-                    background:
-                      twelveStateDiag.tone === 'success'
-                        ? 'rgba(16,185,129,0.16)'
-                        : twelveStateDiag.tone === 'error'
-                          ? 'rgba(239,68,68,0.16)'
-                          : twelveStateDiag.tone === 'warning'
-                            ? 'rgba(245,158,11,0.16)'
-                            : 'rgba(56,189,248,0.14)',
-                    color:
-                      twelveStateDiag.tone === 'success'
-                        ? '#6ee7b7'
-                        : twelveStateDiag.tone === 'error'
-                          ? '#fca5a5'
-                          : twelveStateDiag.tone === 'warning'
-                            ? '#fde68a'
-                            : '#7dd3fc',
+                    background: pushActive
+                      ? 'rgba(16,185,129,0.16)'
+                      : browserPermission === 'denied' || pushSyncFailed
+                        ? 'rgba(245,158,11,0.16)'
+                        : 'rgba(56,189,248,0.14)',
+                    color: pushActive
+                      ? '#6ee7b7'
+                      : browserPermission === 'denied' || pushSyncFailed
+                        ? '#fde68a'
+                        : '#7dd3fc',
                     border: '1px solid rgba(148,163,184,0.28)',
                   }}
                 >
-                  {twelveStateDiag.status}
+                  {friendlyPushStatusLabel}
                 </span>
-                <span style={{ fontSize: '0.68rem', color: '#94a3b8' }}>
-                  Transport: <strong style={{ color: '#cbd5e1' }}>{useFcmMode ? 'FCM' : 'VAPID'}</strong>
-                  {pushDiagnostics?.worker ? ` · Worker: ${pushDiagnostics.worker.workerStatus.replace(/_/g, ' ')}` : ''}
-                </span>
-                <span
-                  style={{
-                    fontSize: '0.67rem',
-                    fontWeight: 700,
-                    padding: '0.12rem 0.48rem',
-                    borderRadius: 999,
-                    background:
-                      activationState === 'ACTIVE'
-                        ? 'rgba(16,185,129,0.16)'
-                        : activationState === 'ERROR' || activationState === 'PERMISSION_DENIED'
-                          ? 'rgba(239,68,68,0.16)'
-                          : 'rgba(56,189,248,0.14)',
-                    color:
-                      activationState === 'ACTIVE'
-                        ? '#6ee7b7'
-                        : activationState === 'ERROR' || activationState === 'PERMISSION_DENIED'
-                          ? '#fca5a5'
-                          : '#7dd3fc',
-                    border: '1px solid rgba(148,163,184,0.28)',
-                  }}
-                >
-                  {activationState}
-                </span>
-                {pushDiag.activeCodes.map(code => {
-                  const isGood = code === 'SUBSCRIPTION_ACTIVE' || code === 'SERVICE_WORKER_READY' || code === 'DELIVERY_ACCEPTED';
-                  const isBad = code === 'PERMISSION_DENIED' || code === 'DELIVERY_FAILED';
-                  return (
-                    <span
-                      key={code}
-                      style={{
-                        fontSize: '0.68rem',
-                        fontWeight: 600,
-                        letterSpacing: '0.02em',
-                        padding: '0.14rem 0.48rem',
-                        borderRadius: 999,
-                        background: isBad
-                          ? 'rgba(239,68,68,0.16)'
-                          : isGood
-                            ? 'rgba(16,185,129,0.14)'
-                            : 'rgba(148,163,184,0.15)',
-                        color: isBad ? '#fca5a5' : isGood ? '#6ee7b7' : '#cbd5e1',
-                        border: `1px solid ${isBad ? 'rgba(239,68,68,0.35)' : isGood ? 'rgba(16,185,129,0.32)' : 'rgba(148,163,184,0.28)'}`,
-                      }}
-                    >
-                      {code}
-                    </span>
-                  );
-                })}
               </div>
 
               {browserPermission === 'denied' && (
@@ -3961,14 +4154,14 @@ export const CustomerRelationshipSpaceView: React.FC<CustomerRelationshipSpaceVi
         }}
       >
         {[
-          { id: 'updates' as SpaceSection, label: 'Updates', icon: Sparkles, badge: unreadUpdateCount },
-          { id: 'activity' as SpaceSection, label: 'Activity', icon: Activity, badge: 0 },
+          { id: 'updates' as SpaceSection, label: 'Home', icon: Sparkles, badge: unreadUpdateCount },
+          { id: 'projects' as SpaceSection, label: 'Projects', icon: Building2, badge: 0 },
           { id: 'documents' as SpaceSection, label: 'Docs', icon: FileText, badge: 0 },
           { id: 'contact' as SpaceSection, label: 'Contact', icon: MessageSquare, badge: 0 },
           { id: 'settings' as SpaceSection, label: 'More', icon: Settings, badge: unreadCount },
         ].map(navItem => {
           const Icon = navItem.icon;
-          const active = activeSection === navItem.id || (navItem.id === 'settings' && (activeSection === 'notifications' || activeSection === 'projects' || activeSection === 'bookings'));
+          const active = activeSection === navItem.id || (navItem.id === 'projects' && activeSection === 'bookings') || (navItem.id === 'settings' && (activeSection === 'notifications' || activeSection === 'activity'));
           return (
             <button
               key={navItem.id}

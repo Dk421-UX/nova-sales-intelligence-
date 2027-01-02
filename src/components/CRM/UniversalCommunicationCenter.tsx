@@ -19,6 +19,7 @@ import {
 } from 'lucide-react';
 import { api } from '../../services/api.ts';
 import { Project } from '../../types/models.ts';
+import { formatDeliveryStatusLabel, formatWhatsAppModeLabel } from '../../utils/businessLanguage.ts';
 import { QuantityStepper } from '../common/QuantityStepper.tsx';
 
 type CommChannel = 'WHATSAPP_MESSENGER' | 'WHATSAPP_CLOUD_API' | 'WHATSAPP_OPENWA' | 'SMS' | 'EMAIL';
@@ -130,6 +131,7 @@ export const UniversalCommunicationCenter: React.FC<UniversalCommunicationCenter
   const [activeBatchDetail, setActiveBatchDetail] = useState<{ batch: any; items: any[] } | null>(null);
   const [focusedItemId, setFocusedItemId] = useState<string | null>(null);
   const [confirmAutomated, setConfirmAutomated] = useState(false);
+  const [showAdvancedOptions, setShowAdvancedOptions] = useState(false);
   const [working, setWorking] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -510,15 +512,15 @@ export const UniversalCommunicationCenter: React.FC<UniversalCommunicationCenter
       <div className="card" style={{ padding: '1.15rem 1.25rem', display: 'flex', flexDirection: 'column', gap: '0.85rem' }}>
         <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', flexWrap: 'wrap', gap: '0.6rem' }}>
           <div>
-            <h3 style={{ margin: 0, fontSize: '1.06rem', color: '#fff', display: 'inline-flex', alignItems: 'center', gap: '0.45rem' }}>
-              <Send size={16} color="#38bdf8" /> Universal Communication Center &amp; Bulk Relationship URL Distribution
+            <h3 style={{ margin: 0, fontSize: '1.08rem', color: '#fff', display: 'inline-flex', alignItems: 'center', gap: '0.45rem' }}>
+              <Send size={16} color="#38bdf8" /> Send a Bulk WhatsApp Campaign
             </h3>
-            <p style={{ margin: '0.2rem 0 0', fontSize: '0.8rem', color: 'var(--text-muted)' }}>
-              Distribute each customer&apos;s own permanent Relationship Space URL across WhatsApp Messenger (assisted), WhatsApp Business Cloud API, SMS, and Email with strict 1:1 URL isolation.
+            <p style={{ margin: '0.2rem 0 0', fontSize: '0.82rem', color: 'var(--text-muted)' }}>
+              Follow the 5 simple steps below to send personalized messages and customer portal links safely.
             </p>
           </div>
           <button type="button" className="btn btn-secondary btn-sm" onClick={() => void loadBatches()}>
-            <RefreshCw size={13} /> Refresh Batches
+            <RefreshCw size={13} /> Refresh
           </button>
         </div>
 
@@ -602,196 +604,97 @@ export const UniversalCommunicationCenter: React.FC<UniversalCommunicationCenter
           </div>
         )}
 
-        {/* Channel Selector */}
-        <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(180px, 1fr))', gap: '0.55rem' }}>
-          {[
-            {
-              id: 'WHATSAPP_MESSENGER' as CommChannel,
-              title: 'Mode A: Free Manual WhatsApp',
-              sub: 'Default · Zero API required · Human confirmed',
-              icon: MessageSquare,
-            },
-            {
-              id: 'WHATSAPP_CLOUD_API' as CommChannel,
-              title: 'Mode B: Official Meta API',
-              sub: waProviderStatus?.metaConfigured ? 'Configured · Official automation ready' : 'Optional · Not configured (setup required)',
-              icon: Send,
-            },
-            {
-              id: 'WHATSAPP_OPENWA' as CommChannel,
-              title: 'Mode C: OpenWA Gateway',
-              sub: waProviderStatus?.openwaConfigured ? 'Configured · Experimental / Unofficial' : 'Experimental / Unofficial · Not configured',
-              icon: AlertTriangle,
-            },
-            { id: 'SMS' as CommChannel, title: 'SMS', sub: 'Manual or SMS gateway', icon: Smartphone },
-            { id: 'EMAIL' as CommChannel, title: 'Email', sub: 'Manual or SMTP/Email provider', icon: Mail },
-          ].map(ch => {
-            const Icon = ch.icon;
-            const active = channel === ch.id;
-            return (
-              <button
-                key={ch.id}
-                type="button"
-                onClick={() => handleChannelChange(ch.id)}
-                style={{
-                  textAlign: 'left',
-                  padding: '0.7rem 0.85rem',
-                  borderRadius: 10,
-                  cursor: 'pointer',
-                  background: active ? 'rgba(56,189,248,0.15)' : '#0f172a',
-                  border: active ? '1px solid rgba(56,189,248,0.65)' : '1px solid var(--border-subtle)',
-                  color: '#fff',
-                }}
-              >
-                <div style={{ display: 'flex', alignItems: 'center', gap: '0.4rem', fontWeight: 700, fontSize: '0.84rem' }}>
-                  <Icon size={14} color={active ? '#38bdf8' : '#94a3b8'} /> {ch.title}
-                </div>
-                <div style={{ fontSize: '0.72rem', color: '#94a3b8', marginTop: 2 }}>{ch.sub}</div>
-              </button>
-            );
-          })}
-        </div>
-
-        {/* Batch Settings, Audience & Delivery Mode */}
-        <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(200px, 1fr))', gap: '0.6rem' }}>
-          <input type="text" value={batchName} onChange={e => setBatchName(e.target.value)} placeholder="Batch / Distribution Name *" />
-          <select value={purpose} onChange={e => setPurpose(e.target.value as any)}>
-            <option value="RELATIONSHIP_URL_SHARE">Share Permanent Relationship URLs</option>
-            <option value="PROJECT_UPDATE">Project Update</option>
-            <option value="FOLLOWUP">Customer Follow-up</option>
-            <option value="GENERAL">General Service Notice</option>
-            <option value="CAMPAIGN">Approved Campaign</option>
-          </select>
-          <select value={campaignType} onChange={e => setCampaignType(e.target.value as CampaignTypeOpt)} aria-label="Campaign type">
-            <option value="PROJECT_UPDATE">Type: Project Update</option>
-            <option value="BOOKING_UPDATE">Type: Booking Update</option>
-            <option value="CUSTOMER_NOTIFICATION">Type: Customer Notification</option>
-            <option value="TRANSACTIONAL">Type: Transactional Update</option>
-            <option value="APPROVED_MARKETING">Type: Approved Marketing</option>
-          </select>
-          {(channel === 'WHATSAPP_CLOUD_API' || channel === 'WHATSAPP_OPENWA') && (
-            <input
-              type="datetime-local"
-              value={scheduledFor}
-              onChange={e => setScheduledFor(e.target.value)}
-              aria-label="Optional schedule send time"
-              title="Leave blank to send immediately"
-            />
-          )}
-          {(channel === 'SMS' || channel === 'EMAIL') && (
-            <select value={deliveryMode} onChange={e => setDeliveryMode(e.target.value as DeliveryMode)}>
-              <option value="AUTOMATED_PROVIDER">Automated Provider Queue</option>
-              <option value="MANUAL_ASSISTED">Manual Assisted Composer</option>
-            </select>
-          )}
-          {preselectedCustomerIds.length === 0 && (
-            <select value={audienceRule} onChange={e => setAudienceRule(e.target.value)}>
-              <option value="ALL_ELIGIBLE">All Active Customers</option>
-              {segments.length > 0 && <option value="SAVED_SEGMENT">Saved Customer Segment</option>}
-              <option value="PROJECT_INTEREST">Customers Interested in a Project</option>
-              <option value="EXISTING_BUYERS">Existing Buyers</option>
-              <option value="OVERDUE_FOLLOWUPS">Customers with Overdue Follow-ups</option>
-              <option value="LOCATION">Customers in a City / Location</option>
-            </select>
-          )}
-          {preselectedCustomerIds.length === 0 && audienceRule === 'SAVED_SEGMENT' && (
-            <select value={segmentId} onChange={e => setSegmentId(e.target.value)}>
-              <option value="">Select Saved Segment…</option>
-              {segments.map((s: any) => <option key={s.id} value={s.id}>{s.name}</option>)}
-            </select>
-          )}
-          {preselectedCustomerIds.length === 0 && audienceRule === 'PROJECT_INTEREST' && (
-            <select value={targetProjectId} onChange={e => setTargetProjectId(e.target.value)}>
-              <option value="">Select Project…</option>
-              {projects.map(p => <option key={p.id} value={p.id}>{p.name}</option>)}
-            </select>
-          )}
-          {preselectedCustomerIds.length === 0 && audienceRule === 'LOCATION' && (
-            <input type="text" value={targetLocation} onChange={e => setTargetLocation(e.target.value)} placeholder="City / Location…" />
-          )}
-          <select
-            value={selectedTemplateId}
-            onChange={e => {
-              const id = e.target.value;
-              setSelectedTemplateId(id);
-              const found = savedTemplates.find(t => t.id === id);
-              if (found) {
-                setBodyTemplate(found.body_template || bodyTemplate);
-                if (found.subject_template) setSubjectTemplate(found.subject_template);
-              }
-            }}
-            aria-label="Select saved template"
-          >
-            <option value="">Custom Message (or Pick Template)…</option>
-            {savedTemplates.map(t => (
-              <option key={t.id} value={t.id}>
-                {t.name} [{t.template_scope === 'WHATSAPP_PROVIDER_TEMPLATE' ? `WA Provider: ${t.approval_status}` : 'Internal CRM'}]
-              </option>
-            ))}
-          </select>
-          <input
-            type="text"
-            value={targetBookingId}
-            onChange={e => setTargetBookingId(e.target.value)}
-            placeholder="Optional Booking / Plot Ref Filter"
-          />
-          <input
-            type="text"
-            value={excludedIdsText}
-            onChange={e => setExcludedIdsText(e.target.value)}
-            placeholder="Exclude Customer IDs (comma-separated)"
-          />
-          <div style={{ display: 'flex', gap: '0.75rem', alignItems: 'center', flexWrap: 'wrap' }}>
-            <QuantityStepper
-              label="Batch:"
-              value={batchSize}
-              onChange={setBatchSize}
-              min={25}
-              max={250}
-              step={25}
-              ariaLabel="WhatsApp batch size"
-            />
-            <QuantityStepper
-              label="Concurrency:"
-              value={concurrency}
-              onChange={setConcurrency}
-              min={1}
-              max={10}
-              step={1}
-              ariaLabel="WhatsApp worker concurrency"
-            />
+        {/* STEP 1 — CHOOSE CUSTOMERS */}
+        <div style={{ padding: '0.9rem 1rem', borderRadius: 10, background: 'rgba(15,23,42,0.55)', border: '1px solid var(--border-subtle)', display: 'flex', flexDirection: 'column', gap: '0.65rem' }}>
+          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '0.4rem' }}>
+            <strong style={{ color: '#fff', fontSize: '0.9rem' }}>Step 1 — Choose Customers</strong>
+            {preview && (
+              <span style={{ fontSize: '0.76rem', fontWeight: 700, padding: '0.16rem 0.55rem', borderRadius: 999, background: 'rgba(16,185,129,0.16)', color: '#6ee7b7' }}>
+                {preview.eligibleCount} ready to receive
+              </span>
+            )}
+          </div>
+          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(210px, 1fr))', gap: '0.6rem' }}>
+            <input type="text" value={batchName} onChange={e => setBatchName(e.target.value)} placeholder="Campaign name *" />
+            {preselectedCustomerIds.length === 0 && (
+              <select value={audienceRule} onChange={e => setAudienceRule(e.target.value)}>
+                <option value="ALL_ELIGIBLE">All active customers</option>
+                <option value="PROJECT_INTEREST">Customers from a project</option>
+                <option value="EXISTING_BUYERS">Existing buyers</option>
+                <option value="OVERDUE_FOLLOWUPS">Customers with follow-ups due</option>
+                <option value="LOCATION">Filter by city or location</option>
+                {segments.length > 0 && <option value="SAVED_SEGMENT">Saved customer group</option>}
+              </select>
+            )}
+            {preselectedCustomerIds.length === 0 && audienceRule === 'PROJECT_INTEREST' && (
+              <select value={targetProjectId} onChange={e => setTargetProjectId(e.target.value)}>
+                <option value="">Choose a project…</option>
+                {projects.map(p => <option key={p.id} value={p.id}>{p.name}</option>)}
+              </select>
+            )}
+            {preselectedCustomerIds.length === 0 && audienceRule === 'LOCATION' && (
+              <input type="text" value={targetLocation} onChange={e => setTargetLocation(e.target.value)} placeholder="Enter city or area…" />
+            )}
+            {preselectedCustomerIds.length === 0 && audienceRule === 'SAVED_SEGMENT' && (
+              <select value={segmentId} onChange={e => setSegmentId(e.target.value)}>
+                <option value="">Choose a saved group…</option>
+                {segments.map((s: any) => <option key={s.id} value={s.id}>{s.name}</option>)}
+              </select>
+            )}
           </div>
         </div>
 
-        {channel === 'EMAIL' && (
-          <input
-            type="text"
-            value={subjectTemplate}
-            onChange={e => setSubjectTemplate(e.target.value)}
-            placeholder="Email Subject (supports {{customer_name}}, {{company_name}}, {{project_name}})"
-          />
-        )}
-
-        <div>
-          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '0.4rem', marginBottom: '0.35rem' }}>
+        {/* STEP 2 — WRITE A MESSAGE */}
+        <div style={{ padding: '0.9rem 1rem', borderRadius: 10, background: 'rgba(15,23,42,0.55)', border: '1px solid var(--border-subtle)', display: 'flex', flexDirection: 'column', gap: '0.65rem' }}>
+          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '0.5rem' }}>
+            <strong style={{ color: '#fff', fontSize: '0.9rem' }}>Step 2 — Write a Message</strong>
+            <select
+              value={selectedTemplateId}
+              onChange={e => {
+                const id = e.target.value;
+                setSelectedTemplateId(id);
+                const found = savedTemplates.find(t => t.id === id);
+                if (found) {
+                  setBodyTemplate(found.body_template || bodyTemplate);
+                  if (found.subject_template) setSubjectTemplate(found.subject_template);
+                }
+              }}
+              aria-label="Choose a saved message"
+              style={{ maxWidth: 280 }}
+            >
+              <option value="">Write a custom message (or pick saved)…</option>
+              {savedTemplates.map(t => (
+                <option key={t.id} value={t.id}>
+                  {t.name}
+                </option>
+              ))}
+            </select>
+          </div>
+          {channel === 'EMAIL' && (
+            <input
+              type="text"
+              value={subjectTemplate}
+              onChange={e => setSubjectTemplate(e.target.value)}
+              placeholder="Email subject"
+            />
+          )}
+          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '0.4rem' }}>
             <div style={{ display: 'flex', gap: '0.35rem', flexWrap: 'wrap' }}>
               {[
-                '{{customer_name}}',
-                '{{company_name}}',
-                '{{project_name}}',
-                '{{relationship_space_url}}',
-                '{{customer_portal_url}}',
-                '{{booking_reference}}',
+                { token: '{{customer_name}}', label: 'Customer Name' },
+                { token: '{{company_name}}', label: 'Company Name' },
+                { token: '{{project_name}}', label: 'Project Name' },
+                { token: '{{customer_portal_url}}', label: 'Customer Portal Link' },
+                { token: '{{booking_reference}}', label: 'Booking Ref' },
               ].map(v => (
-                <button key={v} type="button" className="btn btn-secondary btn-sm" style={{ fontSize: '0.7rem', padding: '0.2rem 0.45rem' }} onClick={() => insertVariable(v)}>
-                  + {v}
+                <button key={v.token} type="button" className="btn btn-secondary btn-sm" style={{ fontSize: '0.72rem', padding: '0.2rem 0.5rem' }} onClick={() => insertVariable(v.token)}>
+                  + {v.label}
                 </button>
               ))}
             </div>
             {smsMetrics && (
               <span style={{ fontSize: '0.74rem', color: '#94a3b8' }}>
-                SMS Length: <strong style={{ color: '#fff' }}>{smsMetrics.chars}</strong> chars ·{' '}
-                <strong style={{ color: '#38bdf8' }}>{smsMetrics.segments}</strong> segment(s) ({smsMetrics.encoding})
+                {smsMetrics.chars} characters · {smsMetrics.segments} SMS part(s)
               </span>
             )}
           </div>
@@ -799,40 +702,193 @@ export const UniversalCommunicationCenter: React.FC<UniversalCommunicationCenter
             rows={5}
             value={bodyTemplate}
             onChange={e => setBodyTemplate(e.target.value)}
-            style={{ width: '100%', padding: '0.65rem', borderRadius: 8, background: '#0f172a', color: '#fff', border: '1px solid var(--border-medium)', fontSize: '0.84rem' }}
+            style={{ width: '100%', padding: '0.65rem', borderRadius: 8, background: '#070b14', color: '#fff', border: '1px solid var(--border-medium)', fontSize: '0.85rem' }}
           />
         </div>
 
-        <label style={{ display: 'inline-flex', alignItems: 'center', gap: '0.4rem', fontSize: '0.76rem', color: '#94a3b8', cursor: 'pointer' }}>
-          <input type="checkbox" checked={allowLocalPreview} onChange={e => setAllowLocalPreview(e.target.checked)} />
-          Include relative portal paths for internal draft preview only (external sends always require a verified HTTPS domain)
-        </label>
-
-        {channel === 'WHATSAPP_OPENWA' && (
-          <div style={{ padding: '0.6rem 0.85rem', borderRadius: 8, background: 'rgba(251,191,36,0.11)', border: '1px solid rgba(251,191,36,0.4)', color: '#fde68a', fontSize: '0.77rem' }}>
-            <strong>Experimental / Unofficial Provider (`rmyndharis/OpenWA`, MIT):</strong> Not Meta-authorized. Account safety and unlimited sending are never guaranteed. Conservative throughput caps, opt-outs, and automatic pause-on-disconnect apply.
+        {/* STEP 3 — CHOOSE WHATSAPP */}
+        <div style={{ padding: '0.9rem 1rem', borderRadius: 10, background: 'rgba(15,23,42,0.55)', border: '1px solid var(--border-subtle)', display: 'flex', flexDirection: 'column', gap: '0.65rem' }}>
+          <strong style={{ color: '#fff', fontSize: '0.9rem' }}>Step 3 — Choose How to Send</strong>
+          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(180px, 1fr))', gap: '0.55rem' }}>
+            {[
+              {
+                id: 'WHATSAPP_CLOUD_API' as CommChannel,
+                title: 'Official WhatsApp',
+                sub: waProviderStatus?.metaConfigured ? 'Official WhatsApp connected' : 'Not connected yet (set up in Settings)',
+                icon: Send,
+              },
+              {
+                id: 'WHATSAPP_OPENWA' as CommChannel,
+                title: 'OpenWA WhatsApp',
+                sub: waProviderStatus?.openwaAccountConnected
+                  ? 'OpenWA connected'
+                  : waProviderStatus?.openwaGatewayConnected
+                    ? 'Gateway online — scan QR in Settings'
+                    : 'Not connected (unofficial gateway)',
+                icon: AlertTriangle,
+              },
+              {
+                id: 'WHATSAPP_MESSENGER' as CommChannel,
+                title: 'Manual WhatsApp',
+                sub: 'Manual WhatsApp available · You confirm each send',
+                icon: MessageSquare,
+              },
+              { id: 'SMS' as CommChannel, title: 'SMS', sub: 'Text message', icon: Smartphone },
+              { id: 'EMAIL' as CommChannel, title: 'Email', sub: 'Company email', icon: Mail },
+            ].map(ch => {
+              const Icon = ch.icon;
+              const active = channel === ch.id;
+              return (
+                <button
+                  key={ch.id}
+                  type="button"
+                  onClick={() => handleChannelChange(ch.id)}
+                  style={{
+                    textAlign: 'left',
+                    padding: '0.7rem 0.85rem',
+                    borderRadius: 10,
+                    cursor: 'pointer',
+                    background: active ? 'rgba(56,189,248,0.16)' : '#070b14',
+                    border: active ? '1px solid rgba(56,189,248,0.7)' : '1px solid var(--border-subtle)',
+                    color: '#fff',
+                  }}
+                >
+                  <div style={{ display: 'flex', alignItems: 'center', gap: '0.4rem', fontWeight: 700, fontSize: '0.84rem' }}>
+                    <Icon size={14} color={active ? '#38bdf8' : '#94a3b8'} /> {ch.title}
+                  </div>
+                  <div style={{ fontSize: '0.73rem', color: '#94a3b8', marginTop: 3 }}>{ch.sub}</div>
+                </button>
+              );
+            })}
           </div>
-        )}
-
-        {(channel === 'WHATSAPP_CLOUD_API' || channel === 'WHATSAPP_OPENWA') && (
-          <label style={{ display: 'inline-flex', alignItems: 'center', gap: '0.45rem', fontSize: '0.8rem', color: '#e2e8f0', cursor: 'pointer' }}>
-            <input type="checkbox" checked={confirmAutomated} onChange={e => setConfirmAutomated(e.target.checked)} />
-            I confirm recipient eligibility, consent rules, opt-out compliance, and individualized Relationship Space links for automated sending.
-          </label>
-        )}
-
-        <div style={{ display: 'flex', gap: '0.5rem', flexWrap: 'wrap' }}>
-          <button type="button" className="btn btn-secondary btn-sm" disabled={working} onClick={() => void handlePreview()}>
-            <Eye size={13} /> Validate Recipients &amp; Preview Links
-          </button>
-          {(channel === 'WHATSAPP_CLOUD_API' || channel === 'WHATSAPP_OPENWA') && (
-            <button type="button" className="btn btn-primary btn-sm" disabled={working || !confirmAutomated} onClick={() => void handleOneClickLaunchCampaign()}>
-              <Send size={13} /> SEND CAMPAIGN
-            </button>
+          {channel === 'WHATSAPP_OPENWA' && (
+            <div style={{ padding: '0.55rem 0.8rem', borderRadius: 8, background: 'rgba(251,191,36,0.10)', border: '1px solid rgba(251,191,36,0.38)', color: '#fde68a', fontSize: '0.76rem' }}>
+              OpenWA is an unofficial WhatsApp connection. Send only to opted-in customers at a safe pace.
+            </div>
           )}
-          <button type="button" className={channel === 'WHATSAPP_CLOUD_API' || channel === 'WHATSAPP_OPENWA' ? 'btn btn-secondary btn-sm' : 'btn btn-primary btn-sm'} disabled={working} onClick={() => void handleCreateBatch()}>
-            <Users size={13} /> {channel === 'WHATSAPP_MESSENGER' || deliveryMode === 'MANUAL_ASSISTED' ? 'Prepare Assisted Sending Workspace' : 'Save Draft Batch Only'}
+        </div>
+
+        {/* Optional Advanced Options (Hidden by default so ordinary staff never see queue/speed controls) */}
+        <div>
+          <button
+            type="button"
+            className="btn btn-secondary btn-sm"
+            onClick={() => setShowAdvancedOptions(v => !v)}
+            style={{ fontSize: '0.76rem' }}
+          >
+            {showAdvancedOptions ? 'Hide Advanced Options' : 'Advanced Options (Schedule, Filters & Speed)'}
           </button>
+          {showAdvancedOptions && (
+            <div style={{ marginTop: '0.6rem', padding: '0.85rem', borderRadius: 10, background: '#070b14', border: '1px solid var(--border-subtle)', display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(200px, 1fr))', gap: '0.6rem' }}>
+              <select value={purpose} onChange={e => setPurpose(e.target.value as any)}>
+                <option value="RELATIONSHIP_URL_SHARE">Share Customer Portal Links</option>
+                <option value="PROJECT_UPDATE">Project Update</option>
+                <option value="FOLLOWUP">Customer Follow-up</option>
+                <option value="GENERAL">General Notice</option>
+                <option value="CAMPAIGN">Approved Campaign</option>
+              </select>
+              <select value={campaignType} onChange={e => setCampaignType(e.target.value as CampaignTypeOpt)} aria-label="Campaign category">
+                <option value="PROJECT_UPDATE">Project Update</option>
+                <option value="BOOKING_UPDATE">Booking Update</option>
+                <option value="CUSTOMER_NOTIFICATION">Customer Update</option>
+                <option value="TRANSACTIONAL">Service Update</option>
+                <option value="APPROVED_MARKETING">Approved Promotion</option>
+              </select>
+              {(channel === 'WHATSAPP_CLOUD_API' || channel === 'WHATSAPP_OPENWA') && (
+                <input
+                  type="datetime-local"
+                  value={scheduledFor}
+                  onChange={e => setScheduledFor(e.target.value)}
+                  aria-label="Optional send time"
+                  title="Leave blank to send right away"
+                />
+              )}
+              {(channel === 'SMS' || channel === 'EMAIL') && (
+                <select value={deliveryMode} onChange={e => setDeliveryMode(e.target.value as DeliveryMode)}>
+                  <option value="AUTOMATED_PROVIDER">Send Automatically</option>
+                  <option value="MANUAL_ASSISTED">Prepare Manual Messages</option>
+                </select>
+              )}
+              <input
+                type="text"
+                value={targetBookingId}
+                onChange={e => setTargetBookingId(e.target.value)}
+                placeholder="Booking / Plot Reference (optional)"
+              />
+              <input
+                type="text"
+                value={excludedIdsText}
+                onChange={e => setExcludedIdsText(e.target.value)}
+                placeholder="Skip specific Customer IDs (optional)"
+              />
+              <div style={{ display: 'flex', gap: '0.75rem', alignItems: 'center', flexWrap: 'wrap' }}>
+                <QuantityStepper
+                  label="Group size:"
+                  value={batchSize}
+                  onChange={setBatchSize}
+                  min={25}
+                  max={250}
+                  step={25}
+                  ariaLabel="Campaign group size"
+                />
+                <QuantityStepper
+                  label="Processing speed:"
+                  value={concurrency}
+                  onChange={setConcurrency}
+                  min={1}
+                  max={10}
+                  step={1}
+                  ariaLabel="Message processing speed"
+                />
+              </div>
+              <label style={{ display: 'inline-flex', alignItems: 'center', gap: '0.4rem', fontSize: '0.75rem', color: '#94a3b8', cursor: 'pointer' }}>
+                <input type="checkbox" checked={allowLocalPreview} onChange={e => setAllowLocalPreview(e.target.checked)} />
+                Allow local draft link preview
+              </label>
+            </div>
+          )}
+        </div>
+
+        {/* STEP 4 — REVIEW & SEND CAMPAIGN */}
+        <div style={{ padding: '0.9rem 1rem', borderRadius: 10, background: 'rgba(15,23,42,0.7)', border: '1px solid rgba(56,189,248,0.3)', display: 'flex', flexDirection: 'column', gap: '0.65rem' }}>
+          <strong style={{ color: '#fff', fontSize: '0.9rem' }}>Step 4 — Review &amp; Send Campaign</strong>
+          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(170px, 1fr))', gap: '0.5rem', fontSize: '0.78rem' }}>
+            <div style={{ padding: '0.5rem 0.65rem', borderRadius: 8, background: '#070b14' }}>
+              <div style={{ color: '#94a3b8', fontSize: '0.68rem' }}>Campaign Name</div>
+              <strong style={{ color: '#fff' }}>{batchName.trim() || 'Untitled Campaign'}</strong>
+            </div>
+            <div style={{ padding: '0.5rem 0.65rem', borderRadius: 8, background: '#070b14' }}>
+              <div style={{ color: '#94a3b8', fontSize: '0.68rem' }}>Selected Customers</div>
+              <strong style={{ color: '#34d399' }}>
+                {preview ? `${preview.eligibleCount} ready (${preview.excludedCount} skipped)` : preselectedCustomerIds.length > 0 ? `${preselectedCustomerIds.length} selected` : 'Click Preview to count'}
+              </strong>
+            </div>
+            <div style={{ padding: '0.5rem 0.65rem', borderRadius: 8, background: '#070b14' }}>
+              <div style={{ color: '#94a3b8', fontSize: '0.68rem' }}>WhatsApp / Channel</div>
+              <strong style={{ color: '#38bdf8' }}>{formatWhatsAppModeLabel(channel)}</strong>
+            </div>
+          </div>
+
+          {(channel === 'WHATSAPP_CLOUD_API' || channel === 'WHATSAPP_OPENWA') && (
+            <label style={{ display: 'inline-flex', alignItems: 'center', gap: '0.45rem', fontSize: '0.8rem', color: '#e2e8f0', cursor: 'pointer' }}>
+              <input type="checkbox" checked={confirmAutomated} onChange={e => setConfirmAutomated(e.target.checked)} />
+              I confirm this message is ready to send to these customers and respects opt-out preferences.
+            </label>
+          )}
+
+          <div style={{ display: 'flex', gap: '0.5rem', flexWrap: 'wrap' }}>
+            <button type="button" className="btn btn-secondary btn-sm" disabled={working} onClick={() => void handlePreview()}>
+              <Eye size={13} /> Preview Customers &amp; Message
+            </button>
+            {(channel === 'WHATSAPP_CLOUD_API' || channel === 'WHATSAPP_OPENWA') && (
+              <button type="button" className="btn btn-primary btn-sm" disabled={working || !confirmAutomated} onClick={() => void handleOneClickLaunchCampaign()}>
+                <Send size={13} /> Send Campaign
+              </button>
+            )}
+            <button type="button" className={channel === 'WHATSAPP_CLOUD_API' || channel === 'WHATSAPP_OPENWA' ? 'btn btn-secondary btn-sm' : 'btn btn-primary btn-sm'} disabled={working} onClick={() => void handleCreateBatch()}>
+              <Users size={13} /> {channel === 'WHATSAPP_MESSENGER' || deliveryMode === 'MANUAL_ASSISTED' ? 'Prepare Manual WhatsApp List' : 'Save as Draft'}
+            </button>
+          </div>
         </div>
 
         {/* Distribution Review & Validation Screen */}
@@ -996,26 +1052,39 @@ export const UniversalCommunicationCenter: React.FC<UniversalCommunicationCenter
             </div>
           </div>
 
-          {/* Non-Ambiguous Batch Metrics Breakdown */}
-          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(105px, 1fr))', gap: '0.4rem', fontSize: '0.74rem' }}>
+          {/* Step 5 — View Results (Clear Plain-Language Summary) */}
+          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(120px, 1fr))', gap: '0.45rem', fontSize: '0.76rem' }}>
             {[
-              { label: 'Total', val: activeMetrics.totalRecipients, color: '#fff' },
-              { label: 'Eligible', val: activeMetrics.eligible, color: '#38bdf8' },
-              { label: 'Excluded', val: activeMetrics.excluded, color: '#94a3b8' },
-              { label: 'Queued / Retrying', val: `${activeMetrics.queued ?? 0} / ${activeMetrics.retrying ?? 0}`, color: '#fbbf24' },
-              { label: 'Batch Progress', val: activeMetrics.totalBatches ? `${activeMetrics.currentBatch}/${activeMetrics.totalBatches} (${activeMetrics.completionPercent ?? 0}%)` : `${activeMetrics.completionPercent ?? 0}%`, color: '#e2e8f0' },
-              { label: 'Composer Opened', val: activeMetrics.composerOpened, color: '#fbbf24' },
-              { label: 'Manually Confirmed', val: activeMetrics.manuallyConfirmed, color: '#34d399' },
-              { label: 'Provider Accepted', val: activeMetrics.providerAccepted, color: '#38bdf8' },
-              { label: 'Delivered / Read', val: `${activeMetrics.delivered} / ${activeMetrics.read ?? 0}`, color: '#22c55e' },
-              { label: 'Failed', val: activeMetrics.failed, color: '#f87171' },
-              { label: 'Skipped', val: activeMetrics.skipped, color: '#cbd5e1' },
+              { label: 'Total Customers', val: activeMetrics.totalRecipients, color: '#fff' },
+              {
+                label: activeBatchDetail.batch.deliveryMode === 'MANUAL_ASSISTED' ? 'Confirmed Sent' : 'Successfully Sent',
+                val: activeBatchDetail.batch.deliveryMode === 'MANUAL_ASSISTED' ? activeMetrics.manuallyConfirmed : activeMetrics.providerAccepted,
+                color: '#38bdf8',
+              },
+              { label: 'Delivered (Confirmed)', val: activeMetrics.delivered, color: '#34d399' },
+              { label: 'Message Failed', val: activeMetrics.failed, color: '#f87171' },
+              {
+                label: 'Waiting',
+                val:
+                  activeBatchDetail.batch.deliveryMode === 'MANUAL_ASSISTED'
+                    ? Math.max(0, activeMetrics.eligible - activeMetrics.manuallyConfirmed - activeMetrics.skipped)
+                    : (activeMetrics.queued ?? 0) + (activeMetrics.retrying ?? 0),
+                color: '#fbbf24',
+              },
+              { label: 'Skipped / Opted Out', val: (activeMetrics.excluded || 0) + (activeMetrics.skipped || 0), color: '#94a3b8' },
             ].map(m => (
-              <div key={m.label} style={{ padding: '0.42rem 0.55rem', borderRadius: 7, background: '#0f172a', border: '1px solid var(--border-subtle)' }}>
-                <div style={{ fontSize: '0.65rem', color: '#94a3b8' }}>{m.label}</div>
-                <strong style={{ fontSize: '0.92rem', color: m.color }}>{m.val}</strong>
+              <div key={m.label} style={{ padding: '0.5rem 0.65rem', borderRadius: 8, background: '#070b14', border: '1px solid var(--border-subtle)' }}>
+                <div style={{ fontSize: '0.68rem', color: '#94a3b8' }}>{m.label}</div>
+                <strong style={{ fontSize: '1rem', color: m.color }}>{m.val}</strong>
               </div>
             ))}
+          </div>
+          <div style={{ fontSize: '0.74rem', color: '#94a3b8' }}>
+            Status: <strong style={{ color: '#e2e8f0' }}>{formatDeliveryStatusLabel(activeBatchDetail.batch.status)}</strong> ·{' '}
+            {formatWhatsAppModeLabel(activeBatchDetail.batch.channel)}
+            {activeBatchDetail.batch.deliveryMode === 'MANUAL_ASSISTED'
+              ? ` · Opened in WhatsApp (not sent yet): ${activeMetrics.composerOpened}`
+              : ''}
           </div>
 
           {/* Automated Provider Dispatch Confirmation Controls */}

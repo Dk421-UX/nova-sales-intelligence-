@@ -71,21 +71,33 @@ export async function withPostgresTransaction<T>(options: TransactionOptions, ca
   for (let attempt = 1; attempt <= attempts; attempt++) {
     const client = await acquirePostgresClient();
     let started = false;
+    let queryChain: Promise<unknown> = Promise.resolve();
     try {
       const isolation = options.isolationLevel || 'READ COMMITTED';
       await client.query(`BEGIN ISOLATION LEVEL ${isolation}${options.readOnly ? ' READ ONLY' : ''}`);
       started = true;
+      // node-postgres PoolClient is strictly single-stream; serialize concurrent executor.query()
+      // calls on the same client in FIFO order to eliminate pg's
+      // "Calling client.query() when the client is already executing a query" hazard.
       const executor: DbExecutor = {
-        query: <R extends QueryResultRow = any>(text: string, values?: readonly unknown[]) =>
-          client.query<R>(text, values as any),
+        query: <R extends QueryResultRow = any>(text: string, values?: readonly unknown[]) => {
+          const next = queryChain.then(() => client.query<R>(text, values as any));
+          queryChain = next.then(
+            () => undefined,
+            () => undefined
+          );
+          return next;
+        },
       };
       await setLocalContext(executor, options.tenantContext);
       const result = await callback(Object.assign(executor, { client }));
+      await queryChain;
       await client.query('COMMIT');
       return result;
     } catch (error: any) {
       if (started) {
         try {
+          await queryChain;
           await client.query('ROLLBACK');
         } catch (rollbackError) {
           console.error('[Postgres] rollback failure', {

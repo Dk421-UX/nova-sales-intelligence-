@@ -4512,11 +4512,23 @@ export const api = {
     );
   },
   // Universal Communication Center & Bulk Relationship URL Distribution (/api/crm/comm-center/*)
-  async getWhatsAppProviderStatus() {
+  async getWhatsAppProviderStatus(opts?: { verify?: boolean }) {
+    const qs = opts?.verify === false ? '?verify=false' : opts?.verify === true ? '?verify=true' : '';
     return request<{ success: boolean; providerStatus: any }>(
-      '/crm/comm-center/whatsapp/provider-status',
+      `/crm/comm-center/whatsapp/provider-status${qs}`,
       { headers: getCrmHeaders() },
-      'Unable to load WhatsApp provider status.'
+      'Unable to load WhatsApp connection status.'
+    );
+  },
+  async setPreferredWhatsAppProvider(preferredProviderId: 'meta_whatsapp_cloud' | 'openwa_gateway' | 'manual_delivery') {
+    return request<{ success: boolean; preferredProviderId: string; providerStatus: any }>(
+      '/crm/comm-center/whatsapp/preferred-provider',
+      {
+        method: 'PUT',
+        headers: getCrmHeaders({ 'Content-Type': 'application/json' }),
+        body: JSON.stringify({ preferredProviderId }),
+      },
+      'Unable to save preferred WhatsApp connection.'
     );
   },
   async previewCommunicationDistribution(payload: {
@@ -4664,6 +4676,26 @@ export const api = {
       '/crm/comm-center/openwa/session/reconnect',
       { method: 'POST', headers: getCrmHeaders({ 'Content-Type': 'application/json' }), body: '{}' },
       'Unable to reconnect OpenWA session.'
+    );
+  },
+  async sendOpenWATestMessage(payload: { phone: string; message: string }) {
+    return request<{
+      success: boolean;
+      gatewayConnected?: boolean;
+      accountConnected?: boolean;
+      outcome?: string;
+      statusLabel?: string;
+      providerMessageId?: string | null;
+      errorMessage?: string | null;
+      latencyMs?: number;
+    }>(
+      '/crm/comm-center/openwa/test-message',
+      {
+        method: 'POST',
+        headers: getCrmHeaders({ 'Content-Type': 'application/json' }),
+        body: JSON.stringify(payload),
+      },
+      'Unable to send OpenWA test message.'
     );
   },
   async createCommunicationBatch(payload: {

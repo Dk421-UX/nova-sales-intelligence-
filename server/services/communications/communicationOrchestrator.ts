@@ -981,44 +981,42 @@ export const communicationOrchestrator = {
 
       if (usePg) {
         await withPostgresTransaction({ readOnly: true, tenantContext: ctx }, async pg => {
-          const [cRes, ctRes, csRes, pRes, spRes] = await Promise.all([
-            pg.query<any>(
-              `SELECT id, customer_name, city, customer_status, deleted_at FROM customers
-               WHERE organization_id = $1::uuid AND id = ANY($2::text[])`,
-              [ctx.organizationId, sliceIds]
-            ),
-            pg.query<{ customer_id: string; val: string }>(
-              `SELECT DISTINCT ON (customer_id) customer_id, COALESCE(normalized_value, raw_value) AS val
-               FROM customer_contacts
-               WHERE organization_id = $1::uuid AND customer_id = ANY($2::text[]) AND contact_type = ANY($3::text[])
-               ORDER BY customer_id, is_primary DESC, created_at ASC`,
-              [ctx.organizationId, sliceIds, contactTypes]
-            ),
-            pg.query<{ customer_id: string; consent_status: string }>(
-              `SELECT DISTINCT ON (customer_id) customer_id, consent_status
-               FROM customer_comm_consents
-               WHERE organization_id = $1::uuid AND customer_id = ANY($2::text[]) AND channel_type = ANY($3::text[])
-               ORDER BY customer_id, updated_at DESC`,
-              [ctx.organizationId, sliceIds, aliases]
-            ),
-            pg.query<any>(
-              `SELECT DISTINCT ON (customer_id) customer_id, project_name_raw, property_number_raw, purchase_reference
-               FROM customer_purchases
-               WHERE organization_id = $1::uuid AND customer_id = ANY($2::text[])
-               ORDER BY customer_id, COALESCE(purchase_date::timestamptz, created_at) DESC`,
-              [ctx.organizationId, sliceIds]
-            ),
-            pg.query<{ id: string; customer_id: string; active_token_version: number; token_hash: string }>(
-              `SELECT s.id, s.customer_id, s.active_token_version, t.token_hash
-                 FROM customer_relationship_spaces s
-                 JOIN relationship_space_tokens t
-                   ON t.organization_id = s.organization_id
-                  AND t.relationship_space_id = s.id
-                  AND t.status = 'ACTIVE'
-                WHERE s.organization_id = $1::uuid AND s.customer_id = ANY($2::text[]) AND s.status = 'ACTIVE'`,
-              [ctx.organizationId, sliceIds]
-            ),
-          ]);
+          const cRes = await pg.query<any>(
+            `SELECT id, customer_name, city, customer_status, deleted_at FROM customers
+             WHERE organization_id = $1::uuid AND id = ANY($2::text[])`,
+            [ctx.organizationId, sliceIds]
+          );
+          const ctRes = await pg.query<{ customer_id: string; val: string }>(
+            `SELECT DISTINCT ON (customer_id) customer_id, COALESCE(normalized_value, raw_value) AS val
+             FROM customer_contacts
+             WHERE organization_id = $1::uuid AND customer_id = ANY($2::text[]) AND contact_type = ANY($3::text[])
+             ORDER BY customer_id, is_primary DESC, created_at ASC`,
+            [ctx.organizationId, sliceIds, contactTypes]
+          );
+          const csRes = await pg.query<{ customer_id: string; consent_status: string }>(
+            `SELECT DISTINCT ON (customer_id) customer_id, consent_status
+             FROM customer_comm_consents
+             WHERE organization_id = $1::uuid AND customer_id = ANY($2::text[]) AND channel_type = ANY($3::text[])
+             ORDER BY customer_id, updated_at DESC`,
+            [ctx.organizationId, sliceIds, aliases]
+          );
+          const pRes = await pg.query<any>(
+            `SELECT DISTINCT ON (customer_id) customer_id, project_name_raw, property_number_raw, purchase_reference
+             FROM customer_purchases
+             WHERE organization_id = $1::uuid AND customer_id = ANY($2::text[])
+             ORDER BY customer_id, COALESCE(purchase_date::timestamptz, created_at) DESC`,
+            [ctx.organizationId, sliceIds]
+          );
+          const spRes = await pg.query<{ id: string; customer_id: string; active_token_version: number; token_hash: string }>(
+            `SELECT s.id, s.customer_id, s.active_token_version, t.token_hash
+               FROM customer_relationship_spaces s
+               JOIN relationship_space_tokens t
+                 ON t.organization_id = s.organization_id
+                AND t.relationship_space_id = s.id
+                AND t.status = 'ACTIVE'
+              WHERE s.organization_id = $1::uuid AND s.customer_id = ANY($2::text[]) AND s.status = 'ACTIVE'`,
+            [ctx.organizationId, sliceIds]
+          );
           for (const r of cRes.rows) custById.set(String(r.id), r);
           for (const r of ctRes.rows) if (r.val) contactByCust.set(String(r.customer_id), String(r.val));
           for (const r of csRes.rows) if (r.consent_status) consentByCust.set(String(r.customer_id), String(r.consent_status));

@@ -349,22 +349,22 @@ export const CommunicationsWorkspace: React.FC<CommunicationsWorkspaceProps> = (
           <div>
             <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem', marginBottom: '0.25rem' }}>
               <MessageSquare size={18} style={{ color: 'var(--brand-gold)' }} />
-              <h3 style={{ margin: 0, fontSize: '1.15rem', color: '#fff' }}>Customer Communications Centre</h3>
+              <h3 style={{ margin: 0, fontSize: '1.15rem', color: '#fff' }}>Customer Communications</h3>
             </div>
             <p style={{ margin: 0, fontSize: '0.84rem', color: 'var(--text-muted)' }}>
-              Consent-enforced personalized customer outreach over Official WhatsApp Business Platform and Email. Opted-out or unconsented contacts are always blocked.
+              Send customer updates, reply to messages, manage templates, and check WhatsApp or email delivery in one place.
             </p>
           </div>
           <div style={{ display: 'flex', gap: '0.45rem', flexWrap: 'wrap' }}>
             {[
-              { key: 'DASHBOARD', label: 'Distribution Dashboard', icon: Activity, visible: true },
-              { key: 'INBOX', label: 'Shared Inbox', icon: Inbox, visible: true },
-              { key: 'TEAM_CHAT', label: 'Team Chat & Alerts', icon: MessageSquare, visible: true },
-              { key: 'INTELLIGENCE', label: 'AI, Workflows & Analytics', icon: Sparkles, visible: true },
-              { key: 'EXECUTION', label: 'Delivery Monitor', icon: Zap, visible: true },
+              { key: 'DASHBOARD', label: 'Delivery Overview', icon: Activity, visible: true },
+              { key: 'INBOX', label: 'Customer Inbox', icon: Inbox, visible: true },
+              { key: 'TEAM_CHAT', label: 'Team Alerts', icon: MessageSquare, visible: true },
+              { key: 'INTELLIGENCE', label: 'Insights & Rules', icon: Sparkles, visible: true },
+              { key: 'EXECUTION', label: 'Message Queue', icon: Zap, visible: true },
               { key: 'CONSENTS', label: 'Consent & Opt-Outs', icon: ShieldCheck, visible: true },
-              { key: 'TEMPLATES', label: `Templates (${templates.length})`, icon: FileText, visible: true },
-              { key: 'CHANNELS', label: 'Channel Setup', icon: Settings, visible: isAdmin },
+              { key: 'TEMPLATES', label: `Saved Messages (${templates.length})`, icon: FileText, visible: true },
+              { key: 'CHANNELS', label: 'Connect WhatsApp & Channels', icon: Settings, visible: isAdmin },
             ]
               .filter(tab => tab.visible)
               .map(tab => {

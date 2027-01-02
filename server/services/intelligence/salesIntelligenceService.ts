@@ -171,49 +171,61 @@ export const salesIntelligenceService = {
 
     if (isPostgresEnabled()) {
       await runScopedRead(ctx, async db => {
-        const [pRes, cRes, ccRes, eRes, prjRes, propRes, actRes, fupRes] = await Promise.all([
-          db.query<any>(
-            `SELECT id, customer_id, project_id, project_name_raw, amount, currency, transaction_status,
-                    COALESCE(purchase_date::text, created_at::text) AS effective_date,
-                    purchase_date IS NULL AS missing_purchase_date
-             FROM customer_purchases WHERE organization_id = $1::uuid`,
-            [orgId]
-          ),
-          db.query<any>(
-            `SELECT id, customer_name, customer_status, created_at FROM customers
-             WHERE organization_id = $1::uuid AND COALESCE(customer_status, 'ACTIVE') NOT IN ('MERGED', 'DELETED') AND deleted_at IS NULL`,
-            [orgId]
-          ),
-          db.query<any>(
-            `SELECT customer_id, contact_type, COALESCE(normalized_value, raw_value) AS val FROM customer_contacts WHERE organization_id = $1::uuid`,
-            [orgId]
-          ),
-          db.query<any>(
-            `SELECT id, customer_email, customer_phone, project_id, source, created_at FROM enquiries WHERE organization_id = $1::uuid`,
-            [orgId]
-          ).catch(() => ({ rows: [] })),
-          db.query<any>(`SELECT id, name FROM projects WHERE organization_id = $1::uuid`, [orgId]).catch(() => ({ rows: [] })),
-          db.query<any>(
-            `SELECT id, project_id, status, price, updated_at FROM properties WHERE organization_id = $1::uuid AND COALESCE(is_archived, FALSE) = FALSE`,
-            [orgId]
-          ).catch(() => ({ rows: [] })),
-          db.query<any>(
-            `SELECT customer_id, COALESCE(occurred_at, created_at) AS occurred_at FROM customer_activities WHERE organization_id = $1::uuid`,
-            [orgId]
-          ).catch(() => ({ rows: [] })),
-          db.query<any>(
-            `SELECT id, status, due_at FROM customer_followups WHERE organization_id = $1::uuid`,
-            [orgId]
-          ).catch(() => ({ rows: [] })),
-        ]);
+        const safeOptionalQuery = async (spName: string, sql: string, params: unknown[]) => {
+          try {
+            await db.query(`SAVEPOINT ${spName}`);
+            const res = await db.query<any>(sql, params);
+            await db.query(`RELEASE SAVEPOINT ${spName}`);
+            return res.rows;
+          } catch {
+            try { await db.query(`ROLLBACK TO SAVEPOINT ${spName}`); } catch {}
+            return [];
+          }
+        };
+        const pRes = await db.query<any>(
+          `SELECT id, customer_id, project_id, project_name_raw, amount, currency, transaction_status,
+                  COALESCE(purchase_date::text, created_at::text) AS effective_date,
+                  purchase_date IS NULL AS missing_purchase_date
+           FROM customer_purchases WHERE organization_id = $1::uuid`,
+          [orgId]
+        );
+        const cRes = await db.query<any>(
+          `SELECT id, customer_name, customer_status, created_at FROM customers
+           WHERE organization_id = $1::uuid AND COALESCE(customer_status, 'ACTIVE') NOT IN ('MERGED', 'DELETED') AND deleted_at IS NULL`,
+          [orgId]
+        );
+        const ccRes = await db.query<any>(
+          `SELECT customer_id, contact_type, COALESCE(normalized_value, raw_value) AS val FROM customer_contacts WHERE organization_id = $1::uuid`,
+          [orgId]
+        );
         purchases = pRes.rows;
         customers = cRes.rows;
         contacts = ccRes.rows;
-        enquiries = eRes.rows;
-        projects = prjRes.rows;
-        properties = propRes.rows;
-        activities = actRes.rows;
-        followups = fupRes.rows;
+        enquiries = await safeOptionalQuery(
+          'sp_si_enquiries',
+          `SELECT id, customer_email, customer_phone, project_id, source, created_at FROM enquiries WHERE organization_id = $1::uuid`,
+          [orgId]
+        );
+        projects = await safeOptionalQuery(
+          'sp_si_projects',
+          `SELECT id, name FROM projects WHERE organization_id = $1::uuid`,
+          [orgId]
+        );
+        properties = await safeOptionalQuery(
+          'sp_si_properties',
+          `SELECT id, project_id, status, price, updated_at FROM properties WHERE organization_id = $1::uuid AND COALESCE(is_archived, FALSE) = FALSE`,
+          [orgId]
+        );
+        activities = await safeOptionalQuery(
+          'sp_si_activities',
+          `SELECT customer_id, COALESCE(occurred_at, created_at) AS occurred_at FROM customer_activities WHERE organization_id = $1::uuid`,
+          [orgId]
+        );
+        followups = await safeOptionalQuery(
+          'sp_si_followups',
+          `SELECT id, status, due_at FROM customer_followups WHERE organization_id = $1::uuid`,
+          [orgId]
+        );
       });
     } else {
       const db = getDb();
@@ -634,30 +646,37 @@ export const salesIntelligenceService = {
 
     if (isPostgresEnabled()) {
       await runScopedRead(ctx, async db => {
-        const [fRes, aRes, pRes, uRes] = await Promise.all([
-          db.query<any>(
-            `SELECT id, customer_id, assigned_to_user_id, status, due_at, created_at FROM customer_followups WHERE organization_id = $1::uuid`,
-            [orgId]
-          ),
-          db.query<any>(
-            `SELECT id, customer_id, activity_type, performed_by, COALESCE(occurred_at, created_at) AS occurred_at FROM customer_activities WHERE organization_id = $1::uuid`,
-            [orgId]
-          ),
-          db.query<any>(
-            `SELECT id, customer_id, amount, transaction_status, COALESCE(purchase_date::text, created_at::text) AS effective_date FROM customer_purchases WHERE organization_id = $1::uuid`,
-            [orgId]
-          ),
-          db.query<any>(
+        const fRes = await db.query<any>(
+          `SELECT id, customer_id, assigned_to_user_id, status, due_at, created_at FROM customer_followups WHERE organization_id = $1::uuid`,
+          [orgId]
+        );
+        const aRes = await db.query<any>(
+          `SELECT id, customer_id, activity_type, performed_by, COALESCE(occurred_at, created_at) AS occurred_at FROM customer_activities WHERE organization_id = $1::uuid`,
+          [orgId]
+        );
+        const pRes = await db.query<any>(
+          `SELECT id, customer_id, amount, transaction_status, COALESCE(purchase_date::text, created_at::text) AS effective_date FROM customer_purchases WHERE organization_id = $1::uuid`,
+          [orgId]
+        );
+        let uRows: any[] = [];
+        try {
+          await db.query(`SAVEPOINT sp_si_users`);
+          const uRes = await db.query<any>(
             `SELECT u.id, u.full_name AS display_name, u.email FROM platform_users u
              JOIN organization_memberships m ON m.user_id = u.id
              WHERE m.organization_id = $1::uuid`,
             [orgId]
-          ).catch(() => ({ rows: [] })),
-        ]);
+          );
+          await db.query(`RELEASE SAVEPOINT sp_si_users`);
+          uRows = uRes.rows;
+        } catch {
+          try { await db.query(`ROLLBACK TO SAVEPOINT sp_si_users`); } catch {}
+          uRows = [];
+        }
         followups = fRes.rows;
         activities = aRes.rows;
         purchases = pRes.rows;
-        users = uRes.rows;
+        users = uRows;
       });
     } else {
       const db = getDb();

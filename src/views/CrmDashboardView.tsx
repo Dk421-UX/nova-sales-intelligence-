@@ -897,51 +897,51 @@ export const CrmDashboardView: React.FC<CrmDashboardViewProps> = ({
   const PAGE_META: Record<PrimaryNavKey, { title: string; description: string }> = {
     OVERVIEW: {
       title: 'Overview',
-      description: `Business pulse, setup progress, and recommended priorities for ${organizationDisplayName}.`,
+      description: `Daily summary, priorities, and key numbers for ${organizationDisplayName}.`,
     },
     CUSTOMERS: {
       title: 'Customers',
-      description: 'Customer directory, 360° relationship profiles, purchase records, follow-ups, and segments.',
+      description: 'Customer list, full customer profiles, purchases, follow-ups, and personal portals.',
     },
     PROPERTIES: {
-      title: isNovaTenant ? 'NOVA Properties & Plot Explorer' : 'Properties & Projects',
-      description: 'Projects, live inventory availability, interactive layouts, property matching, and readiness health.',
+      title: isNovaTenant ? 'NOVA Projects & Properties' : 'Projects & Properties',
+      description: 'Projects, layouts, unit availability, customer matching, and Excel imports.',
     },
     DATA_HUB: {
-      title: 'Data Hub',
-      description: 'Import Excel and CSV files, inspect data quality, and review potential duplicates or conflicts.',
+      title: 'Import Data',
+      description: 'Upload Excel or CSV spreadsheets and review duplicate or incomplete records.',
     },
     INSIGHTS: {
-      title: 'Insights',
-      description: 'Unified 6-domain business analytics, evidence-backed next best actions, and open opportunities.',
+      title: 'Reports',
+      description: 'Sales summary, customer trends, follow-up progress, and business opportunities.',
     },
     CAMPAIGNS: {
       title: 'Campaigns',
-      description: 'Plan consent-filtered audiences, manage templates, validate compliance, and approve campaigns.',
+      description: 'Send personalized updates and messages to selected customer groups.',
     },
     COMMUNICATIONS: {
       title: 'Communications',
-      description: 'Monitor deliveries, inspect inbound customer replies, manage opt-outs, and configure channels.',
+      description: 'Send WhatsApp campaigns, manage customer messages, templates, and channel connections.',
     },
     ASK_AI: {
-      title: 'Ask AI',
-      description: 'Ask natural-language business questions grounded in your authorized company records.',
+      title: 'Ask Assistant',
+      description: 'Ask questions in plain English using your company records.',
     },
     NOTIFICATIONS: {
-      title: 'Notifications Center',
-      description: 'Manage encrypted browser Web Push subscriptions, sound preferences, alert categories, and history.',
+      title: 'Notifications',
+      description: 'Team alerts, alert preferences, and recent notification history.',
     },
     INTEGRATIONS: {
-      title: 'Integration Center',
-      description: 'Connect WhatsApp Business Cloud API, Email (Resend/Brevo/SendGrid/SES/SMTP), SMS (Twilio/MSG91/DLT), and Telegram.',
+      title: 'Connect Channels',
+      description: 'Connect WhatsApp, Email, SMS, and Telegram for your business.',
     },
     DOCUMENTATION: {
-      title: 'Integration Documentation',
-      description: 'Step-by-step company setup manuals, API key checklists, webhook URLs, and troubleshooting guides.',
+      title: 'Setup Guides',
+      description: 'Simple step-by-step instructions to connect WhatsApp, Email, and SMS.',
     },
     SETTINGS: {
       title: 'Settings',
-      description: 'Company profile, 7-step onboarding wizard, branding, team roles, AI privacy policies, and activity logs.',
+      description: 'Company profile, customer portal branding, channels, team access, and activity logs.',
     },
   };
 

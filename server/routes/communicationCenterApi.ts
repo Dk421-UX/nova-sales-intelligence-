@@ -9,7 +9,8 @@ import { authenticateToken, AuthRequest } from '../middleware/auth.ts';
 import { rateLimit, validateBody } from '../middleware/security.ts';
 import { communicationOrchestrator } from '../services/communications/communicationOrchestrator.ts';
 import { executionRepository } from '../repositories/executionRepository.ts';
-import { resolveWhatsAppProviderStatus } from '../services/communications/providers/whatsappProviders.ts';
+import crypto from 'crypto';
+import { resolveWhatsAppProviderStatus, setPreferredWhatsAppProvider } from '../services/communications/providers/whatsappProviders.ts';
 import {
   checkOpenWAGatewayHealth,
   connectOpenWASession,
@@ -23,6 +24,7 @@ import {
   OPENWA_MAX_SAFE_RATE_LIMIT_PER_MIN,
   OPENWA_PINNED_IMAGE,
   OPENWA_PINNED_VERSION,
+  OpenWAGatewayCommunicationAdapter,
   reconnectOpenWASession,
   validateOpenWAGatewayUrl,
 } from '../services/communications/providers/openwaGatewayService.ts';
@@ -86,6 +88,15 @@ const openwaConfigSchema = z.object({
 
 const openwaDisconnectSchema = z.object({
   mode: z.enum(['stop', 'logout']).optional(),
+}).strict();
+
+const openwaTestMessageSchema = z.object({
+  phone: z.string().trim().min(10).max(24),
+  message: z.string().trim().min(1).max(1000),
+}).strict();
+
+const preferredWhatsAppProviderSchema = z.object({
+  preferredProviderId: z.enum(['meta_whatsapp_cloud', 'openwa_gateway', 'manual_delivery']),
 }).strict();
 
 const addSuppressionSchema = z.object({
@@ -160,10 +171,33 @@ communicationCenterRouter.get(
   withSaasTenant('org:read'),
   async (req: AuthRequest, res: Response) => {
     try {
-      const providerStatus = await resolveWhatsAppProviderStatus(req.tenantContext!);
+      const verifyLive =
+        process.env.NODE_ENV === 'test'
+          ? req.query.verify === 'true'
+          : req.query.verify !== 'false';
+      const providerStatus = await resolveWhatsAppProviderStatus(req.tenantContext!, { verifyLive });
       res.json({ success: true, providerStatus });
     } catch (err) {
       handleCommCenterError(res, err, 'Failed to resolve WhatsApp provider status.');
+    }
+  }
+);
+
+communicationCenterRouter.put(
+  '/whatsapp/preferred-provider',
+  authenticateToken,
+  withSaasTenant('org:manage'),
+  rateLimit('wa-preferred-provider', 30, 60_000),
+  validateBody(preferredWhatsAppProviderSchema),
+  async (req: AuthRequest, res: Response) => {
+    try {
+      const saved = await setPreferredWhatsAppProvider(req.tenantContext!, req.body.preferredProviderId);
+      const providerStatus = await resolveWhatsAppProviderStatus(req.tenantContext!, {
+        verifyLive: process.env.NODE_ENV !== 'test',
+      });
+      res.json({ success: true, ...saved, providerStatus });
+    } catch (err) {
+      handleCommCenterError(res, err, 'Failed to update preferred WhatsApp connection.');
     }
   }
 );
@@ -383,6 +417,77 @@ communicationCenterRouter.post(
       res.json({ success: result.ok, ...result });
     } catch (err) {
       handleCommCenterError(res, err, 'Failed to reconnect OpenWA session.');
+    }
+  }
+);
+
+communicationCenterRouter.post(
+  '/openwa/test-message',
+  authenticateToken,
+  withSaasTenant('org:manage'),
+  rateLimit('openwa-admin-test-msg', 10, 60_000),
+  validateBody(openwaTestMessageSchema),
+  async (req: AuthRequest, res: Response) => {
+    try {
+      const ctx = req.tenantContext!;
+      const cfg = await loadTenantProviderConfig(ctx.organizationId, 'WHATSAPP', 'openwa_gateway');
+      if (!cfg) {
+        return res.status(400).json({
+          success: false,
+          error: 'Save your OpenWA Gateway connection first.',
+          code: 'OPENWA_NOT_CONFIGURED',
+        });
+      }
+      const health = await checkOpenWAGatewayHealth(cfg);
+      if (!health.healthy) {
+        return res.status(503).json({
+          success: false,
+          gatewayConnected: false,
+          accountConnected: false,
+          error: health.detail || 'OpenWA Gateway is not reachable.',
+          code: 'OPENWA_GATEWAY_UNREACHABLE',
+        });
+      }
+      const session = await getOpenWASessionStatus(cfg).catch(() => null);
+      if (!session || session.state !== 'ready') {
+        return res.status(409).json({
+          success: false,
+          gatewayConnected: true,
+          accountConnected: false,
+          sessionState: session?.state || 'unknown',
+          error: 'Gateway is online, but the WhatsApp account is not linked yet. Scan the QR code first.',
+          code: 'OPENWA_ACCOUNT_NOT_LINKED',
+        });
+      }
+      const adapter = new OpenWAGatewayCommunicationAdapter();
+      const testExecId = `openwa_test_${crypto.randomUUID().slice(0, 12)}`;
+      const sendRes = await adapter.submitMessage({
+        executionId: testExecId,
+        executionItemId: testExecId,
+        idempotencyKey: `openwa_test:${ctx.organizationId}:${Date.now()}`,
+        recipientAddress: req.body.phone,
+        bodyText: req.body.message,
+        isMarketing: false,
+        config: cfg,
+      });
+      res.setHeader('Cache-Control', 'no-store, private');
+      res.json({
+        success: sendRes.outcome === 'ACCEPTED',
+        gatewayConnected: true,
+        accountConnected: true,
+        outcome: sendRes.outcome,
+        statusLabel:
+          sendRes.outcome === 'ACCEPTED'
+            ? 'Message accepted by OpenWA (delivery confirmed separately via webhook)'
+            : sendRes.outcome === 'UNCERTAIN'
+              ? 'Gateway timed out — check WhatsApp before retrying'
+              : 'Message failed',
+        providerMessageId: sendRes.providerMessageId,
+        errorMessage: sendRes.errorMessage || null,
+        latencyMs: sendRes.latencyMs,
+      });
+    } catch (err) {
+      handleCommCenterError(res, err, 'Unable to send OpenWA test message.');
     }
   }
 );

@@ -310,36 +310,28 @@ export async function runViyaanProductionRecoveryTests(
     canManageTeam: true,
     projectCount: 3,
   });
+  const realEstatePrimaryLabels = realEstateAdminNav[0].items.map(i => i.label);
   const realEstateAdminLabels = realEstateAdminNav.flatMap(g => g.items.map(i => i.label));
   assert(
-    realEstateAdminLabels.length === 16 &&
-      realEstateAdminLabels.includes('Overview') &&
-      realEstateAdminLabels.includes('Properties') &&
-      !realEstateAdminLabels.includes('Projects') &&
+    realEstatePrimaryLabels.length === 6 &&
+      realEstatePrimaryLabels.includes('Overview') &&
+      realEstatePrimaryLabels.includes('Customers') &&
+      realEstatePrimaryLabels.includes('Projects') &&
+      realEstatePrimaryLabels.includes('Communications') &&
+      realEstatePrimaryLabels.includes('Reports') &&
+      realEstatePrimaryLabels.includes('Settings') &&
+      realEstateAdminLabels.length === 16 &&
       !realEstateAdminLabels.includes('Plot Inventory') &&
-      realEstateAdminLabels.includes('Customers') &&
-      realEstateAdminLabels.includes('Customer Intelligence') &&
-      realEstateAdminLabels.includes('Purchases') &&
-      realEstateAdminLabels.includes('Communication Center') &&
-      realEstateAdminLabels.includes('Follow-ups') &&
-      realEstateAdminLabels.includes('Campaigns') &&
-      realEstateAdminLabels.includes('Notifications') &&
-      realEstateAdminLabels.includes('Data Hub') &&
-      realEstateAdminLabels.includes('AI Assistant') &&
-      realEstateAdminLabels.includes('Analytics') &&
-      realEstateAdminLabels.includes('Integrations') &&
-      realEstateAdminLabels.includes('Documentation') &&
-      realEstateAdminLabels.includes('Team & Permissions') &&
-      realEstateAdminLabels.includes('Settings'),
-    `Real-estate admin sees unified 16-item enterprise sidebar (all 10 top-level destinations + preserved modules; standalone Projects & Plot Inventory removed, got ${realEstateAdminLabels.length})`
+      realEstateAdminLabels.includes('Team & Permissions'),
+    `Real-estate admin sees 6 simplified primary areas + 10 preserved More Tools (16 total, got primary=${realEstatePrimaryLabels.length}, total=${realEstateAdminLabels.length})`
   );
 
   const nonAdminLabels = buildSidebarNavGroups({ propertiesEnabled: true, canManageTeam: false }).flatMap(g =>
     g.items.map(i => i.label)
   );
   assert(
-    nonAdminLabels.includes('Properties') && !nonAdminLabels.includes('Team & Permissions'),
-    'Non-admin real-estate user sees Properties but not Team & Permissions'
+    nonAdminLabels.includes('Projects') && !nonAdminLabels.includes('Team & Permissions'),
+    'Non-admin real-estate user sees Projects but not Team & Permissions'
   );
 
   const nonRealEstateLabels = buildSidebarNavGroups({ propertiesEnabled: false, canManageTeam: true }).flatMap(g =>

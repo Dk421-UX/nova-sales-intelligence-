@@ -5,6 +5,8 @@ import {
   BookOpen,
   Building2,
   CalendarClock,
+  ChevronDown,
+  ChevronRight,
   Compass,
   Database,
   LayoutDashboard,
@@ -70,126 +72,138 @@ interface AppShellProps {
 
 const SIDEBAR_COLLAPSE_KEY = 'viyaan_sidebar_collapsed';
 
-export function buildSidebarNavGroups(opts: {
+export function buildPrimaryNavItems(opts: {
   propertiesEnabled: boolean;
-  propertiesLabel?: string;
   canManageTeam?: boolean;
   projectCount?: number;
   unreadNotificationsCount?: number;
-}): AppShellNavGroup[] {
+}): AppShellNavItem[] {
   const {
     propertiesEnabled,
-    propertiesLabel = 'Properties',
-    canManageTeam = true,
     projectCount,
     unreadNotificationsCount = 0,
   } = opts;
 
-  const businessItems: AppShellNavItem[] = [
+  return [
+    {
+      key: 'OVERVIEW',
+      legacyNavKey: 'OVERVIEW',
+      label: 'Overview',
+      description: 'Daily summary, business health, and priorities',
+      icon: LayoutDashboard,
+    },
     {
       key: 'CUSTOMERS',
       legacyNavKey: 'CUSTOMERS',
       label: 'Customers',
-      description: 'Customer directory, 360° profiles, and Relationship Spaces',
+      description: 'Customer directory, profiles, purchases, and follow-ups',
       icon: Users,
-    },
-    {
-      key: 'CUSTOMER_INTELLIGENCE',
-      legacyNavKey: 'INSIGHTS',
-      label: 'Customer Intelligence',
-      description: 'Actionable customer segments, retention trends, and targeted campaign launches',
-      icon: Compass,
     },
     ...(propertiesEnabled
       ? [
           {
             key: 'PROPERTIES' as WorkspaceSectionKey,
             legacyNavKey: 'PROPERTIES' as PrimaryNavKey,
-            label: propertiesLabel,
-            description: 'Unified property directory, projects & layouts, Plot Explorer, plot inventory, Excel import, matching, and analytics',
+            label: 'Projects',
+            description: 'Projects, properties, layouts, availability, and matching',
             icon: Building2,
             badge: typeof projectCount === 'number' && projectCount > 0 ? projectCount : null,
           },
         ]
       : []),
     {
-      key: 'PURCHASES',
-      legacyNavKey: 'CUSTOMERS',
-      label: 'Purchases',
-      description: 'Bookings, purchases, and customer-property assignments',
-      icon: ReceiptText,
+      key: 'COMMUNICATIONS',
+      legacyNavKey: 'COMMUNICATIONS',
+      label: 'Communications',
+      description: 'WhatsApp campaigns, customer updates, messages, and notifications',
+      icon: MessageSquare,
+      badge: unreadNotificationsCount > 0 ? unreadNotificationsCount : null,
+    },
+    {
+      key: 'INTELLIGENCE',
+      legacyNavKey: 'INSIGHTS',
+      label: 'Reports',
+      description: 'Sales reports, customer insights, data imports, and AI assistant',
+      icon: BarChart3,
+    },
+    {
+      key: 'SETTINGS',
+      legacyNavKey: 'SETTINGS',
+      label: 'Settings',
+      description: 'Company profile, WhatsApp & channels, branding, and team',
+      icon: Settings,
     },
   ];
+}
 
-  const relationshipItems: AppShellNavItem[] = [
+export function buildMoreToolsNavItems(opts: {
+  canManageTeam?: boolean;
+  unreadNotificationsCount?: number;
+}): AppShellNavItem[] {
+  const { canManageTeam = true, unreadNotificationsCount = 0 } = opts;
+  return [
     {
       key: 'CAMPAIGNS',
       legacyNavKey: 'CAMPAIGNS',
-      label: 'Campaigns',
-      description: 'Guided 10-step Campaign Wizard, studio, consent audiences, and delivery tracking',
+      label: 'Campaign Studio',
+      description: 'Plan and review targeted customer campaigns',
       icon: Megaphone,
     },
     {
-      key: 'COMMUNICATIONS',
-      legacyNavKey: 'COMMUNICATIONS',
-      label: 'Communication Center',
-      description: 'Shared inbox, delivery tracking, consents, and templates',
-      icon: MessageSquare,
+      key: 'PURCHASES',
+      legacyNavKey: 'CUSTOMERS',
+      label: 'Bookings & Purchases',
+      description: 'Customer bookings, purchases, and unit assignments',
+      icon: ReceiptText,
     },
     {
       key: 'RETENTION',
       legacyNavKey: 'CUSTOMERS',
       label: 'Follow-ups',
-      description: 'Follow-ups, site visits, segments, and customer retention',
+      description: 'Upcoming follow-ups, site visits, and reminders',
       icon: CalendarClock,
     },
     {
       key: 'NOTIFICATIONS',
       legacyNavKey: 'NOTIFICATIONS',
       label: 'Notifications',
-      description: 'Encrypted Web Push settings, alert categories, sound preferences, and notification history',
+      description: 'Team alerts, sound preferences, and alert history',
       icon: Bell,
       badge: unreadNotificationsCount > 0 ? unreadNotificationsCount : null,
     },
-  ];
-
-  const intelligenceItems: AppShellNavItem[] = [
     {
-      key: 'INTELLIGENCE',
+      key: 'CUSTOMER_INTELLIGENCE',
       legacyNavKey: 'INSIGHTS',
-      label: 'Analytics',
-      description: 'Executive dashboard, SVG trends, delivery funnels, opportunities, and exports',
-      icon: BarChart3,
+      label: 'Customer Insights',
+      description: 'Customer groups, retention trends, and engagement',
+      icon: Compass,
     },
     {
       key: 'INGESTION',
       legacyNavKey: 'DATA_HUB',
-      label: 'Data Hub',
-      description: 'Excel/CSV imports, column mapping, and record quality',
+      label: 'Import Data',
+      description: 'Import Excel or CSV files and clean duplicate records',
       icon: Database,
     },
     {
       key: 'AI_BI',
       legacyNavKey: 'ASK_AI',
-      label: 'AI Assistant',
-      description: 'Ask natural-language questions grounded in company records',
+      label: 'Ask Assistant',
+      description: 'Ask plain-English questions about your business data',
       icon: Sparkles,
     },
-  ];
-
-  const adminItems: AppShellNavItem[] = [
     {
       key: 'INTEGRATIONS',
       legacyNavKey: 'INTEGRATIONS',
-      label: 'Integrations',
-      description: 'Self-service WhatsApp, Email, SMS, and Telegram API key vault & live connection testing',
+      label: 'Connect Channels',
+      description: 'Connect WhatsApp, Email, SMS, and Telegram',
       icon: Plug,
     },
     {
       key: 'DOCUMENTATION',
       legacyNavKey: 'DOCUMENTATION',
-      label: 'Documentation',
-      description: 'Step-by-step setup guides for Meta WhatsApp, Resend, Brevo, SendGrid, SES, Twilio, MSG91 & Telegram',
+      label: 'Setup Guides',
+      description: 'Step-by-step setup guides for WhatsApp, Email, and SMS',
       icon: BookOpen,
     },
     ...(canManageTeam
@@ -198,53 +212,34 @@ export function buildSidebarNavGroups(opts: {
             key: 'TEAM' as WorkspaceSectionKey,
             legacyNavKey: 'SETTINGS' as PrimaryNavKey,
             label: 'Team & Permissions',
-            description: 'Members, invitations, and role-based access control',
+            description: 'Invite team members and manage access roles',
             icon: ShieldCheck,
           },
         ]
       : []),
-    {
-      key: 'SETTINGS',
-      legacyNavKey: 'SETTINGS',
-      label: 'Settings',
-      description: 'Company profile, onboarding wizard, branding, AI privacy, and activity logs',
-      icon: Settings,
-    },
   ];
+}
 
+export function buildSidebarNavGroups(opts: {
+  propertiesEnabled: boolean;
+  propertiesLabel?: string;
+  canManageTeam?: boolean;
+  projectCount?: number;
+  unreadNotificationsCount?: number;
+}): AppShellNavGroup[] {
   return [
     {
-      id: 'home',
-      label: 'Overview',
-      items: [
-        {
-          key: 'OVERVIEW',
-          legacyNavKey: 'OVERVIEW',
-          label: 'Overview',
-          description: 'Business health, today’s priorities, and quick actions',
-          icon: LayoutDashboard,
-        },
-      ],
+      id: 'primary',
+      label: 'Main Navigation',
+      items: buildPrimaryNavItems(opts),
     },
     {
-      id: 'business',
-      label: 'Business Management',
-      items: businessItems,
-    },
-    {
-      id: 'relationships',
-      label: 'Campaigns & Alerts',
-      items: relationshipItems,
-    },
-    {
-      id: 'intelligence',
-      label: 'Intelligence & Analytics',
-      items: intelligenceItems,
-    },
-    {
-      id: 'admin',
-      label: 'Integrations & Admin',
-      items: adminItems,
+      id: 'more',
+      label: 'More Tools',
+      items: buildMoreToolsNavItems({
+        canManageTeam: opts.canManageTeam,
+        unreadNotificationsCount: opts.unreadNotificationsCount,
+      }),
     },
   ];
 }
@@ -282,6 +277,7 @@ export const AppShell: React.FC<AppShellProps> = ({
     }
   });
   const [mobileOpen, setMobileOpen] = useState(false);
+  const [moreToolsOpen, setMoreToolsOpen] = useState<boolean>(false);
 
   const toggleCollapsed = () => {
     setCollapsed(prev => {
@@ -302,15 +298,22 @@ export const AppShell: React.FC<AppShellProps> = ({
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [mobileOpen]);
 
-  const navGroups = buildSidebarNavGroups({
+  const primaryItems = buildPrimaryNavItems({
     propertiesEnabled,
-    propertiesLabel,
     canManageTeam,
     projectCount,
     unreadNotificationsCount,
   });
+  const moreToolsItems = buildMoreToolsNavItems({
+    canManageTeam,
+    unreadNotificationsCount,
+  });
 
-  const isNavItemActive = (item: AppShellNavItem): boolean => {
+  const isMoreToolSectionActive = Boolean(
+    activeSection && moreToolsItems.some(item => item.key === activeSection)
+  );
+
+  const isNavItemActive = (item: AppShellNavItem, isPrimary = false): boolean => {
     if (activeSection) {
       if (item.key === activeSection) return true;
       if (
@@ -324,6 +327,12 @@ export const AppShell: React.FC<AppShellProps> = ({
       }
       if (item.key === 'INGESTION' && activeSection === 'QUALITY') return true;
       if (item.key === 'SETTINGS' && activeSection === 'AUDIT') return true;
+      if (isPrimary && !moreToolsOpen) {
+        if (item.key === 'CUSTOMERS' && (activeSection === 'PURCHASES' || activeSection === 'RETENTION')) return true;
+        if (item.key === 'COMMUNICATIONS' && (activeSection === 'CAMPAIGNS' || activeSection === 'NOTIFICATIONS')) return true;
+        if (item.key === 'INTELLIGENCE' && (activeSection === 'CUSTOMER_INTELLIGENCE' || activeSection === 'INGESTION' || activeSection === 'QUALITY' || activeSection === 'AI_BI')) return true;
+        if (item.key === 'SETTINGS' && (activeSection === 'INTEGRATIONS' || activeSection === 'DOCUMENTATION' || activeSection === 'TEAM')) return true;
+      }
       return false;
     }
     return Boolean(item.legacyNavKey && item.legacyNavKey === activeNav);
@@ -405,16 +414,14 @@ export const AppShell: React.FC<AppShellProps> = ({
     );
   };
 
-  const renderNavList = (isCompact: boolean) => (
-    <nav aria-label="Workspace Navigation" className="viyaan-nav-list">
-      {navGroups.map(group => (
-        <div key={group.id} className="viyaan-nav-group">
-          {!isCompact && group.id !== 'home' && (
-            <div className="viyaan-nav-group-label">{group.label}</div>
-          )}
-          {group.items.map(item => {
+  const renderNavList = (isCompact: boolean) => {
+    const expandedMore = moreToolsOpen || isMoreToolSectionActive;
+    return (
+      <nav aria-label="Workspace Navigation" className="viyaan-nav-list">
+        <div className="viyaan-nav-group">
+          {primaryItems.map(item => {
             const Icon = item.icon;
-            const isActive = isNavItemActive(item);
+            const isActive = isNavItemActive(item, true);
             return (
               <button
                 key={item.key}
@@ -439,9 +446,50 @@ export const AppShell: React.FC<AppShellProps> = ({
             );
           })}
         </div>
-      ))}
-    </nav>
-  );
+
+        {!isCompact && (
+          <div className="viyaan-nav-group" style={{ marginTop: '0.5rem', borderTop: '1px solid var(--border-subtle)', paddingTop: '0.55rem' }}>
+            <button
+              type="button"
+              onClick={() => setMoreToolsOpen(prev => !prev)}
+              aria-expanded={expandedMore}
+              className="viyaan-nav-item"
+              style={{ opacity: 0.85, fontSize: '0.8rem' }}
+            >
+              <span className="viyaan-nav-icon">
+                {expandedMore ? <ChevronDown size={15} /> : <ChevronRight size={15} />}
+              </span>
+              <span className="viyaan-nav-label">More Tools</span>
+            </button>
+            {expandedMore &&
+              moreToolsItems.map(item => {
+                const Icon = item.icon;
+                const isActive = isNavItemActive(item, false);
+                return (
+                  <button
+                    key={item.key}
+                    type="button"
+                    onClick={() => handleNavClick(item)}
+                    aria-current={isActive ? 'page' : undefined}
+                    title={item.description}
+                    className={`viyaan-nav-item ${isActive ? 'is-active' : ''}`}
+                    style={{ paddingLeft: '1.15rem', fontSize: '0.83rem' }}
+                  >
+                    <span className="viyaan-nav-icon">
+                      <Icon size={15} />
+                    </span>
+                    <span className="viyaan-nav-label">{item.label}</span>
+                    {item.badge !== null && item.badge !== undefined && (
+                      <span className="viyaan-nav-badge">{item.badge}</span>
+                    )}
+                  </button>
+                );
+              })}
+          </div>
+        )}
+      </nav>
+    );
+  };
 
   return (
     <div className={`viyaan-shell ${collapsed ? 'is-collapsed' : ''}`}>

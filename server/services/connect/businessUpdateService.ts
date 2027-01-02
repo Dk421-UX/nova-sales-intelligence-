@@ -5378,17 +5378,121 @@ export const businessUpdateService = {
     const bounded = Math.max(1, Math.min(100, limit));
     const all = await this.listUpdates(ctx, { limit: Math.min(200, bounded * 3) });
     const filtered = all.filter(u => u.updateSource === 'INSTANT_UPDATE' || u.category === 'CUSTOMER_UPDATE').slice(0, bounded);
-    const enriched = await Promise.all(
-      filtered.map(async u => {
-        try {
-          const an = await getUnifiedCampaignAnalytics(ctx, u.id);
-          return { ...u, analytics: an.funnel };
-        } catch {
-          return { ...u, analytics: null };
+    if (filtered.length === 0) return [];
+
+    // Batched single-query aggregation (eliminates N+1 per-update transactions & pool exhaustion)
+    const updateIds = filtered.map(u => u.id);
+    const statsByUpdate = new Map<
+      string,
+      {
+        targeted: number;
+        queued: number;
+        sent: number;
+        delivered: number;
+        opened: number;
+        acknowledged: number;
+        failed: number;
+        suppressed: number;
+      }
+    >();
+    const initStats = () => ({
+      targeted: 0,
+      queued: 0,
+      sent: 0,
+      delivered: 0,
+      opened: 0,
+      acknowledged: 0,
+      failed: 0,
+      suppressed: 0,
+    });
+
+    if (isPostgresEnabled()) {
+      await withPostgresTransaction({ readOnly: true, tenantContext: ctx }, async pg => {
+        const res = await pg.query<any>(
+          `SELECT
+             update_id,
+             COUNT(DISTINCT customer_id)::int AS targeted,
+             COUNT(*) FILTER (WHERE channel = 'PERSONAL_SPACE' AND delivery_status IN ('DELIVERED', 'SENT'))::int AS ps_delivered,
+             COUNT(*) FILTER (WHERE channel <> 'PERSONAL_SPACE' AND delivery_status IN ('CREATED', 'QUEUED', 'PROCESSING'))::int AS queued,
+             COUNT(*) FILTER (WHERE channel <> 'PERSONAL_SPACE' AND delivery_status IN ('ACCEPTED_BY_PUSH_SERVICE', 'SENT', 'DELIVERED'))::int AS sent,
+             COUNT(*) FILTER (WHERE delivery_status = 'DELIVERED')::int AS delivered,
+             COUNT(*) FILTER (WHERE delivery_status IN ('FAILED', 'EXPIRED'))::int AS failed,
+             COUNT(*) FILTER (WHERE delivery_status IN ('SUPPRESSED', 'CANCELLED'))::int AS suppressed,
+             COUNT(*) FILTER (WHERE opened_at IS NOT NULL OR viewed_at IS NOT NULL)::int AS opened,
+             COUNT(*) FILTER (WHERE acknowledged_at IS NOT NULL)::int AS acknowledged
+           FROM business_update_deliveries
+           WHERE organization_id = $1::uuid AND update_id = ANY($2::text[])
+           GROUP BY update_id`,
+          [ctx.organizationId, updateIds]
+        );
+        for (const r of res.rows) {
+          statsByUpdate.set(String(r.update_id), {
+            targeted: Number(r.targeted || 0),
+            queued: Number(r.queued || 0),
+            sent: Number(r.sent || 0),
+            delivered: Math.max(Number(r.ps_delivered || 0), Number(r.delivered || 0)),
+            opened: Number(r.opened || 0),
+            acknowledged: Number(r.acknowledged || 0),
+            failed: Number(r.failed || 0),
+            suppressed: Number(r.suppressed || 0),
+          });
         }
-      })
-    );
-    return enriched;
+      });
+    } else {
+      const db = getDb();
+      const ph = updateIds.map(() => '?').join(',');
+      const rows = db
+        .prepare(
+          `SELECT update_id, customer_id, channel, delivery_status, opened_at, viewed_at, acknowledged_at
+           FROM business_update_deliveries
+           WHERE organization_id = ? AND update_id IN (${ph})`
+        )
+        .all(ctx.organizationId, ...updateIds) as any[];
+      const customersByUpd = new Map<string, Set<string>>();
+      for (const r of rows) {
+        const uid = String(r.update_id);
+        let st = statsByUpdate.get(uid);
+        if (!st) {
+          st = initStats();
+          statsByUpdate.set(uid, st);
+        }
+        let cset = customersByUpd.get(uid);
+        if (!cset) {
+          cset = new Set();
+          customersByUpd.set(uid, cset);
+        }
+        cset.add(String(r.customer_id));
+        const ds = String(r.delivery_status || '');
+        if (r.channel !== 'PERSONAL_SPACE' && ['CREATED', 'QUEUED', 'PROCESSING'].includes(ds)) st.queued++;
+        if (r.channel !== 'PERSONAL_SPACE' && ['ACCEPTED_BY_PUSH_SERVICE', 'SENT', 'DELIVERED'].includes(ds)) st.sent++;
+        if (ds === 'DELIVERED') st.delivered++;
+        if (ds === 'FAILED' || ds === 'EXPIRED') st.failed++;
+        if (ds === 'SUPPRESSED' || ds === 'CANCELLED') st.suppressed++;
+        if (r.opened_at || r.viewed_at) st.opened++;
+        if (r.acknowledged_at) st.acknowledged++;
+      }
+      for (const [uid, cset] of customersByUpd.entries()) {
+        const st = statsByUpdate.get(uid);
+        if (st) st.targeted = cset.size;
+      }
+    }
+
+    return filtered.map(u => {
+      const st = statsByUpdate.get(u.id) || initStats();
+      return {
+        ...u,
+        analytics: {
+          targeted: st.targeted,
+          queued: st.queued,
+          sent: st.sent,
+          delivered: st.delivered,
+          opened: st.opened,
+          acknowledged: st.acknowledged,
+          failed: st.failed,
+          suppressed: st.suppressed,
+        },
+      };
+    });
   },
 
   async getUpdateWithDeliveries(ctx: ScopeContext, updateId: string) {

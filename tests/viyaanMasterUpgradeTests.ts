@@ -670,31 +670,22 @@ export async function runViyaanMasterUpgradeTests(assert: AssertFn) {
       'PostgreSQL migration 0041 enforces ENABLE + FORCE RLS with migration-0040 tenant mode and restricted role grants'
     );
 
-    const reAdminLabels = buildSidebarNavGroups({
+    const reAdminGroups = buildSidebarNavGroups({
       propertiesEnabled: true,
       canManageTeam: true,
       projectCount: 2,
       unreadNotificationsCount: 4,
-    }).flatMap(g => g.items.map(i => i.label));
-    const expectedAll10 = [
-      'Overview',
-      'Customers',
-      'Customer Intelligence',
-      'Properties',
-      'Campaigns',
-      'Analytics',
-      'Notifications',
-      'Integrations',
-      'Documentation',
-      'Settings',
-    ];
-    const preserved = ['Purchases', 'Communication Center', 'Follow-ups', 'Data Hub', 'AI Assistant', 'Team & Permissions'];
+    });
+    const primaryLabels = reAdminGroups[0].items.map(i => i.label);
+    const moreLabels = reAdminGroups[1].items.map(i => i.label);
+    const expectedPrimary6 = ['Overview', 'Customers', 'Projects', 'Communications', 'Reports', 'Settings'];
+    const preservedMore = ['Campaign Studio', 'Bookings & Purchases', 'Follow-ups', 'Notifications', 'Import Data', 'Ask Assistant', 'Connect Channels', 'Team & Permissions'];
     assert(
-      expectedAll10.every(l => reAdminLabels.includes(l)) &&
-        preserved.every(l => reAdminLabels.includes(l)) &&
-        !reAdminLabels.includes('Projects') &&
-        !reAdminLabels.includes('Plot Inventory'),
-      'Unified enterprise sidebar surfaces all 10 top-level destinations + preserved modules without fragmented Projects/Plot Inventory entries'
+      expectedPrimary6.every(l => primaryLabels.includes(l)) &&
+        primaryLabels.length === 6 &&
+        preservedMore.every(l => moreLabels.includes(l)) &&
+        !primaryLabels.includes('Plot Inventory'),
+      'Simplified 6-area primary sidebar surfaces Overview, Customers, Projects, Communications, Reports, Settings with preserved advanced tools in More Tools'
     );
 
     assert(

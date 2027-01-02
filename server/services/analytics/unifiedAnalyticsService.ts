@@ -35,48 +35,83 @@ function bucketMonth(iso?: string | null): string | null {
   return /^\d{4}-\d{2}$/.test(m) ? m : null;
 }
 
-export async function getUnifiedBusinessAnalytics(ctx: ScopeContext) {
+const ANALYTICS_CACHE_TTL_MS = 15_000;
+const ANALYTICS_CACHE_MAX_ENTRIES = 100;
+const analyticsReadCache = new Map<string, { expiresAt: number; payload: any }>();
+const analyticsInFlight = new Map<string, Promise<any>>();
+
+export function invalidateUnifiedAnalyticsCache(organizationId?: string): void {
+  if (!organizationId) {
+    analyticsReadCache.clear();
+    return;
+  }
+  const prefix = `${organizationId}:`;
+  for (const key of analyticsReadCache.keys()) {
+    if (key.startsWith(prefix)) analyticsReadCache.delete(key);
+  }
+}
+
+export async function getUnifiedBusinessAnalytics(ctx: ScopeContext, opts?: { forceRefresh?: boolean }) {
   assertStaffContext(ctx);
-  const generatedAt = new Date().toISOString();
 
   const canProjects = hasRequiredPermissions(ctx, ['org:read', 'projects:read']);
   const canProperties = hasRequiredPermissions(ctx, ['org:read', 'projects:read', 'properties:read']);
+  const cacheEnabled = process.env.NODE_ENV !== 'test' && !opts?.forceRefresh;
+  const cacheKey = `${ctx.organizationId}:${canProjects.allowed ? 1 : 0}:${canProperties.allowed ? 1 : 0}`;
 
-  // 1. Customer & Relationship data
-  const [customerAnalytics, retentionDash, snapshots, activities, pendingFollowups, qualityOv] = canProjects.allowed
-    ? await Promise.all([
-        customerRepository.getWorkspaceAnalytics(ctx),
-        retentionRepository.getRetentionDashboard(ctx),
-        retentionRepository.loadCustomerSnapshots(ctx),
-        retentionRepository.listActivities(ctx, { limit: 300 }),
-        retentionRepository.listFollowups(ctx, { status: 'PENDING', limit: 300 }),
-        qualityRepository.getQualityOverview(ctx),
-      ])
-    : [null, null, [], [], [], null];
+  if (cacheEnabled) {
+    const cached = analyticsReadCache.get(cacheKey);
+    if (cached && cached.expiresAt > Date.now()) {
+      return cached.payload;
+    }
+    const existing = analyticsInFlight.get(cacheKey);
+    if (existing) {
+      return existing;
+    }
+  }
 
-  // 2. Real-Estate & Inventory data
-  const [intelOv, rawProjProps, statusHistory, matchingRuns] = canProperties.allowed
-    ? await Promise.all([
-        intelligenceRepository.getIntelligenceOverview(ctx),
-        intelligenceRepository.loadProjectsAndProperties(ctx),
-        intelligenceRepository.listRecentStatusHistory(ctx, { limit: 100 }),
-        intelligenceRepository.listMatchingRuns(ctx, { limit: 100 }),
-      ])
-    : [null, null, [], []];
+  const compute = async () => {
+    const generatedAt = new Date().toISOString();
 
-  // 3. Campaign & Communication Execution data
-  const [studioOv, studioCampaigns, commOv, execAnalytics, executions] = await Promise.all([
-    canProjects.allowed ? campaignStudioRepository.getStudioOverview(ctx) : Promise.resolve(null),
-    canProjects.allowed ? campaignStudioRepository.listCampaigns(ctx, { limit: 100 }) : Promise.resolve([]),
-    communicationRepository.getOverview(ctx),
-    executionRepository.getExecutionAnalytics(ctx),
-    executionRepository.listExecutions(ctx, { limit: 100 }),
-  ]);
+    // Bounded concurrency waves avoid saturating PostgreSQL poolMax (10) with 16 simultaneous transactions
+    // 1. Customer & Relationship data
+    const [customerAnalytics, retentionDash, snapshots] = canProjects.allowed
+      ? await Promise.all([
+          customerRepository.getWorkspaceAnalytics(ctx),
+          retentionRepository.getRetentionDashboard(ctx),
+          retentionRepository.loadCustomerSnapshots(ctx),
+        ])
+      : [null, null, []];
 
-  // 4. Data Intelligence data
-  const dataObs = canProjects.allowed
-    ? await dataIntelligenceRepository.getObservabilitySummary(ctx)
-    : null;
+    const [activities, pendingFollowups, qualityOv] = canProjects.allowed
+      ? await Promise.all([
+          retentionRepository.listActivities(ctx, { limit: 300 }),
+          retentionRepository.listFollowups(ctx, { status: 'PENDING', limit: 300 }),
+          qualityRepository.getQualityOverview(ctx),
+        ])
+      : [[], [], null];
+
+    // 2. Real-Estate & Inventory data
+    const [intelOv, rawProjProps, statusHistory, matchingRuns] = canProperties.allowed
+      ? await Promise.all([
+          intelligenceRepository.getIntelligenceOverview(ctx),
+          intelligenceRepository.loadProjectsAndProperties(ctx),
+          intelligenceRepository.listRecentStatusHistory(ctx, { limit: 100 }),
+          intelligenceRepository.listMatchingRuns(ctx, { limit: 100 }),
+        ])
+      : [null, null, [], []];
+
+    // 3. Campaign & Communication Execution data
+    const [studioOv, studioCampaigns, commOv] = await Promise.all([
+      canProjects.allowed ? campaignStudioRepository.getStudioOverview(ctx) : Promise.resolve(null),
+      canProjects.allowed ? campaignStudioRepository.listCampaigns(ctx, { limit: 100 }) : Promise.resolve([]),
+      communicationRepository.getOverview(ctx),
+    ]);
+    const [execAnalytics, executions, dataObs] = await Promise.all([
+      executionRepository.getExecutionAnalytics(ctx),
+      executionRepository.listExecutions(ctx, { limit: 100 }),
+      canProjects.allowed ? dataIntelligenceRepository.getObservabilitySummary(ctx) : Promise.resolve(null),
+    ]);
 
   // --- Build Domain 1: Customer Analytics ---
   const nowMs = Date.now();
@@ -388,16 +423,36 @@ export async function getUnifiedBusinessAnalytics(ctx: ScopeContext) {
     };
   }
 
-  return {
-    generatedAt,
-    organizationId: ctx.organizationId,
-    honestMetricsPolicy:
-      'All metrics derive strictly from authorized organization records. Zero (0) indicates verified zero records; UNAVAILABLE indicates no source data or disabled/restricted scope.',
-    customerAnalytics: customerDomain,
-    realEstateAnalytics: realEstateDomain,
-    relationshipAnalytics: relationshipDomain,
-    campaignAnalytics: campaignDomain,
-    communicationAnalytics: communicationDomain,
-    dataIntelligenceAnalytics: dataIntelligenceDomain,
+    return {
+      generatedAt,
+      organizationId: ctx.organizationId,
+      honestMetricsPolicy:
+        'All metrics derive strictly from authorized organization records. Zero (0) indicates verified zero records; UNAVAILABLE indicates no source data or disabled/restricted scope.',
+      customerAnalytics: customerDomain,
+      realEstateAnalytics: realEstateDomain,
+      relationshipAnalytics: relationshipDomain,
+      campaignAnalytics: campaignDomain,
+      communicationAnalytics: communicationDomain,
+      dataIntelligenceAnalytics: dataIntelligenceDomain,
+    };
   };
+
+  if (!cacheEnabled) {
+    return compute();
+  }
+
+  const pending = compute()
+    .then(payload => {
+      if (analyticsReadCache.size >= ANALYTICS_CACHE_MAX_ENTRIES) {
+        const oldestKey = analyticsReadCache.keys().next().value;
+        if (oldestKey) analyticsReadCache.delete(oldestKey);
+      }
+      analyticsReadCache.set(cacheKey, { expiresAt: Date.now() + ANALYTICS_CACHE_TTL_MS, payload });
+      return payload;
+    })
+    .finally(() => {
+      analyticsInFlight.delete(cacheKey);
+    });
+  analyticsInFlight.set(cacheKey, pending);
+  return pending;
 }

@@ -1,6 +1,7 @@
 import React, { useEffect, useState } from 'react';
 import { Activity, Bell, CheckCircle2, MessageSquare, RefreshCw, Send, ShieldAlert } from 'lucide-react';
 import { api } from '../../services/api.ts';
+import { formatDeliveryStatusLabel } from '../../utils/businessLanguage.ts';
 
 interface UnifiedCommunicationDashboardProps {
   organizationId?: string;
@@ -94,10 +95,10 @@ export const UnifiedCommunicationDashboard: React.FC<UnifiedCommunicationDashboa
         <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '0.6rem' }}>
           <div>
             <h4 style={{ margin: 0, color: '#fff', fontSize: '1rem', display: 'inline-flex', alignItems: 'center', gap: '0.45rem' }}>
-              <Activity size={16} color="#38bdf8" /> Unified Communication &amp; Distribution Dashboard
+              <Activity size={16} color="#38bdf8" /> Message Delivery Overview
             </h4>
             <p style={{ margin: '0.2rem 0 0', fontSize: '0.78rem', color: 'var(--text-muted)' }}>
-              Five strictly separated surfaces — Relationship Space, Manual WhatsApp, OpenWA Gateway (Unofficial), Official Meta Cloud API, and Browser Push are never combined into one counter.
+              Each channel is tracked separately so customer portal updates, manual WhatsApp, OpenWA, Official WhatsApp, and browser alerts are never mixed together.
             </p>
           </div>
           <button type="button" className="btn btn-secondary btn-sm" disabled={loading} onClick={() => void loadDashboard()}>
@@ -197,7 +198,7 @@ export const UnifiedCommunicationDashboard: React.FC<UnifiedCommunicationDashboa
                           flexShrink: 0,
                         }}
                       >
-                        {u.deliveryState}
+                        {formatDeliveryStatusLabel(u.deliveryState)}
                       </span>
                     </div>
                   );
@@ -327,12 +328,12 @@ export const UnifiedCommunicationDashboard: React.FC<UnifiedCommunicationDashboa
               </span>
             </div>
             <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(120px, 1fr))', gap: '0.45rem' }}>
-              <MetricTile label="Active Devices (VAPID/FCM)" value={`${push?.vapidDevices ?? 0} / ${push?.fcmDevices ?? 0}`} color="#c4b5fd" />
-              <MetricTile label="Queued / Retrying" value={push?.pushQueuedOrRetrying ?? 0} color="#fbbf24" />
-              <MetricTile label="Accepted by Provider" value={push?.pushAcceptedByProvider ?? 0} color="#38bdf8" />
-              <MetricTile label="SW Display Confirmed" value={push?.displayConfirmed ?? 0} color="#34d399" />
-              <MetricTile label="SW Notification Clicked" value={push?.clicked ?? 0} color="#22c55e" />
-              <MetricTile label="Failed / Expired" value={push?.failedOrExpired ?? 0} color="#f87171" />
+              <MetricTile label="Active Devices" value={`${push?.activeSubscribedDevices ?? 0}`} color="#c4b5fd" />
+              <MetricTile label="Waiting" value={push?.pushQueuedOrRetrying ?? 0} color="#fbbf24" />
+              <MetricTile label="Sent to Device Service" value={push?.pushAcceptedByProvider ?? 0} color="#38bdf8" />
+              <MetricTile label="Shown on Device" value={push?.displayConfirmed ?? 0} color="#34d399" />
+              <MetricTile label="Opened by Customer" value={push?.clicked ?? 0} color="#22c55e" />
+              <MetricTile label="Message Failed" value={push?.failedOrExpired ?? 0} color="#f87171" />
             </div>
             <div style={{ fontSize: '0.7rem', color: '#94a3b8' }}>
               Accepted by push provider &ne; device display. OS Doze/focus settings govern final on-screen banner display.

@@ -28,6 +28,10 @@ export class LazyBoundary extends React.Component<
     };
   }
 
+  componentDidCatch(error: Error, info: React.ErrorInfo) {
+    console.error(`[LazyBoundary:${this.props.label || 'section'}] Render error:`, error, info.componentStack);
+  }
+
   componentDidUpdate(prevProps: { resetKey?: string }) {
     if (this.state.hasError && prevProps.resetKey !== this.props.resetKey) {
       this.setState({ hasError: false, errorMessage: null, isChunkError: false });
