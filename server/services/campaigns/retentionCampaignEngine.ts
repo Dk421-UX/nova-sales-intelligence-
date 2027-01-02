@@ -30,6 +30,134 @@ import { buildCustomerRelationshipUrl, isBackendServiceOrigin } from '../relatio
 import { isBlockedNotificationPathname } from '../communications/notificationDestinationPolicy.ts';
 import { relationshipSpaceService } from '../relationship/relationshipSpaceService.ts';
 import { isValidUuid, TenantDomainError } from '../tenant/types.ts';
+import type { SegmentCondition } from '../retention/lifecycleAndRetentionEngine.ts';
+
+function parseJsonSafe<T>(value: unknown, fallback: T): T {
+  if (value && typeof value === 'object') return value as T;
+  if (typeof value === 'string') {
+    try { return JSON.parse(value) as T; } catch {}
+  }
+  return fallback;
+}
+
+function buildSavedSegmentPredicate(
+  conditions: SegmentCondition[],
+  logicOperator: 'AND' | 'OR',
+  dialect: 'postgres' | 'sqlite',
+  firstParameterIndex = 1
+): { sql: string; params: unknown[] } {
+  const params: unknown[] = [];
+  const placeholder = () => dialect === 'postgres' ? `$${firstParameterIndex + params.length}` : '?';
+  const addParam = (value: unknown) => {
+    params.push(value);
+    return placeholder();
+  };
+  const contactMatch = `(
+    EXISTS (
+      SELECT 1 FROM customer_contacts cc
+      JOIN enquiries e ON e.organization_id = cc.organization_id
+       AND (e.customer_phone = cc.raw_value OR e.customer_phone = cc.normalized_value
+         OR e.customer_email = cc.raw_value OR e.customer_email = cc.normalized_value)
+      WHERE cc.organization_id = c.organization_id AND cc.customer_id = c.id
+    )
+  )`;
+  const purchaseExists = `EXISTS (SELECT 1 FROM customer_purchases cp WHERE cp.organization_id = c.organization_id AND cp.customer_id = c.id)`;
+  const enquiryExists = contactMatch;
+  const unresolvedEnquiryExists = contactMatch.replace(
+    'WHERE cc.organization_id = c.organization_id AND cc.customer_id = c.id',
+    `WHERE cc.organization_id = c.organization_id AND cc.customer_id = c.id AND e.status IN ('NEW', 'OPEN')`
+  );
+  const conditionSql: string[] = [];
+
+  for (const condition of Array.isArray(conditions) ? conditions : []) {
+    const field = String(condition?.field || '');
+    const operator = String(condition?.operator || 'eq');
+    const value = condition?.value;
+    const directField: Record<string, string> = {
+      lifecycle_stage: `COALESCE(c.lifecycle_stage, '')`,
+      city: `COALESCE(c.city, '')`,
+      customer_status: `COALESCE(c.customer_status, '')`,
+      verification_status: `COALESCE(c.verification_status, '')`,
+    };
+    if (directField[field]) {
+      const p = addParam(String(value ?? ''));
+      const lhs = `LOWER(${directField[field]})`;
+      const rhs = `LOWER(${p})`;
+      conditionSql.push(operator === 'neq' ? `${lhs} <> ${rhs}` : operator === 'contains' ? `${lhs} LIKE '%' || ${rhs} || '%'` : `${lhs} = ${rhs}`);
+      continue;
+    }
+    if (field === 'has_purchases' || field === 'has_enquiries' || field === 'unresolved_enquiry') {
+      const expression = field === 'has_purchases' ? purchaseExists : field === 'has_enquiries' ? enquiryExists : unresolvedEnquiryExists;
+      const negative = operator === 'is_false' || value === false;
+      conditionSql.push(negative ? `NOT ${expression}` : expression);
+      continue;
+    }
+    if (field === 'min_purchases') {
+      const p = addParam(Number(value ?? 1));
+      conditionSql.push(`(SELECT COUNT(*) FROM customer_purchases cp WHERE cp.organization_id = c.organization_id AND cp.customer_id = c.id) ${operator === 'lte' ? '<=' : '>='} ${p}`);
+      continue;
+    }
+    if (field === 'missing_contact') {
+      const phoneExists = `EXISTS (SELECT 1 FROM customer_contacts cc WHERE cc.organization_id = c.organization_id AND cc.customer_id = c.id AND UPPER(COALESCE(cc.contact_type, '')) LIKE '%PHONE%' AND TRIM(COALESCE(NULLIF(cc.normalized_value, ''), cc.raw_value, '')) <> '')`;
+      const emailExists = `EXISTS (SELECT 1 FROM customer_contacts cc WHERE cc.organization_id = c.organization_id AND cc.customer_id = c.id AND UPPER(COALESCE(cc.contact_type, '')) LIKE '%EMAIL%' AND TRIM(COALESCE(NULLIF(cc.normalized_value, ''), cc.raw_value, '')) <> '')`;
+      const missing = `(NOT ${phoneExists} OR NOT ${emailExists})`;
+      conditionSql.push(operator === 'is_false' || value === false ? `NOT ${missing}` : missing);
+      continue;
+    }
+    if (field === 'inactive_days_gt') {
+      const p = addParam(Number(value ?? 30));
+      const latestInteraction = dialect === 'postgres'
+        ? `GREATEST(
+            COALESCE(c.last_interaction_at, c.created_at),
+            COALESCE((SELECT MAX(COALESCE(ca.occurred_at, ca.created_at)) FROM customer_activities ca WHERE ca.organization_id = c.organization_id AND ca.customer_id = c.id), c.created_at),
+            COALESCE((SELECT MAX(COALESCE(cp.purchase_date::timestamptz, cp.created_at)) FROM customer_purchases cp WHERE cp.organization_id = c.organization_id AND cp.customer_id = c.id), c.created_at),
+            COALESCE((SELECT MAX(e.created_at) FROM enquiries e WHERE e.organization_id = c.organization_id AND EXISTS (SELECT 1 FROM customer_contacts cc WHERE cc.organization_id = c.organization_id AND cc.customer_id = c.id AND (e.customer_phone = cc.raw_value OR e.customer_phone = cc.normalized_value OR e.customer_email = cc.raw_value OR e.customer_email = cc.normalized_value))), c.created_at)
+          )`
+        : `MAX(
+            COALESCE(c.last_interaction_at, c.created_at),
+            COALESCE((SELECT MAX(COALESCE(ca.occurred_at, ca.created_at)) FROM customer_activities ca WHERE ca.organization_id = c.organization_id AND ca.customer_id = c.id), c.created_at),
+            COALESCE((SELECT MAX(COALESCE(cp.purchase_date, cp.created_at)) FROM customer_purchases cp WHERE cp.organization_id = c.organization_id AND cp.customer_id = c.id), c.created_at),
+            COALESCE((SELECT MAX(e.created_at) FROM enquiries e WHERE EXISTS (SELECT 1 FROM customer_contacts cc WHERE cc.organization_id = c.organization_id AND cc.customer_id = c.id AND (e.customer_phone = cc.raw_value OR e.customer_phone = cc.normalized_value OR e.customer_email = cc.raw_value OR e.customer_email = cc.normalized_value))), c.created_at)
+          )`;
+      const ageDays = dialect === 'postgres'
+        ? `FLOOR(EXTRACT(EPOCH FROM (NOW() - (${latestInteraction}))) / 86400)`
+        : `CAST((julianday('now') - julianday(${latestInteraction})) AS INTEGER)`;
+      conditionSql.push(`${ageDays} ${operator === 'lte' ? '<=' : '>='} ${p}`);
+      continue;
+    }
+    if (field === 'project_name') {
+      const p = addParam(String(value || '').trim().toLowerCase());
+      const comparator = operator === 'eq' ? `= ${p}` : `LIKE '%' || ${p} || '%'`;
+      const enquiryProjectMatch = `EXISTS (
+        SELECT 1 FROM customer_contacts cc
+        JOIN enquiries e ON e.organization_id = cc.organization_id
+         AND (e.customer_phone = cc.raw_value OR e.customer_phone = cc.normalized_value
+           OR e.customer_email = cc.raw_value OR e.customer_email = cc.normalized_value)
+        LEFT JOIN projects ep ON ep.organization_id = e.organization_id AND ep.id = e.project_id
+        WHERE cc.organization_id = c.organization_id AND cc.customer_id = c.id
+          AND LOWER(COALESCE(ep.name, e.project_id, '')) ${comparator}
+      )`;
+      const projectMatch = `(
+        EXISTS (
+          SELECT 1 FROM customer_purchases cp
+          LEFT JOIN projects p ON p.organization_id = cp.organization_id AND p.id = cp.project_id
+          WHERE cp.organization_id = c.organization_id AND cp.customer_id = c.id
+            AND LOWER(COALESCE(p.name, cp.project_name_raw, cp.project_id, '')) ${comparator}
+        )
+        OR ${enquiryProjectMatch}
+      )`;
+      conditionSql.push(operator === 'neq' ? `NOT ${projectMatch}` : projectMatch);
+      continue;
+    }
+    // Keep unsupported segment conditions fail-closed, matching the lifecycle evaluator.
+    conditionSql.push('1 = 0');
+  }
+
+  return {
+    sql: conditionSql.length > 0 ? `(${conditionSql.join(` ${logicOperator === 'OR' ? 'OR' : 'AND'} `)})` : '1 = 1',
+    params,
+  };
+}
 
 export type RetentionAudienceType =
   | 'INDIVIDUAL'
@@ -358,6 +486,20 @@ export async function resolveRetentionAudiencePg(
     ? Math.max(1, Math.min(500, Number(input.limit || 75)))
     : Math.max(1, Math.min(50000, Number(input.limit || 2000)));
   const activeClause = `COALESCE(c.customer_status, 'ACTIVE') NOT IN ('MERGED', 'DELETED') AND c.deleted_at IS NULL`;
+  let savedSegment: { conditions: SegmentCondition[]; logicOperator: 'AND' | 'OR' } | null = null;
+  if (input.audienceRule === 'SEGMENT') {
+    const segmentId = String(input.targetSegmentId || '').trim();
+    if (!segmentId) return [];
+    const segmentRes = await db.query<{ conditions: unknown; logic_operator: string }>(
+      `SELECT conditions, logic_operator FROM customer_segments WHERE organization_id = $1::uuid AND id = $2 LIMIT 1`,
+      [organizationId, segmentId]
+    );
+    if (!segmentRes.rows[0]) return [];
+    savedSegment = {
+      conditions: parseJsonSafe<SegmentCondition[]>(segmentRes.rows[0].conditions, []),
+      logicOperator: String(segmentRes.rows[0].logic_operator).toUpperCase() === 'OR' ? 'OR' : 'AND',
+    };
+  }
 
   // Keyset pagination path: true O(B) SQL for ALL_ELIGIBLE & SELECTED_CUSTOMERS,
   // supporting 10,000+ customer audiences with zero silent truncation and consistent frozen snapshot boundaries.
@@ -388,6 +530,47 @@ export async function resolveRetentionAudiencePg(
              ORDER BY c.id ASC LIMIT $4`,
             [organizationId, afterId, cutoff, limit]
           );
+      return r.rows;
+    }
+    if (input.audienceRule === 'SELECTED_CUSTOMERS') {
+      const ids = Array.from(new Set((input.targetCustomerIds || []).map(x => String(x || '').trim()).filter(Boolean)));
+      if (ids.length === 0) return [];
+      const excludedArr = Array.from(excludedSet);
+      const r = excludedArr.length > 0
+        ? await db.query<AudienceCustomerRow>(
+            `SELECT c.id, c.customer_name, c.city FROM customers c
+             WHERE c.organization_id = $1::uuid AND ${activeClause}
+               AND c.id > $2 AND c.created_at <= $3::timestamptz
+               AND c.id = ANY($4::text[]) AND NOT (c.id = ANY($5::text[]))
+             ORDER BY c.id ASC LIMIT $6`,
+            [organizationId, afterId, cutoff, ids, excludedArr, limit]
+          )
+        : await db.query<AudienceCustomerRow>(
+            `SELECT c.id, c.customer_name, c.city FROM customers c
+             WHERE c.organization_id = $1::uuid AND ${activeClause}
+               AND c.id > $2 AND c.created_at <= $3::timestamptz
+               AND c.id = ANY($4::text[])
+             ORDER BY c.id ASC LIMIT $5`,
+            [organizationId, afterId, cutoff, ids, limit]
+          );
+      return r.rows;
+    }
+    if (input.audienceRule === 'SEGMENT') {
+      const excludedArr = Array.from(excludedSet);
+      const exclusionClause = excludedArr.length > 0 ? ` AND NOT (c.id = ANY($4::text[]))` : '';
+      const predicateStart = 4 + (excludedArr.length > 0 ? 1 : 0);
+      const predicateWithCorrectStart = buildSavedSegmentPredicate(savedSegment?.conditions || [], savedSegment?.logicOperator || 'AND', 'postgres', predicateStart);
+      const params = [organizationId, afterId, cutoff, ...(excludedArr.length > 0 ? [excludedArr] : []), ...predicateWithCorrectStart.params, limit];
+      const limitPlaceholder = `$${params.length}`;
+      const r = await db.query<AudienceCustomerRow>(
+        `SELECT c.id, c.customer_name, c.city
+           FROM customers c
+          WHERE c.organization_id = $1::uuid AND ${activeClause}
+            AND c.id > $2 AND c.created_at <= $3::timestamptz${exclusionClause}
+            AND ${predicateWithCorrectStart.sql}
+          ORDER BY c.id ASC LIMIT ${limitPlaceholder}`,
+        params
+      );
       return r.rows;
     }
     const allMatching = await resolveRetentionAudiencePg(db, organizationId, {
@@ -448,24 +631,16 @@ export async function resolveRetentionAudiencePg(
       return r.rows;
     }
     case 'SEGMENT': {
-      const segId = String(input.targetSegmentId || '').trim();
-      if (!segId) return [];
-      try {
-        await db.query(`SAVEPOINT sp_seg_aud`);
-        const r = await db.query<AudienceCustomerRow>(
-          `SELECT DISTINCT c.id, c.customer_name, c.city
+      const predicate = buildSavedSegmentPredicate(savedSegment?.conditions || [], savedSegment?.logicOperator || 'AND', 'postgres', 2);
+      const params = [organizationId, ...predicate.params, limit];
+      return (await db.query<AudienceCustomerRow>(
+        `SELECT c.id, c.customer_name, c.city
            FROM customers c
-           JOIN customer_segment_memberships sm ON sm.organization_id = c.organization_id AND sm.customer_id = c.id
-           WHERE c.organization_id = $1::uuid AND sm.segment_id = $2 AND ${activeClause}
-           ORDER BY c.customer_name ASC LIMIT $3`,
-          [organizationId, segId, limit]
-        );
-        await db.query(`RELEASE SAVEPOINT sp_seg_aud`);
-        return r.rows;
-      } catch {
-        try { await db.query(`ROLLBACK TO SAVEPOINT sp_seg_aud`); } catch {}
-        return [];
-      }
+          WHERE c.organization_id = $1::uuid AND ${activeClause}
+            AND ${predicate.sql}
+          ORDER BY c.customer_name ASC LIMIT $${params.length}`,
+        params
+      )).rows;
     }
     case 'RECENTLY_ACTIVE': {
       const days = Math.max(1, Math.min(90, Number(input.activityWindowDays || 14)));
@@ -789,6 +964,19 @@ export function resolveRetentionAudienceSqlite(
     ? Math.max(1, Math.min(500, Number(input.limit || 75)))
     : Math.max(1, Math.min(50000, Number(input.limit || 2000)));
   const activeClause = `COALESCE(c.customer_status, 'ACTIVE') NOT IN ('MERGED', 'DELETED') AND c.deleted_at IS NULL`;
+  let savedSegment: { conditions: SegmentCondition[]; logicOperator: 'AND' | 'OR' } | null = null;
+  if (input.audienceRule === 'SEGMENT') {
+    const segmentId = String(input.targetSegmentId || '').trim();
+    if (!segmentId) return [];
+    const segmentRow = db
+      .prepare(`SELECT conditions, logic_operator FROM customer_segments WHERE organization_id = ? AND id = ? LIMIT 1`)
+      .get(organizationId, segmentId) as { conditions?: unknown; logic_operator?: string } | undefined;
+    if (!segmentRow) return [];
+    savedSegment = {
+      conditions: parseJsonSafe<SegmentCondition[]>(segmentRow.conditions, []),
+      logicOperator: String(segmentRow.logic_operator).toUpperCase() === 'OR' ? 'OR' : 'AND',
+    };
+  }
   const excludedSet = new Set(
     (input.excludeCustomerIds || []).map(x => String(x || '').trim()).filter(Boolean)
   );
@@ -834,6 +1022,50 @@ export function resolveRetentionAudienceSqlite(
         if (chunkRows.length < limit) break;
       }
       return collected;
+    }
+    if (input.audienceRule === 'SELECTED_CUSTOMERS') {
+      const ids = Array.from(new Set((input.targetCustomerIds || []).map(x => String(x || '').trim()).filter(Boolean)));
+      if (ids.length === 0) return [];
+      const placeholders = ids.map(() => '?').join(',');
+      const exclusionClause = excludedSet.size > 0
+        ? ` AND c.id NOT IN (${Array.from(excludedSet).map(() => '?').join(',')})`
+        : '';
+      return db
+        .prepare(
+          `SELECT c.id, c.customer_name, c.city FROM customers c
+           WHERE c.organization_id = ? AND ${activeClause}
+             AND c.id > ? AND c.created_at <= ?
+             AND c.id IN (${placeholders})${exclusionClause}
+           ORDER BY c.id ASC LIMIT ?`
+        )
+        .all(
+          organizationId,
+          afterId,
+          cutoff,
+          ...ids,
+          ...Array.from(excludedSet),
+          limit
+        ) as AudienceCustomerRow[];
+    }
+    if (input.audienceRule === 'SEGMENT') {
+      const exclusionClause = excludedSet.size > 0
+        ? ` AND c.id NOT IN (${Array.from(excludedSet).map(() => '?').join(',')})`
+        : '';
+      const predicate = buildSavedSegmentPredicate(savedSegment?.conditions || [], savedSegment?.logicOperator || 'AND', 'sqlite');
+      try {
+        return db
+          .prepare(
+            `SELECT DISTINCT c.id, c.customer_name, c.city
+             FROM customers c
+             WHERE c.organization_id = ? AND ${activeClause}
+               AND c.id > ? AND c.created_at <= ?${exclusionClause}
+               AND ${predicate.sql}
+             ORDER BY c.id ASC LIMIT ?`
+          )
+          .all(organizationId, afterId, cutoff, ...Array.from(excludedSet), ...predicate.params, limit) as AudienceCustomerRow[];
+      } catch {
+        return [];
+      }
     }
     const allMatching = resolveRetentionAudienceSqlite(organizationId, {
       ...input,
@@ -894,21 +1126,16 @@ export function resolveRetentionAudienceSqlite(
         .all(organizationId, ...ids, limit) as AudienceCustomerRow[];
     }
     case 'SEGMENT': {
-      const segId = String(input.targetSegmentId || '').trim();
-      if (!segId) return [];
-      try {
-        return db
-          .prepare(
-            `SELECT DISTINCT c.id, c.customer_name, c.city
-             FROM customers c
-             JOIN customer_segment_memberships sm ON sm.organization_id = c.organization_id AND sm.customer_id = c.id
-             WHERE c.organization_id = ? AND sm.segment_id = ? AND ${activeClause}
-             ORDER BY c.customer_name ASC LIMIT ?`
-          )
-          .all(organizationId, segId, limit) as AudienceCustomerRow[];
-      } catch {
-        return [];
-      }
+      const predicate = buildSavedSegmentPredicate(savedSegment?.conditions || [], savedSegment?.logicOperator || 'AND', 'sqlite');
+      return db
+        .prepare(
+          `SELECT DISTINCT c.id, c.customer_name, c.city
+           FROM customers c
+           WHERE c.organization_id = ? AND ${activeClause}
+             AND ${predicate.sql}
+           ORDER BY c.customer_name ASC LIMIT ?`
+        )
+        .all(organizationId, ...predicate.params, limit) as AudienceCustomerRow[];
     }
     case 'RECENTLY_ACTIVE': {
       const days = Math.max(1, Math.min(90, Number(input.activityWindowDays || 14)));

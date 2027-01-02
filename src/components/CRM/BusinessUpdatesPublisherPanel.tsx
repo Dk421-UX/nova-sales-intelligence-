@@ -899,6 +899,8 @@ export const BusinessUpdatesPublisherPanel: React.FC<BusinessUpdatesPublisherPan
             const displayStatus =
               u.status === 'PUBLISHED' && (materializationState === 'QUEUED' || materializationState === 'MATERIALIZING')
                 ? 'MAKING AVAILABLE'
+                : materializationState === 'PARTIALLY_COMPLETED'
+                  ? 'PARTIALLY COMPLETED'
                 : u.status;
             return (
             <div

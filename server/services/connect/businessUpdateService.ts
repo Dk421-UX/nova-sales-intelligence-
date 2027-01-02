@@ -2863,6 +2863,7 @@ export const businessUpdateService = {
       mode?: 'KEYSET';
       snapshotCutoffAt?: string;
       lastCustomerId?: string;
+      failedCustomerIds?: string[];
       recipientIds?: string[];
       excludeCustomerIds?: string[];
       targetBookingId?: string | null;
@@ -3201,6 +3202,10 @@ export const businessUpdateService = {
     }
 
     let personalSpaceDelivered = 0;
+    let recipientFailureCount = 0;
+    const failedCustomerIds = Array.isArray(existingSnap.failedCustomerIds)
+      ? existingSnap.failedCustomerIds.map(id => String(id)).filter(Boolean)
+      : [];
     let webPushQueued = 0;
     let whatsappQueued = 0;
     let emailQueued = 0;
@@ -3244,6 +3249,8 @@ export const businessUpdateService = {
     };
 
     for (const c of chunk) {
+      let personalSpacePersistedForRecipient = false;
+      try {
       const pCtx = chunkCtxMap.get(c.id) || {
         customerId: c.id,
         customerName: c.customer_name,
@@ -3308,6 +3315,7 @@ export const businessUpdateService = {
         outboxMessageId: null,
         errorMessage: null,
       });
+      personalSpacePersistedForRecipient = true;
       if (psInserted) {
         personalSpaceDelivered++;
         if (upd.recallPolicy && (upd.recallPolicy as any).enabled) {
@@ -3679,11 +3687,52 @@ export const businessUpdateService = {
             .run(`act_${crypto.randomUUID().slice(0, 12)}`, ctx.organizationId, c.id, `Published update: ${titleRendered}`, JSON.stringify({ updateId, category: upd.category }), `bupd_pub:${updateId}:${c.id}`, actor, now, now);
         }
       } catch {}
+      } catch (err: any) {
+        const message = err instanceof Error ? err.message.slice(0, 500) : 'Recipient materialization failed';
+        if (personalSpacePersistedForRecipient) {
+          // Personal Space is already durable. Isolate an optional push or external-channel
+          // failure so one provider problem cannot block the remaining audience.
+          console.error('[BusinessUpdate] External recipient delivery failed after Personal Space persistence', {
+            updateId,
+            organizationId: ctx.organizationId,
+            customerId: c.id,
+            message,
+          });
+        } else {
+          recipientFailureCount++;
+          if (!failedCustomerIds.includes(c.id)) failedCustomerIds.push(c.id);
+          try {
+            await writeDelivery({
+              id: `bdel_${crypto.randomUUID().slice(0, 12)}`,
+              customerId: c.id,
+              renderedTitle: String(upd.title || 'Customer update').slice(0, 500),
+              renderedBody: String(upd.message || '').slice(0, 4000),
+              spaceUrl: null,
+              channel: 'PERSONAL_SPACE',
+              status: 'FAILED',
+              outboxMessageId: null,
+              errorMessage: message,
+            });
+          } catch (recordErr: any) {
+            console.error('[BusinessUpdate] Unable to persist recipient materialization failure', {
+              updateId,
+              organizationId: ctx.organizationId,
+              customerId: c.id,
+              message: recordErr instanceof Error ? recordErr.message.slice(0, 500) : 'failure record write failed',
+            });
+          }
+          console.error('[BusinessUpdate] Recipient materialization failed', {
+            updateId,
+            organizationId: ctx.organizationId,
+            customerId: c.id,
+            message,
+          });
+        }
+      }
     }
 
     const nextCursor = cursor + chunk.length;
     const completed = !hasMore;
-    const nextMatStatus = completed ? 'COMPLETED' : 'MATERIALIZING';
     const nextLastId = chunk[chunk.length - 1]?.id || lastCustomerId;
     const preservedTotal = completed
       ? nextCursor
@@ -3699,39 +3748,90 @@ export const businessUpdateService = {
       totalMatched: preservedTotal,
       eligibleCustomers: preservedTotal,
       excludedCustomers: Number(existingSnap.excludedCustomers || 0) + suppressedCount,
+      failedCustomerIds: failedCustomerIds.slice(0, 5000),
+      failedRecipientCount: failedCustomerIds.length,
       frozenAt: snapshotCutoffAt,
     });
 
+    const nextMatStatus = completed
+      ? (recipientFailureCount > 0 || failedCustomerIds.length > 0 ? 'PARTIALLY_COMPLETED' : 'COMPLETED')
+      : 'MATERIALIZING';
+
     if (usePg) {
-      await withPostgresTransaction({ tenantContext: ctx }, async pg => {
-        await pg.query(
+      const progressUpdated = await withPostgresTransaction({ tenantContext: ctx }, async pg => {
+        const progress = await pg.query(
           `UPDATE business_updates
            SET audience_snapshot_json = $1::jsonb,
                materialization_cursor = $2,
                materialization_total = $3,
                materialization_status = CASE WHEN status IN ('PAUSED', 'CANCELLED', 'ARCHIVED') THEN materialization_status ELSE $4 END,
-               scheduled_claimed_at = NULL,
+               scheduled_claimed_at = CASE WHEN $8::boolean THEN NULL ELSE scheduled_claimed_at END,
                updated_at = $5::timestamptz
-           WHERE organization_id = $6::uuid AND id = $7`,
-          [updatedSnapJson, nextCursor, preservedTotal, nextMatStatus, now, ctx.organizationId, updateId]
+           WHERE organization_id = $6::uuid AND id = $7 AND COALESCE(materialization_cursor, 0) = $9
+           RETURNING id`,
+          [updatedSnapJson, nextCursor, preservedTotal, nextMatStatus, now, ctx.organizationId, updateId, completed, cursor]
         );
+        return (progress.rowCount || 0) > 0;
       });
+      if (!progressUpdated) {
+        const current = await withPostgresTransaction({ readOnly: true, tenantContext: ctx }, async pg => {
+          const res = await pg.query(`SELECT materialization_cursor, materialization_total, materialization_status FROM business_updates WHERE organization_id = $1::uuid AND id = $2`, [ctx.organizationId, updateId]);
+          return res.rows[0] || null;
+        });
+        return {
+          processedInBatch: 0,
+          cursor: Number(current?.materialization_cursor || 0),
+          total: Number(current?.materialization_total || 0),
+          completed: String(current?.materialization_status || '').toUpperCase() === 'COMPLETED',
+          abortedReason: 'CONCURRENT_PROGRESS',
+          personalSpaceDelivered: 0,
+          webPushQueued: 0,
+          whatsappQueued: 0,
+          emailQueued: 0,
+          smsQueued: 0,
+          telegramQueued: 0,
+          suppressedCount: 0,
+        };
+      }
     } else {
-      db!.prepare(
+      const progress = db!.prepare(
         `UPDATE business_updates
          SET audience_snapshot_json = ?,
              materialization_cursor = ?,
              materialization_total = ?,
              materialization_status = CASE WHEN status IN ('PAUSED', 'CANCELLED', 'ARCHIVED') THEN materialization_status ELSE ? END,
-             scheduled_claimed_at = NULL,
+             scheduled_claimed_at = CASE WHEN ? THEN NULL ELSE scheduled_claimed_at END,
              updated_at = ?
-         WHERE organization_id = ? AND id = ?`
-      ).run(updatedSnapJson, nextCursor, preservedTotal, nextMatStatus, now, ctx.organizationId, updateId);
+         WHERE organization_id = ? AND id = ? AND COALESCE(materialization_cursor, 0) = ?`
+      ).run(updatedSnapJson, nextCursor, preservedTotal, nextMatStatus, completed ? 1 : 0, now, ctx.organizationId, updateId, cursor);
+      if (progress.changes === 0) {
+        const current = db!.prepare(`SELECT materialization_cursor, materialization_total, materialization_status FROM business_updates WHERE organization_id = ? AND id = ?`).get(ctx.organizationId, updateId) as any;
+        return {
+          processedInBatch: 0,
+          cursor: Number(current?.materialization_cursor || 0),
+          total: Number(current?.materialization_total || 0),
+          completed: String(current?.materialization_status || '').toUpperCase() === 'COMPLETED',
+          abortedReason: 'CONCURRENT_PROGRESS',
+          personalSpaceDelivered: 0,
+          webPushQueued: 0,
+          whatsappQueued: 0,
+          emailQueued: 0,
+          smsQueued: 0,
+          telegramQueued: 0,
+          suppressedCount: 0,
+        };
+      }
     }
 
     // Trigger one clean, coalesced worker drain now that the chunk's outbox records are committed
     if (webPushQueued + whatsappQueued + emailQueued + smsQueued + telegramQueued > 0 || !completed) {
-      import('../../workers/commWorker.ts').then(m => m.triggerInProcessCommWorkerDrain()).catch(() => {});
+      import('../../workers/commWorker.ts')
+        .then(m => m.triggerInProcessCommWorkerDrain())
+        .catch(err => console.error('[BusinessUpdate] Unable to trigger post-materialization worker drain', {
+          updateId,
+          organizationId: ctx.organizationId,
+          message: err instanceof Error ? err.message : 'unknown worker trigger error',
+        }));
     }
 
     // L1: Emit idempotent staff completion alert when all keyset pages are materialized
@@ -3898,10 +3998,11 @@ export const businessUpdateService = {
   async retryFailedDeliveries(
     ctx: ScopeContext,
     updateId: string
-  ): Promise<{ updateId: string; requeuedCount: number; skippedAlreadyDelivered: number }> {
+  ): Promise<{ updateId: string; requeuedCount: number; skippedAlreadyDelivered: number; recoveredPersonalSpaceCount: number }> {
     assertStaffContext(ctx);
     const now = new Date().toISOString();
     let requeuedCount = 0;
+    let recoveredPersonalSpaceCount = 0;
 
     if (isPostgresEnabled()) {
       requeuedCount = await withPostgresTransaction({ tenantContext: ctx }, async pg => {
@@ -3933,6 +4034,17 @@ export const businessUpdateService = {
               AND status = 'FAILED'`,
           [now, ctx.organizationId, updateId]
         );
+        const personalRes = await pg.query(
+          `UPDATE business_update_deliveries
+              SET delivery_status = 'DELIVERED',
+                  error_message = NULL,
+                  updated_at = $1::timestamptz
+            WHERE organization_id = $2::uuid
+              AND update_id = $3
+              AND channel = 'PERSONAL_SPACE'
+              AND delivery_status = 'FAILED'`,
+          [now, ctx.organizationId, updateId]
+        );
         await pg.query(
           `UPDATE business_update_deliveries
               SET delivery_status = 'QUEUED',
@@ -3940,9 +4052,11 @@ export const businessUpdateService = {
                   updated_at = $1::timestamptz
             WHERE organization_id = $2::uuid
               AND update_id = $3
+              AND channel <> 'PERSONAL_SPACE'
               AND delivery_status = 'FAILED'`,
           [now, ctx.organizationId, updateId]
         );
+        recoveredPersonalSpaceCount = personalRes.rowCount || 0;
         return obRes.rowCount || 0;
       });
     } else {
@@ -3975,6 +4089,16 @@ export const businessUpdateService = {
               AND status = 'FAILED'`
         )
         .run(now, ctx.organizationId, updateId);
+      const personalInfo = db.prepare(
+        `UPDATE business_update_deliveries
+            SET delivery_status = 'DELIVERED',
+                error_message = NULL,
+                updated_at = ?
+          WHERE organization_id = ?
+            AND update_id = ?
+            AND channel = 'PERSONAL_SPACE'
+            AND delivery_status = 'FAILED'`
+      ).run(now, ctx.organizationId, updateId);
       db.prepare(
         `UPDATE business_update_deliveries
             SET delivery_status = 'QUEUED',
@@ -3982,15 +4106,23 @@ export const businessUpdateService = {
                 updated_at = ?
           WHERE organization_id = ?
             AND update_id = ?
+            AND channel <> 'PERSONAL_SPACE'
             AND delivery_status = 'FAILED'`
       ).run(now, ctx.organizationId, updateId);
+      recoveredPersonalSpaceCount = personalInfo.changes;
       requeuedCount = info.changes;
     }
 
     if (requeuedCount > 0) {
-      import('../../workers/commWorker.ts').then(m => m.triggerInProcessCommWorkerDrain()).catch(() => {});
+      import('../../workers/commWorker.ts')
+        .then(m => m.triggerInProcessCommWorkerDrain())
+        .catch(err => console.error('[BusinessUpdate] Unable to trigger retry worker drain', {
+          updateId,
+          organizationId: ctx.organizationId,
+          message: err instanceof Error ? err.message : 'unknown worker trigger error',
+        }));
     }
-    return { updateId, requeuedCount, skippedAlreadyDelivered: 0 };
+    return { updateId, requeuedCount: requeuedCount + recoveredPersonalSpaceCount, skippedAlreadyDelivered: 0, recoveredPersonalSpaceCount };
   },
 
   /**
@@ -4726,7 +4858,10 @@ export const businessUpdateService = {
       deliveryId: created.id,
       updateId: created.id,
       updateSource: 'INSTANT_UPDATE',
-      status: queued.update?.status || 'PUBLISHED',
+      // The business update is stored as PUBLISHED for customer-feed visibility, but
+      // the operation is still in progress until the durable Personal Space rows are
+      // materialized. Keep the API response truthful during that window.
+      status: queued.materializationStatus === 'COMPLETED' ? (queued.update?.status || 'PUBLISHED') : 'PUBLISHING',
       materializationStatus: queued.materializationStatus || 'QUEUED',
       recipientsSelected,
       webPushQueued: typeof (queued as any).webPushQueued === 'number' ? (queued as any).webPushQueued : undefined,
@@ -4813,7 +4948,8 @@ export const businessUpdateService = {
       ? Math.max(0, totalCustomersSelected - Number(detail.update.materializationCursor || 0))
       : 0;
     const stillSending = stillSendingOutbox + unmaterializedEstimate;
-    const failed = Number(fn.failed || 0) + Number(fn.expired || 0);
+    const personalSpaceFailures = Number((detail as any).personalSpaceFailureCount || 0);
+    const failed = Number(fn.failed || 0) + Number(fn.expired || 0) + personalSpaceFailures;
     const customersWithoutNotificationsEnabled = Number(fn.withoutActivePush || 0);
     const pushOutboxTotal = successfullyAccepted + stillSendingOutbox + failed;
     const customersEligibleForPush = isMaterializing
@@ -4851,6 +4987,11 @@ export const businessUpdateService = {
       simpleStatusLabel = 'Sending';
       simpleStatusDescription =
         'Sending notifications in the background. You can leave this page safely — delivery continues automatically.';
+    } else if (personalSpaceFailures > 0 && successfullyAccepted === 0) {
+      simpleStatus = 'COULD_NOT_SEND';
+      simpleStatusLabel = 'Could not send';
+      simpleStatusDescription =
+        'Some customer updates could not be saved to Relationship Space. Retry the failed recipients to continue safely.';
     } else if (failed > 0 && successfullyAccepted === 0) {
       simpleStatus = 'COULD_NOT_SEND';
       simpleStatusLabel = 'Could not send';
@@ -5035,7 +5176,7 @@ export const businessUpdateService = {
       },
       plainLanguageFailures: Array.from(groupedFailures.values()),
       recipientDetails,
-      canRetryFailed: Number(fn.failed || 0) > 0,
+      canRetryFailed: Number(fn.failed || 0) > 0 || personalSpaceFailures > 0,
     };
 
     if (opts?.includeAdminDiagnostics) {
@@ -5098,6 +5239,15 @@ export const businessUpdateService = {
           `SELECT * FROM business_update_deliveries WHERE organization_id = $1::uuid AND update_id = $2 ORDER BY created_at DESC LIMIT 200`,
           [ctx.organizationId, updateId]
         );
+        const personalFailureRes = await pg.query(
+          `SELECT COUNT(*)::int AS count
+             FROM business_update_deliveries
+            WHERE organization_id = $1::uuid
+              AND update_id = $2
+              AND channel = 'PERSONAL_SPACE'
+              AND delivery_status = 'FAILED'`,
+          [ctx.organizationId, updateId]
+        );
         const deliverySummary: Record<string, number> = {};
         for (const d of dRes.rows) {
           const st = String(d.delivery_status || 'UNKNOWN');
@@ -5107,6 +5257,7 @@ export const businessUpdateService = {
           update: mapUpdateRow(rRes.rows[0]),
           deliverySummary,
           deliveries: dRes.rows.map(mapDeliveryRow),
+          personalSpaceFailureCount: Number(personalFailureRes.rows[0]?.count || 0),
         };
       });
     }
@@ -5120,6 +5271,16 @@ export const businessUpdateService = {
         `SELECT * FROM business_update_deliveries WHERE organization_id = ? AND update_id = ? ORDER BY created_at DESC LIMIT 200`
       )
       .all(ctx.organizationId, updateId) as any[];
+    const personalFailureRow = db
+      .prepare(
+        `SELECT COUNT(*) AS count
+           FROM business_update_deliveries
+          WHERE organization_id = ?
+            AND update_id = ?
+            AND channel = 'PERSONAL_SPACE'
+            AND delivery_status = 'FAILED'`
+      )
+      .get(ctx.organizationId, updateId) as { count?: number } | undefined;
     const deliverySummary: Record<string, number> = {};
     for (const d of delRows) {
       const st = String(d.delivery_status || 'UNKNOWN');
@@ -5129,6 +5290,7 @@ export const businessUpdateService = {
       update: mapUpdateRow(row),
       deliverySummary,
       deliveries: delRows.map(mapDeliveryRow),
+      personalSpaceFailureCount: Number(personalFailureRow?.count || 0),
     };
   },
 };

@@ -1284,7 +1284,7 @@ export async function runPhase7DataManagementAndPushTests(assert: (cond: boolean
       instModalSrc.includes('Optional image') &&
       instModalSrc.includes('Select audience') &&
       instModalSrc.includes('PUBLISH UPDATE') &&
-      instModalSrc.includes('Your update has been published.') &&
+      instModalSrc.includes('Your update is available to customers') &&
       instModalSrc.includes('Total customers selected') &&
       instModalSrc.includes('Customers eligible for push') &&
       instModalSrc.includes('Successfully accepted') &&

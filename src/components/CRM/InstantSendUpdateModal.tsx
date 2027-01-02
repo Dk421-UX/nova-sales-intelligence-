@@ -156,6 +156,9 @@ function mapHistoryItemSimpleLabel(item: any): {
   if (mat === 'QUEUED' || mat === 'MATERIALIZING') {
     return { label: 'Publishing', color: '#7dd3fc', bg: 'rgba(56,189,248,0.16)' };
   }
+  if (mat === 'PARTIALLY_COMPLETED') {
+    return { label: 'Partially completed', color: '#fdba74', bg: 'rgba(249,115,22,0.18)' };
+  }
   if (fn && Number(fn.queued || 0) > 0) {
     return { label: 'Sending', color: '#fcd34d', bg: 'rgba(251,191,36,0.16)' };
   }
