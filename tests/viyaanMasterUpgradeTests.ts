@@ -6189,9 +6189,9 @@ export async function runViyaanMasterUpgradeTests(assert: AssertFn) {
     assert(
       diagGrantedUnsub.setupStatus === 'SUBSCRIPTION_REQUIRED' &&
         diagGrantedUnsub.serviceWorkerStatus === 'SERVICE_WORKER_READY' &&
-        viewGrantedUnsub.mode === 'INVITATION' &&
+        viewGrantedUnsub.mode === 'SUBSCRIPTION_REPAIR' &&
         viewGrantedUnsub.showEnableButton === true,
-      'Stage 2.2: Granted permission without local subscription stays in INVITATION with SUBSCRIPTION_REQUIRED and SERVICE_WORKER_READY'
+      'Stage 2.2: Granted permission without local subscription routes to SUBSCRIPTION_REPAIR (never repeats INVITATION) with SUBSCRIPTION_REQUIRED and SERVICE_WORKER_READY'
     );
 
     // 3. Permission denied -> DENIED_RECOVERY with tailored Android Chrome, Windows Chrome & Edge steps, never shows Enable button

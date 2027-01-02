@@ -220,6 +220,7 @@ export interface RelationshipUpdateDto {
   attachmentUrl?: string | null;
   attachmentName?: string | null;
   isPublishedUpdate?: boolean;
+  deliveryStatus?: string;
   openedAt?: string | null;
   viewedAt?: string | null;
   acknowledgedAt?: string | null;

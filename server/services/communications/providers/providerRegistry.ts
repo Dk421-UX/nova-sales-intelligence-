@@ -6,6 +6,7 @@ import {
   MockCommunicationProvider,
   TelegramBotProvider,
 } from './adapters.ts';
+import { OpenWAGatewayCommunicationAdapter } from './openwaGatewayService.ts';
 import {
   CommunicationProvider,
   DecryptedProviderRuntimeConfig,
@@ -15,6 +16,7 @@ import {
 
 const PROVIDERS: Record<ProviderName, CommunicationProvider> = {
   meta_whatsapp: new MetaWhatsAppProvider(),
+  openwa_gateway: new OpenWAGatewayCommunicationAdapter(),
   configurable_email: new ConfigurableEmailProvider(),
   india_dlt_sms: new IndiaDltSmsProvider(),
   telegram_bot: new TelegramBotProvider(),
@@ -26,6 +28,7 @@ const PROVIDERS: Record<ProviderName, CommunicationProvider> = {
 
 export const SUPPORTED_EXECUTION_CHANNELS: readonly ExecutionChannelType[] = [
   'WHATSAPP_OFFICIAL',
+  'WHATSAPP_OPENWA',
   'EMAIL_SMTP',
   'SMS_DLT',
   'TELEGRAM_BOT',

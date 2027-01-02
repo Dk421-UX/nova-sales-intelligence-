@@ -1885,6 +1885,34 @@ export const executionRepository = {
         )
         .get(hints.providerMessageId, providerName);
       if (r2) return decryptProviderRow(r2);
+
+      // Durable outbox match by provider_message_id
+      try {
+        const r3 = db
+          .prepare(
+            `SELECT pc.*
+             FROM comm_outbox_messages m
+             JOIN comm_provider_configs pc ON pc.organization_id = m.organization_id AND pc.provider_name = ?
+             WHERE m.provider_message_id = ?
+             LIMIT 1`
+          )
+          .get(providerName, hints.providerMessageId);
+        if (r3) return decryptProviderRow(r3);
+      } catch {}
+
+      // Distribution item match by provider_message_id
+      try {
+        const r4 = db
+          .prepare(
+            `SELECT pc.*
+             FROM comm_distribution_items di
+             JOIN comm_provider_configs pc ON pc.organization_id = di.organization_id AND pc.provider_name = ?
+             WHERE di.provider_message_id = ?
+             LIMIT 1`
+          )
+          .get(providerName, hints.providerMessageId);
+        if (r4) return decryptProviderRow(r4);
+      } catch {}
     }
     return null;
   },
@@ -1976,8 +2004,10 @@ export const executionRepository = {
 
         const contactForSuppress = item?.recipient_contact || ev.recipientHint;
         if (ev.suppressRecipient && contactForSuppress) {
+          // Universal WhatsApp opt-out: suppress under WHATSAPP_OFFICIAL so opting out blocks ALL WhatsApp providers
+          const suppressChannel = ev.channelType === 'WHATSAPP_OPENWA' ? 'WHATSAPP_OFFICIAL' : ev.channelType;
           await this.addSuppression(ctx, {
-            channelType: ev.channelType,
+            channelType: suppressChannel,
             contact: contactForSuppress,
             customerId: item?.customer_id || null,
             reason: ev.suppressionReason || 'OPT_OUT',
@@ -1986,7 +2016,7 @@ export const executionRepository = {
           });
           if (item?.customer_id) {
             await communicationRepository.setCustomerConsent(ctx, item.customer_id, {
-              channelType: ev.channelType as any,
+              channelType: suppressChannel as any,
               consentStatus: 'OPTED_OUT',
               consentSource: `WEBHOOK_${ev.normalizedStatus}`,
               consentNotes: `Automatically opted out after ${ev.normalizedStatus} webhook event.`,
@@ -2082,8 +2112,10 @@ export const executionRepository = {
         }
 
         if (ev.isOptOutCommand) {
+          // Universal WhatsApp opt-out: suppress under WHATSAPP_OFFICIAL so opting out on OpenWA blocks Meta & vice versa
+          const suppressChannel = ev.channelType === 'WHATSAPP_OPENWA' ? 'WHATSAPP_OFFICIAL' : ev.channelType;
           await this.addSuppression(ctx, {
-            channelType: ev.channelType,
+            channelType: suppressChannel,
             contact: ev.senderContact,
             customerId: matchedCustId,
             reason: 'OPT_OUT',
@@ -2092,7 +2124,7 @@ export const executionRepository = {
           });
           if (matchedCustId) {
             await communicationRepository.setCustomerConsent(ctx, matchedCustId, {
-              channelType: ev.channelType as any,
+              channelType: suppressChannel as any,
               consentStatus: 'OPTED_OUT',
               consentSource: `INBOUND_${ev.optOutKeyword || 'STOP'}`,
               consentNotes: `Automatic opt-out processed from inbound message ${ev.providerMessageId}.`,
@@ -2101,7 +2133,7 @@ export const executionRepository = {
           await recordExecAudit(ctx, {
             entityId: matchedCustId || inId,
             action: 'COMM_INBOUND_OPT_OUT_PROCESSED',
-            newValues: { channelType: ev.channelType, keyword: ev.optOutKeyword || 'STOP', resolvedCustomer: Boolean(matchedCustId) },
+            newValues: { channelType: suppressChannel, originChannel: ev.channelType, keyword: ev.optOutKeyword || 'STOP', resolvedCustomer: Boolean(matchedCustId) },
           });
           optOutsProcessed++;
         }

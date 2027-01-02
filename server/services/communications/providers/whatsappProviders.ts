@@ -13,11 +13,16 @@ import { isPostgresEnabled } from '../../../db/postgres/pool.ts';
 import { assertStaffContext, runScopedRead, ScopeContext } from '../../../repositories/types.ts';
 import { assertSsrfSafeOutboundUrl, validateOutboundUrlSyntax } from '../../../utils/ssrfGuard.ts';
 import { MetaWhatsAppProvider } from './adapters.ts';
+import {
+  checkOpenWAGatewayHealth,
+  OPENWA_EXPERIMENTAL_DISCLAIMER,
+  OpenWAGatewayCommunicationAdapter,
+} from './openwaGatewayService.ts';
 import { DecryptedProviderRuntimeConfig, NormalizedWebhookEvent, SubmitMessageResponse } from './types.ts';
 
-export type WhatsAppProviderId = 'meta_whatsapp_cloud' | 'approved_third_party_bsp' | 'manual_delivery';
+export type WhatsAppProviderId = 'meta_whatsapp_cloud' | 'openwa_gateway' | 'approved_third_party_bsp' | 'manual_delivery';
 export type WhatsAppDeliveryMode = 'AUTOMATED_PROVIDER' | 'MANUAL_ASSISTED';
-export type WhatsAppOperationalMode = 'OFFICIAL_CLOUD_API' | 'APPROVED_BSP' | 'MANUAL_DELIVERY';
+export type WhatsAppOperationalMode = 'OFFICIAL_CLOUD_API' | 'OPENWA_GATEWAY' | 'APPROVED_BSP' | 'MANUAL_DELIVERY';
 
 export interface WhatsAppSendRequest {
   organizationId: string;
@@ -58,6 +63,31 @@ export interface WhatsAppProviderCapabilities {
   notes: string;
 }
 
+export interface WhatsAppPrepareManualResult {
+  valid: boolean;
+  normalizedPhone: string | null;
+  composerUrl: string | null;
+  bodyText: string;
+  manualDeliveryOnly: true;
+  status: 'MANUAL_PREPARED' | 'INVALID_RECIPIENT';
+  error?: string;
+}
+
+export interface WhatsAppNormalizedDeliveryStatus {
+  normalizedStatus: string;
+  deliveryMode: WhatsAppDeliveryMode;
+  confirmedByProvider: boolean;
+  confirmedByOperator: boolean;
+  label: string;
+}
+
+export interface WhatsAppWebhookValidationResult {
+  valid: boolean;
+  mode?: 'VERIFY_HANDSHAKE' | 'EVENT_SIGNATURE';
+  challenge?: string;
+  reason?: string;
+}
+
 export interface WhatsAppProvider {
   readonly providerId: WhatsAppProviderId;
   readonly displayName: string;
@@ -77,6 +107,170 @@ export interface WhatsAppProvider {
     webhookSecret: string | null;
   }): { valid: boolean; reason?: string };
   parseWebhookPayload(payload: unknown): NormalizedWebhookEvent[];
+  // Canonical 5-method Part 6 contract (additive; preserves all existing methods above)
+  prepareManualMessage(input: { recipientPhone: string; bodyText: string }): WhatsAppPrepareManualResult;
+  sendAutomatedMessage(req: WhatsAppSendRequest): Promise<WhatsAppSendResult>;
+  getDeliveryStatus(input: {
+    status: string;
+    deliveryMode: WhatsAppDeliveryMode;
+    providerMessageId?: string | null;
+  }): WhatsAppNormalizedDeliveryStatus;
+  validateWebhook(args: {
+    rawBody?: Buffer;
+    headers?: Record<string, string | string[] | undefined>;
+    webhookSecret?: string | null;
+    query?: Record<string, unknown>;
+    verifyToken?: string | null;
+  }): WhatsAppWebhookValidationResult;
+  handleWebhook(args: {
+    rawBody: Buffer;
+    headers: Record<string, string | string[] | undefined>;
+    webhookSecret: string | null;
+    payload: unknown;
+  }): { valid: boolean; reason?: string; events: NormalizedWebhookEvent[] };
+}
+
+function buildManualWhatsAppMessage(input: { recipientPhone: string; bodyText: string }): WhatsAppPrepareManualResult {
+  const recip = normalizeWhatsAppPhone(input.recipientPhone);
+  if (!recip.valid || !recip.digits || !recip.normalized) {
+    return {
+      valid: false,
+      normalizedPhone: null,
+      composerUrl: null,
+      bodyText: input.bodyText,
+      manualDeliveryOnly: true,
+      status: 'INVALID_RECIPIENT',
+      error: recip.error || 'Invalid WhatsApp phone number.',
+    };
+  }
+  const composerUrl = `https://wa.me/${recip.digits}?text=${encodeURIComponent(input.bodyText)}`;
+  return {
+    valid: true,
+    normalizedPhone: recip.normalized,
+    composerUrl,
+    bodyText: input.bodyText,
+    manualDeliveryOnly: true,
+    status: 'MANUAL_PREPARED',
+  };
+}
+
+function normalizeWhatsAppDeliveryStatusView(input: {
+  status: string;
+  deliveryMode: WhatsAppDeliveryMode;
+  providerMessageId?: string | null;
+}): WhatsAppNormalizedDeliveryStatus {
+  const st = String(input.status || '').toUpperCase();
+  if (input.deliveryMode === 'MANUAL_ASSISTED') {
+    if (st === 'MANUALLY_CONFIRMED_SENT') {
+      return {
+        normalizedStatus: st,
+        deliveryMode: 'MANUAL_ASSISTED',
+        confirmedByProvider: false,
+        confirmedByOperator: true,
+        label: 'Confirmed Sent by Staff',
+      };
+    }
+    if (st === 'MANUAL_COMPOSER_OPENED') {
+      return {
+        normalizedStatus: st,
+        deliveryMode: 'MANUAL_ASSISTED',
+        confirmedByProvider: false,
+        confirmedByOperator: false,
+        label: 'Opened in WhatsApp (Not Sent)',
+      };
+    }
+    if (st === 'SKIPPED') {
+      return {
+        normalizedStatus: st,
+        deliveryMode: 'MANUAL_ASSISTED',
+        confirmedByProvider: false,
+        confirmedByOperator: false,
+        label: 'Skipped',
+      };
+    }
+    if (st === 'EXCLUDED' || st === 'SUPPRESSED') {
+      return {
+        normalizedStatus: st,
+        deliveryMode: 'MANUAL_ASSISTED',
+        confirmedByProvider: false,
+        confirmedByOperator: false,
+        label: st === 'SUPPRESSED' ? 'Opted Out / Suppressed' : 'Excluded',
+      };
+    }
+    if (st === 'FAILED' || st === 'CANCELLED') {
+      return {
+        normalizedStatus: st,
+        deliveryMode: 'MANUAL_ASSISTED',
+        confirmedByProvider: false,
+        confirmedByOperator: false,
+        label: st === 'CANCELLED' ? 'Cancelled' : 'Failed',
+      };
+    }
+    return {
+      normalizedStatus: st || 'ELIGIBLE',
+      deliveryMode: 'MANUAL_ASSISTED',
+      confirmedByProvider: false,
+      confirmedByOperator: false,
+      label: 'Prepared (Not Sent)',
+    };
+  }
+
+  const labelMap: Record<string, string> = {
+    QUEUED: 'Queued',
+    PENDING: 'Queued',
+    PROCESSING: 'Sending',
+    RETRYING: 'Retrying',
+    RETRY_WAIT: 'Retrying',
+    PROVIDER_ACCEPTED: 'Provider Accepted',
+    SENT: 'Provider Accepted',
+    DELIVERED: 'Delivered',
+    READ: 'Read',
+    FAILED: 'Failed',
+    REJECTED: 'Rejected',
+    SUPPRESSED: 'Suppressed',
+    CANCELLED: 'Cancelled',
+  };
+  const confirmedByProvider = Boolean(
+    input.providerMessageId || st === 'PROVIDER_ACCEPTED' || st === 'SENT' || st === 'DELIVERED' || st === 'READ'
+  );
+  return {
+    normalizedStatus: st || 'QUEUED',
+    deliveryMode: 'AUTOMATED_PROVIDER',
+    confirmedByProvider,
+    confirmedByOperator: false,
+    label: labelMap[st] || st || 'Queued',
+  };
+}
+
+function validateWhatsAppWebhookShared(
+  provider: Pick<WhatsAppProvider, 'verifyWebhookSignature'>,
+  args: {
+    rawBody?: Buffer;
+    headers?: Record<string, string | string[] | undefined>;
+    webhookSecret?: string | null;
+    query?: Record<string, unknown>;
+    verifyToken?: string | null;
+  }
+): WhatsAppWebhookValidationResult {
+  const mode = String(args.query?.['hub.mode'] || '').trim();
+  if (mode === 'subscribe') {
+    const providedToken = String(args.query?.['hub.verify_token'] || '');
+    const expectedToken = String(args.verifyToken || '');
+    if (!expectedToken || !providedToken || !timingSafeEqualStr(providedToken, expectedToken)) {
+      return { valid: false, mode: 'VERIFY_HANDSHAKE', reason: 'INVALID_VERIFY_TOKEN' };
+    }
+    return {
+      valid: true,
+      mode: 'VERIFY_HANDSHAKE',
+      challenge: String(args.query?.['hub.challenge'] || ''),
+    };
+  }
+  const sig = provider.verifyWebhookSignature({
+    rawBody: args.rawBody || Buffer.alloc(0),
+    headers: args.headers || {},
+    webhookSecret: args.webhookSecret ?? null,
+  });
+  return { ...sig, mode: 'EVENT_SIGNATURE' };
 }
 
 function normalizeWhatsAppPhone(raw: string): { valid: boolean; normalized: string | null; digits: string | null; error?: string } {
@@ -180,6 +374,57 @@ export class MetaWhatsAppCloudProvider implements WhatsAppProvider {
 
   parseWebhookPayload(payload: unknown): NormalizedWebhookEvent[] {
     return this.adapter.parseWebhookPayload(payload);
+  }
+
+  prepareManualMessage(input: { recipientPhone: string; bodyText: string }): WhatsAppPrepareManualResult {
+    return buildManualWhatsAppMessage(input);
+  }
+
+  async sendAutomatedMessage(req: WhatsAppSendRequest): Promise<WhatsAppSendResult> {
+    const cfgCheck = this.validateConfiguration(req.config);
+    if (!cfgCheck.valid) {
+      return {
+        providerId: this.providerId,
+        deliveryMode: this.deliveryMode,
+        outcome: 'FAILED',
+        sent: false,
+        manualDeliveryOnly: false,
+        providerMessageId: null,
+        normalizedStatus: 'FAILED',
+        failureClass: 'NON_RETRYABLE',
+        errorCode: 'META_WHATSAPP_NOT_CONFIGURED',
+        errorMessage: cfgCheck.errors.join(' ') || 'Meta WhatsApp Cloud API credentials are missing.',
+        latencyMs: 0,
+      };
+    }
+    return this.sendMessage(req);
+  }
+
+  getDeliveryStatus(input: { status: string; deliveryMode: WhatsAppDeliveryMode; providerMessageId?: string | null }) {
+    return normalizeWhatsAppDeliveryStatusView(input);
+  }
+
+  validateWebhook(args: {
+    rawBody?: Buffer;
+    headers?: Record<string, string | string[] | undefined>;
+    webhookSecret?: string | null;
+    query?: Record<string, unknown>;
+    verifyToken?: string | null;
+  }) {
+    return validateWhatsAppWebhookShared(this, args);
+  }
+
+  handleWebhook(args: {
+    rawBody: Buffer;
+    headers: Record<string, string | string[] | undefined>;
+    webhookSecret: string | null;
+    payload: unknown;
+  }) {
+    const validation = this.validateWebhook(args);
+    if (!validation.valid) {
+      return { valid: false, reason: validation.reason || 'INVALID_WEBHOOK', events: [] };
+    }
+    return { valid: true, events: this.parseWebhookPayload(args.payload) };
   }
 }
 
@@ -454,6 +699,41 @@ export class ApprovedThirdPartyWhatsAppProvider implements WhatsAppProvider {
     }
     return events;
   }
+
+  prepareManualMessage(input: { recipientPhone: string; bodyText: string }): WhatsAppPrepareManualResult {
+    return buildManualWhatsAppMessage(input);
+  }
+
+  async sendAutomatedMessage(req: WhatsAppSendRequest): Promise<WhatsAppSendResult> {
+    return this.sendMessage(req);
+  }
+
+  getDeliveryStatus(input: { status: string; deliveryMode: WhatsAppDeliveryMode; providerMessageId?: string | null }) {
+    return normalizeWhatsAppDeliveryStatusView(input);
+  }
+
+  validateWebhook(args: {
+    rawBody?: Buffer;
+    headers?: Record<string, string | string[] | undefined>;
+    webhookSecret?: string | null;
+    query?: Record<string, unknown>;
+    verifyToken?: string | null;
+  }) {
+    return validateWhatsAppWebhookShared(this, args);
+  }
+
+  handleWebhook(args: {
+    rawBody: Buffer;
+    headers: Record<string, string | string[] | undefined>;
+    webhookSecret: string | null;
+    payload: unknown;
+  }) {
+    const validation = this.validateWebhook(args);
+    if (!validation.valid) {
+      return { valid: false, reason: validation.reason || 'INVALID_WEBHOOK', events: [] };
+    }
+    return { valid: true, events: this.parseWebhookPayload(args.payload) };
+  }
 }
 
 // ============================================================================
@@ -535,10 +815,202 @@ export class ManualDeliveryWhatsAppProvider implements WhatsAppProvider {
   parseWebhookPayload(): NormalizedWebhookEvent[] {
     return [];
   }
+
+  prepareManualMessage(input: { recipientPhone: string; bodyText: string }): WhatsAppPrepareManualResult {
+    return buildManualWhatsAppMessage(input);
+  }
+
+  async sendAutomatedMessage(): Promise<WhatsAppSendResult> {
+    return {
+      providerId: this.providerId,
+      deliveryMode: 'MANUAL_ASSISTED',
+      outcome: 'FAILED',
+      sent: false,
+      manualDeliveryOnly: true,
+      providerMessageId: null,
+      normalizedStatus: 'FAILED',
+      failureClass: 'NON_RETRYABLE',
+      errorCode: 'META_WHATSAPP_NOT_CONFIGURED',
+      errorMessage:
+        'Automated WhatsApp delivery requires an enabled Official Meta WhatsApp Cloud API or approved BSP configuration. Use prepareManualMessage() for Free Manual Mode.',
+      latencyMs: 0,
+    };
+  }
+
+  getDeliveryStatus(input: { status: string; deliveryMode: WhatsAppDeliveryMode; providerMessageId?: string | null }) {
+    return normalizeWhatsAppDeliveryStatusView(input);
+  }
+
+  validateWebhook(args: {
+    rawBody?: Buffer;
+    headers?: Record<string, string | string[] | undefined>;
+    webhookSecret?: string | null;
+    query?: Record<string, unknown>;
+    verifyToken?: string | null;
+  }) {
+    return validateWhatsAppWebhookShared(this, args);
+  }
+
+  handleWebhook() {
+    return { valid: false, reason: 'MANUAL_DELIVERY_HAS_NO_WEBHOOKS', events: [] as NormalizedWebhookEvent[] };
+  }
 }
+
+// ============================================================================
+// 4. OpenWA Self-Hosted Gateway Provider (`rmyndharis/OpenWA`, MIT, Unofficial)
+// ============================================================================
+
+export class OpenWAGatewayWhatsAppProvider implements WhatsAppProvider {
+  readonly providerId: WhatsAppProviderId = 'openwa_gateway';
+  readonly displayName = 'OpenWA Self-Hosted Gateway (Experimental / Unofficial, MIT)';
+  readonly deliveryMode: WhatsAppDeliveryMode = 'AUTOMATED_PROVIDER';
+  private readonly adapter = new OpenWAGatewayCommunicationAdapter();
+
+  getCapabilities(): WhatsAppProviderCapabilities {
+    const caps = this.adapter.getCapabilities();
+    return {
+      supportsAutomatedBulk: true,
+      supportsTemplates: caps.supportsTemplates,
+      requiresApprovedTemplateForCampaigns: false,
+      supportsDeliveryWebhooks: caps.supportsDeliveryWebhooks,
+      supportsReadReceipts: caps.supportsReadReceipts,
+      supportsManualExportFallback: false,
+      maxBodyChars: caps.maxBodyChars,
+      notes: OPENWA_EXPERIMENTAL_DISCLAIMER,
+    };
+  }
+
+  validateConfiguration(cfg: DecryptedProviderRuntimeConfig & { endpointUrl?: string | null }) {
+    return this.adapter.validateConfig({ ...cfg, endpointUrl: cfg.endpointUrl ?? null });
+  }
+
+  validateRecipient(phone: string) {
+    return this.adapter.validateRecipient(phone);
+  }
+
+  async getHealth(
+    cfg: Pick<DecryptedProviderRuntimeConfig, 'organizationId' | 'endpointUrl' | 'secretValue' | 'senderIdentifier' | 'metadata'>,
+    fetchImpl?: typeof fetch
+  ) {
+    return checkOpenWAGatewayHealth(cfg, fetchImpl);
+  }
+
+  async sendMessage(req: WhatsAppSendRequest): Promise<WhatsAppSendResult> {
+    const res = await this.adapter.submitMessage({
+      executionId: req.idempotencyKey,
+      executionItemId: req.idempotencyKey,
+      idempotencyKey: req.idempotencyKey,
+      recipientAddress: req.recipientPhone,
+      bodyText: req.bodyText,
+      providerTemplateName: req.providerTemplateName || null,
+      languageCode: req.languageCode || 'en',
+      templateVariables: req.templateVariables,
+      isMarketing: req.isCampaign,
+      config: { ...req.config, endpointUrl: req.config.endpointUrl ?? null },
+      fetchImpl: req.fetchImpl,
+    });
+
+    if (res.outcome === 'ACCEPTED') {
+      return {
+        providerId: this.providerId,
+        deliveryMode: this.deliveryMode,
+        outcome: 'PROVIDER_ACCEPTED',
+        sent: true,
+        manualDeliveryOnly: false,
+        providerMessageId: res.providerMessageId,
+        normalizedStatus: 'PROVIDER_ACCEPTED',
+        latencyMs: res.latencyMs,
+      };
+    }
+
+    return {
+      providerId: this.providerId,
+      deliveryMode: this.deliveryMode,
+      outcome: res.outcome === 'UNCERTAIN' ? 'UNCERTAIN' : 'FAILED',
+      sent: false,
+      manualDeliveryOnly: false,
+      providerMessageId: res.providerMessageId,
+      normalizedStatus: res.normalizedStatus === 'REJECTED' ? 'REJECTED' : 'FAILED',
+      failureClass: res.failureClass,
+      errorCode: res.errorCode || 'OPENWA_SEND_FAILED',
+      errorMessage: res.errorMessage || 'OpenWA Gateway rejected the request.',
+      latencyMs: res.latencyMs,
+    };
+  }
+
+  verifyWebhookSignature(args: {
+    rawBody: Buffer;
+    headers: Record<string, string | string[] | undefined>;
+    webhookSecret: string | null;
+  }) {
+    return this.adapter.verifyWebhookSignature(args);
+  }
+
+  parseWebhookPayload(payload: unknown): NormalizedWebhookEvent[] {
+    return this.adapter.parseWebhookPayload(payload);
+  }
+
+  prepareManualMessage(input: { recipientPhone: string; bodyText: string }): WhatsAppPrepareManualResult {
+    return buildManualWhatsAppMessage(input);
+  }
+
+  async sendAutomatedMessage(req: WhatsAppSendRequest): Promise<WhatsAppSendResult> {
+    const cfgCheck = this.validateConfiguration(req.config);
+    if (!cfgCheck.valid) {
+      return {
+        providerId: this.providerId,
+        deliveryMode: this.deliveryMode,
+        outcome: 'FAILED',
+        sent: false,
+        manualDeliveryOnly: false,
+        providerMessageId: null,
+        normalizedStatus: 'FAILED',
+        failureClass: 'NON_RETRYABLE',
+        errorCode: 'OPENWA_NOT_CONFIGURED',
+        errorMessage: cfgCheck.errors.join(' ') || 'OpenWA Gateway is not configured.',
+        latencyMs: 0,
+      };
+    }
+    return this.sendMessage(req);
+  }
+
+  getDeliveryStatus(input: { status: string; deliveryMode: WhatsAppDeliveryMode; providerMessageId?: string | null }) {
+    return normalizeWhatsAppDeliveryStatusView(input);
+  }
+
+  validateWebhook(args: {
+    rawBody?: Buffer;
+    headers?: Record<string, string | string[] | undefined>;
+    webhookSecret?: string | null;
+    query?: Record<string, unknown>;
+    verifyToken?: string | null;
+  }) {
+    return validateWhatsAppWebhookShared(this, args);
+  }
+
+  handleWebhook(args: {
+    rawBody: Buffer;
+    headers: Record<string, string | string[] | undefined>;
+    webhookSecret: string | null;
+    payload: unknown;
+  }) {
+    const validation = this.validateWebhook(args);
+    if (!validation.valid) {
+      return { valid: false, reason: validation.reason || 'INVALID_WEBHOOK', events: [] };
+    }
+    return { valid: true, events: this.parseWebhookPayload(args.payload) };
+  }
+}
+
+export {
+  ManualDeliveryWhatsAppProvider as ManualWhatsAppProvider,
+  OpenWAGatewayWhatsAppProvider as OpenWAGatewayProvider,
+  MetaWhatsAppCloudProvider as MetaCloudAPIProvider,
+};
 
 const providerInstances: Record<WhatsAppProviderId, WhatsAppProvider> = {
   meta_whatsapp_cloud: new MetaWhatsAppCloudProvider(),
+  openwa_gateway: new OpenWAGatewayWhatsAppProvider(),
   approved_third_party_bsp: new ApprovedThirdPartyWhatsAppProvider(),
   manual_delivery: new ManualDeliveryWhatsAppProvider(),
 };
@@ -552,6 +1024,9 @@ export interface TenantWhatsAppProviderStatus {
   providerMode: WhatsAppOperationalMode;
   displayName: string;
   automatedDeliveryAvailable: boolean;
+  metaConfigured: boolean;
+  openwaConfigured: boolean;
+  openwaExperimentalNotice: string;
   manualFallbackAvailable: true;
   label: string;
   capabilities: WhatsAppProviderCapabilities;
@@ -561,6 +1036,7 @@ export interface TenantWhatsAppProviderStatus {
     displayName: string;
     deliveryMode: WhatsAppDeliveryMode;
     configured: boolean;
+    experimentalUnofficial?: boolean;
   }>;
 }
 
@@ -570,6 +1046,7 @@ export interface TenantWhatsAppProviderStatus {
 export async function resolveWhatsAppProviderStatus(ctx: ScopeContext): Promise<TenantWhatsAppProviderStatus> {
   assertStaffContext(ctx);
   let dbProviderRow: any = null;
+  let openwaProviderRow: any = null;
   let orgChannelRow: any = null;
 
   if (isPostgresEnabled()) {
@@ -583,6 +1060,16 @@ export async function resolveWhatsAppProviderStatus(ctx: ScopeContext): Promise<
           [ctx.organizationId]
         );
         dbProviderRow = pRes.rows[0] || null;
+      } catch {}
+      try {
+        const oRes = await pg.query<any>(
+          `SELECT provider_name, is_enabled, sender_identifier, endpoint_url, encrypted_secret, metadata_json
+             FROM comm_provider_configs
+            WHERE organization_id = $1::uuid AND channel_type = 'WHATSAPP_OPENWA'
+            LIMIT 1`,
+          [ctx.organizationId]
+        );
+        openwaProviderRow = oRes.rows[0] || null;
       } catch {}
       try {
         const cRes = await pg.query<any>(
@@ -604,6 +1091,16 @@ export async function resolveWhatsAppProviderStatus(ctx: ScopeContext): Promise<
              FROM comm_provider_configs
             WHERE organization_id = ? AND channel_type IN ('WHATSAPP_OFFICIAL', 'WHATSAPP')
             ORDER BY is_enabled DESC, updated_at DESC LIMIT 1`
+        )
+        .get(ctx.organizationId);
+    } catch {}
+    try {
+      openwaProviderRow = db
+        .prepare(
+          `SELECT provider_name, is_enabled, sender_identifier, endpoint_url, encrypted_secret, metadata_json
+             FROM comm_provider_configs
+            WHERE organization_id = ? AND channel_type = 'WHATSAPP_OPENWA'
+            LIMIT 1`
         )
         .get(ctx.organizationId);
     } catch {}
@@ -645,6 +1142,15 @@ export async function resolveWhatsAppProviderStatus(ctx: ScopeContext): Promise<
   );
   const metaConfigured = hasDbMeta || hasChannelMeta;
 
+  const openwaConfigured = Boolean(
+    openwaProviderRow &&
+      Boolean(openwaProviderRow.is_enabled) &&
+      String(openwaProviderRow.provider_name || '') === 'openwa_gateway' &&
+      Boolean(openwaProviderRow.endpoint_url || process.env.OPENWA_GATEWAY_URL) &&
+      Boolean(openwaProviderRow.encrypted_secret || process.env.OPENWA_API_KEY) &&
+      Boolean(openwaProviderRow.sender_identifier)
+  );
+
   const bspEndpoint = String(metadata?.endpointUrl || '').trim();
   const bspConfigured = Boolean(
     dbProviderRow &&
@@ -654,6 +1160,13 @@ export async function resolveWhatsAppProviderStatus(ctx: ScopeContext): Promise<
       !String(dbProviderRow.provider_name || '').includes('meta')
   );
 
+  const availableProviders = [
+    { providerId: 'meta_whatsapp_cloud' as WhatsAppProviderId, displayName: getWhatsAppProvider('meta_whatsapp_cloud').displayName, deliveryMode: 'AUTOMATED_PROVIDER' as WhatsAppDeliveryMode, configured: metaConfigured, experimentalUnofficial: false },
+    { providerId: 'openwa_gateway' as WhatsAppProviderId, displayName: getWhatsAppProvider('openwa_gateway').displayName, deliveryMode: 'AUTOMATED_PROVIDER' as WhatsAppDeliveryMode, configured: openwaConfigured, experimentalUnofficial: true },
+    { providerId: 'approved_third_party_bsp' as WhatsAppProviderId, displayName: getWhatsAppProvider('approved_third_party_bsp').displayName, deliveryMode: 'AUTOMATED_PROVIDER' as WhatsAppDeliveryMode, configured: bspConfigured, experimentalUnofficial: false },
+    { providerId: 'manual_delivery' as WhatsAppProviderId, displayName: getWhatsAppProvider('manual_delivery').displayName, deliveryMode: 'MANUAL_ASSISTED' as WhatsAppDeliveryMode, configured: true, experimentalUnofficial: false },
+  ];
+
   if (metaConfigured) {
     const provider = getWhatsAppProvider('meta_whatsapp_cloud');
     return {
@@ -661,15 +1174,14 @@ export async function resolveWhatsAppProviderStatus(ctx: ScopeContext): Promise<
       providerMode: 'OFFICIAL_CLOUD_API',
       displayName: provider.displayName,
       automatedDeliveryAvailable: true,
+      metaConfigured: true,
+      openwaConfigured,
+      openwaExperimentalNotice: OPENWA_EXPERIMENTAL_DISCLAIMER,
       manualFallbackAvailable: true,
       label: 'Official WhatsApp Cloud API Ready',
       capabilities: provider.getCapabilities(),
       missingRequirements: [],
-      availableProviders: [
-        { providerId: 'meta_whatsapp_cloud', displayName: provider.displayName, deliveryMode: 'AUTOMATED_PROVIDER', configured: true },
-        { providerId: 'approved_third_party_bsp', displayName: getWhatsAppProvider('approved_third_party_bsp').displayName, deliveryMode: 'AUTOMATED_PROVIDER', configured: bspConfigured },
-        { providerId: 'manual_delivery', displayName: getWhatsAppProvider('manual_delivery').displayName, deliveryMode: 'MANUAL_ASSISTED', configured: true },
-      ],
+      availableProviders,
     };
   }
 
@@ -680,41 +1192,57 @@ export async function resolveWhatsAppProviderStatus(ctx: ScopeContext): Promise<
       providerMode: 'APPROVED_BSP',
       displayName: provider.displayName,
       automatedDeliveryAvailable: true,
+      metaConfigured: false,
+      openwaConfigured,
+      openwaExperimentalNotice: OPENWA_EXPERIMENTAL_DISCLAIMER,
       manualFallbackAvailable: true,
       label: 'Approved WhatsApp BSP Ready',
       capabilities: provider.getCapabilities(),
       missingRequirements: [],
-      availableProviders: [
-        { providerId: 'meta_whatsapp_cloud', displayName: getWhatsAppProvider('meta_whatsapp_cloud').displayName, deliveryMode: 'AUTOMATED_PROVIDER', configured: false },
-        { providerId: 'approved_third_party_bsp', displayName: provider.displayName, deliveryMode: 'AUTOMATED_PROVIDER', configured: true },
-        { providerId: 'manual_delivery', displayName: getWhatsAppProvider('manual_delivery').displayName, deliveryMode: 'MANUAL_ASSISTED', configured: true },
-      ],
+      availableProviders,
+    };
+  }
+
+  if (openwaConfigured) {
+    const provider = getWhatsAppProvider('openwa_gateway');
+    return {
+      activeProviderId: 'openwa_gateway',
+      providerMode: 'OPENWA_GATEWAY',
+      displayName: provider.displayName,
+      automatedDeliveryAvailable: true,
+      metaConfigured: false,
+      openwaConfigured: true,
+      openwaExperimentalNotice: OPENWA_EXPERIMENTAL_DISCLAIMER,
+      manualFallbackAvailable: true,
+      label: 'OpenWA Gateway Ready (Experimental / Unofficial)',
+      capabilities: provider.getCapabilities(),
+      missingRequirements: [],
+      availableProviders,
     };
   }
 
   const manual = getWhatsAppProvider('manual_delivery');
   const missingRequirements: string[] = [];
   if (!String(process.env.WHATSAPP_ACCESS_TOKEN || '').trim() && !dbProviderRow?.encrypted_secret) {
-    missingRequirements.push('WhatsApp Cloud API access token or approved BSP API credential');
+    missingRequirements.push('WhatsApp Cloud API access token or OpenWA Gateway API key');
   }
   if (!String(process.env.WHATSAPP_PHONE_NUMBER_ID || '').trim() && !dbProviderRow?.sender_identifier && !orgChannelRow?.sender_identifier) {
-    missingRequirements.push('Verified WhatsApp Phone Number ID / sender identifier');
+    missingRequirements.push('Verified WhatsApp Phone Number ID / OpenWA Session ID');
   }
-  missingRequirements.push('Meta-approved provider message template for outbound campaigns');
+  missingRequirements.push('Meta-approved provider message template for official outbound campaigns');
 
   return {
     activeProviderId: 'manual_delivery',
     providerMode: 'MANUAL_DELIVERY',
     displayName: manual.displayName,
     automatedDeliveryAvailable: false,
+    metaConfigured: false,
+    openwaConfigured: false,
+    openwaExperimentalNotice: OPENWA_EXPERIMENTAL_DISCLAIMER,
     manualFallbackAvailable: true,
     label: 'MANUAL DELIVERY (No Automated WhatsApp API Configured)',
     capabilities: manual.getCapabilities(),
     missingRequirements,
-    availableProviders: [
-      { providerId: 'meta_whatsapp_cloud', displayName: getWhatsAppProvider('meta_whatsapp_cloud').displayName, deliveryMode: 'AUTOMATED_PROVIDER', configured: false },
-      { providerId: 'approved_third_party_bsp', displayName: getWhatsAppProvider('approved_third_party_bsp').displayName, deliveryMode: 'AUTOMATED_PROVIDER', configured: false },
-      { providerId: 'manual_delivery', displayName: manual.displayName, deliveryMode: 'MANUAL_ASSISTED', configured: true },
-    ],
+    availableProviders,
   };
 }

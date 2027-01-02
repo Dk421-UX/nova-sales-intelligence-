@@ -38,10 +38,34 @@ type CachedMetaEntry<T> = { value: T; expiresAt: number; scopeKey: string };
 const WORKSPACE_META_CACHE_TTL_MS = 15_000;
 const CRM_PROJECTS_CACHE_TTL_MS = 10_000;
 const PUBLIC_BRANDING_CACHE_TTL_MS = 30_000;
+const WORKSPACE_ANALYTICS_CACHE_TTL_MS = 10_000;
+const CUSTOMER_360_CACHE_TTL_MS = 8_000;
+const SPACE_OVERVIEW_CACHE_TTL_MS = 5_000;
+const MAX_ENDPOINT_THROTTLE_COOLDOWN_MS = 15_000;
+const MAX_CLIENT_TELEMETRY_EVENTS = 120;
+
+export type ClientRequestCategory = 'auth' | 'refresh' | 'public' | 'authenticated';
+export type ClientRequestOrigin = 'application' | 'upstream' | 'network';
+
+export interface ClientRequestTelemetryEvent {
+  timestamp: string;
+  endpoint: string;
+  method: string;
+  category: ClientRequestCategory;
+  status: number;
+  retryAttempts: number;
+  latencyMs: number;
+  origin: ClientRequestOrigin;
+  requestId: string | null;
+}
+
 let cachedWorkspacesMeta: CachedMetaEntry<OrganizationSummary[]> | null = null;
 const cachedWorkspaceConfigs = new Map<string, CachedMetaEntry<any>>();
 const cachedCrmProjects = new Map<string, CachedMetaEntry<Project[]>>();
 const cachedPublicTenantBrandings = new Map<string, CachedMetaEntry<{ success: boolean; branding: any }>>();
+const cachedTenantReads = new Map<string, CachedMetaEntry<any>>();
+const endpointThrottleUntilMs = new Map<string, number>();
+const clientRequestTelemetry: ClientRequestTelemetryEvent[] = [];
 
 function getCurrentAuthScopeKey(): string {
   try {
@@ -54,15 +78,80 @@ function getCurrentAuthScopeKey(): string {
   }
 }
 
+export function sanitizeClientEndpoint(endpoint: string): string {
+  const pathOnly = String(endpoint || '/').split('?')[0];
+  return pathOnly.replace(/(\/api\/r\/|\/r\/)[^/]+/i, '$1:token').slice(0, 160);
+}
+
+function classifyClientRequestCategory(endpoint: string, hasAuth: boolean): ClientRequestCategory {
+  if (endpoint.includes('/auth/refresh')) return 'refresh';
+  if (endpoint.startsWith('/saas/auth/') || endpoint.startsWith('/crm/auth/')) return 'auth';
+  if (hasAuth) return 'authenticated';
+  return 'public';
+}
+
+function recordClientTelemetry(event: ClientRequestTelemetryEvent): void {
+  clientRequestTelemetry.push(event);
+  if (clientRequestTelemetry.length > MAX_CLIENT_TELEMETRY_EVENTS) {
+    clientRequestTelemetry.shift();
+  }
+}
+
+export function getClientRequestTelemetrySnapshot(): ClientRequestTelemetryEvent[] {
+  return clientRequestTelemetry.slice();
+}
+
+export function resetClientRequestTelemetryForTests(): void {
+  clientRequestTelemetry.length = 0;
+  endpointThrottleUntilMs.clear();
+}
+
+function getCachedTenantRead<T>(key: string, scopeKey: string): T | null {
+  const entry = cachedTenantReads.get(key);
+  if (!entry) return null;
+  if (entry.scopeKey !== scopeKey || entry.expiresAt <= Date.now()) {
+    cachedTenantReads.delete(key);
+    return null;
+  }
+  return entry.value as T;
+}
+
+function setCachedTenantRead<T>(key: string, scopeKey: string, value: T, ttlMs: number): void {
+  cachedTenantReads.set(key, { value, scopeKey, expiresAt: Date.now() + ttlMs });
+  if (cachedTenantReads.size > 200) {
+    const now = Date.now();
+    for (const [k, v] of cachedTenantReads.entries()) {
+      if (v.expiresAt <= now) cachedTenantReads.delete(k);
+    }
+    if (cachedTenantReads.size > 200) {
+      const oldest = cachedTenantReads.keys().next().value;
+      if (oldest !== undefined) cachedTenantReads.delete(oldest);
+    }
+  }
+}
+
+export function invalidateTenantReadCache(prefix?: string): void {
+  if (!prefix) {
+    cachedTenantReads.clear();
+    return;
+  }
+  for (const k of cachedTenantReads.keys()) {
+    if (k.startsWith(prefix)) cachedTenantReads.delete(k);
+  }
+}
+
 export function invalidateWorkspaceBootstrapCache(): void {
   cachedWorkspacesMeta = null;
   cachedWorkspaceConfigs.clear();
   cachedCrmProjects.clear();
   cachedPublicTenantBrandings.clear();
+  cachedTenantReads.clear();
+  endpointThrottleUntilMs.clear();
 }
 
 export function invalidateCrmProjectsCache(): void {
   cachedCrmProjects.clear();
+  invalidateTenantReadCache('analytics:');
 }
 
 const MAX_SAFE_GET_RETRIES = 2;
@@ -126,11 +215,13 @@ function buildInFlightGetKey(url: string, options: RequestInit): string | null {
       : {};
   const orgKey = headersObj['X-Organization-Id'] || localStorage.getItem(ACTIVE_ORG_KEY) || '';
   const slugKey = headersObj['X-Organization-Slug'] || localStorage.getItem(PUBLIC_WORKSPACE_KEY) || '';
-  const hasAuth = headersObj.Authorization || headersObj.authorization ? '1' : '0';
-  return `${hasAuth}|${orgKey}|${slugKey}|${url}`;
+  const authHeader = headersObj.Authorization || headersObj.authorization || '';
+  const authFingerprint = authHeader ? authHeader.slice(-12) : 'anon';
+  return `${authFingerprint}|${orgKey}|${slugKey}|${url}`;
 }
 
-// Safe central request handler that guarantees proper JSON parsing, transparent single-flight 15m token refresh, and graceful error messages
+// Safe central request handler that guarantees proper JSON parsing, transparent single-flight 15m token refresh,
+// per-endpoint Retry-After cooldown protection, observability, and graceful error messages
 async function request<T = any>(
   endpoint: string, 
   options: RequestInit = {}, 
@@ -139,6 +230,15 @@ async function request<T = any>(
   didRefreshAuth = false
 ): Promise<T> {
   const url = resolveApiUrl(endpoint);
+  const methodUpper = (options.method || 'GET').toUpperCase();
+  const headersForMeta =
+    options.headers && !(options.headers instanceof Headers) && !Array.isArray(options.headers)
+      ? (options.headers as Record<string, string>)
+      : {};
+  const hasAuthHeaderMeta = Boolean(headersForMeta.Authorization || headersForMeta.authorization);
+  const sanitizedEndpoint = sanitizeClientEndpoint(endpoint);
+  const category = classifyClientRequestCategory(endpoint, hasAuthHeaderMeta);
+  const throttleKey = `${methodUpper}|${sanitizedEndpoint}`;
 
   const dedupeKey = retryCount === 0 && !didRefreshAuth ? buildInFlightGetKey(url, options) : null;
   if (dedupeKey) {
@@ -149,6 +249,36 @@ async function request<T = any>(
   }
 
   const execute = async (): Promise<T> => {
+    const startedAt = typeof performance !== 'undefined' ? performance.now() : Date.now();
+    // Respect active per-endpoint 429 cooldown window on safe GET retries to stop retry storms
+    const activeCooldownUntil = endpointThrottleUntilMs.get(throttleKey) || 0;
+    if (methodUpper === 'GET' && activeCooldownUntil > Date.now()) {
+      const waitMs = Math.min(MAX_ENDPOINT_THROTTLE_COOLDOWN_MS, activeCooldownUntil - Date.now());
+      if (retryCount > 0) {
+        await sleepWithAbort(waitMs, options.signal);
+      } else if (waitMs > 500) {
+        const retrySec = Math.max(1, Math.ceil(waitMs / 1000));
+        const cooldownErr: any = new Error(`Please wait ${retrySec}s before retrying this request.`);
+        cooldownErr.status = 429;
+        cooldownErr.code = 'RATE_LIMIT_COOLDOWN';
+        cooldownErr.retryable = true;
+        cooldownErr.retryAfterSeconds = retrySec;
+        cooldownErr.rateLimitOrigin = 'application';
+        recordClientTelemetry({
+          timestamp: new Date().toISOString(),
+          endpoint: sanitizedEndpoint,
+          method: methodUpper,
+          category,
+          status: 429,
+          retryAttempts: retryCount,
+          latencyMs: 0,
+          origin: 'application',
+          requestId: null,
+        });
+        throw cooldownErr;
+      }
+    }
+
     let res: Response;
     try {
       // Workspace data is private and mutable. In particular, an import cleanup
@@ -163,9 +293,20 @@ async function request<T = any>(
       if (netErr?.name === 'AbortError' || options.signal?.aborted) {
         throw netErr;
       }
+      const elapsedMs = Math.round(((typeof performance !== 'undefined' ? performance.now() : Date.now()) - startedAt) * 10) / 10;
+      recordClientTelemetry({
+        timestamp: new Date().toISOString(),
+        endpoint: sanitizedEndpoint,
+        method: methodUpper,
+        category,
+        status: 0,
+        retryAttempts: retryCount,
+        latencyMs: elapsedMs,
+        origin: 'network',
+        requestId: null,
+      });
       // Controlled bounded retry with exponential backoff + jitter ONLY for safe idempotent GET requests
-      const method = (options.method || 'GET').toUpperCase();
-      if (method === 'GET' && retryCount < MAX_SAFE_GET_RETRIES) {
+      if (methodUpper === 'GET' && retryCount < MAX_SAFE_GET_RETRIES) {
         const delayMs = computeRetryBackoffMs(retryCount);
         await sleepWithAbort(delayMs, options.signal);
         return request<T>(endpoint, options, fallbackMessage, retryCount + 1, didRefreshAuth);
@@ -177,11 +318,33 @@ async function request<T = any>(
       throw networkError;
     }
 
+    const elapsedMs = Math.round(((typeof performance !== 'undefined' ? performance.now() : Date.now()) - startedAt) * 10) / 10;
+    const responseReqId = res.headers.get('x-request-id') || null;
+    const rlOriginHeader = (res.headers.get('x-rate-limit-origin') || '').toLowerCase();
+    const rateLimitOrigin: ClientRequestOrigin =
+      rlOriginHeader === 'application' ? 'application' : res.status === 429 ? 'upstream' : 'application';
+
+    if (res.status === 429) {
+      const retryMs = parseRetryAfterMs(res.headers.get('retry-after')) ?? 1500;
+      endpointThrottleUntilMs.set(throttleKey, Date.now() + Math.min(MAX_ENDPOINT_THROTTLE_COOLDOWN_MS, retryMs));
+    }
+
+    recordClientTelemetry({
+      timestamp: new Date().toISOString(),
+      endpoint: sanitizedEndpoint,
+      method: methodUpper,
+      category,
+      status: res.status,
+      retryAttempts: retryCount,
+      latencyMs: elapsedMs,
+      origin: rateLimitOrigin,
+      requestId: responseReqId,
+    });
+
     const contentType = res.headers.get('content-type') || '';
 
     // Respect HTTP 429 Retry-After / exponential backoff + jitter ONLY for safe idempotent GET requests
     // (never blindly retry auth endpoints or state-mutating POST/PUT/PATCH/DELETE calls).
-    const methodUpper = (options.method || 'GET').toUpperCase();
     const isAuthPath = endpoint.startsWith('/saas/auth/') || endpoint.startsWith('/crm/auth/');
     if (
       methodUpper === 'GET' &&
@@ -240,6 +403,9 @@ async function request<T = any>(
         err.data = data;
         err.code = data?.code || data?.error?.code;
         err.retryable = typeof data?.retryable === 'boolean' ? data.retryable : res.status >= 500 || res.status === 429;
+        if (res.status === 429) {
+          err.rateLimitOrigin = data?.origin === 'application' || rlOriginHeader === 'application' ? 'application' : 'upstream';
+        }
         const headerRetryAfter = res.headers.get('retry-after');
         const parsedRetrySec =
           typeof data?.retryAfterSeconds === 'number' && Number.isFinite(data.retryAfterSeconds) && data.retryAfterSeconds > 0
@@ -1474,19 +1640,25 @@ export const api = {
   },
 
   async deleteCustomer(customerId: string, payload: { confirmName: string; reason?: string | null; permanent?: boolean }) {
-    return request<{ success: boolean; deleted: boolean; mode: 'SOFT_DELETE' | 'PERMANENT_DELETE'; customerId: string; customerName: string; deletedAt: string }>(
+    const res = await request<{ success: boolean; deleted: boolean; mode: 'SOFT_DELETE' | 'PERMANENT_DELETE'; customerId: string; customerName: string; deletedAt: string }>(
       `/crm/customers/${encodeURIComponent(customerId)}`,
       { method: 'DELETE', headers: getCrmHeaders({ 'Content-Type': 'application/json' }), body: JSON.stringify(payload) },
       'Failed to delete customer'
     );
+    invalidateTenantReadCache('c360:');
+    invalidateTenantReadCache('analytics:');
+    return res;
   },
 
   async restoreCustomer(customerId: string) {
-    return request<{ success: boolean; customer: any }>(
+    const res = await request<{ success: boolean; customer: any }>(
       `/crm/customers/${encodeURIComponent(customerId)}/restore`,
       { method: 'POST', headers: getCrmHeaders({ 'Content-Type': 'application/json' }), body: '{}' },
       'Failed to restore customer'
     );
+    invalidateTenantReadCache('c360:');
+    invalidateTenantReadCache('analytics:');
+    return res;
   },
 
   async updateCustomerContact(
@@ -1494,15 +1666,23 @@ export const api = {
     contactId: string,
     payload: { value?: string; isPrimary?: boolean; verificationStatus?: 'UNVERIFIED' | 'PENDING_REVIEW' | 'VERIFIED' | 'DISPUTED' }
   ) {
-    return request<{ success: boolean; contact: any }>(
+    const res = await request<{ success: boolean; contact: any }>(
       `/crm/customers/${encodeURIComponent(customerId)}/contacts/${encodeURIComponent(contactId)}`,
       { method: 'PATCH', headers: getCrmHeaders({ 'Content-Type': 'application/json' }), body: JSON.stringify(payload) },
       'Failed to update customer contact'
     );
+    invalidateTenantReadCache(`c360:${customerId}`);
+    return res;
   },
 
-  async getCustomer360(customerId: string) {
-    return request<{
+  async getCustomer360(customerId: string, opts?: { forceRefresh?: boolean }) {
+    const scopeKey = getCurrentAuthScopeKey();
+    const cacheKey = `c360:${customerId}`;
+    if (!opts?.forceRefresh) {
+      const hit = getCachedTenantRead<any>(cacheKey, scopeKey);
+      if (hit) return hit;
+    }
+    const res = await request<{
       success: boolean;
       customer: any;
       contacts: any[];
@@ -1528,10 +1708,12 @@ export const api = {
       { headers: getCrmHeaders() },
       'Failed to load customer profile'
     );
+    setCachedTenantRead(cacheKey, scopeKey, res, CUSTOMER_360_CACHE_TTL_MS);
+    return res;
   },
 
   async createCustomer(payload: any) {
-    return request<{ success: boolean; customer: any }>(
+    const res = await request<{ success: boolean; customer: any }>(
       '/crm/customers',
       {
         method: 'POST',
@@ -1540,6 +1722,9 @@ export const api = {
       },
       'Failed to create customer'
     );
+    invalidateTenantReadCache('c360:');
+    invalidateTenantReadCache('analytics:');
+    return res;
   },
 
   async addCustomerContact(customerId: string, payload: { contactType: string; value: string; isPrimary?: boolean }) {
@@ -1575,7 +1760,7 @@ export const api = {
   },
 
   async updatePurchase(purchaseId: string, payload: Record<string, unknown>) {
-    return request<{ success: boolean; purchase: any }>(
+    const res = await request<{ success: boolean; purchase: any }>(
       `/crm/customers/purchases/${encodeURIComponent(purchaseId)}`,
       {
         method: 'PATCH',
@@ -1584,6 +1769,9 @@ export const api = {
       },
       'Failed to update purchase record'
     );
+    invalidateTenantReadCache('c360:');
+    invalidateTenantReadCache('analytics:');
+    return res;
   },
 
   async deletePurchase(purchaseId: string, payload: { permanent?: boolean; reason?: string | null } = {}) {
@@ -1663,7 +1851,7 @@ export const api = {
     customerId: string,
     payload: { permanent?: boolean; confirmPermanent?: boolean; reason?: string; idempotencyKey?: string } = {}
   ) {
-    return request<{
+    const res = await request<{
       success: boolean;
       clearedCount: number;
       archivedForComplianceCount: number;
@@ -1683,10 +1871,13 @@ export const api = {
       },
       'Failed to clear customer purchase history'
     );
+    invalidateTenantReadCache(`c360:${customerId}`);
+    invalidateTenantReadCache('analytics:');
+    return res;
   },
 
   async createPurchase(payload: any) {
-    return request<{ success: boolean; purchase: any }>(
+    const res = await request<{ success: boolean; purchase: any }>(
       '/crm/customers/purchases',
       {
         method: 'POST',
@@ -1695,14 +1886,25 @@ export const api = {
       },
       'Failed to record purchase'
     );
+    invalidateTenantReadCache('c360:');
+    invalidateTenantReadCache('analytics:');
+    return res;
   },
 
-  async getWorkspaceAnalytics() {
-    return request<{ success: boolean; analytics: any }>(
+  async getWorkspaceAnalytics(opts?: { forceRefresh?: boolean }) {
+    const scopeKey = getCurrentAuthScopeKey();
+    const cacheKey = 'analytics:summary';
+    if (!opts?.forceRefresh) {
+      const hit = getCachedTenantRead<{ success: boolean; analytics: any }>(cacheKey, scopeKey);
+      if (hit) return hit;
+    }
+    const res = await request<{ success: boolean; analytics: any }>(
       '/crm/customers/analytics/summary',
       { headers: getCrmHeaders() },
       'Failed to load workspace analytics'
     );
+    setCachedTenantRead(cacheKey, scopeKey, res, WORKSPACE_ANALYTICS_CACHE_TTL_MS);
+    return res;
   },
 
   async logoutSaasSession() {
@@ -2287,7 +2489,7 @@ export const api = {
 
   // --- Stage 5: Customer Edit/Archive + Personalized Communications & Consent ---
   async updateCustomer(customerId: string, payload: Record<string, unknown>) {
-    return request<{ success: boolean; customer: any }>(
+    const res = await request<{ success: boolean; customer: any }>(
       `/crm/customers/${encodeURIComponent(customerId)}`,
       {
         method: 'PATCH',
@@ -2296,6 +2498,9 @@ export const api = {
       },
       'Failed to update customer'
     );
+    invalidateTenantReadCache(`c360:${customerId}`);
+    invalidateTenantReadCache('analytics:');
+    return res;
   },
 
   async getCommunicationsOverview() {
@@ -2841,12 +3046,20 @@ export const api = {
   // PHASE 4 PERMANENT CUSTOMER RELATIONSHIP URLs
   // ==========================================
 
-  async getPublicRelationshipSpace(token: string) {
-    return request<{ success: boolean; overview: any }>(
+  async getPublicRelationshipSpace(token: string, opts?: { forceRefresh?: boolean }) {
+    const scopeKey = `space:tok:${token.slice(-12)}`;
+    const cacheKey = `space_ov:${scopeKey}`;
+    if (!opts?.forceRefresh) {
+      const hit = getCachedTenantRead<{ success: boolean; overview: any }>(cacheKey, scopeKey);
+      if (hit) return hit;
+    }
+    const res = await request<{ success: boolean; overview: any }>(
       `/r/${encodeURIComponent(token)}`,
       {},
       'Unable to load relationship space'
     );
+    setCachedTenantRead(cacheKey, scopeKey, res, SPACE_OVERVIEW_CACHE_TTL_MS);
+    return res;
   },
 
   async getVerifiedRelationshipSpace(token: string, portalAccessToken: string) {
@@ -3829,14 +4042,23 @@ export const api = {
       'Unable to initialize secure device session.'
     );
   },
-  async getSpaceSessionOverview(orgSlug: string) {
-    return request<{ success: boolean; overview: any; session?: { expiresAt: string; orgSlug: string } }>(
+  async getSpaceSessionOverview(orgSlug: string, opts?: { forceRefresh?: boolean }) {
+    const scopeKey = `space:org:${orgSlug.toLowerCase()}`;
+    const cacheKey = `space_ov:${scopeKey}`;
+    if (!opts?.forceRefresh) {
+      const hit = getCachedTenantRead<{ success: boolean; overview: any; session?: { expiresAt: string; orgSlug: string } }>(cacheKey, scopeKey);
+      if (hit) return hit;
+    }
+    const res = await request<{ success: boolean; overview: any; session?: { expiresAt: string; orgSlug: string } }>(
       `/public/space-session/${encodeURIComponent(orgSlug)}`,
       { credentials: 'include' },
       'Unable to load customer space session.'
     );
+    setCachedTenantRead(cacheKey, scopeKey, res, SPACE_OVERVIEW_CACHE_TTL_MS);
+    return res;
   },
   async logoutSpaceSession(orgSlug: string, payload?: { fcmToken?: string; pushEndpoint?: string }) {
+    invalidateTenantReadCache(`space_ov:space:org:${orgSlug.toLowerCase()}`);
     return request<{ success: boolean; signedOut: boolean }>(
       `/public/space-session/${encodeURIComponent(orgSlug)}/logout`,
       {
@@ -4045,7 +4267,7 @@ export const api = {
     const path = isSess
       ? `/public/space-session/${encodeURIComponent(target.sessionOrgSlug)}/requests`
       : `/r/${encodeURIComponent(target)}/requests`;
-    return request<{ success: boolean; requestId: string; message: string }>(
+    const res = await request<{ success: boolean; requestId: string; message: string }>(
       path,
       {
         method: 'POST',
@@ -4055,13 +4277,15 @@ export const api = {
       },
       'Unable to send your request right now.'
     );
+    invalidateTenantReadCache('space_ov:');
+    return res;
   },
   async markPublicSpaceUpdateOpened(target: string | { sessionOrgSlug: string }, updateId: string) {
     const isSess = typeof target === 'object';
     const path = isSess
       ? `/public/space-session/${encodeURIComponent(target.sessionOrgSlug)}/updates/${encodeURIComponent(updateId)}/opened`
       : `/r/${encodeURIComponent(target)}/updates/${encodeURIComponent(updateId)}/opened`;
-    return request<{ success: boolean; recorded: boolean; openedAt?: string | null; viewedAt?: string | null; acknowledgedAt?: string | null; cancelledRecallJobs?: number }>(
+    const res = await request<{ success: boolean; recorded: boolean; openedAt?: string | null; viewedAt?: string | null; acknowledgedAt?: string | null; cancelledRecallJobs?: number }>(
       path,
       {
         method: 'POST',
@@ -4071,13 +4295,15 @@ export const api = {
       },
       'Unable to record update open.'
     );
+    invalidateTenantReadCache('space_ov:');
+    return res;
   },
   async markPublicSpaceUpdateViewed(target: string | { sessionOrgSlug: string }, updateId: string) {
     const isSess = typeof target === 'object';
     const path = isSess
       ? `/public/space-session/${encodeURIComponent(target.sessionOrgSlug)}/updates/${encodeURIComponent(updateId)}/viewed`
       : `/r/${encodeURIComponent(target)}/updates/${encodeURIComponent(updateId)}/viewed`;
-    return request<{ success: boolean; recorded: boolean; openedAt?: string | null; viewedAt?: string | null; acknowledgedAt?: string | null; cancelledRecallJobs?: number }>(
+    const res = await request<{ success: boolean; recorded: boolean; openedAt?: string | null; viewedAt?: string | null; acknowledgedAt?: string | null; cancelledRecallJobs?: number }>(
       path,
       {
         method: 'POST',
@@ -4087,13 +4313,15 @@ export const api = {
       },
       'Unable to mark update viewed.'
     );
+    invalidateTenantReadCache('space_ov:');
+    return res;
   },
   async markPublicSpaceUpdateAcknowledge(target: string | { sessionOrgSlug: string }, updateId: string) {
     const isSess = typeof target === 'object';
     const path = isSess
       ? `/public/space-session/${encodeURIComponent(target.sessionOrgSlug)}/updates/${encodeURIComponent(updateId)}/acknowledge`
       : `/r/${encodeURIComponent(target)}/updates/${encodeURIComponent(updateId)}/acknowledge`;
-    return request<{ success: boolean; recorded: boolean; openedAt?: string | null; viewedAt?: string | null; acknowledgedAt?: string | null; cancelledRecallJobs?: number }>(
+    const res = await request<{ success: boolean; recorded: boolean; openedAt?: string | null; viewedAt?: string | null; acknowledgedAt?: string | null; cancelledRecallJobs?: number }>(
       path,
       {
         method: 'POST',
@@ -4103,6 +4331,8 @@ export const api = {
       },
       'Unable to acknowledge update.'
     );
+    invalidateTenantReadCache('space_ov:');
+    return res;
   },
   async getBusinessUpdateEngagementFunnel(updateId: string) {
     return request<{ success: boolean; funnel: any }>(
@@ -4290,9 +4520,11 @@ export const api = {
     );
   },
   async previewCommunicationDistribution(payload: {
-    channel: 'WHATSAPP_MESSENGER' | 'WHATSAPP_CLOUD_API' | 'SMS' | 'EMAIL';
+    channel: 'WHATSAPP_MESSENGER' | 'WHATSAPP_CLOUD_API' | 'WHATSAPP_OPENWA' | 'SMS' | 'EMAIL';
     deliveryMode?: 'MANUAL_ASSISTED' | 'AUTOMATED_PROVIDER';
     purpose?: 'RELATIONSHIP_URL_SHARE' | 'PROJECT_UPDATE' | 'FOLLOWUP' | 'GENERAL' | 'CAMPAIGN';
+    campaignType?: 'PROJECT_UPDATE' | 'BOOKING_UPDATE' | 'CUSTOMER_NOTIFICATION' | 'TRANSACTIONAL' | 'APPROVED_MARKETING' | null;
+    scheduledFor?: string | null;
     subjectTemplate?: string | null;
     bodyTemplate: string;
     templateId?: string | null;
@@ -4319,11 +4551,128 @@ export const api = {
       'Unable to load communication batches.'
     );
   },
+  async getUnifiedCommunicationDashboard(filters?: {
+    provider?: 'ALL' | 'OPENWA' | 'META' | 'MANUAL';
+    status?: string;
+    projectId?: string;
+    dateFrom?: string;
+    dateTo?: string;
+    batchId?: string;
+  }) {
+    const scopeKey = getCurrentAuthScopeKey();
+    const params = new URLSearchParams();
+    if (filters?.provider && filters.provider !== 'ALL') params.set('provider', filters.provider);
+    if (filters?.status) params.set('status', filters.status);
+    if (filters?.projectId) params.set('projectId', filters.projectId);
+    if (filters?.dateFrom) params.set('dateFrom', filters.dateFrom);
+    if (filters?.dateTo) params.set('dateTo', filters.dateTo);
+    if (filters?.batchId) params.set('batchId', filters.batchId);
+    const qs = params.toString();
+    const cacheKey = `comm_dash:summary:${qs || 'all'}`;
+    const hit = getCachedTenantRead<{ success: boolean; dashboard: any }>(cacheKey, scopeKey);
+    if (hit) return hit;
+    const res = await request<{ success: boolean; dashboard: any }>(
+      `/crm/comm-center/dashboard-summary${qs ? `?${qs}` : ''}`,
+      { headers: getCrmHeaders() },
+      'Failed to load unified communication dashboard.'
+    );
+    setCachedTenantRead(cacheKey, scopeKey, res, 8_000);
+    return res;
+  },
+  async launchWhatsAppCampaignOneClick(payload: {
+    name: string;
+    channel: 'WHATSAPP_CLOUD_API' | 'WHATSAPP_OPENWA';
+    purpose?: 'RELATIONSHIP_URL_SHARE' | 'PROJECT_UPDATE' | 'FOLLOWUP' | 'GENERAL' | 'CAMPAIGN';
+    campaignType?: 'PROJECT_UPDATE' | 'BOOKING_UPDATE' | 'CUSTOMER_NOTIFICATION' | 'TRANSACTIONAL' | 'APPROVED_MARKETING';
+    scheduledFor?: string | null;
+    bodyTemplate: string;
+    templateId?: string | null;
+    customerIds?: string[];
+    excludeCustomerIds?: string[];
+    segmentId?: string | null;
+    audienceRule?: string | null;
+    targetProjectId?: string | null;
+    targetBookingId?: string | null;
+    targetLocation?: string | null;
+    requirePublicUrl?: boolean;
+    batchSize?: number;
+    concurrency?: number;
+    confirmed: boolean;
+  }) {
+    const res = await request<{
+      success: boolean;
+      batch: any;
+      queuedCount: number;
+      suppressedCount: number;
+      skippedAlreadyProcessed: number;
+      publicUrlWarning?: string | null;
+    }>(
+      '/crm/comm-center/campaigns/launch',
+      { method: 'POST', headers: getCrmHeaders({ 'Content-Type': 'application/json' }), body: JSON.stringify(payload) },
+      'Unable to launch WhatsApp campaign.'
+    );
+    invalidateTenantReadCache('comm_dash:');
+    return res;
+  },
+  async getOpenWAGatewayStatus() {
+    return request<{ success: boolean; openwa: any }>(
+      '/crm/comm-center/openwa/status',
+      { headers: getCrmHeaders() },
+      'Unable to load OpenWA Gateway status.'
+    );
+  },
+  async saveOpenWAGatewayConfig(payload: {
+    endpointUrl: string;
+    sessionId: string;
+    apiKey?: string;
+    webhookSecret?: string;
+    rateLimitPerMinute?: number;
+    isEnabled?: boolean;
+    displayLabel?: string;
+  }) {
+    const res = await request<{ success: boolean; config: any; disclaimer: string }>(
+      '/crm/comm-center/openwa/config',
+      { method: 'PUT', headers: getCrmHeaders({ 'Content-Type': 'application/json' }), body: JSON.stringify(payload) },
+      'Unable to save OpenWA Gateway configuration.'
+    );
+    invalidateTenantReadCache('comm_dash:');
+    return res;
+  },
+  async connectOpenWASession() {
+    return request<{ success: boolean; sessionId: string | null; state: string; detail: string }>(
+      '/crm/comm-center/openwa/session/connect',
+      { method: 'POST', headers: getCrmHeaders({ 'Content-Type': 'application/json' }), body: '{}' },
+      'Unable to start OpenWA session.'
+    );
+  },
+  async getOpenWASessionQr() {
+    return request<{ success: boolean; state: string; qr: string | null; instructions: string }>(
+      '/crm/comm-center/openwa/session/qr',
+      { headers: getCrmHeaders() },
+      'Unable to retrieve OpenWA QR code.'
+    );
+  },
+  async disconnectOpenWASession(mode: 'stop' | 'logout' = 'stop') {
+    return request<{ success: boolean; state: string; detail: string }>(
+      '/crm/comm-center/openwa/session/disconnect',
+      { method: 'POST', headers: getCrmHeaders({ 'Content-Type': 'application/json' }), body: JSON.stringify({ mode }) },
+      'Unable to disconnect OpenWA session.'
+    );
+  },
+  async reconnectOpenWASession() {
+    return request<{ success: boolean; sessionId: string | null; state: string; detail: string }>(
+      '/crm/comm-center/openwa/session/reconnect',
+      { method: 'POST', headers: getCrmHeaders({ 'Content-Type': 'application/json' }), body: '{}' },
+      'Unable to reconnect OpenWA session.'
+    );
+  },
   async createCommunicationBatch(payload: {
     name: string;
-    channel: 'WHATSAPP_MESSENGER' | 'WHATSAPP_CLOUD_API' | 'SMS' | 'EMAIL';
+    channel: 'WHATSAPP_MESSENGER' | 'WHATSAPP_CLOUD_API' | 'WHATSAPP_OPENWA' | 'SMS' | 'EMAIL';
     deliveryMode?: 'MANUAL_ASSISTED' | 'AUTOMATED_PROVIDER';
     purpose?: 'RELATIONSHIP_URL_SHARE' | 'PROJECT_UPDATE' | 'FOLLOWUP' | 'GENERAL' | 'CAMPAIGN';
+    campaignType?: 'PROJECT_UPDATE' | 'BOOKING_UPDATE' | 'CUSTOMER_NOTIFICATION' | 'TRANSACTIONAL' | 'APPROVED_MARKETING' | null;
+    scheduledFor?: string | null;
     subjectTemplate?: string | null;
     bodyTemplate: string;
     templateId?: string | null;
@@ -4338,11 +4687,13 @@ export const api = {
     batchSize?: number;
     concurrency?: number;
   }) {
-    return request<{ success: boolean; batch: any; items: any[]; totalItemsCount?: number; hasMoreItems?: boolean; publicUrlWarning?: string | null }>(
+    const res = await request<{ success: boolean; batch: any; items: any[]; totalItemsCount?: number; hasMoreItems?: boolean; publicUrlWarning?: string | null }>(
       '/crm/comm-center/batches',
       { method: 'POST', headers: getCrmHeaders({ 'Content-Type': 'application/json' }), body: JSON.stringify(payload) },
       'Unable to create communication batch.'
     );
+    invalidateTenantReadCache('comm_dash:');
+    return res;
   },
   async getCommunicationBatchDetail(batchId: string, opts?: { limit?: number; offset?: number; status?: string }) {
     const params = new URLSearchParams();
@@ -4399,11 +4750,13 @@ export const api = {
     );
   },
   async dispatchCommunicationBatch(batchId: string, confirmed: boolean, resumeOnly = false) {
-    return request<{ success: boolean; batch: any; queuedCount: number; suppressedCount: number; skippedAlreadyProcessed: number }>(
+    const res = await request<{ success: boolean; batch: any; queuedCount: number; suppressedCount: number; skippedAlreadyProcessed: number }>(
       `/crm/comm-center/batches/${encodeURIComponent(batchId)}/dispatch`,
       { method: 'POST', headers: getCrmHeaders({ 'Content-Type': 'application/json' }), body: JSON.stringify({ confirmed, resumeOnly }) },
       'Unable to start communication batch.'
     );
+    invalidateTenantReadCache('comm_dash:');
+    return res;
   },
   async pauseCommunicationBatch(batchId: string) {
     return request<{ success: boolean; batch: any }>(
@@ -4427,11 +4780,13 @@ export const api = {
     );
   },
   async recordManualDistributionAction(itemId: string, action: 'OPEN_COMPOSER' | 'CONFIRM_SENT' | 'SKIP' | 'CANCEL') {
-    return request<{ success: boolean; item: any }>(
+    const res = await request<{ success: boolean; item: any }>(
       `/crm/comm-center/items/${encodeURIComponent(itemId)}/manual-action`,
       { method: 'POST', headers: getCrmHeaders({ 'Content-Type': 'application/json' }), body: JSON.stringify({ action }) },
       'Unable to record manual communication state.'
     );
+    invalidateTenantReadCache('comm_dash:');
+    return res;
   },
   async getCustomerCommunicationHistory(customerId: string) {
     return request<{ success: boolean; history: any[] }>(
@@ -4910,18 +5265,22 @@ export const api = {
     );
   },
   async createCustomerProject(customerId: string, payload: any) {
-    return request<{ success: boolean; project: any }>(
+    const res = await request<{ success: boolean; project: any }>(
       `/crm/customers/${encodeURIComponent(customerId)}/projects`,
       { method: 'POST', headers: getCrmHeaders({ 'Content-Type': 'application/json' }), body: JSON.stringify(payload) },
       'Failed to create customer project.'
     );
+    invalidateTenantReadCache(`c360:${customerId}`);
+    return res;
   },
   async updateCustomerProject(customerId: string, projectId: string, payload: any) {
-    return request<{ success: boolean; project: any }>(
+    const res = await request<{ success: boolean; project: any }>(
       `/crm/customers/${encodeURIComponent(customerId)}/projects/${encodeURIComponent(projectId)}`,
       { method: 'PATCH', headers: getCrmHeaders({ 'Content-Type': 'application/json' }), body: JSON.stringify(payload) },
       'Failed to update customer project.'
     );
+    invalidateTenantReadCache(`c360:${customerId}`);
+    return res;
   },
 
   async listCustomerBookings(customerId: string) {
@@ -4932,18 +5291,22 @@ export const api = {
     );
   },
   async createCustomerBooking(customerId: string, payload: any) {
-    return request<{ success: boolean; booking: any }>(
+    const res = await request<{ success: boolean; booking: any }>(
       `/crm/customers/${encodeURIComponent(customerId)}/bookings`,
       { method: 'POST', headers: getCrmHeaders({ 'Content-Type': 'application/json' }), body: JSON.stringify(payload) },
       'Failed to create booking record.'
     );
+    invalidateTenantReadCache(`c360:${customerId}`);
+    return res;
   },
   async updateCustomerBooking(customerId: string, bookingId: string, payload: any) {
-    return request<{ success: boolean; booking: any }>(
+    const res = await request<{ success: boolean; booking: any }>(
       `/crm/customers/${encodeURIComponent(customerId)}/bookings/${encodeURIComponent(bookingId)}`,
       { method: 'PATCH', headers: getCrmHeaders({ 'Content-Type': 'application/json' }), body: JSON.stringify(payload) },
       'Failed to update booking record.'
     );
+    invalidateTenantReadCache(`c360:${customerId}`);
+    return res;
   },
 
   async getStaffCustomerQrMeta(customerId: string) {
@@ -5269,7 +5632,7 @@ export const api = {
     channels?: string[];
     idempotencyKey?: string;
   }) {
-    return request<{
+    const res = await request<{
       success: boolean;
       deliveryId: string;
       updateId: string;
@@ -5290,6 +5653,9 @@ export const api = {
       },
       'Unable to send customer update.'
     );
+    invalidateTenantReadCache('space_ov:');
+    invalidateTenantReadCache('comm_dash:');
+    return res;
   },
   async listInstantCustomerUpdates(limit = 20) {
     return request<{ success: boolean; updates: any[] }>(

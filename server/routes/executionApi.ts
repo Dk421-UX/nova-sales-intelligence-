@@ -18,6 +18,7 @@ import { rateLimit, validateBody } from '../middleware/security.ts';
 import { executionRepository } from '../repositories/executionRepository.ts';
 import { campaignLifecycleService } from '../services/campaigns/campaignLifecycleService.ts';
 import { TenantDomainError } from '../services/tenant/types.ts';
+import { validateOpenWAGatewayUrl } from '../services/communications/providers/openwaGatewayService.ts';
 import { validateOutboundUrlSyntax } from '../utils/ssrfGuard.ts';
 import { withSaasTenant } from './saasApi.ts';
 
@@ -29,9 +30,10 @@ function handleExecError(res: Response, err: unknown, fallback = 'Communication 
   return res.status(500).json({ error: fallback });
 }
 
-const channelEnum = z.enum(['WHATSAPP_OFFICIAL', 'EMAIL_SMTP', 'SMS_DLT', 'TELEGRAM_BOT']);
+const channelEnum = z.enum(['WHATSAPP_OFFICIAL', 'WHATSAPP_OPENWA', 'EMAIL_SMTP', 'SMS_DLT', 'TELEGRAM_BOT']);
 const providerEnum = z.enum([
   'meta_whatsapp',
+  'openwa_gateway',
   'configurable_email',
   'india_dlt_sms',
   'telegram_bot',
@@ -110,10 +112,18 @@ executionRouter.put('/providers', authenticateToken, withSaasTenant('org:manage'
       return res.status(400).json({ error: 'Mock communication providers cannot be enabled in production.', code: 'MOCK_PROVIDER_DISABLED' });
     }
     if (req.body.endpointUrl) {
-      req.body.endpointUrl = validateOutboundUrlSyntax(req.body.endpointUrl, {
-        label: 'Provider endpoint URL',
-        errorCode: 'INVALID_PROVIDER_ENDPOINT',
-      });
+      if (req.body.providerName === 'openwa_gateway') {
+        try {
+          req.body.endpointUrl = validateOpenWAGatewayUrl(req.body.endpointUrl);
+        } catch (urlErr: any) {
+          return res.status(400).json({ error: urlErr?.message || 'Invalid OpenWA Gateway URL.', code: 'INVALID_PROVIDER_ENDPOINT' });
+        }
+      } else {
+        req.body.endpointUrl = validateOutboundUrlSyntax(req.body.endpointUrl, {
+          label: 'Provider endpoint URL',
+          errorCode: 'INVALID_PROVIDER_ENDPOINT',
+        });
+      }
     }
     const data = await executionRepository.upsertProviderConfig(req.tenantContext!, req.body);
     res.json({ success: true, ...data });

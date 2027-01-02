@@ -49,10 +49,12 @@ import {
   isPushInviteDismissedForSession,
   isWebPushSupported,
   reconcileBrowserPushSubscription,
+  resolvePersistentNotificationState,
   resolveSmartNotificationPromptView,
   resolveTwelveStatePushStatus,
   setPushInviteDismissedForSession,
   syncRotatedPushSubscription,
+  writePersistentNotificationUiState,
 } from '../../utils/webPushClient.ts';
 import { CustomerPersonalQrCard } from './CustomerPersonalQrCard.tsx';
 import {
@@ -270,11 +272,16 @@ export const CustomerRelationshipSpaceView: React.FC<CustomerRelationshipSpaceVi
   );
   const [pushSyncFailed, setPushSyncFailed] = useState(false);
   const [thisDeviceSubscribed, setThisDeviceSubscribed] = useState(false);
+  const [pushReconciliationDone, setPushReconciliationDone] = useState(false);
+  const [updatesRefreshing, setUpdatesRefreshing] = useState(false);
+  const [updatesRefreshError, setUpdatesRefreshError] = useState<string | null>(null);
   const [swActive, setSwActive] = useState(false);
   const [pushDiagnostics, setPushDiagnostics] = useState<CustomerPushServerDiagnostics | null>(null);
   const [inviteDismissed, setInviteDismissed] = useState<boolean>(() => isPushInviteDismissedForSession(spaceScopeKey));
   const [notificationsLoaded, setNotificationsLoaded] = useState(false);
   const [savingPrefs, setSavingPrefs] = useState(false);
+  const lastOverviewRefreshAtRef = useRef<number>(0);
+  const overviewRefreshInFlightRef = useRef<boolean>(false);
 
   const applyLoadedOverview = useCallback((ov: any) => {
     setOverview(ov);
@@ -511,6 +518,37 @@ export const CustomerRelationshipSpaceView: React.FC<CustomerRelationshipSpaceVi
     });
   }, [notifications, notifCategoryFilter, notifPriorityFilter, notifUnreadOnly, notifDigestEnabled]);
 
+  const refreshOverviewData = useCallback(
+    async (opts?: { forceRefresh?: boolean; silent?: boolean }) => {
+      if (!spaceTarget || overviewRefreshInFlightRef.current) return;
+      const now = Date.now();
+      if (!opts?.forceRefresh && now - lastOverviewRefreshAtRef.current < 8_000) {
+        return;
+      }
+      overviewRefreshInFlightRef.current = true;
+      if (!opts?.silent) setUpdatesRefreshing(true);
+      try {
+        const res =
+          typeof spaceTarget === 'object'
+            ? await api.getSpaceSessionOverview(spaceTarget.sessionOrgSlug, { forceRefresh: Boolean(opts?.forceRefresh) })
+            : await api.getPublicRelationshipSpace(spaceTarget, { forceRefresh: Boolean(opts?.forceRefresh) });
+        if (res?.overview) {
+          applyLoadedOverview(res.overview);
+          setUpdatesRefreshError(null);
+          lastOverviewRefreshAtRef.current = Date.now();
+        }
+      } catch (err: any) {
+        if (!opts?.silent) {
+          setUpdatesRefreshError(err?.message || 'Could not refresh your updates right now. Showing your last loaded updates.');
+        }
+      } finally {
+        overviewRefreshInFlightRef.current = false;
+        if (!opts?.silent) setUpdatesRefreshing(false);
+      }
+    },
+    [applyLoadedOverview, spaceTarget]
+  );
+
   // Realtime WebSocket subscription via existing /ws/connect gateway + single-use ticket.
   const spaceReady = Boolean(overview);
   useEffect(() => {
@@ -549,6 +587,7 @@ export const CustomerRelationshipSpaceView: React.FC<CustomerRelationshipSpaceVi
           backoffMs = 2000;
           if (hasConnectedOnce) {
             void refreshNotificationState();
+            void refreshOverviewData({ forceRefresh: true, silent: true });
           }
           hasConnectedOnce = true;
         };
@@ -558,6 +597,7 @@ export const CustomerRelationshipSpaceView: React.FC<CustomerRelationshipSpaceVi
             const msg = JSON.parse(event.data);
             if (msg.type === 'notification.created' && msg.payload?.notification) {
               dispatchNotif({ type: 'WS_NOTIFICATION_CREATED', notification: msg.payload.notification });
+              void refreshOverviewData({ forceRefresh: true, silent: true });
             } else if (msg.type === 'notification.updated' && msg.payload) {
               const { action, notificationId, readAt } = msg.payload;
               const eventReadAt = readAt || msg.emittedAt || null;
@@ -589,15 +629,6 @@ export const CustomerRelationshipSpaceView: React.FC<CustomerRelationshipSpaceVi
 
     void connect();
 
-    const onVisibilityChange = () => {
-      if (typeof document !== 'undefined' && document.visibilityState === 'visible') {
-        void refreshNotificationState();
-      }
-    };
-    if (typeof document !== 'undefined') {
-      document.addEventListener('visibilitychange', onVisibilityChange);
-    }
-
     return () => {
       active = false;
       setWsConnected(false);
@@ -607,11 +638,8 @@ export const CustomerRelationshipSpaceView: React.FC<CustomerRelationshipSpaceVi
           ws.close();
         } catch {}
       }
-      if (typeof document !== 'undefined') {
-        document.removeEventListener('visibilitychange', onVisibilityChange);
-      }
     };
-  }, [spaceTarget, spaceReady, refreshNotificationState]);
+  }, [spaceTarget, spaceReady, refreshNotificationState, refreshOverviewData]);
 
   // Online / offline detection & PWA beforeinstallprompt capture
   useEffect(() => {
@@ -717,51 +745,37 @@ export const CustomerRelationshipSpaceView: React.FC<CustomerRelationshipSpaceVi
     };
   }, [applyLoadedOverview, initialToken, initialOrgSlug]);
 
-  // Relationship Space is backed by the authoritative customer feed, not by push state.
-  // Refresh on focus/visibility return and at a deliberately low polling frequency so a
-  // customer who was offline, or who opened the page before bulk materialization finished,
-  // sees the update without clearing storage or signing out.
+  // Visibility-aware, debounced background refresh of the authoritative Relationship Space feed.
+  // Skips polling while the tab is hidden or offline, never resets on overview reference updates,
+  // and keeps UI state intact with zero full-page reloads.
   useEffect(() => {
-    if (!overview || !spaceTarget) return;
-    let active = true;
-    let refreshInFlight = false;
-    const refreshOverview = async () => {
-      if (!active || refreshInFlight) return;
-      refreshInFlight = true;
-      try {
-        const res = typeof spaceTarget === 'object'
-          ? await api.getSpaceSessionOverview(spaceTarget.sessionOrgSlug)
-          : await api.getPublicRelationshipSpace(spaceTarget);
-        if (active && res?.overview) applyLoadedOverview(res.overview);
-      } catch {
-        // Preserve the current view during transient offline/session failures; the next
-        // focus or interval refresh will retry against the authoritative API.
-      } finally {
-        refreshInFlight = false;
-      }
-    };
+    if (!spaceReady || !spaceTarget) return;
     const refreshWhenVisible = () => {
-      if (typeof document === 'undefined' || document.visibilityState === 'visible') {
-        void refreshOverview();
-      }
+      if (typeof document !== 'undefined' && document.visibilityState !== 'visible') return;
+      if (typeof navigator !== 'undefined' && navigator.onLine === false) return;
+      void refreshOverviewData({ forceRefresh: false, silent: true });
+      void refreshNotificationState();
     };
     window.addEventListener('focus', refreshWhenVisible);
     document.addEventListener('visibilitychange', refreshWhenVisible);
-    const timer = window.setInterval(refreshOverview, 30_000);
+    const timer = window.setInterval(() => {
+      if (typeof document !== 'undefined' && document.visibilityState !== 'visible') return;
+      if (typeof navigator !== 'undefined' && navigator.onLine === false) return;
+      void refreshOverviewData({ forceRefresh: true, silent: true });
+    }, 60_000);
     return () => {
-      active = false;
       window.removeEventListener('focus', refreshWhenVisible);
       document.removeEventListener('visibilitychange', refreshWhenVisible);
       window.clearInterval(timer);
     };
-  }, [applyLoadedOverview, overview, spaceTarget]);
+  }, [spaceReady, spaceTarget, refreshOverviewData, refreshNotificationState]);
 
-  // Refresh notifications once overview & spaceTarget are ready
+  // Load notifications ONCE when space becomes ready (never re-fires on every background overview refresh)
   useEffect(() => {
-    if (overview && spaceTarget) {
+    if (spaceReady && spaceTarget) {
       void refreshNotificationState();
     }
-  }, [overview, spaceTarget, refreshNotificationState]);
+  }, [spaceReady, spaceTarget, refreshNotificationState]);
 
   // Dynamic tenant document head sync (title, theme-color, favicon, apple-touch-icon, manifest)
   useEffect(() => {
@@ -850,6 +864,7 @@ export const CustomerRelationshipSpaceView: React.FC<CustomerRelationshipSpaceVi
       if (!msg || typeof msg !== 'object') return;
       if (msg.type === 'VIYAAN_PUSH_RECEIVED') {
         void refreshNotificationState();
+        void refreshOverviewData({ forceRefresh: true, silent: true });
         if (msg.payload && typeof msg.payload.title === 'string') {
           const dedupeKey = String(
             msg.payload.notificationId || msg.payload.tag || `${msg.payload.title}:${msg.payload.timestamp || ''}`
@@ -1006,6 +1021,7 @@ export const CustomerRelationshipSpaceView: React.FC<CustomerRelationshipSpaceVi
     if (prefs?.optedOutAll) {
       setThisDeviceSubscribed(false);
       setActivationState('NOT_ENABLED');
+      setPushReconciliationDone(true);
       return;
     }
     const restoreKey = `${spaceScopeKey}:${browserPermission}`;
@@ -1049,6 +1065,7 @@ export const CustomerRelationshipSpaceView: React.FC<CustomerRelationshipSpaceVi
         setActivationState('ERROR');
       })
       .finally(() => {
+        setPushReconciliationDone(true);
         if (!pushCoordinatorRef.current.isBusy()) {
           setPushWorking(false);
         }
@@ -1071,7 +1088,10 @@ export const CustomerRelationshipSpaceView: React.FC<CustomerRelationshipSpaceVi
       setSwActive(swStatus.active);
       setBrowserPermission(permNow);
       setPushDenied(permNow === 'denied');
-      if (permNow !== 'granted' || !currentSub) {
+      if (permNow !== 'granted') {
+        setThisDeviceSubscribed(false);
+        setPushReconciliationDone(true);
+      } else if (!currentSub && !pushWorking && !(useFcmMode && currentFcmTokenRef.current)) {
         setThisDeviceSubscribed(false);
       }
     };
@@ -1129,6 +1149,7 @@ export const CustomerRelationshipSpaceView: React.FC<CustomerRelationshipSpaceVi
     if (getBrowserNotificationPermission() !== 'granted' || prefs?.optedOutAll) {
       setThisDeviceSubscribed(false);
       setActivationState(getBrowserNotificationPermission() === 'denied' ? 'PERMISSION_DENIED' : 'NOT_ENABLED');
+      setPushReconciliationDone(true);
       return;
     }
     const sessionKey = `${spaceScopeKey}:${cleanKey}`;
@@ -1186,6 +1207,7 @@ export const CustomerRelationshipSpaceView: React.FC<CustomerRelationshipSpaceVi
         setPushMessage('We could not verify your browser notification registration with the server. Click "Enable Notifications" to retry.');
       })
       .finally(() => {
+        setPushReconciliationDone(true);
         if (!pushCoordinatorRef.current.isBusy()) {
           setPushWorking(false);
         }
@@ -1783,7 +1805,31 @@ export const CustomerRelationshipSpaceView: React.FC<CustomerRelationshipSpaceVi
     dismissedForSession: inviteDismissed,
     thisDeviceSubscribed: pushActive,
     activeDeviceCount,
+    optedOutAll: Boolean(prefs?.optedOutAll),
+    syncFailed: pushSyncFailed,
+    isReconciling: pushWorking,
+    reconciliationCompleted: pushReconciliationDone || browserPermission !== 'granted',
+    serverDiagnostics: pushDiagnostics,
   });
+  const persistentPushState = resolvePersistentNotificationState({
+    browserSupported,
+    permission: browserPermission,
+    thisDeviceSubscribed: pushActive,
+    optedOutAll: Boolean(prefs?.optedOutAll),
+    syncFailed: pushSyncFailed,
+    isReconciling: pushWorking,
+    reconciliationCompleted: pushReconciliationDone || browserPermission !== 'granted',
+    serverDiagnostics: pushDiagnostics,
+  });
+  useEffect(() => {
+    if (!spaceScopeKey || !notificationsLoaded) return;
+    writePersistentNotificationUiState(spaceScopeKey, {
+      lastState: persistentPushState,
+      ...(persistentPushState === 'SUBSCRIPTION_ACTIVE'
+        ? { lastActivatedAt: new Date().toISOString(), inviteDismissed: false }
+        : {}),
+    });
+  }, [spaceScopeKey, notificationsLoaded, persistentPushState]);
   const enableButtonBusyLabel =
     activationState === 'PERMISSION_REQUESTED'
       ? 'Requesting permission…'
@@ -2301,6 +2347,48 @@ export const CustomerRelationshipSpaceView: React.FC<CustomerRelationshipSpaceVi
           </section>
         )}
 
+        {promptView.mode === 'SUBSCRIPTION_REPAIR' && (
+          <section
+            role="region"
+            aria-label="Reconnect device notifications"
+            className="card"
+            style={{
+              padding: '0.85rem 1.15rem',
+              borderRadius: 12,
+              background: 'rgba(245,158,11,0.10)',
+              border: '1px solid rgba(251,191,36,0.34)',
+              display: 'flex',
+              justifyContent: 'space-between',
+              alignItems: 'center',
+              flexWrap: 'wrap',
+              gap: '0.75rem',
+            }}
+          >
+            <div style={{ flex: '1 1 260px', display: 'flex', flexDirection: 'column', gap: '0.2rem' }}>
+              <strong style={{ color: '#fef3c7', fontSize: '0.9rem' }}>{promptView.title}</strong>
+              <span style={{ fontSize: '0.8rem', color: '#e2e8f0' }}>{promptView.description}</span>
+            </div>
+            <div style={{ display: 'flex', gap: '0.45rem', alignItems: 'center', flexWrap: 'wrap' }}>
+              <button
+                type="button"
+                className="btn btn-primary btn-sm"
+                disabled={pushWorking}
+                onClick={() => void handleEnableBrowserPush()}
+              >
+                <RefreshCw size={13} aria-hidden="true" /> {pushWorking ? enableButtonBusyLabel : 'Reconnect Alerts'}
+              </button>
+              <button
+                type="button"
+                className="btn btn-secondary btn-sm"
+                disabled={pushWorking}
+                onClick={handleDismissPushInvite}
+              >
+                Dismiss
+              </button>
+            </div>
+          </section>
+        )}
+
         {promptView.mode === 'DENIED_RECOVERY' && promptView.recovery && (
           <section
             role="region"
@@ -2436,7 +2524,46 @@ export const CustomerRelationshipSpaceView: React.FC<CustomerRelationshipSpaceVi
               />
             )}
             <section className="card" style={{ padding: '1.35rem', borderRadius: 14, display: 'flex', flexDirection: 'column', gap: '0.85rem' }}>
-              <h2 style={{ margin: 0, fontSize: '1.08rem', color: '#fff' }}>My Updates</h2>
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '0.5rem', flexWrap: 'wrap' }}>
+                <h2 style={{ margin: 0, fontSize: '1.08rem', color: '#fff' }}>My Updates</h2>
+                <button
+                  type="button"
+                  className="btn btn-secondary btn-sm"
+                  disabled={updatesRefreshing}
+                  onClick={() => void refreshOverviewData({ forceRefresh: true })}
+                  aria-label="Refresh my updates"
+                >
+                  <RefreshCw size={13} aria-hidden="true" /> {updatesRefreshing ? 'Refreshing…' : 'Refresh'}
+                </button>
+              </div>
+              {updatesRefreshError && (
+                <div
+                  role="alert"
+                  style={{
+                    padding: '0.6rem 0.85rem',
+                    borderRadius: 10,
+                    background: 'rgba(239,68,68,0.12)',
+                    border: '1px solid rgba(248,113,113,0.34)',
+                    color: '#fecaca',
+                    fontSize: '0.8rem',
+                    display: 'flex',
+                    justifyContent: 'space-between',
+                    alignItems: 'center',
+                    gap: '0.5rem',
+                    flexWrap: 'wrap',
+                  }}
+                >
+                  <span>{updatesRefreshError}</span>
+                  <button
+                    type="button"
+                    className="btn btn-secondary btn-sm"
+                    onClick={() => void refreshOverviewData({ forceRefresh: true })}
+                    style={{ padding: '0.18rem 0.5rem', fontSize: '0.74rem' }}
+                  >
+                    Retry
+                  </button>
+                </div>
+              )}
             {updates.length === 0 ? (
               <p style={{ margin: 0, fontSize: '0.88rem', color: '#94a3b8' }}>
                 You do not have any new updates right now. When {org.displayName} shares a project or booking update for you, it will appear here.

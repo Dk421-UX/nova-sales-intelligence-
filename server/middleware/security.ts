@@ -59,12 +59,44 @@ export interface RateLimitTelemetryEvent {
   userId: string | null;
   organizationId: string | null;
   policyName: string;
+  category: AuthRateLimitCategory | 'public' | 'authenticated';
   keyStrategy: RateLimitKeyStrategy;
   requestCount: number;
   limit: number;
   windowMs: number;
   retryAfterSeconds: number;
+  statusCode: 429;
+  origin: 'application';
+  latencyMs: number;
   instanceId: string;
+}
+
+/**
+ * Documents the active rate-limit storage strategy without introducing unnecessary Redis cost.
+ * Single-instance Render uses bounded in-memory buckets (MAX_RATE_LIMIT_BUCKETS).
+ * Multi-instance horizontal scaling can switch to PostgreSQL atomic buckets (`comm_rate_limit_buckets` pattern).
+ */
+export function evaluateRateLimitStorageMode(): {
+  mode: 'in_memory_bounded' | 'shared_postgres_recommended';
+  maxBuckets: number;
+  requiresRedis: false;
+  reason: string;
+} {
+  const configuredInstances = Math.max(1, Number(process.env.WEB_CONCURRENCY || process.env.RENDER_INSTANCE_COUNT || 1));
+  if (configuredInstances > 1) {
+    return {
+      mode: 'shared_postgres_recommended',
+      maxBuckets: MAX_RATE_LIMIT_BUCKETS,
+      requiresRedis: false,
+      reason: `Detected ${configuredInstances} configured web instances; consider sharing rate-limit state via PostgreSQL atomic buckets (no Redis required).`,
+    };
+  }
+  return {
+    mode: 'in_memory_bounded',
+    maxBuckets: MAX_RATE_LIMIT_BUCKETS,
+    requiresRedis: false,
+    reason: 'Single-instance deployment; bounded in-memory rate-limit buckets avoid Redis overhead and network latency.',
+  };
 }
 
 const recentRateLimitEvents: RateLimitTelemetryEvent[] = [];
@@ -225,11 +257,16 @@ function pruneExpiredBuckets(now: number): void {
   }
 }
 
-function classifyRateLimitCategory(policyName: string): AuthRateLimitCategory {
+function classifyRateLimitCategory(
+  policyName: string,
+  authenticated = false
+): AuthRateLimitCategory | 'public' | 'authenticated' {
   const lower = policyName.toLowerCase();
   if (lower.includes('login')) return 'login';
   if (lower.includes('refresh')) return 'refresh';
   if (/(register|forgot|reset_password|verify_email|change_password|onboard)/.test(lower)) return 'auth';
+  if (authenticated) return 'authenticated';
+  if (/(public|space_session|relationship)/.test(lower)) return 'public';
   return 'other';
 }
 
@@ -240,6 +277,7 @@ export function rateLimit(name: string, max: number, windowMs: number, options: 
   const userMessage = options.message || 'Too many requests. Please try again shortly.';
 
   return (req: Request, res: Response, next: NextFunction) => {
+    const startedNs = process.hrtime.bigint();
     const now = Date.now();
     pruneExpiredBuckets(now);
     const resolved = resolveRateLimitBucketKey(name, req, strategy);
@@ -256,9 +294,11 @@ export function rateLimit(name: string, max: number, windowMs: number, options: 
 
       if (currentCount >= max && activeExisting) {
         res.setHeader('Retry-After', String(retryAfterSeconds));
+        res.setHeader('X-RateLimit-Origin', 'application');
+        const category = classifyRateLimitCategory(name, resolved.authenticated);
         recordAuthObservabilityEvent('rate_limited_429', {
           policyName: name,
-          category: classifyRateLimitCategory(name),
+          category: category === 'public' || category === 'authenticated' ? 'other' : category,
         });
         const event: RateLimitTelemetryEvent = {
           timestamp: new Date(now).toISOString(),
@@ -269,11 +309,15 @@ export function rateLimit(name: string, max: number, windowMs: number, options: 
           userId: resolved.userId,
           organizationId: resolved.organizationId,
           policyName: name,
+          category,
           keyStrategy: resolved.resolvedStrategy,
           requestCount: currentCount,
           limit: max,
           windowMs,
           retryAfterSeconds,
+          statusCode: 429,
+          origin: 'application',
+          latencyMs: Math.round((Number(process.hrtime.bigint() - startedNs) / 1_000_000) * 100) / 100,
           instanceId: INSTANCE_ID,
         };
         recentRateLimitEvents.push(event);
@@ -293,6 +337,7 @@ export function rateLimit(name: string, max: number, windowMs: number, options: 
         }
         return res.status(429).json({
           success: false,
+          origin: 'application',
           error: {
             code: 'RATE_LIMIT_EXCEEDED',
             message: userMessage,
@@ -326,9 +371,11 @@ export function rateLimit(name: string, max: number, windowMs: number, options: 
 
     if (bucket.count > max) {
       res.setHeader('Retry-After', String(retryAfterSeconds));
+      res.setHeader('X-RateLimit-Origin', 'application');
+      const category = classifyRateLimitCategory(name, resolved.authenticated);
       recordAuthObservabilityEvent('rate_limited_429', {
         policyName: name,
-        category: classifyRateLimitCategory(name),
+        category: category === 'public' || category === 'authenticated' ? 'other' : category,
       });
       const event: RateLimitTelemetryEvent = {
         timestamp: new Date(now).toISOString(),
@@ -339,11 +386,15 @@ export function rateLimit(name: string, max: number, windowMs: number, options: 
         userId: resolved.userId,
         organizationId: resolved.organizationId,
         policyName: name,
+        category,
         keyStrategy: resolved.resolvedStrategy,
         requestCount: bucket.count,
         limit: max,
         windowMs,
         retryAfterSeconds,
+        statusCode: 429,
+        origin: 'application',
+        latencyMs: Math.round((Number(process.hrtime.bigint() - startedNs) / 1_000_000) * 100) / 100,
         instanceId: INSTANCE_ID,
       };
       recentRateLimitEvents.push(event);
@@ -364,6 +415,7 @@ export function rateLimit(name: string, max: number, windowMs: number, options: 
 
       return res.status(429).json({
         success: false,
+        origin: 'application',
         error: {
           code: 'RATE_LIMIT_EXCEEDED',
           message: userMessage,

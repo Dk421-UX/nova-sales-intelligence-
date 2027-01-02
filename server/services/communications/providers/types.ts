@@ -1,11 +1,13 @@
 export type ExecutionChannelType =
   | 'WHATSAPP_OFFICIAL'
+  | 'WHATSAPP_OPENWA'
   | 'EMAIL_SMTP'
   | 'SMS_DLT'
   | 'TELEGRAM_BOT';
 
 export type ProviderName =
   | 'meta_whatsapp'
+  | 'openwa_gateway'
   | 'configurable_email'
   | 'india_dlt_sms'
   | 'telegram_bot'

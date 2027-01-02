@@ -13,10 +13,12 @@ import {
   Wrench,
 } from 'lucide-react';
 import { api } from '../../services/api.ts';
+import { OpenWAGatewayAdminPanel } from './OpenWAGatewayAdminPanel.tsx';
 
 type CommSectionKey =
   | 'OVERVIEW'
   | 'WHATSAPP'
+  | 'OPENWA'
   | 'SMS'
   | 'TELEGRAM'
   | 'EMAIL'
@@ -183,7 +185,8 @@ export const CommunicationSettingsPanel: React.FC<CommunicationSettingsPanelProp
 
   const navItems: Array<{ key: CommSectionKey; label: string; icon: React.ComponentType<{ size?: number }> }> = [
     { key: 'OVERVIEW', label: 'Overview', icon: Activity },
-    { key: 'WHATSAPP', label: 'WhatsApp', icon: MessageSquare },
+    { key: 'WHATSAPP', label: 'WhatsApp (Meta)', icon: MessageSquare },
+    { key: 'OPENWA', label: 'OpenWA (Unofficial)', icon: Wrench },
     { key: 'SMS', label: 'SMS', icon: Smartphone },
     { key: 'TELEGRAM', label: 'Telegram', icon: Send },
     { key: 'EMAIL', label: 'Email', icon: Mail },
@@ -334,6 +337,7 @@ export const CommunicationSettingsPanel: React.FC<CommunicationSettingsPanelProp
           )}
 
           {section === 'WHATSAPP' && renderProviderWizard('WHATSAPP')}
+          {section === 'OPENWA' && <OpenWAGatewayAdminPanel />}
           {section === 'SMS' && renderProviderWizard('SMS')}
           {section === 'TELEGRAM' && renderProviderWizard('TELEGRAM')}
           {section === 'EMAIL' && renderProviderWizard('EMAIL')}

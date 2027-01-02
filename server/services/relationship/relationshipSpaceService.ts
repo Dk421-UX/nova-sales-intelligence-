@@ -203,6 +203,7 @@ export async function buildBearerDashboard(input: {
                  FROM business_update_deliveries d
                  JOIN business_updates u ON u.id = d.update_id AND u.organization_id = d.organization_id
                  WHERE d.organization_id = $1::uuid AND d.customer_id = $2 AND d.channel = 'PERSONAL_SPACE'
+                   AND COALESCE(d.delivery_status, 'DELIVERED') NOT IN ('FAILED', 'CANCELLED', 'PAUSED', 'SUPPRESSED')
                    AND u.status IN ('PUBLISHED', 'ARCHIVED')
                  ORDER BY COALESCE(u.published_at, d.created_at) DESC LIMIT 40`,
                 [input.organizationId, input.customerId]
@@ -217,6 +218,7 @@ export async function buildBearerDashboard(input: {
                  FROM business_update_deliveries d
                  JOIN business_updates u ON u.id = d.update_id AND u.organization_id = d.organization_id
                  WHERE d.organization_id = $1::uuid AND d.customer_id = $2 AND d.channel = 'PERSONAL_SPACE'
+                   AND COALESCE(d.delivery_status, 'DELIVERED') NOT IN ('FAILED', 'CANCELLED', 'PAUSED', 'SUPPRESSED')
                    AND u.status IN ('PUBLISHED', 'ARCHIVED')
                  ORDER BY COALESCE(u.published_at, d.created_at) DESC LIMIT 40`,
                 [input.organizationId, input.customerId]
@@ -238,6 +240,7 @@ export async function buildBearerDashboard(input: {
                 attachmentUrl: safeAtt,
                 attachmentName: r.attachment_name ? String(r.attachment_name) : null,
                 isPublishedUpdate: true,
+                deliveryStatus: 'AVAILABLE_IN_PERSONAL_SPACE',
                 openedAt: r.opened_at ? String(r.opened_at) : null,
                 viewedAt: r.viewed_at ? String(r.viewed_at) : null,
                 acknowledgedAt: r.acknowledged_at ? String(r.acknowledged_at) : null,
@@ -332,6 +335,7 @@ export async function buildBearerDashboard(input: {
                FROM business_update_deliveries d
                JOIN business_updates u ON u.id = d.update_id AND u.organization_id = d.organization_id
                WHERE d.organization_id = ? AND d.customer_id = ? AND d.channel = 'PERSONAL_SPACE'
+                 AND COALESCE(d.delivery_status, 'DELIVERED') NOT IN ('FAILED', 'CANCELLED', 'PAUSED', 'SUPPRESSED')
                  AND u.status IN ('PUBLISHED', 'ARCHIVED')
                ORDER BY COALESCE(u.published_at, d.created_at) DESC LIMIT 40`
             )
@@ -344,6 +348,7 @@ export async function buildBearerDashboard(input: {
                FROM business_update_deliveries d
                JOIN business_updates u ON u.id = d.update_id AND u.organization_id = d.organization_id
                WHERE d.organization_id = ? AND d.customer_id = ? AND d.channel = 'PERSONAL_SPACE'
+                 AND COALESCE(d.delivery_status, 'DELIVERED') NOT IN ('FAILED', 'CANCELLED', 'PAUSED', 'SUPPRESSED')
                  AND u.status IN ('PUBLISHED', 'ARCHIVED')
                ORDER BY COALESCE(u.published_at, d.created_at) DESC LIMIT 40`
             )
@@ -364,6 +369,7 @@ export async function buildBearerDashboard(input: {
             attachmentUrl: safeAtt,
             attachmentName: r.attachment_name ? String(r.attachment_name) : null,
             isPublishedUpdate: true,
+            deliveryStatus: 'AVAILABLE_IN_PERSONAL_SPACE',
             openedAt: r.opened_at ? String(r.opened_at) : null,
             viewedAt: r.viewed_at ? String(r.viewed_at) : null,
             acknowledgedAt: r.acknowledged_at ? String(r.acknowledged_at) : null,

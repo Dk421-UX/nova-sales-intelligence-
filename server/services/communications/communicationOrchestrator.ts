@@ -27,15 +27,33 @@ import {
 import { isValidUuid, TenantDomainError } from '../tenant/types.ts';
 import { resolveWhatsAppProviderStatus } from './providers/whatsappProviders.ts';
 import {
+  checkOpenWAGatewayHealth,
+  getOpenWACircuitState,
+  getOpenWASessionStatus,
+  OPENWA_DEFAULT_RATE_LIMIT_PER_MIN,
+  OPENWA_EXPERIMENTAL_DISCLAIMER,
+  OPENWA_LICENSE,
+  OPENWA_MAX_SAFE_RATE_LIMIT_PER_MIN,
+  OPENWA_PINNED_IMAGE,
+  OPENWA_PINNED_VERSION,
+} from './providers/openwaGatewayService.ts';
+import { resolveDistributionLifecycleState } from '../connect/businessUpdateService.ts';
+import {
   assertValidTemplateContent,
   escapeCsvFormulaCell,
   renderStrictTemplateText,
 } from './templateRegistry.ts';
 import { UniversalCommChannel, universalCommEngine } from './universalCommEngine.ts';
 
-export type CommCenterChannel = 'WHATSAPP_MESSENGER' | 'WHATSAPP_CLOUD_API' | 'SMS' | 'EMAIL';
+export type CommCenterChannel = 'WHATSAPP_MESSENGER' | 'WHATSAPP_CLOUD_API' | 'WHATSAPP_OPENWA' | 'SMS' | 'EMAIL';
 export type CommDeliveryMode = 'MANUAL_ASSISTED' | 'AUTOMATED_PROVIDER';
 export type CommDistributionPurpose = 'RELATIONSHIP_URL_SHARE' | 'PROJECT_UPDATE' | 'FOLLOWUP' | 'GENERAL' | 'CAMPAIGN';
+export type WhatsAppCampaignType =
+  | 'PROJECT_UPDATE'
+  | 'BOOKING_UPDATE'
+  | 'CUSTOMER_NOTIFICATION'
+  | 'TRANSACTIONAL'
+  | 'APPROVED_MARKETING';
 
 export type DistributionItemStatus =
   | 'ELIGIBLE'
@@ -263,18 +281,26 @@ export function resolvePublicOrigin(override?: string | null): {
 
 function defaultDeliveryModeForChannel(channel: CommCenterChannel, requested?: CommDeliveryMode): CommDeliveryMode {
   if (channel === 'WHATSAPP_MESSENGER') return 'MANUAL_ASSISTED';
-  if (channel === 'WHATSAPP_CLOUD_API') return 'AUTOMATED_PROVIDER';
+  if (channel === 'WHATSAPP_CLOUD_API' || channel === 'WHATSAPP_OPENWA') return 'AUTOMATED_PROVIDER';
   return requested === 'MANUAL_ASSISTED' ? 'MANUAL_ASSISTED' : 'AUTOMATED_PROVIDER';
 }
 
 function toUniversalCommChannel(channel: CommCenterChannel): UniversalCommChannel {
-  if (channel === 'WHATSAPP_CLOUD_API' || channel === 'WHATSAPP_MESSENGER') return 'WHATSAPP';
+  if (channel === 'WHATSAPP_CLOUD_API' || channel === 'WHATSAPP_OPENWA' || channel === 'WHATSAPP_MESSENGER') return 'WHATSAPP';
   if (channel === 'SMS') return 'SMS';
   return 'EMAIL';
 }
 
+function preferredProviderNameForChannel(channel: CommCenterChannel): 'meta_whatsapp' | 'openwa_gateway' | null {
+  if (channel === 'WHATSAPP_OPENWA') return 'openwa_gateway';
+  if (channel === 'WHATSAPP_CLOUD_API') return 'meta_whatsapp';
+  return null;
+}
+
 function consentChannelAliases(channel: CommCenterChannel): string[] {
-  if (channel === 'WHATSAPP_MESSENGER' || channel === 'WHATSAPP_CLOUD_API') return ['WHATSAPP', 'WHATSAPP_OFFICIAL'];
+  if (channel === 'WHATSAPP_MESSENGER' || channel === 'WHATSAPP_CLOUD_API' || channel === 'WHATSAPP_OPENWA') {
+    return ['WHATSAPP', 'WHATSAPP_OFFICIAL', 'WHATSAPP_OPENWA'];
+  }
   if (channel === 'SMS') return ['SMS', 'SMS_DLT'];
   return ['EMAIL', 'EMAIL_SMTP'];
 }
@@ -810,13 +836,17 @@ export const communicationOrchestrator = {
     const isEmail = input.channel === 'EMAIL';
 
     const waStatus =
-      input.channel === 'WHATSAPP_CLOUD_API' || input.channel === 'WHATSAPP_MESSENGER'
+      input.channel === 'WHATSAPP_CLOUD_API' || input.channel === 'WHATSAPP_OPENWA' || input.channel === 'WHATSAPP_MESSENGER'
         ? await resolveWhatsAppProviderStatus(ctx).catch(() => null)
         : null;
     const providerMode =
       deliveryMode === 'MANUAL_ASSISTED'
         ? 'MANUAL_DELIVERY'
-        : waStatus?.providerMode || 'OFFICIAL_CLOUD_API';
+        : input.channel === 'WHATSAPP_OPENWA'
+          ? 'OPENWA_GATEWAY'
+          : input.channel === 'WHATSAPP_CLOUD_API'
+            ? waStatus?.providerMode === 'APPROVED_BSP' ? 'APPROVED_BSP' : 'OFFICIAL_CLOUD_API'
+            : waStatus?.providerMode || 'OFFICIAL_CLOUD_API';
 
     let companyName = 'Your Company';
     let targetProjectName: string | null = null;
@@ -1325,6 +1355,8 @@ export const communicationOrchestrator = {
       requirePublicUrl?: boolean;
       batchSize?: number;
       concurrency?: number;
+      campaignType?: WhatsAppCampaignType | null;
+      scheduledFor?: string | null;
     }
   ): Promise<{
     batch: DistributionBatchRecord;
@@ -1338,14 +1370,29 @@ export const communicationOrchestrator = {
     const batchId = `dist_${crypto.randomUUID().slice(0, 12)}`;
     const now = new Date().toISOString();
     const actor = 'userId' in ctx && ctx.userId ? ctx.userId : 'system';
-    const configuredBatchSize = Math.max(25, Math.min(250, Number(input.batchSize || 100) || 100));
-    const configuredConcurrency = Math.max(1, Math.min(10, Number(input.concurrency || 4) || 4));
+    const configuredBatchSize = Math.max(
+      10,
+      Math.min(
+        input.channel === 'WHATSAPP_OPENWA' ? OPENWA_MAX_SAFE_RATE_LIMIT_PER_MIN : 250,
+        Number(input.batchSize || (input.channel === 'WHATSAPP_OPENWA' ? OPENWA_DEFAULT_RATE_LIMIT_PER_MIN : 100)) || 100
+      )
+    );
+    const configuredConcurrency = Math.max(
+      1,
+      Math.min(input.channel === 'WHATSAPP_OPENWA' ? 2 : 10, Number(input.concurrency || (input.channel === 'WHATSAPP_OPENWA' ? 1 : 4)) || 4)
+    );
+    const scheduledForIso =
+      input.scheduledFor && !Number.isNaN(Date.parse(input.scheduledFor))
+        ? new Date(input.scheduledFor).toISOString()
+        : null;
     const configJson = JSON.stringify({
       batchSize: configuredBatchSize,
       concurrency: configuredConcurrency,
       excludeCustomerIds: input.excludeCustomerIds || [],
       targetBookingId: input.targetBookingId || null,
       providerMode: preview.providerMode,
+      campaignType: input.campaignType || null,
+      scheduledFor: scheduledForIso,
     });
 
     if (isPostgresEnabled()) {
@@ -1671,9 +1718,25 @@ export const communicationOrchestrator = {
         }
         continue;
       }
+      let cfgMeta: Record<string, any> = {};
+      try {
+        cfgMeta =
+          typeof bRow.config_json === 'string'
+            ? JSON.parse(bRow.config_json)
+            : (bRow.config_json && typeof bRow.config_json === 'object' ? bRow.config_json : {});
+      } catch {}
+      const preferredProviderName = preferredProviderNameForChannel(bRow.channel as CommCenterChannel);
+      const scheduledForBatch =
+        typeof cfgMeta.scheduledFor === 'string' && !Number.isNaN(Date.parse(cfgMeta.scheduledFor))
+          ? cfgMeta.scheduledFor
+          : bRow.scheduled_for
+            ? String(bRow.scheduled_for)
+            : null;
       const enq = await universalCommEngine.enqueueMessage(ctx, {
         customerId: item.customer_id,
         channel: uChannel,
+        providerName: preferredProviderName,
+        scheduledFor: scheduledForBatch,
         messageCategory: bRow.purpose === 'CAMPAIGN' ? 'CAMPAIGN' : 'RELATIONSHIP_UPDATE',
         recipientAddress: item.recipient_address,
         templateId: bRow.template_id ?? null,
@@ -1683,8 +1746,11 @@ export const communicationOrchestrator = {
           distributionBatchId: batchId,
           distributionItemId: item.id,
           purpose: bRow.purpose,
+          providerMode: bRow.provider_mode || cfgMeta.providerMode || null,
+          campaignType: cfgMeta.campaignType || null,
         },
-        idempotencyKey: `dist:${batchId}:${item.customer_id}:${uChannel}`,
+        idempotencyKey: `dist:${batchId}:${item.customer_id}:${uChannel}:${preferredProviderName || 'default'}`,
+        deferWorkerDrain: items.length > 25,
       });
 
       if (enq.suppressed) {
@@ -2768,4 +2834,775 @@ export const communicationOrchestrator = {
     });
     return { logged: true, timestamp: now };
   },
+
+  /**
+   * One-Click Automated WhatsApp Campaign Launch (Phase 5.5):
+   * Atomically creates the immutable audience snapshot batch AND queues jobs into the durable outbox.
+   */
+  async launchCampaignOneClick(
+    ctx: ScopeContext,
+    input: {
+      name: string;
+      channel: 'WHATSAPP_CLOUD_API' | 'WHATSAPP_OPENWA';
+      purpose?: CommDistributionPurpose;
+      campaignType?: WhatsAppCampaignType | null;
+      scheduledFor?: string | null;
+      bodyTemplate: string;
+      templateId?: string | null;
+      customerIds?: string[];
+      excludeCustomerIds?: string[];
+      segmentId?: string | null;
+      audienceRule?: string | null;
+      targetProjectId?: string | null;
+      targetBookingId?: string | null;
+      targetLocation?: string | null;
+      requirePublicUrl?: boolean;
+      batchSize?: number;
+      concurrency?: number;
+      confirmed: boolean;
+    }
+  ) {
+    assertStaffContext(ctx);
+    if (!input.confirmed) {
+      throw new TenantDomainError(400, 'CONFIRMATION_REQUIRED', 'Explicit confirmation is required to launch a bulk WhatsApp campaign.');
+    }
+    if (input.channel !== 'WHATSAPP_CLOUD_API' && input.channel !== 'WHATSAPP_OPENWA') {
+      throw new TenantDomainError(400, 'AUTOMATED_CHANNEL_REQUIRED', 'One-click launch is supported only for automated WhatsApp channels (Meta Cloud API or OpenWA Gateway).');
+    }
+    const created = await this.createDistributionBatch(ctx, {
+      ...input,
+      deliveryMode: 'AUTOMATED_PROVIDER',
+      purpose: input.purpose || 'CAMPAIGN',
+    });
+    const dispatched = await this.dispatchAutomatedBatch(ctx, created.batch.id, { confirmed: true });
+    return {
+      ...dispatched,
+      publicUrlWarning: created.publicUrlWarning,
+    };
+  },
+
+  /**
+   * Safely pauses all active/ready OpenWA batches on gateway disconnection or session failure
+   * without switching providers or removing Customer Relationship Space updates.
+   */
+  async pauseActiveOpenWABatches(ctx: ScopeContext, _reason: string): Promise<{ pausedCount: number }> {
+    const now = new Date().toISOString();
+    if (isPostgresEnabled()) {
+      const count = await withPostgresTransaction({ tenantContext: ctx }, async pg => {
+        const res = await pg.query(
+          `UPDATE comm_distribution_batches
+           SET status = 'PAUSED', paused_at = $1::timestamptz, updated_at = $1::timestamptz
+           WHERE organization_id = $2::uuid
+             AND channel = 'WHATSAPP_OPENWA'
+             AND status IN ('READY', 'IN_PROGRESS')`,
+          [now, ctx.organizationId]
+        );
+        return res.rowCount || 0;
+      });
+      return { pausedCount: count };
+    }
+    const info = getDb()
+      .prepare(
+        `UPDATE comm_distribution_batches
+         SET status = 'PAUSED', paused_at = ?, updated_at = ?
+         WHERE organization_id = ?
+           AND channel = 'WHATSAPP_OPENWA'
+           AND status IN ('READY', 'IN_PROGRESS')`
+      )
+      .run(now, now, ctx.organizationId);
+    return { pausedCount: info.changes };
+  },
+
+  /**
+   * Part 8 & Phase 6 — Unified Admin Communication Dashboard Summary.
+   * Strictly separates all 5 delivery surfaces so incompatible states are NEVER merged:
+   *   1. updateDistribution (Customer Relationship Space)
+   *   2. whatsappManual (Free Manual / Operator Confirmed)
+   *   3. whatsappOpenwa (Experimental / Unofficial Self-Hosted Gateway)
+   *   4. whatsappAutomated (Official Meta Cloud API / Approved BSP)
+   *   5. browserNotifications (Web Push VAPID / FCM Service Worker receipts)
+   */
+  async getUnifiedCommunicationDashboard(
+    ctx: ScopeContext,
+    filters?: UnifiedCommunicationDashboardFilters
+  ): Promise<UnifiedCommunicationDashboardSummary> {
+    assertStaffContext(ctx);
+    const orgId = ctx.organizationId;
+    const waStatus = await resolveWhatsAppProviderStatus(ctx);
+    const circuit = getOpenWACircuitState(orgId);
+    const cleanDateFrom = filters?.dateFrom && !Number.isNaN(Date.parse(filters.dateFrom)) ? new Date(filters.dateFrom).toISOString() : null;
+    const cleanDateTo = filters?.dateTo && !Number.isNaN(Date.parse(filters.dateTo)) ? new Date(filters.dateTo).toISOString() : null;
+    const cleanProjectId = filters?.projectId?.trim() || null;
+    const cleanBatchId = filters?.batchId?.trim() || null;
+    const cleanStatus = filters?.status?.trim().toUpperCase() || null;
+
+    const summary: UnifiedCommunicationDashboardSummary = {
+      generatedAt: new Date().toISOString(),
+      filtersApplied: {
+        provider: filters?.provider || 'ALL',
+        status: cleanStatus,
+        projectId: cleanProjectId,
+        dateFrom: cleanDateFrom,
+        dateTo: cleanDateTo,
+        batchId: cleanBatchId,
+      },
+      updateDistribution: {
+        totalUpdatesPublished: 0,
+        totalIntendedRecipients: 0,
+        availableInPersonalSpace: 0,
+        processingOrQueued: 0,
+        failedPersonalSpace: 0,
+        recentUpdates: [],
+      },
+      whatsappManual: {
+        totalBatches: 0,
+        activeOrInterruptedBatches: 0,
+        preparedPending: 0,
+        composerOpenedNotSent: 0,
+        manuallyConfirmedSent: 0,
+        skipped: 0,
+        excludedOrOptedOut: 0,
+        failed: 0,
+      },
+      whatsappOpenwa: {
+        providerConfigured: waStatus.openwaConfigured,
+        experimentalUnofficial: true,
+        pinnedVersion: OPENWA_PINNED_VERSION,
+        license: OPENWA_LICENSE,
+        circuitBreakerState: circuit.state,
+        totalBatches: 0,
+        activeBatches: 0,
+        completedBatches: 0,
+        failedBatches: 0,
+        queuedOrRetrying: 0,
+        providerAccepted: 0,
+        delivered: 0,
+        read: 0,
+        failed: 0,
+        suppressed: 0,
+      },
+      whatsappAutomated: {
+        providerConfigured: waStatus.metaConfigured,
+        providerLabel: waStatus.metaConfigured ? 'Official WhatsApp Cloud API Ready' : waStatus.label,
+        providerMode: waStatus.metaConfigured ? 'OFFICIAL_CLOUD_API' : waStatus.providerMode,
+        totalBatches: 0,
+        activeBatches: 0,
+        completedBatches: 0,
+        failedBatches: 0,
+        queuedOrRetrying: 0,
+        providerAccepted: 0,
+        delivered: 0,
+        read: 0,
+        failed: 0,
+        suppressed: 0,
+      },
+      browserNotifications: {
+        activeSubscribedDevices: 0,
+        vapidDevices: 0,
+        fcmDevices: 0,
+        pushQueuedOrRetrying: 0,
+        pushAcceptedByProvider: 0,
+        displayConfirmed: 0,
+        clicked: 0,
+        failedOrExpired: 0,
+        suppressed: 0,
+      },
+    };
+
+    const num = (v: unknown) => Number(v || 0);
+
+    if (isPostgresEnabled()) {
+      await withPostgresTransaction({ readOnly: true, tenantContext: ctx }, async pg => {
+        // Panel 1: Customer Update Distribution
+        try {
+          await pg.query(`SAVEPOINT sp_dash_p1`);
+          const uRes = await pg.query<any>(
+            `SELECT COUNT(*)::int AS total_updates,
+                    COALESCE(SUM(COALESCE(materialization_total, 0)), 0)::int AS total_intended,
+                    COUNT(*) FILTER (WHERE materialization_status IN ('QUEUED', 'MATERIALIZING'))::int AS active_mat
+               FROM business_updates
+              WHERE organization_id = $1::uuid AND status IN ('PUBLISHED', 'SCHEDULED', 'PAUSED')`,
+            [orgId]
+          );
+          summary.updateDistribution.totalUpdatesPublished = num(uRes.rows[0]?.total_updates);
+          summary.updateDistribution.totalIntendedRecipients = num(uRes.rows[0]?.total_intended);
+          summary.updateDistribution.processingOrQueued = num(uRes.rows[0]?.active_mat);
+
+          const dRes = await pg.query<any>(
+            `SELECT
+               COUNT(*) FILTER (WHERE COALESCE(delivery_status, 'DELIVERED') NOT IN ('FAILED', 'CANCELLED', 'PAUSED', 'SUPPRESSED'))::int AS avail,
+               COUNT(*) FILTER (WHERE delivery_status = 'FAILED')::int AS failed
+               FROM business_update_deliveries
+              WHERE organization_id = $1::uuid AND channel = 'PERSONAL_SPACE'`,
+            [orgId]
+          );
+          summary.updateDistribution.availableInPersonalSpace = num(dRes.rows[0]?.avail);
+          summary.updateDistribution.failedPersonalSpace = num(dRes.rows[0]?.failed);
+
+          const recRes = await pg.query<any>(
+            `SELECT u.id, u.title, u.materialization_status, u.materialization_total, u.published_at,
+                    COALESCE(SUM(CASE WHEN d.channel = 'PERSONAL_SPACE' AND COALESCE(d.delivery_status, 'DELIVERED') NOT IN ('FAILED', 'CANCELLED', 'PAUSED', 'SUPPRESSED') THEN 1 ELSE 0 END), 0)::int AS avail,
+                    COALESCE(SUM(CASE WHEN d.channel = 'PERSONAL_SPACE' AND d.delivery_status = 'FAILED' THEN 1 ELSE 0 END), 0)::int AS failed,
+                    COALESCE(SUM(CASE WHEN d.channel = 'WEB_PUSH' AND d.delivery_status IN ('QUEUED', 'PROCESSING') THEN 1 ELSE 0 END), 0)::int AS push_q,
+                    COALESCE(SUM(CASE WHEN d.channel = 'WEB_PUSH' AND d.delivery_status IN ('ACCEPTED_BY_PUSH_SERVICE', 'SENT', 'DELIVERED') THEN 1 ELSE 0 END), 0)::int AS push_acc
+               FROM business_updates u
+               LEFT JOIN business_update_deliveries d ON d.update_id = u.id AND d.organization_id = u.organization_id
+              WHERE u.organization_id = $1::uuid AND u.status IN ('PUBLISHED', 'SCHEDULED', 'PAUSED')
+              GROUP BY u.id
+              ORDER BY COALESCE(u.published_at, u.created_at) DESC LIMIT 6`,
+            [orgId]
+          );
+          summary.updateDistribution.recentUpdates = recRes.rows.map((r: any) => ({
+            id: String(r.id),
+            title: String(r.title),
+            deliveryState: resolveDistributionLifecycleState({
+              materializationStatus: String(r.materialization_status || 'COMPLETED'),
+              totalIntended: num(r.materialization_total),
+              availableInPersonalSpace: num(r.avail),
+              pushQueued: num(r.push_q),
+              pushAccepted: num(r.push_acc),
+              retrying: 0,
+              failed: num(r.failed),
+            }),
+            totalRecipients: num(r.materialization_total),
+            availableInPersonalSpace: num(r.avail),
+            failed: num(r.failed),
+            publishedAt: r.published_at ? String(r.published_at) : null,
+          }));
+          await pg.query(`RELEASE SAVEPOINT sp_dash_p1`);
+        } catch {
+          try { await pg.query(`ROLLBACK TO SAVEPOINT sp_dash_p1`); } catch {}
+        }
+
+        // Panel 2: WhatsApp Free Manual Distribution
+        try {
+          await pg.query(`SAVEPOINT sp_dash_p2`);
+          const bRes = await pg.query<any>(
+            `SELECT COUNT(*)::int AS total_batches,
+                    COUNT(*) FILTER (WHERE status IN ('READY', 'IN_PROGRESS', 'PAUSED'))::int AS active_batches
+               FROM comm_distribution_batches
+              WHERE organization_id = $1::uuid AND delivery_mode = 'MANUAL_ASSISTED' AND channel = 'WHATSAPP_MESSENGER'`,
+            [orgId]
+          );
+          summary.whatsappManual.totalBatches = num(bRes.rows[0]?.total_batches);
+          summary.whatsappManual.activeOrInterruptedBatches = num(bRes.rows[0]?.active_batches);
+
+          const iRes = await pg.query<any>(
+            `SELECT status, COUNT(*)::int AS c
+               FROM comm_distribution_items
+              WHERE organization_id = $1::uuid AND delivery_mode = 'MANUAL_ASSISTED' AND channel = 'WHATSAPP_MESSENGER'
+              GROUP BY status`,
+            [orgId]
+          );
+          for (const r of iRes.rows) {
+            const st = String(r.status || '').toUpperCase();
+            const c = num(r.c);
+            if (st === 'ELIGIBLE') summary.whatsappManual.preparedPending += c;
+            else if (st === 'MANUAL_COMPOSER_OPENED') summary.whatsappManual.composerOpenedNotSent += c;
+            else if (st === 'MANUALLY_CONFIRMED_SENT') summary.whatsappManual.manuallyConfirmedSent += c;
+            else if (st === 'SKIPPED') summary.whatsappManual.skipped += c;
+            else if (st === 'EXCLUDED' || st === 'SUPPRESSED') summary.whatsappManual.excludedOrOptedOut += c;
+            else if (st === 'FAILED') summary.whatsappManual.failed += c;
+          }
+          await pg.query(`RELEASE SAVEPOINT sp_dash_p2`);
+        } catch {
+          try { await pg.query(`ROLLBACK TO SAVEPOINT sp_dash_p2`); } catch {}
+        }
+
+        // Panel 3: WhatsApp Official Automated API (Meta Cloud API / BSP)
+        try {
+          await pg.query(`SAVEPOINT sp_dash_p3`);
+          const bRes = await pg.query<any>(
+            `SELECT COUNT(*)::int AS total_batches,
+                    COUNT(*) FILTER (WHERE status IN ('READY', 'IN_PROGRESS', 'PAUSED'))::int AS active_batches,
+                    COUNT(*) FILTER (WHERE status = 'COMPLETED')::int AS completed_batches,
+                    COUNT(*) FILTER (WHERE status = 'FAILED')::int AS failed_batches
+               FROM comm_distribution_batches
+              WHERE organization_id = $1::uuid AND delivery_mode = 'AUTOMATED_PROVIDER' AND channel = 'WHATSAPP_CLOUD_API'
+                AND ($2::timestamptz IS NULL OR created_at >= $2::timestamptz)
+                AND ($3::timestamptz IS NULL OR created_at <= $3::timestamptz)
+                AND ($4::text IS NULL OR target_project_id = $4::text)
+                AND ($5::text IS NULL OR id = $5::text)`,
+            [orgId, cleanDateFrom, cleanDateTo, cleanProjectId, cleanBatchId]
+          );
+          summary.whatsappAutomated.totalBatches = num(bRes.rows[0]?.total_batches);
+          summary.whatsappAutomated.activeBatches = num(bRes.rows[0]?.active_batches);
+          summary.whatsappAutomated.completedBatches = num(bRes.rows[0]?.completed_batches);
+          summary.whatsappAutomated.failedBatches = num(bRes.rows[0]?.failed_batches);
+
+          const iRes = await pg.query<any>(
+            `SELECT status, COUNT(*)::int AS c
+               FROM comm_distribution_items
+              WHERE organization_id = $1::uuid AND delivery_mode = 'AUTOMATED_PROVIDER' AND channel = 'WHATSAPP_CLOUD_API'
+                AND ($2::timestamptz IS NULL OR created_at >= $2::timestamptz)
+                AND ($3::timestamptz IS NULL OR created_at <= $3::timestamptz)
+                AND ($4::text IS NULL OR batch_id = $4::text)
+                AND ($5::text IS NULL OR UPPER(status) = $5::text)
+              GROUP BY status`,
+            [orgId, cleanDateFrom, cleanDateTo, cleanBatchId, cleanStatus]
+          );
+          for (const r of iRes.rows) {
+            const st = String(r.status || '').toUpperCase();
+            const c = num(r.c);
+            if (st === 'QUEUED' || st === 'PROCESSING' || st === 'RETRYING') summary.whatsappAutomated.queuedOrRetrying += c;
+            else if (st === 'PROVIDER_ACCEPTED' || st === 'SENT') summary.whatsappAutomated.providerAccepted += c;
+            else if (st === 'DELIVERED') summary.whatsappAutomated.delivered += c;
+            else if (st === 'READ') summary.whatsappAutomated.read += c;
+            else if (st === 'FAILED') summary.whatsappAutomated.failed += c;
+            else if (st === 'SUPPRESSED' || st === 'EXCLUDED') summary.whatsappAutomated.suppressed += c;
+          }
+          await pg.query(`RELEASE SAVEPOINT sp_dash_p3`);
+        } catch {
+          try { await pg.query(`ROLLBACK TO SAVEPOINT sp_dash_p3`); } catch {}
+        }
+
+        // Panel 3B: WhatsApp OpenWA Self-Hosted Gateway (Experimental / Unofficial)
+        try {
+          await pg.query(`SAVEPOINT sp_dash_p3_openwa`);
+          const bRes = await pg.query<any>(
+            `SELECT COUNT(*)::int AS total_batches,
+                    COUNT(*) FILTER (WHERE status IN ('READY', 'IN_PROGRESS', 'PAUSED'))::int AS active_batches,
+                    COUNT(*) FILTER (WHERE status = 'COMPLETED')::int AS completed_batches,
+                    COUNT(*) FILTER (WHERE status = 'FAILED')::int AS failed_batches
+               FROM comm_distribution_batches
+              WHERE organization_id = $1::uuid AND delivery_mode = 'AUTOMATED_PROVIDER' AND channel = 'WHATSAPP_OPENWA'
+                AND ($2::timestamptz IS NULL OR created_at >= $2::timestamptz)
+                AND ($3::timestamptz IS NULL OR created_at <= $3::timestamptz)
+                AND ($4::text IS NULL OR target_project_id = $4::text)
+                AND ($5::text IS NULL OR id = $5::text)`,
+            [orgId, cleanDateFrom, cleanDateTo, cleanProjectId, cleanBatchId]
+          );
+          summary.whatsappOpenwa.totalBatches = num(bRes.rows[0]?.total_batches);
+          summary.whatsappOpenwa.activeBatches = num(bRes.rows[0]?.active_batches);
+          summary.whatsappOpenwa.completedBatches = num(bRes.rows[0]?.completed_batches);
+          summary.whatsappOpenwa.failedBatches = num(bRes.rows[0]?.failed_batches);
+
+          const iRes = await pg.query<any>(
+            `SELECT status, COUNT(*)::int AS c
+               FROM comm_distribution_items
+              WHERE organization_id = $1::uuid AND delivery_mode = 'AUTOMATED_PROVIDER' AND channel = 'WHATSAPP_OPENWA'
+                AND ($2::timestamptz IS NULL OR created_at >= $2::timestamptz)
+                AND ($3::timestamptz IS NULL OR created_at <= $3::timestamptz)
+                AND ($4::text IS NULL OR batch_id = $4::text)
+                AND ($5::text IS NULL OR UPPER(status) = $5::text)
+              GROUP BY status`,
+            [orgId, cleanDateFrom, cleanDateTo, cleanBatchId, cleanStatus]
+          );
+          for (const r of iRes.rows) {
+            const st = String(r.status || '').toUpperCase();
+            const c = num(r.c);
+            if (st === 'QUEUED' || st === 'PROCESSING' || st === 'RETRYING') summary.whatsappOpenwa.queuedOrRetrying += c;
+            else if (st === 'PROVIDER_ACCEPTED' || st === 'SENT') summary.whatsappOpenwa.providerAccepted += c;
+            else if (st === 'DELIVERED') summary.whatsappOpenwa.delivered += c;
+            else if (st === 'READ') summary.whatsappOpenwa.read += c;
+            else if (st === 'FAILED') summary.whatsappOpenwa.failed += c;
+            else if (st === 'SUPPRESSED' || st === 'EXCLUDED') summary.whatsappOpenwa.suppressed += c;
+          }
+          await pg.query(`RELEASE SAVEPOINT sp_dash_p3_openwa`);
+        } catch {
+          try { await pg.query(`ROLLBACK TO SAVEPOINT sp_dash_p3_openwa`); } catch {}
+        }
+
+        // Panel 4: Browser Notifications (Web Push + FCM)
+        try {
+          await pg.query(`SAVEPOINT sp_dash_p4_vapid`);
+          const vRes = await pg.query<any>(
+            `SELECT COUNT(*)::int AS c FROM customer_web_push_subscriptions WHERE organization_id = $1::uuid AND status = 'ACTIVE'`,
+            [orgId]
+          );
+          summary.browserNotifications.vapidDevices = num(vRes.rows[0]?.c);
+          await pg.query(`RELEASE SAVEPOINT sp_dash_p4_vapid`);
+        } catch {
+          try { await pg.query(`ROLLBACK TO SAVEPOINT sp_dash_p4_vapid`); } catch {}
+        }
+        try {
+          await pg.query(`SAVEPOINT sp_dash_p4_fcm`);
+          const fRes = await pg.query<any>(
+            `SELECT COUNT(*)::int AS c FROM customer_fcm_tokens WHERE organization_id = $1::uuid AND status = 'ACTIVE'`,
+            [orgId]
+          );
+          summary.browserNotifications.fcmDevices = num(fRes.rows[0]?.c);
+          await pg.query(`RELEASE SAVEPOINT sp_dash_p4_fcm`);
+        } catch {
+          try { await pg.query(`ROLLBACK TO SAVEPOINT sp_dash_p4_fcm`); } catch {}
+        }
+        summary.browserNotifications.activeSubscribedDevices =
+          summary.browserNotifications.vapidDevices + summary.browserNotifications.fcmDevices;
+
+        try {
+          await pg.query(`SAVEPOINT sp_dash_p4_del`);
+          const pRes = await pg.query<any>(
+            `SELECT delivery_status, COUNT(*)::int AS c
+               FROM business_update_deliveries
+              WHERE organization_id = $1::uuid AND channel = 'WEB_PUSH'
+              GROUP BY delivery_status`,
+            [orgId]
+          );
+          for (const r of pRes.rows) {
+            const st = String(r.delivery_status || '').toUpperCase();
+            const c = num(r.c);
+            if (st === 'QUEUED' || st === 'PROCESSING' || st === 'RETRYING' || st === 'CREATED') {
+              summary.browserNotifications.pushQueuedOrRetrying += c;
+            } else if (st === 'ACCEPTED_BY_PUSH_SERVICE' || st === 'SENT' || st === 'DELIVERED') {
+              summary.browserNotifications.pushAcceptedByProvider += c;
+            } else if (st === 'FAILED' || st === 'EXPIRED') {
+              summary.browserNotifications.failedOrExpired += c;
+            } else if (st === 'SUPPRESSED') {
+              summary.browserNotifications.suppressed += c;
+            }
+          }
+          await pg.query(`RELEASE SAVEPOINT sp_dash_p4_del`);
+        } catch {
+          try { await pg.query(`ROLLBACK TO SAVEPOINT sp_dash_p4_del`); } catch {}
+        }
+        try {
+          await pg.query(`SAVEPOINT sp_dash_p4_rec`);
+          const rcRes = await pg.query<any>(
+            `SELECT
+               COUNT(*) FILTER (WHERE e.new_status = 'NOTIFICATION_DISPLAY_REQUEST_SUCCEEDED')::int AS display_cnt,
+               COUNT(*) FILTER (WHERE e.new_status = 'NOTIFICATION_CLICKED')::int AS clicked_cnt
+               FROM comm_outbox_events e
+               JOIN comm_outbox_messages m ON m.id = e.message_id AND m.organization_id = e.organization_id
+              WHERE e.organization_id = $1::uuid AND m.channel = 'WEB_PUSH'`,
+            [orgId]
+          );
+          summary.browserNotifications.displayConfirmed = num(rcRes.rows[0]?.display_cnt);
+          summary.browserNotifications.clicked = num(rcRes.rows[0]?.clicked_cnt);
+          await pg.query(`RELEASE SAVEPOINT sp_dash_p4_rec`);
+        } catch {
+          try { await pg.query(`ROLLBACK TO SAVEPOINT sp_dash_p4_rec`); } catch {}
+        }
+      });
+    } else {
+      const db = getDb();
+      // Panel 1: Customer Update Distribution
+      try {
+        const uRow = db
+          .prepare(
+            `SELECT COUNT(*) AS total_updates,
+                    COALESCE(SUM(COALESCE(materialization_total, 0)), 0) AS total_intended,
+                    SUM(CASE WHEN materialization_status IN ('QUEUED', 'MATERIALIZING') THEN 1 ELSE 0 END) AS active_mat
+               FROM business_updates
+              WHERE organization_id = ? AND status IN ('PUBLISHED', 'SCHEDULED', 'PAUSED')`
+          )
+          .get(orgId) as any;
+        summary.updateDistribution.totalUpdatesPublished = num(uRow?.total_updates);
+        summary.updateDistribution.totalIntendedRecipients = num(uRow?.total_intended);
+        summary.updateDistribution.processingOrQueued = num(uRow?.active_mat);
+
+        const dRow = db
+          .prepare(
+            `SELECT
+               SUM(CASE WHEN COALESCE(delivery_status, 'DELIVERED') NOT IN ('FAILED', 'CANCELLED', 'PAUSED', 'SUPPRESSED') THEN 1 ELSE 0 END) AS avail,
+               SUM(CASE WHEN delivery_status = 'FAILED' THEN 1 ELSE 0 END) AS failed
+               FROM business_update_deliveries
+              WHERE organization_id = ? AND channel = 'PERSONAL_SPACE'`
+          )
+          .get(orgId) as any;
+        summary.updateDistribution.availableInPersonalSpace = num(dRow?.avail);
+        summary.updateDistribution.failedPersonalSpace = num(dRow?.failed);
+
+        const recRows = db
+          .prepare(
+            `SELECT u.id, u.title, u.materialization_status, u.materialization_total, u.published_at,
+                    COALESCE(SUM(CASE WHEN d.channel = 'PERSONAL_SPACE' AND COALESCE(d.delivery_status, 'DELIVERED') NOT IN ('FAILED', 'CANCELLED', 'PAUSED', 'SUPPRESSED') THEN 1 ELSE 0 END), 0) AS avail,
+                    COALESCE(SUM(CASE WHEN d.channel = 'PERSONAL_SPACE' AND d.delivery_status = 'FAILED' THEN 1 ELSE 0 END), 0) AS failed,
+                    COALESCE(SUM(CASE WHEN d.channel = 'WEB_PUSH' AND d.delivery_status IN ('QUEUED', 'PROCESSING') THEN 1 ELSE 0 END), 0) AS push_q,
+                    COALESCE(SUM(CASE WHEN d.channel = 'WEB_PUSH' AND d.delivery_status IN ('ACCEPTED_BY_PUSH_SERVICE', 'SENT', 'DELIVERED') THEN 1 ELSE 0 END), 0) AS push_acc
+               FROM business_updates u
+               LEFT JOIN business_update_deliveries d ON d.update_id = u.id AND d.organization_id = u.organization_id
+              WHERE u.organization_id = ? AND u.status IN ('PUBLISHED', 'SCHEDULED', 'PAUSED')
+              GROUP BY u.id
+              ORDER BY COALESCE(u.published_at, u.created_at) DESC LIMIT 6`
+          )
+          .all(orgId) as any[];
+        summary.updateDistribution.recentUpdates = recRows.map(r => ({
+          id: String(r.id),
+          title: String(r.title),
+          deliveryState: resolveDistributionLifecycleState({
+            materializationStatus: String(r.materialization_status || 'COMPLETED'),
+            totalIntended: num(r.materialization_total),
+            availableInPersonalSpace: num(r.avail),
+            pushQueued: num(r.push_q),
+            pushAccepted: num(r.push_acc),
+            retrying: 0,
+            failed: num(r.failed),
+          }),
+          totalRecipients: num(r.materialization_total),
+          availableInPersonalSpace: num(r.avail),
+          failed: num(r.failed),
+          publishedAt: r.published_at ? String(r.published_at) : null,
+        }));
+      } catch {}
+
+      // Panel 2: WhatsApp Free Manual Distribution
+      try {
+        const bRow = db
+          .prepare(
+            `SELECT COUNT(*) AS total_batches,
+                    SUM(CASE WHEN status IN ('READY', 'IN_PROGRESS', 'PAUSED') THEN 1 ELSE 0 END) AS active_batches
+               FROM comm_distribution_batches
+              WHERE organization_id = ? AND delivery_mode = 'MANUAL_ASSISTED' AND channel = 'WHATSAPP_MESSENGER'`
+          )
+          .get(orgId) as any;
+        summary.whatsappManual.totalBatches = num(bRow?.total_batches);
+        summary.whatsappManual.activeOrInterruptedBatches = num(bRow?.active_batches);
+
+        const iRows = db
+          .prepare(
+            `SELECT status, COUNT(*) AS c
+               FROM comm_distribution_items
+              WHERE organization_id = ? AND delivery_mode = 'MANUAL_ASSISTED' AND channel = 'WHATSAPP_MESSENGER'
+              GROUP BY status`
+          )
+          .all(orgId) as any[];
+        for (const r of iRows) {
+          const st = String(r.status || '').toUpperCase();
+          const c = num(r.c);
+          if (st === 'ELIGIBLE') summary.whatsappManual.preparedPending += c;
+          else if (st === 'MANUAL_COMPOSER_OPENED') summary.whatsappManual.composerOpenedNotSent += c;
+          else if (st === 'MANUALLY_CONFIRMED_SENT') summary.whatsappManual.manuallyConfirmedSent += c;
+          else if (st === 'SKIPPED') summary.whatsappManual.skipped += c;
+          else if (st === 'EXCLUDED' || st === 'SUPPRESSED') summary.whatsappManual.excludedOrOptedOut += c;
+          else if (st === 'FAILED') summary.whatsappManual.failed += c;
+        }
+      } catch {}
+
+      // Panel 3: WhatsApp Official Automated API (Meta Cloud API / BSP)
+      try {
+        const bRow = db
+          .prepare(
+            `SELECT COUNT(*) AS total_batches,
+                    SUM(CASE WHEN status IN ('READY', 'IN_PROGRESS', 'PAUSED') THEN 1 ELSE 0 END) AS active_batches,
+                    SUM(CASE WHEN status = 'COMPLETED' THEN 1 ELSE 0 END) AS completed_batches,
+                    SUM(CASE WHEN status = 'FAILED' THEN 1 ELSE 0 END) AS failed_batches
+               FROM comm_distribution_batches
+              WHERE organization_id = ? AND delivery_mode = 'AUTOMATED_PROVIDER' AND channel = 'WHATSAPP_CLOUD_API'
+                AND (? IS NULL OR created_at >= ?)
+                AND (? IS NULL OR created_at <= ?)
+                AND (? IS NULL OR target_project_id = ?)
+                AND (? IS NULL OR id = ?)`
+          )
+          .get(orgId, cleanDateFrom, cleanDateFrom, cleanDateTo, cleanDateTo, cleanProjectId, cleanProjectId, cleanBatchId, cleanBatchId) as any;
+        summary.whatsappAutomated.totalBatches = num(bRow?.total_batches);
+        summary.whatsappAutomated.activeBatches = num(bRow?.active_batches);
+        summary.whatsappAutomated.completedBatches = num(bRow?.completed_batches);
+        summary.whatsappAutomated.failedBatches = num(bRow?.failed_batches);
+
+        const iRows = db
+          .prepare(
+            `SELECT status, COUNT(*) AS c
+               FROM comm_distribution_items
+              WHERE organization_id = ? AND delivery_mode = 'AUTOMATED_PROVIDER' AND channel = 'WHATSAPP_CLOUD_API'
+                AND (? IS NULL OR created_at >= ?)
+                AND (? IS NULL OR created_at <= ?)
+                AND (? IS NULL OR batch_id = ?)
+                AND (? IS NULL OR UPPER(status) = ?)
+              GROUP BY status`
+          )
+          .all(orgId, cleanDateFrom, cleanDateFrom, cleanDateTo, cleanDateTo, cleanBatchId, cleanBatchId, cleanStatus, cleanStatus) as any[];
+        for (const r of iRows) {
+          const st = String(r.status || '').toUpperCase();
+          const c = num(r.c);
+          if (st === 'QUEUED' || st === 'PROCESSING' || st === 'RETRYING') summary.whatsappAutomated.queuedOrRetrying += c;
+          else if (st === 'PROVIDER_ACCEPTED' || st === 'SENT') summary.whatsappAutomated.providerAccepted += c;
+          else if (st === 'DELIVERED') summary.whatsappAutomated.delivered += c;
+          else if (st === 'READ') summary.whatsappAutomated.read += c;
+          else if (st === 'FAILED') summary.whatsappAutomated.failed += c;
+          else if (st === 'SUPPRESSED' || st === 'EXCLUDED') summary.whatsappAutomated.suppressed += c;
+        }
+      } catch {}
+
+      // Panel 3B: WhatsApp OpenWA Self-Hosted Gateway (Experimental / Unofficial)
+      try {
+        const bRow = db
+          .prepare(
+            `SELECT COUNT(*) AS total_batches,
+                    SUM(CASE WHEN status IN ('READY', 'IN_PROGRESS', 'PAUSED') THEN 1 ELSE 0 END) AS active_batches,
+                    SUM(CASE WHEN status = 'COMPLETED' THEN 1 ELSE 0 END) AS completed_batches,
+                    SUM(CASE WHEN status = 'FAILED' THEN 1 ELSE 0 END) AS failed_batches
+               FROM comm_distribution_batches
+              WHERE organization_id = ? AND delivery_mode = 'AUTOMATED_PROVIDER' AND channel = 'WHATSAPP_OPENWA'
+                AND (? IS NULL OR created_at >= ?)
+                AND (? IS NULL OR created_at <= ?)
+                AND (? IS NULL OR target_project_id = ?)
+                AND (? IS NULL OR id = ?)`
+          )
+          .get(orgId, cleanDateFrom, cleanDateFrom, cleanDateTo, cleanDateTo, cleanProjectId, cleanProjectId, cleanBatchId, cleanBatchId) as any;
+        summary.whatsappOpenwa.totalBatches = num(bRow?.total_batches);
+        summary.whatsappOpenwa.activeBatches = num(bRow?.active_batches);
+        summary.whatsappOpenwa.completedBatches = num(bRow?.completed_batches);
+        summary.whatsappOpenwa.failedBatches = num(bRow?.failed_batches);
+
+        const iRows = db
+          .prepare(
+            `SELECT status, COUNT(*) AS c
+               FROM comm_distribution_items
+              WHERE organization_id = ? AND delivery_mode = 'AUTOMATED_PROVIDER' AND channel = 'WHATSAPP_OPENWA'
+                AND (? IS NULL OR created_at >= ?)
+                AND (? IS NULL OR created_at <= ?)
+                AND (? IS NULL OR batch_id = ?)
+                AND (? IS NULL OR UPPER(status) = ?)
+              GROUP BY status`
+          )
+          .all(orgId, cleanDateFrom, cleanDateFrom, cleanDateTo, cleanDateTo, cleanBatchId, cleanBatchId, cleanStatus, cleanStatus) as any[];
+        for (const r of iRows) {
+          const st = String(r.status || '').toUpperCase();
+          const c = num(r.c);
+          if (st === 'QUEUED' || st === 'PROCESSING' || st === 'RETRYING') summary.whatsappOpenwa.queuedOrRetrying += c;
+          else if (st === 'PROVIDER_ACCEPTED' || st === 'SENT') summary.whatsappOpenwa.providerAccepted += c;
+          else if (st === 'DELIVERED') summary.whatsappOpenwa.delivered += c;
+          else if (st === 'READ') summary.whatsappOpenwa.read += c;
+          else if (st === 'FAILED') summary.whatsappOpenwa.failed += c;
+          else if (st === 'SUPPRESSED' || st === 'EXCLUDED') summary.whatsappOpenwa.suppressed += c;
+        }
+      } catch {}
+
+      // Panel 4: Browser Notifications (Web Push + FCM)
+      try {
+        const vRow = db
+          .prepare(`SELECT COUNT(*) AS c FROM customer_web_push_subscriptions WHERE organization_id = ? AND status = 'ACTIVE'`)
+          .get(orgId) as any;
+        summary.browserNotifications.vapidDevices = num(vRow?.c);
+      } catch {}
+      try {
+        const fRow = db
+          .prepare(`SELECT COUNT(*) AS c FROM customer_fcm_tokens WHERE organization_id = ? AND status = 'ACTIVE'`)
+          .get(orgId) as any;
+        summary.browserNotifications.fcmDevices = num(fRow?.c);
+      } catch {}
+      summary.browserNotifications.activeSubscribedDevices =
+        summary.browserNotifications.vapidDevices + summary.browserNotifications.fcmDevices;
+
+      try {
+        const pRows = db
+          .prepare(
+            `SELECT delivery_status, COUNT(*) AS c
+               FROM business_update_deliveries
+              WHERE organization_id = ? AND channel = 'WEB_PUSH'
+              GROUP BY delivery_status`
+          )
+          .all(orgId) as any[];
+        for (const r of pRows) {
+          const st = String(r.delivery_status || '').toUpperCase();
+          const c = num(r.c);
+          if (st === 'QUEUED' || st === 'PROCESSING' || st === 'RETRYING' || st === 'CREATED') {
+            summary.browserNotifications.pushQueuedOrRetrying += c;
+          } else if (st === 'ACCEPTED_BY_PUSH_SERVICE' || st === 'SENT' || st === 'DELIVERED') {
+            summary.browserNotifications.pushAcceptedByProvider += c;
+          } else if (st === 'FAILED' || st === 'EXPIRED') {
+            summary.browserNotifications.failedOrExpired += c;
+          } else if (st === 'SUPPRESSED') {
+            summary.browserNotifications.suppressed += c;
+          }
+        }
+      } catch {}
+      try {
+        const rcRow = db
+          .prepare(
+            `SELECT
+               SUM(CASE WHEN e.new_status = 'NOTIFICATION_DISPLAY_REQUEST_SUCCEEDED' THEN 1 ELSE 0 END) AS display_cnt,
+               SUM(CASE WHEN e.new_status = 'NOTIFICATION_CLICKED' THEN 1 ELSE 0 END) AS clicked_cnt
+               FROM comm_outbox_events e
+               JOIN comm_outbox_messages m ON m.id = e.message_id AND m.organization_id = e.organization_id
+              WHERE e.organization_id = ? AND m.channel = 'WEB_PUSH'`
+          )
+          .get(orgId) as any;
+        summary.browserNotifications.displayConfirmed = num(rcRow?.display_cnt);
+        summary.browserNotifications.clicked = num(rcRow?.clicked_cnt);
+      } catch {}
+    }
+
+    return summary;
+  },
 };
+
+export interface UnifiedCommunicationDashboardFilters {
+  provider?: 'ALL' | 'OPENWA' | 'META' | 'MANUAL';
+  status?: string | null;
+  projectId?: string | null;
+  dateFrom?: string | null;
+  dateTo?: string | null;
+  batchId?: string | null;
+}
+
+export interface UnifiedCommunicationDashboardSummary {
+  generatedAt: string;
+  filtersApplied?: {
+    provider: string;
+    status: string | null;
+    projectId: string | null;
+    dateFrom: string | null;
+    dateTo: string | null;
+    batchId: string | null;
+  };
+  updateDistribution: {
+    totalUpdatesPublished: number;
+    totalIntendedRecipients: number;
+    availableInPersonalSpace: number;
+    processingOrQueued: number;
+    failedPersonalSpace: number;
+    recentUpdates: Array<{
+      id: string;
+      title: string;
+      deliveryState: string;
+      totalRecipients: number;
+      availableInPersonalSpace: number;
+      failed: number;
+      publishedAt: string | null;
+    }>;
+  };
+  whatsappManual: {
+    totalBatches: number;
+    activeOrInterruptedBatches: number;
+    preparedPending: number;
+    composerOpenedNotSent: number;
+    manuallyConfirmedSent: number;
+    skipped: number;
+    excludedOrOptedOut: number;
+    failed: number;
+  };
+  whatsappOpenwa: {
+    providerConfigured: boolean;
+    experimentalUnofficial: true;
+    pinnedVersion: string;
+    license: string;
+    circuitBreakerState: string;
+    totalBatches: number;
+    activeBatches: number;
+    completedBatches: number;
+    failedBatches: number;
+    queuedOrRetrying: number;
+    providerAccepted: number;
+    delivered: number;
+    read: number;
+    failed: number;
+    suppressed: number;
+  };
+  whatsappAutomated: {
+    providerConfigured: boolean;
+    providerLabel: string;
+    providerMode: string;
+    totalBatches: number;
+    activeBatches: number;
+    completedBatches: number;
+    failedBatches: number;
+    queuedOrRetrying: number;
+    providerAccepted: number;
+    delivered: number;
+    read: number;
+    failed: number;
+    suppressed: number;
+  };
+  browserNotifications: {
+    activeSubscribedDevices: number;
+    vapidDevices: number;
+    fcmDevices: number;
+    pushQueuedOrRetrying: number;
+    pushAcceptedByProvider: number;
+    displayConfirmed: number;
+    clicked: number;
+    failedOrExpired: number;
+    suppressed: number;
+  };
+}

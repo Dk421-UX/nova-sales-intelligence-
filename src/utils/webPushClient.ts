@@ -413,9 +413,68 @@ export const SMART_PUSH_INVITE_DESCRIPTION =
 export type SmartNotificationPromptMode =
   | 'INVITATION'
   | 'ACTIVE_SUBTLE'
+  | 'SUBSCRIPTION_REPAIR'
   | 'DENIED_RECOVERY'
   | 'IOS_INSTALL_GUIDE'
   | 'HIDDEN_DISMISSED';
+
+/**
+ * Canonical 7-state persistent browser notification permission & subscription lifecycle.
+ * Strictly separates browser permission (`PERMISSION_GRANTED`) from an active verified push
+ * subscription (`SUBSCRIPTION_ACTIVE`), expired registrations (`SUBSCRIPTION_EXPIRED`),
+ * and missing/unsynced subscriptions (`SUBSCRIPTION_REPAIR_REQUIRED`).
+ */
+export type PersistentNotificationLifecycleState =
+  | 'UNSUPPORTED'
+  | 'DEFAULT'
+  | 'PERMISSION_GRANTED'
+  | 'PERMISSION_DENIED'
+  | 'SUBSCRIPTION_ACTIVE'
+  | 'SUBSCRIPTION_EXPIRED'
+  | 'SUBSCRIPTION_REPAIR_REQUIRED';
+
+export interface PersistentNotificationUiState {
+  inviteDismissed: boolean;
+  lastActivatedAt: string | null;
+  lastState: PersistentNotificationLifecycleState | null;
+}
+
+export function resolvePersistentNotificationState(input: {
+  browserSupported: boolean;
+  permission: NotificationPermission | 'unsupported';
+  thisDeviceSubscribed: boolean;
+  optedOutAll: boolean;
+  syncFailed?: boolean;
+  isReconciling?: boolean;
+  reconciliationCompleted?: boolean;
+  serverDiagnostics?: CustomerPushServerDiagnostics | null;
+}): PersistentNotificationLifecycleState {
+  if (!input.browserSupported || input.permission === 'unsupported') {
+    return 'UNSUPPORTED';
+  }
+  if (input.permission === 'denied') {
+    return 'PERMISSION_DENIED';
+  }
+  if (input.permission !== 'granted') {
+    return 'DEFAULT';
+  }
+  if (input.thisDeviceSubscribed && !input.syncFailed && !input.optedOutAll) {
+    return 'SUBSCRIPTION_ACTIVE';
+  }
+  if (input.optedOutAll) {
+    return 'PERMISSION_GRANTED';
+  }
+  if (input.isReconciling || input.reconciliationCompleted === false) {
+    return 'PERMISSION_GRANTED';
+  }
+  const expiredCount =
+    Number(input.serverDiagnostics?.invalidDeviceCount || 0) +
+    Number(input.serverDiagnostics?.invalidFcmDeviceCount || 0);
+  if (expiredCount > 0 && !input.thisDeviceSubscribed) {
+    return 'SUBSCRIPTION_EXPIRED';
+  }
+  return 'SUBSCRIPTION_REPAIR_REQUIRED';
+}
 
 export interface BrowserPermissionRecoveryInfo {
   browserName: string;
@@ -488,9 +547,71 @@ export interface SessionStorageLike {
   removeItem(key: string): void;
 }
 
+function resolveDefaultPersistentStorage(): SessionStorageLike | null {
+  try {
+    if (typeof localStorage !== 'undefined') return localStorage;
+  } catch {}
+  try {
+    if (typeof sessionStorage !== 'undefined') return sessionStorage;
+  } catch {}
+  return null;
+}
+
+export function getPersistentNotificationUiKey(token: string): string {
+  const suffix = String(token || '').trim().slice(-16) || 'default';
+  return `viyaan_push_ui_state_v1_${suffix}`;
+}
+
+export function readPersistentNotificationUiState(
+  token: string,
+  storage?: SessionStorageLike | null
+): PersistentNotificationUiState {
+  const store = storage !== undefined ? storage : resolveDefaultPersistentStorage();
+  if (!store) return { inviteDismissed: false, lastActivatedAt: null, lastState: null };
+  try {
+    const raw = store.getItem(getPersistentNotificationUiKey(token));
+    if (raw) {
+      const parsed = JSON.parse(raw);
+      return {
+        inviteDismissed: Boolean(parsed?.inviteDismissed),
+        lastActivatedAt: typeof parsed?.lastActivatedAt === 'string' ? parsed.lastActivatedAt : null,
+        lastState: typeof parsed?.lastState === 'string' ? (parsed.lastState as PersistentNotificationLifecycleState) : null,
+      };
+    }
+    const legacy = store.getItem(getPushInviteDismissalKey(token));
+    if (legacy === '1') {
+      return { inviteDismissed: true, lastActivatedAt: null, lastState: null };
+    }
+  } catch {}
+  return { inviteDismissed: false, lastActivatedAt: null, lastState: null };
+}
+
+export function writePersistentNotificationUiState(
+  token: string,
+  patch: Partial<PersistentNotificationUiState>,
+  storage?: SessionStorageLike | null
+): PersistentNotificationUiState {
+  const store = storage !== undefined ? storage : resolveDefaultPersistentStorage();
+  const prev = readPersistentNotificationUiState(token, store);
+  const next: PersistentNotificationUiState = {
+    inviteDismissed: patch.inviteDismissed !== undefined ? Boolean(patch.inviteDismissed) : prev.inviteDismissed,
+    lastActivatedAt: patch.lastActivatedAt !== undefined ? patch.lastActivatedAt : prev.lastActivatedAt,
+    lastState: patch.lastState !== undefined ? patch.lastState : prev.lastState,
+  };
+  if (store) {
+    try {
+      store.setItem(getPersistentNotificationUiKey(token), JSON.stringify(next));
+      if (next.inviteDismissed) store.setItem(getPushInviteDismissalKey(token), '1');
+      else store.removeItem(getPushInviteDismissalKey(token));
+    } catch {}
+  }
+  return next;
+}
+
 /**
- * Token-scoped sessionStorage key so "Maybe Later" dismissal never bleeds across
- * different customers' Relationship Spaces and never nags repeatedly within one session.
+ * Persists non-sensitive dismissal state across visits using localStorage (with sessionStorage fallback)
+ * while still honoring any injected storage object in unit tests.
+ * Scoped by an opaque suffix so raw customer tokens are never stored.
  */
 export function getPushInviteDismissalKey(token: string): string {
   const suffix = String(token || '').trim().slice(-16) || 'default';
@@ -501,15 +622,16 @@ export function isPushInviteDismissedForSession(
   token: string,
   storage?: SessionStorageLike | null
 ): boolean {
-  const store =
-    storage !== undefined
-      ? storage
-      : typeof sessionStorage !== 'undefined'
-        ? sessionStorage
-        : null;
+  const store = storage !== undefined ? storage : resolveDefaultPersistentStorage();
   if (!store) return false;
   try {
-    return store.getItem(getPushInviteDismissalKey(token)) === '1';
+    if (store.getItem(getPushInviteDismissalKey(token)) === '1') return true;
+    const rawState = store.getItem(getPersistentNotificationUiKey(token));
+    if (rawState) {
+      const parsed = JSON.parse(rawState);
+      return Boolean(parsed?.inviteDismissed);
+    }
+    return false;
   } catch {
     return false;
   }
@@ -520,22 +642,25 @@ export function setPushInviteDismissedForSession(
   dismissed: boolean,
   storage?: SessionStorageLike | null
 ): void {
-  const store =
-    storage !== undefined
-      ? storage
-      : typeof sessionStorage !== 'undefined'
-        ? sessionStorage
-        : null;
+  const store = storage !== undefined ? storage : resolveDefaultPersistentStorage();
   if (!store) return;
   try {
     const key = getPushInviteDismissalKey(token);
     if (dismissed) store.setItem(key, '1');
     else store.removeItem(key);
+    if (storage === undefined) {
+      const prev = readPersistentNotificationUiState(token, store);
+      store.setItem(
+        getPersistentNotificationUiKey(token),
+        JSON.stringify({ ...prev, inviteDismissed: dismissed })
+      );
+    }
   } catch {}
 }
 
 export interface SmartNotificationPromptView {
   mode: SmartNotificationPromptMode;
+  persistentState: PersistentNotificationLifecycleState;
   title: string;
   description: string;
   multiDeviceHint: string | null;
@@ -546,11 +671,14 @@ export interface SmartNotificationPromptView {
 }
 
 /**
- * Pure Stage 2 UX presentation resolver built directly on top of Stage 1 diagnostics.
+ * Pure Stage 2 + Phase C UX presentation resolver built directly on the 7-state lifecycle.
  * Guarantees:
  * - Server-side `activeDeviceCount > 0` NEVER makes an unsubscribed browser appear active.
- * - "Maybe Later" suppresses the top invitation for the session while keeping Settings enablement available.
- * - Denied permission shows browser-specific recovery instructions and never re-triggers native permission prompts.
+ * - When `permission === 'granted'`, the initial `INVITATION` prompt is NEVER shown again:
+ *   reconciling stays silent (`HIDDEN_DISMISSED`), active shows `ACTIVE_SUBTLE`, and
+ *   expired/unsynced subscriptions surface a separate calm `SUBSCRIPTION_REPAIR` action.
+ * - "Maybe Later" persists across visits via localStorage while keeping Settings enablement available.
+ * - Denied permission shows browser-specific recovery instructions and never re-triggers native prompts.
  */
 export function resolveSmartNotificationPromptView(input: {
   diagnostics: DerivedWebPushDiagnostics;
@@ -561,8 +689,24 @@ export function resolveSmartNotificationPromptView(input: {
   dismissedForSession: boolean;
   thisDeviceSubscribed: boolean;
   activeDeviceCount: number;
+  optedOutAll?: boolean;
+  syncFailed?: boolean;
+  isReconciling?: boolean;
+  reconciliationCompleted?: boolean;
+  serverDiagnostics?: CustomerPushServerDiagnostics | null;
   userAgent?: string;
 }): SmartNotificationPromptView {
+  const persistentState = resolvePersistentNotificationState({
+    browserSupported: input.browserSupported,
+    permission: input.permission,
+    thisDeviceSubscribed: input.thisDeviceSubscribed,
+    optedOutAll: Boolean(input.optedOutAll),
+    syncFailed: Boolean(input.syncFailed),
+    isReconciling: Boolean(input.isReconciling),
+    reconciliationCompleted: input.reconciliationCompleted,
+    serverDiagnostics: input.serverDiagnostics,
+  });
+
   const canEnableInSettings =
     input.browserSupported &&
     input.vapidReady &&
@@ -574,6 +718,7 @@ export function resolveSmartNotificationPromptView(input: {
   if (input.diagnostics.setupStatus === 'SUBSCRIPTION_ACTIVE' && input.thisDeviceSubscribed) {
     return {
       mode: 'ACTIVE_SUBTLE',
+      persistentState: 'SUBSCRIPTION_ACTIVE',
       title: 'Notifications Active',
       description: 'Important updates will reach this device using your default notification sound.',
       multiDeviceHint: null,
@@ -588,6 +733,7 @@ export function resolveSmartNotificationPromptView(input: {
     const recovery = getBrowserPermissionRecoveryInstructions(input.userAgent);
     return {
       mode: input.dismissedForSession ? 'HIDDEN_DISMISSED' : 'DENIED_RECOVERY',
+      persistentState: 'PERMISSION_DENIED',
       title: recovery.headline,
       description: 'We will not prompt you again automatically. Follow the steps below to allow notifications whenever you are ready.',
       multiDeviceHint: null,
@@ -601,6 +747,7 @@ export function resolveSmartNotificationPromptView(input: {
   if (input.requiresHomeScreenInstall) {
     return {
       mode: input.dismissedForSession ? 'HIDDEN_DISMISSED' : 'IOS_INSTALL_GUIDE',
+      persistentState,
       title: SMART_PUSH_INVITE_TITLE,
       description: 'Add your personal space to your iPhone/iPad Home Screen to enable device notifications.',
       multiDeviceHint: null,
@@ -614,6 +761,7 @@ export function resolveSmartNotificationPromptView(input: {
   if (!input.browserSupported || !input.vapidReady) {
     return {
       mode: 'HIDDEN_DISMISSED',
+      persistentState: !input.browserSupported ? 'UNSUPPORTED' : persistentState,
       title: SMART_PUSH_INVITE_TITLE,
       description: SMART_PUSH_INVITE_DESCRIPTION,
       multiDeviceHint: null,
@@ -624,9 +772,46 @@ export function resolveSmartNotificationPromptView(input: {
     };
   }
 
+  // Never show the initial activation invitation once browser permission is already granted.
+  if (input.permission === 'granted') {
+    if (input.isReconciling || input.reconciliationCompleted === false || input.optedOutAll) {
+      return {
+        mode: 'HIDDEN_DISMISSED',
+        persistentState: 'PERMISSION_GRANTED',
+        title: 'Notifications Allowed',
+        description: 'Checking your device notification connection…',
+        multiDeviceHint: null,
+        showEnableButton: false,
+        showMaybeLaterButton: false,
+        canEnableInSettings,
+        recovery: null,
+      };
+    }
+    if (persistentState === 'SUBSCRIPTION_EXPIRED' || persistentState === 'SUBSCRIPTION_REPAIR_REQUIRED') {
+      return {
+        mode: input.dismissedForSession ? 'HIDDEN_DISMISSED' : 'SUBSCRIPTION_REPAIR',
+        persistentState,
+        title:
+          persistentState === 'SUBSCRIPTION_EXPIRED'
+            ? 'Reconnect notifications on this device'
+            : 'Finish connecting this device',
+        description:
+          persistentState === 'SUBSCRIPTION_EXPIRED'
+            ? 'Your previous alert registration expired. Reconnect in one tap — you will not be asked for browser permission again.'
+            : 'Browser permission is already allowed. Tap below to repair your device alert connection without reloading.',
+        multiDeviceHint: null,
+        showEnableButton: true,
+        showMaybeLaterButton: !input.dismissedForSession,
+        canEnableInSettings,
+        recovery: null,
+      };
+    }
+  }
+
   if (input.dismissedForSession) {
     return {
       mode: 'HIDDEN_DISMISSED',
+      persistentState,
       title: SMART_PUSH_INVITE_TITLE,
       description: SMART_PUSH_INVITE_DESCRIPTION,
       multiDeviceHint: null,
@@ -644,6 +829,7 @@ export function resolveSmartNotificationPromptView(input: {
 
   return {
     mode: 'INVITATION',
+    persistentState,
     title: SMART_PUSH_INVITE_TITLE,
     description: SMART_PUSH_INVITE_DESCRIPTION,
     multiDeviceHint,
@@ -683,11 +869,14 @@ export async function registerNotificationServiceWorker(): Promise<ServiceWorker
   if (!isWebPushSupported()) {
     throw new Error('This browser does not support Web Push Notifications (Service Worker + PushManager required).');
   }
+  // Reuse an already-activated root service worker directly to avoid unnecessary SW update churn on every visit.
+  const existing =
+    (await navigator.serviceWorker.getRegistration('/')) ||
+    (await navigator.serviceWorker.getRegistration('/sw.js'));
+  if (existing && existing.active && existing.active.state === 'activated' && existing.scope.endsWith('/')) {
+    return existing;
+  }
   const reg = await navigator.serviceWorker.register('/sw.js', { scope: '/' });
-  // Trigger a non-blocking update check so improved sw.js versions activate promptly
-  try {
-    void reg.update().catch(() => {});
-  } catch {}
   const readyReg = await navigator.serviceWorker.ready;
   return readyReg || reg;
 }

@@ -52,8 +52,22 @@ export class DurableCommunicationWorker {
   private failedCount = 0;
   private retryCount = 0;
   private totalLatencyMs = 0;
+  private recentLatencySamples: number[] = [];
   private startedAt = new Date().toISOString();
   private timer: NodeJS.Timeout | null = null;
+
+  private getRollingAverageLatencyMs(): number {
+    if (this.recentLatencySamples.length === 0) return 0;
+    const sum = this.recentLatencySamples.reduce((acc, v) => acc + v, 0);
+    return sum / this.recentLatencySamples.length;
+  }
+
+  private recordLatencySample(ms: number): void {
+    this.recentLatencySamples.push(ms);
+    if (this.recentLatencySamples.length > 20) {
+      this.recentLatencySamples.shift();
+    }
+  }
 
   constructor(opts: CommWorkerOptions = {}) {
     this.workerId = opts.workerId || `comm-worker-${crypto.randomUUID().slice(0, 8)}`;
@@ -335,14 +349,43 @@ export class DurableCommunicationWorker {
     scheduledTriggered: number;
   }> {
     const scheduledTriggered = await this.runScheduledCampaignsTick(Boolean(opts?.forceScheduleCheck));
-    const recovered = await this.recoverExpiredLeases();
+    let recovered = 0;
+    try {
+      recovered = await this.recoverExpiredLeases();
+    } catch (err: any) {
+      const classified = classifyOperationalError(err, 500);
+      logOperationalEvent('error', 'comm_worker.lease_recovery_error', {
+        workerId: this.workerId,
+        category: classified.category,
+        message: err instanceof Error ? err.message : 'Unknown error',
+      });
+    }
     const availableSlots = Math.max(0, this.concurrency - this.activeJobs);
     if (availableSlots === 0) {
       await this.recordHeartbeat(this.running ? 'RUNNING' : 'DRAINING');
       return { recovered, claimed: 0, sent: 0, retried: 0, failed: 0, scheduledTriggered };
     }
 
-    const batch = await this.claimNextBatch(Math.min(this.batchSize, availableSlots));
+    // Bounded backpressure: halve claim batch when recent rolling dispatch latency exceeds 1500ms
+    const underLatencyPressure = this.recentLatencySamples.length >= 5 && this.getRollingAverageLatencyMs() > 1500;
+    const effectiveClaimLimit = underLatencyPressure
+      ? Math.max(1, Math.min(availableSlots, Math.ceil(this.batchSize / 2)))
+      : Math.min(this.batchSize, availableSlots);
+
+    let batch: OutboxMessageRecord[] = [];
+    try {
+      batch = await this.claimNextBatch(effectiveClaimLimit);
+    } catch (err: any) {
+      const classified = classifyOperationalError(err, 500);
+      logOperationalEvent('error', 'comm_worker.claim_batch_error', {
+        workerId: this.workerId,
+        category: classified.category,
+        claimLimit: effectiveClaimLimit,
+        message: err instanceof Error ? err.message : 'Unknown error',
+      });
+      await this.recordHeartbeat(this.running ? 'RUNNING' : 'STOPPED');
+      return { recovered, claimed: 0, sent: 0, retried: 0, failed: 0, scheduledTriggered };
+    }
     let sent = 0;
     let retried = 0;
     let failed = 0;
@@ -353,8 +396,10 @@ export class DurableCommunicationWorker {
         const t0 = Date.now();
         try {
           const res = await universalCommEngine.dispatchClaimedMessage(msg, opts);
+          const elapsed = Date.now() - t0;
           this.processedCount++;
-          this.totalLatencyMs += Date.now() - t0;
+          this.totalLatencyMs += elapsed;
+          this.recordLatencySample(elapsed);
           if (res.finalStatus === 'SENT') sent++;
           else if (res.finalStatus === 'RETRY_WAIT') {
             retried++;

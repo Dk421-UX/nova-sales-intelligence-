@@ -15,17 +15,20 @@ import {
   Sparkles,
   Zap,
   Inbox,
+  Activity,
 } from 'lucide-react';
 import { CampaignStudioWorkspace } from './CampaignStudioWorkspace.tsx';
 import { CommunicationExecutionWorkspace } from './CommunicationExecutionWorkspace.tsx';
 import { SharedInboxWorkspace } from './SharedInboxWorkspace.tsx';
 import { TeamChatAndNotificationsPanel } from './TeamChatAndNotificationsPanel.tsx';
 import { ConnectIntelligenceAndGovernancePanel } from './ConnectIntelligenceAndGovernancePanel.tsx';
+import { UnifiedCommunicationDashboard } from './UnifiedCommunicationDashboard.tsx';
+import { OpenWAGatewayAdminPanel } from './OpenWAGatewayAdminPanel.tsx';
 
 interface CommunicationsWorkspaceProps {
   organizationId?: string;
   projects: Project[];
-  initialSubTab?: 'INBOX' | 'TEAM_CHAT' | 'INTELLIGENCE' | 'EXECUTION' | 'CONSENTS' | 'TEMPLATES' | 'CHANNELS';
+  initialSubTab?: 'DASHBOARD' | 'INBOX' | 'TEAM_CHAT' | 'INTELLIGENCE' | 'EXECUTION' | 'CONSENTS' | 'TEMPLATES' | 'CHANNELS';
   isAdmin?: boolean;
 }
 
@@ -46,7 +49,7 @@ export const CommunicationsWorkspace: React.FC<CommunicationsWorkspaceProps> = (
   isAdmin = true,
 }) => {
   const loadEpochRef = useRef(0);
-  const [subTab, setSubTab] = useState<'INBOX' | 'TEAM_CHAT' | 'INTELLIGENCE' | 'STUDIO' | 'EXECUTION' | 'CAMPAIGNS' | 'CONSENTS' | 'TEMPLATES' | 'CHANNELS'>(initialSubTab);
+  const [subTab, setSubTab] = useState<'DASHBOARD' | 'INBOX' | 'TEAM_CHAT' | 'INTELLIGENCE' | 'STUDIO' | 'EXECUTION' | 'CAMPAIGNS' | 'CONSENTS' | 'TEMPLATES' | 'CHANNELS'>(initialSubTab);
 
   useEffect(() => {
     setSubTab(initialSubTab);
@@ -354,6 +357,7 @@ export const CommunicationsWorkspace: React.FC<CommunicationsWorkspaceProps> = (
           </div>
           <div style={{ display: 'flex', gap: '0.45rem', flexWrap: 'wrap' }}>
             {[
+              { key: 'DASHBOARD', label: 'Distribution Dashboard', icon: Activity, visible: true },
               { key: 'INBOX', label: 'Shared Inbox', icon: Inbox, visible: true },
               { key: 'TEAM_CHAT', label: 'Team Chat & Alerts', icon: MessageSquare, visible: true },
               { key: 'INTELLIGENCE', label: 'AI, Workflows & Analytics', icon: Sparkles, visible: true },
@@ -406,6 +410,11 @@ export const CommunicationsWorkspace: React.FC<CommunicationsWorkspaceProps> = (
         <div style={{ padding: '0.75rem 1rem', borderRadius: 'var(--radius-sm)', background: 'rgba(239, 68, 68, 0.14)', border: '1px solid rgba(239, 68, 68, 0.35)', color: '#fca5a5', fontSize: '0.84rem' }}>
           {errorMsg}
         </div>
+      )}
+
+      {/* SUB-TAB: UNIFIED DISTRIBUTION DASHBOARD (Part 8 — 4 strictly separated panels) */}
+      {subTab === 'DASHBOARD' && (
+        <UnifiedCommunicationDashboard organizationId={organizationId} />
       )}
 
       {/* SUB-TAB: VIYAAN CONNECT SHARED BUSINESS INBOX (Phase 2) */}
@@ -771,7 +780,11 @@ export const CommunicationsWorkspace: React.FC<CommunicationsWorkspaceProps> = (
 
       {/* SUB-TAB 4: CHANNELS */}
       {subTab === 'CHANNELS' && (
-        <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(300px, 1fr))', gap: '1rem' }}>
+        <div style={{ display: 'flex', flexDirection: 'column', gap: '1rem' }}>
+          {isAdmin && (
+            <OpenWAGatewayAdminPanel />
+          )}
+          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(300px, 1fr))', gap: '1rem' }}>
           {(overview?.channels || []).map((ch: any, idx: number) => (
             <div key={ch.channelType} style={{ background: 'var(--bg-surface)', border: '1px solid var(--border-medium)', borderRadius: 'var(--radius-md)', padding: '1.15rem', display: 'flex', flexDirection: 'column', gap: '0.75rem' }}>
               <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '0.5rem', flexWrap: 'wrap' }}>
@@ -807,6 +820,7 @@ export const CommunicationsWorkspace: React.FC<CommunicationsWorkspaceProps> = (
               <button className="btn btn-primary btn-sm" onClick={() => handleSaveChannel(ch)}>Save Channel Settings</button>
             </div>
           ))}
+          </div>
         </div>
       )}
     </div>

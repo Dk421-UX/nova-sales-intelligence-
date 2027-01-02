@@ -3425,4 +3425,29 @@ export function runMigrations(db: DatabaseType = getDb()) {
     applyM52();
     console.log('[Migration] Applied: 052_phase71_direct_customer_purchases_instant');
   }
+
+  // Migration 053: OpenWA Self-Hosted Gateway Provider & Campaign Platform metadata
+  const m53Exists = db.prepare('SELECT 1 FROM schema_migrations WHERE version = 53').get();
+  if (!m53Exists) {
+    const safeExec53 = (sql: string) => {
+      try {
+        db.exec(sql);
+      } catch {
+        // Legacy partial SQLite test schemas or already-present columns
+      }
+    };
+    const applyM53 = db.transaction(() => {
+      safeExec53(`ALTER TABLE comm_distribution_batches ADD COLUMN campaign_type TEXT;`);
+      safeExec53(`ALTER TABLE comm_distribution_batches ADD COLUMN scheduled_for TEXT;`);
+      safeExec53(`CREATE INDEX IF NOT EXISTS idx_sq_com_provider_msg_id ON comm_outbox_messages (provider_message_id) WHERE provider_message_id IS NOT NULL;`);
+      safeExec53(`CREATE INDEX IF NOT EXISTS idx_sq_cdi_provider_msg_id ON comm_distribution_items (provider_message_id) WHERE provider_message_id IS NOT NULL;`);
+      db.prepare('INSERT INTO schema_migrations (version, name, applied_at) VALUES (?, ?, ?)').run(
+        53,
+        '053_openwa_provider_and_campaign_platform',
+        new Date().toISOString()
+      );
+    });
+    applyM53();
+    console.log('[Migration] Applied: 053_openwa_provider_and_campaign_platform');
+  }
 }

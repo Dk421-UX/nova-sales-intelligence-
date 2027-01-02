@@ -297,6 +297,7 @@ export async function evaluateDeterministicSendPolicy(
     organizationId: string;
     customerId?: string | null;
     channel: UniversalCommChannel;
+    providerName?: string | null;
     recipientAddress: string;
     messageCategory: OutboxMessageCategory;
     templateId?: string | null;
@@ -434,8 +435,8 @@ export async function evaluateDeterministicSendPolicy(
         }
       }
 
-      // 4. WhatsApp marketing/campaign template approval policy
-      if (input.channel === 'WHATSAPP' && input.messageCategory === 'CAMPAIGN' && input.templateId) {
+      // 4. WhatsApp marketing/campaign template approval policy (Meta Cloud API only; OpenWA is non-template self-hosted)
+      if (input.channel === 'WHATSAPP' && input.providerName !== 'openwa_gateway' && input.messageCategory === 'CAMPAIGN' && input.templateId) {
         const tplRes = await db.query<{ approval_status: string | null }>(
           `SELECT approval_status FROM comm_templates WHERE organization_id = $1::uuid AND id = $2 LIMIT 1`,
           [input.organizationId, input.templateId]
@@ -573,8 +574,8 @@ export async function evaluateDeterministicSendPolicy(
     }
   } catch {}
 
-  // 4. WhatsApp marketing/campaign template approval policy
-  if (input.channel === 'WHATSAPP' && input.messageCategory === 'CAMPAIGN' && input.templateId) {
+  // 4. WhatsApp marketing/campaign template approval policy (Meta Cloud API only; OpenWA is non-template self-hosted)
+  if (input.channel === 'WHATSAPP' && input.providerName !== 'openwa_gateway' && input.messageCategory === 'CAMPAIGN' && input.templateId) {
     try {
       const tpl = db
         .prepare(`SELECT approval_status FROM comm_templates WHERE organization_id = ? AND id = ?`)
@@ -623,17 +624,29 @@ function recordEventSqlite(
   );
 }
 
-function loadTenantProviderConfigSqlite(organizationId: string, channel: UniversalCommChannel): DecryptedProviderRuntimeConfig | null {
-  const execCh = channelToExecutionChannel(channel);
+function loadTenantProviderConfigSqlite(
+  organizationId: string,
+  channel: UniversalCommChannel,
+  preferredProviderName?: string | null
+): DecryptedProviderRuntimeConfig | null {
+  const execCh = preferredProviderName === 'openwa_gateway' ? 'WHATSAPP_OPENWA' : channelToExecutionChannel(channel);
   if (!execCh) return null;
   try {
-    const row = getDb()
-      .prepare(
-        `SELECT * FROM comm_provider_configs
-         WHERE organization_id = ? AND channel_type = ? AND is_enabled = 1
-         ORDER BY updated_at DESC LIMIT 1`
-      )
-      .get(organizationId, execCh) as any;
+    const row = (preferredProviderName === 'openwa_gateway' || preferredProviderName === 'meta_whatsapp'
+      ? getDb()
+          .prepare(
+            `SELECT * FROM comm_provider_configs
+             WHERE organization_id = ? AND channel_type = ? AND provider_name = ? AND is_enabled = 1
+             ORDER BY updated_at DESC LIMIT 1`
+          )
+          .get(organizationId, execCh, preferredProviderName)
+      : getDb()
+          .prepare(
+            `SELECT * FROM comm_provider_configs
+             WHERE organization_id = ? AND channel_type = ? AND is_enabled = 1
+             ORDER BY updated_at DESC LIMIT 1`
+          )
+          .get(organizationId, execCh)) as any;
     if (!row) return null;
     let secretValue: string | null = null;
     let webhookSecret: string | null = null;
@@ -669,22 +682,34 @@ function loadTenantProviderConfigSqlite(organizationId: string, channel: Univers
   }
 }
 
-export async function loadTenantProviderConfig(organizationId: string, channel: UniversalCommChannel): Promise<DecryptedProviderRuntimeConfig | null> {
+export async function loadTenantProviderConfig(
+  organizationId: string,
+  channel: UniversalCommChannel,
+  preferredProviderName?: string | null
+): Promise<DecryptedProviderRuntimeConfig | null> {
   if (!isPostgresEnabled()) {
-    return loadTenantProviderConfigSqlite(organizationId, channel);
+    return loadTenantProviderConfigSqlite(organizationId, channel, preferredProviderName);
   }
-  const execCh = channelToExecutionChannel(channel);
+  const execCh = preferredProviderName === 'openwa_gateway' ? 'WHATSAPP_OPENWA' : channelToExecutionChannel(channel);
   if (!execCh) return null;
   try {
     const row = await withPostgresTransaction(
       { readOnly: true, tenantContext: { source: 'system', organizationId } },
       async db => {
-        const res = await db.query<any>(
-          `SELECT * FROM comm_provider_configs
-           WHERE organization_id = $1::uuid AND channel_type = $2 AND is_enabled = true
-           ORDER BY updated_at DESC LIMIT 1`,
-          [organizationId, execCh]
-        );
+        const res =
+          preferredProviderName === 'openwa_gateway' || preferredProviderName === 'meta_whatsapp'
+            ? await db.query<any>(
+                `SELECT * FROM comm_provider_configs
+                 WHERE organization_id = $1::uuid AND channel_type = $2 AND provider_name = $3 AND is_enabled = true
+                 ORDER BY updated_at DESC LIMIT 1`,
+                [organizationId, execCh, preferredProviderName]
+              )
+            : await db.query<any>(
+                `SELECT * FROM comm_provider_configs
+                 WHERE organization_id = $1::uuid AND channel_type = $2 AND is_enabled = true
+                 ORDER BY updated_at DESC LIMIT 1`,
+                [organizationId, execCh]
+              );
         return res.rows[0] || null;
       }
     );
@@ -1003,6 +1028,7 @@ export const universalCommEngine = {
           organizationId: ctx.organizationId,
           customerId: input.customerId,
           channel: input.channel,
+          providerName,
           recipientAddress: input.recipientAddress,
           messageCategory: category,
           templateId: input.templateId,
@@ -1157,6 +1183,7 @@ export const universalCommEngine = {
       organizationId: ctx.organizationId,
       customerId: input.customerId,
       channel: input.channel,
+      providerName,
       recipientAddress: input.recipientAddress,
       messageCategory: category,
       templateId: input.templateId,
@@ -1443,6 +1470,7 @@ export const universalCommEngine = {
         organizationId: msg.organizationId,
         customerId: msg.customerId,
         channel: msg.channel,
+        providerName: msg.providerName,
         recipientAddress: msg.recipientAddress,
         messageCategory: msg.messageCategory,
         templateId: msg.templateId,
@@ -1826,67 +1854,117 @@ export const universalCommEngine = {
         }
       }
     } else {
-      // WHATSAPP, SMS, TELEGRAM via existing providerRegistry adapters
-      const cfg = await loadTenantProviderConfig(msg.organizationId, msg.channel);
-      const providerKey = (cfg?.providerName || msg.providerName || defaultProviderForChannel(msg.channel, process.env.NODE_ENV === 'test')) as ProviderName;
-      const adapter = getProviderAdapter(providerKey);
-      const runtimeCfg: DecryptedProviderRuntimeConfig = cfg || {
-        id: `default_${msg.channel.toLowerCase()}`,
-        organizationId: msg.organizationId,
-        channelType: channelToExecutionChannel(msg.channel)!,
-        providerName: providerKey,
-        displayLabel: providerKey,
-        isEnabled: true,
-        isMock: providerKey.startsWith('mock_') || process.env.NODE_ENV === 'test',
-        senderIdentifier: 'viyaan-sender',
-        senderVerified: true,
-        businessAccountId: null,
-        apiVersion: 'v20.0',
-        endpointUrl: null,
-        rateLimitPerMinute: 60,
-        secretValue: null,
-        webhookSecret: null,
-        metadata: {},
-      };
-
-      // H4-B: Concurrency-safe durable DB-backed provider rate limiting
-      if (cfg && runtimeCfg.rateLimitPerMinute > 0) {
-        const rateCheck = await checkDurableProviderRateLimit(
-          msg.organizationId,
-          msg.channel,
-          msg.id,
-          runtimeCfg.rateLimitPerMinute
-        );
-        if (!rateCheck.allowed) {
-          await persistRateLimitDeferral(msg, rateCheck.retryAfterSeconds, runtimeCfg.rateLimitPerMinute, now);
-          return { finalStatus: 'RETRY_WAIT', providerMessageId: null };
-        }
-      }
-
-      const submitRes = await adapter.submitMessage({
-        executionId: msg.id,
-        executionItemId: msg.id,
-        idempotencyKey: msg.idempotencyKey,
-        recipientAddress: msg.recipientAddress,
-        subject: msg.subject,
-        bodyText: msg.bodyText,
-        providerTemplateName: msg.templateId,
-        isMarketing: msg.messageCategory === 'CAMPAIGN',
-        config: runtimeCfg,
-        fetchImpl: opts?.fetchImpl,
-      });
-      accepted = submitRes.outcome === 'ACCEPTED';
-      providerMessageId = submitRes.providerMessageId || null;
-      if (submitRes.outcome === 'UNCERTAIN' || submitRes.failureClass === 'UNCERTAIN') {
-        failureClass = 'UNCERTAIN';
-        errorCode = submitRes.errorCode || 'PROVIDER_DELIVERY_UNCERTAIN';
-        errorMessage =
-          submitRes.errorMessage ||
-          'Provider outcome is uncertain after transmission; marked for manual reconciliation to prevent duplicate sends.';
+      // WHATSAPP (Meta Cloud API or OpenWA Gateway), SMS, TELEGRAM via existing providerRegistry adapters
+      const preferredProvider =
+        msg.providerName === 'openwa_gateway' || msg.providerName === 'meta_whatsapp'
+          ? (msg.providerName as ProviderName)
+          : null;
+      const cfg = await loadTenantProviderConfig(msg.organizationId, msg.channel, preferredProvider);
+      if (preferredProvider === 'openwa_gateway' && !cfg && !opts?.fetchImpl) {
+        accepted = false;
+        providerMessageId = null;
+        failureClass = 'NON_RETRYABLE';
+        errorCode = 'OPENWA_NOT_CONFIGURED';
+        errorMessage = 'OpenWA Gateway is not enabled or configured for this organization. Refusing silent provider fallback.';
       } else {
-        failureClass = submitRes.failureClass === 'RETRYABLE' ? 'RETRYABLE' : 'NON_RETRYABLE';
-        errorCode = submitRes.errorCode || null;
-        errorMessage = submitRes.errorMessage || null;
+        const providerKey = (
+          preferredProvider === 'openwa_gateway'
+            ? 'openwa_gateway'
+            : preferredProvider === 'meta_whatsapp' && !cfg && process.env.NODE_ENV === 'test' && !opts?.fetchImpl
+              ? 'mock_whatsapp'
+              : (preferredProvider || cfg?.providerName || msg.providerName || defaultProviderForChannel(msg.channel, process.env.NODE_ENV === 'test'))
+        ) as ProviderName;
+        const adapter = getProviderAdapter(providerKey);
+        const isOpenWA = providerKey === 'openwa_gateway';
+        const runtimeCfg: DecryptedProviderRuntimeConfig = cfg || {
+          id: `default_${providerKey}`,
+          organizationId: msg.organizationId,
+          channelType: isOpenWA ? 'WHATSAPP_OPENWA' : channelToExecutionChannel(msg.channel)!,
+          providerName: providerKey,
+          displayLabel: providerKey,
+          isEnabled: true,
+          isMock: providerKey.startsWith('mock_') || (!isOpenWA && process.env.NODE_ENV === 'test'),
+          senderIdentifier: isOpenWA ? '' : 'viyaan-sender',
+          senderVerified: true,
+          businessAccountId: null,
+          apiVersion: 'v20.0',
+          endpointUrl: null,
+          rateLimitPerMinute: isOpenWA ? 20 : 60,
+          secretValue: null,
+          webhookSecret: null,
+          metadata: {},
+        };
+
+        // H4-B: Concurrency-safe durable DB-backed provider rate limiting (isolated bucket for OpenWA)
+        const effectiveRateLimit = isOpenWA
+          ? Math.max(1, Math.min(runtimeCfg.rateLimitPerMinute || 20, 60))
+          : runtimeCfg.rateLimitPerMinute;
+        const rateChannelKey = (isOpenWA ? 'WHATSAPP:openwa_gateway' : msg.channel) as UniversalCommChannel;
+        if (cfg && effectiveRateLimit > 0) {
+          const rateCheck = await checkDurableProviderRateLimit(
+            msg.organizationId,
+            rateChannelKey,
+            msg.id,
+            effectiveRateLimit
+          );
+          if (!rateCheck.allowed) {
+            await persistRateLimitDeferral(msg, rateCheck.retryAfterSeconds, effectiveRateLimit, now);
+            return { finalStatus: 'RETRY_WAIT', providerMessageId: null };
+          }
+        }
+
+        const submitRes = await adapter.submitMessage({
+          executionId: msg.id,
+          executionItemId: msg.id,
+          idempotencyKey: msg.idempotencyKey,
+          recipientAddress: msg.recipientAddress,
+          subject: msg.subject,
+          bodyText: msg.bodyText,
+          providerTemplateName: msg.templateId,
+          isMarketing: msg.messageCategory === 'CAMPAIGN',
+          config: runtimeCfg,
+          fetchImpl: opts?.fetchImpl,
+        });
+        accepted = submitRes.outcome === 'ACCEPTED';
+        providerMessageId = submitRes.providerMessageId || null;
+        if (submitRes.outcome === 'UNCERTAIN' || submitRes.failureClass === 'UNCERTAIN') {
+          failureClass = 'UNCERTAIN';
+          errorCode = submitRes.errorCode || 'PROVIDER_DELIVERY_UNCERTAIN';
+          errorMessage =
+            submitRes.errorMessage ||
+            'Provider outcome is uncertain after transmission; marked for manual reconciliation to prevent duplicate sends.';
+        } else {
+          failureClass = submitRes.failureClass === 'RETRYABLE' ? 'RETRYABLE' : 'NON_RETRYABLE';
+          errorCode = submitRes.errorCode || null;
+          errorMessage = submitRes.errorMessage || null;
+        }
+        // Safely pause linked OpenWA campaign batch on disconnection or circuit-breaker open (never switch providers!)
+        if (isOpenWA && (errorCode === 'OPENWA_SESSION_DISCONNECTED' || errorCode === 'OPENWA_CIRCUIT_OPEN')) {
+          const linkedBatchId = typeof msg.payload?.distributionBatchId === 'string' ? msg.payload.distributionBatchId : null;
+          try {
+            if (linkedBatchId) {
+              if (isPostgresEnabled()) {
+                await withPostgresTransaction(
+                  { tenantContext: { source: 'system', organizationId: msg.organizationId } },
+                  async db => {
+                    await db.query(
+                      `UPDATE comm_distribution_batches SET status = 'PAUSED', paused_at = $1::timestamptz, updated_at = $1::timestamptz
+                       WHERE organization_id = $2::uuid AND id = $3 AND channel = 'WHATSAPP_OPENWA' AND status IN ('READY', 'IN_PROGRESS')`,
+                      [now, msg.organizationId, linkedBatchId]
+                    );
+                  }
+                );
+              } else {
+                getDb()
+                  .prepare(
+                    `UPDATE comm_distribution_batches SET status = 'PAUSED', paused_at = ?, updated_at = ?
+                     WHERE organization_id = ? AND id = ? AND channel = 'WHATSAPP_OPENWA' AND status IN ('READY', 'IN_PROGRESS')`
+                  )
+                  .run(now, now, msg.organizationId, linkedBatchId);
+              }
+            }
+          } catch {}
+        }
       }
     }
 

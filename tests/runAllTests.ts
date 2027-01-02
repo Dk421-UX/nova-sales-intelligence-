@@ -977,6 +977,14 @@ async function runSuite() {
   const { runPhase7DataManagementAndPushTests } = await import('./phase7DataManagementAndPushTests.ts');
   await runPhase7DataManagementAndPushTests(assert);
 
+  // Test Group 57: Ultimate Communication, Distribution & Reliability Upgrade
+  const { runUltimateCommunicationUpgradeTests } = await import('./ultimateCommunicationUpgradeTests.ts');
+  await runUltimateCommunicationUpgradeTests(assert);
+
+  // Test Group 58: OpenWA Self-Hosted Gateway & Provider-Independent WhatsApp Campaign Platform
+  const { runOpenwaAndCampaignPlatformTests } = await import('./openwaAndCampaignPlatformTests.ts');
+  await runOpenwaAndCampaignPlatformTests(assert);
+
   // -------------------------------------------------------------
   // SUMMARY & CLEANUP
   // -------------------------------------------------------------

@@ -21,8 +21,9 @@ import { api } from '../../services/api.ts';
 import { Project } from '../../types/models.ts';
 import { QuantityStepper } from '../common/QuantityStepper.tsx';
 
-type CommChannel = 'WHATSAPP_MESSENGER' | 'WHATSAPP_CLOUD_API' | 'SMS' | 'EMAIL';
+type CommChannel = 'WHATSAPP_MESSENGER' | 'WHATSAPP_CLOUD_API' | 'WHATSAPP_OPENWA' | 'SMS' | 'EMAIL';
 type DeliveryMode = 'MANUAL_ASSISTED' | 'AUTOMATED_PROVIDER';
+type CampaignTypeOpt = 'PROJECT_UPDATE' | 'BOOKING_UPDATE' | 'CUSTOMER_NOTIFICATION' | 'TRANSACTIONAL' | 'APPROVED_MARKETING';
 
 interface UniversalCommunicationCenterProps {
   organizationId: string;
@@ -102,6 +103,8 @@ export const UniversalCommunicationCenter: React.FC<UniversalCommunicationCenter
   );
   const [batchName, setBatchName] = useState('Relationship Space URL Distribution');
   const [purpose, setPurpose] = useState<'RELATIONSHIP_URL_SHARE' | 'PROJECT_UPDATE' | 'FOLLOWUP' | 'GENERAL' | 'CAMPAIGN'>('RELATIONSHIP_URL_SHARE');
+  const [campaignType, setCampaignType] = useState<CampaignTypeOpt>('PROJECT_UPDATE');
+  const [scheduledFor, setScheduledFor] = useState('');
   const [audienceRule, setAudienceRule] = useState('ALL_ELIGIBLE');
   const [segmentId, setSegmentId] = useState('');
   const [segments, setSegments] = useState<any[]>([]);
@@ -134,7 +137,7 @@ export const UniversalCommunicationCenter: React.FC<UniversalCommunicationCenter
   useEffect(() => {
     setChannel(preselectedChannel);
     if (preselectedChannel === 'WHATSAPP_MESSENGER') setDeliveryMode('MANUAL_ASSISTED');
-    if (preselectedChannel === 'WHATSAPP_CLOUD_API') setDeliveryMode('AUTOMATED_PROVIDER');
+    if (preselectedChannel === 'WHATSAPP_CLOUD_API' || preselectedChannel === 'WHATSAPP_OPENWA') setDeliveryMode('AUTOMATED_PROVIDER');
   }, [preselectedChannel]);
 
   const loadBatches = async () => {
@@ -163,7 +166,7 @@ export const UniversalCommunicationCenter: React.FC<UniversalCommunicationCenter
   const buildRequestPayload = (overrideChannel?: CommChannel) => {
     const ch = overrideChannel || channel;
     const mode: DeliveryMode =
-      ch === 'WHATSAPP_MESSENGER' ? 'MANUAL_ASSISTED' : ch === 'WHATSAPP_CLOUD_API' ? 'AUTOMATED_PROVIDER' : deliveryMode;
+      ch === 'WHATSAPP_MESSENGER' ? 'MANUAL_ASSISTED' : ch === 'WHATSAPP_CLOUD_API' || ch === 'WHATSAPP_OPENWA' ? 'AUTOMATED_PROVIDER' : deliveryMode;
     const excludeCustomerIds = excludedIdsText
       .split(/[\s,]+/)
       .map(s => s.trim())
@@ -173,6 +176,8 @@ export const UniversalCommunicationCenter: React.FC<UniversalCommunicationCenter
       channel: ch,
       deliveryMode: mode,
       purpose,
+      campaignType,
+      scheduledFor: scheduledFor ? new Date(scheduledFor).toISOString() : null,
       subjectTemplate: ch === 'EMAIL' ? subjectTemplate.trim() : null,
       bodyTemplate: bodyTemplate.trim(),
       templateId: selectedTemplateId || null,
@@ -214,7 +219,36 @@ export const UniversalCommunicationCenter: React.FC<UniversalCommunicationCenter
     setChannel(next);
     setPreview(null);
     if (next === 'WHATSAPP_MESSENGER') setDeliveryMode('MANUAL_ASSISTED');
-    else if (next === 'WHATSAPP_CLOUD_API') setDeliveryMode('AUTOMATED_PROVIDER');
+    else if (next === 'WHATSAPP_CLOUD_API' || next === 'WHATSAPP_OPENWA') setDeliveryMode('AUTOMATED_PROVIDER');
+  };
+
+  const handleOneClickLaunchCampaign = async () => {
+    if (channel !== 'WHATSAPP_CLOUD_API' && channel !== 'WHATSAPP_OPENWA') return;
+    if (!confirmAutomated) {
+      setError('Please check the confirmation box before launching an automated campaign.');
+      return;
+    }
+    setWorking(true);
+    setError(null);
+    setNotice(null);
+    try {
+      const p = buildRequestPayload();
+      const res = await api.launchWhatsAppCampaignOneClick({
+        ...p,
+        channel,
+        campaignType,
+        confirmed: true,
+      });
+      await openBatch(res.batch.id);
+      setNotice(
+        `Campaign launched! ${res.queuedCount} recipient(s) queued for durable background processing (${res.suppressedCount} suppressed).`
+      );
+      await loadBatches();
+    } catch (err: any) {
+      setError(err?.message || 'Unable to launch WhatsApp campaign.');
+    } finally {
+      setWorking(false);
+    }
   };
 
   const handlePreview = async () => {
@@ -304,6 +338,53 @@ export const UniversalCommunicationCenter: React.FC<UniversalCommunicationCenter
       setError(err?.message || 'Failed to update recipient state.');
     }
   };
+
+  const handleControlledBatchOpen = async (batchLimit = 5) => {
+    if (!activeBatchDetail?.batch?.id) return;
+    const candidates = (activeBatchDetail.items || [])
+      .filter((i: any) => i.status === 'ELIGIBLE' && i.composerUrl)
+      .slice(0, batchLimit);
+    if (candidates.length === 0) {
+      setNotice('No unopened eligible WhatsApp recipients remain in this batch.');
+      return;
+    }
+    setWorking(true);
+    setError(null);
+    let opened = 0;
+    try {
+      for (const item of candidates) {
+        window.open(item.composerUrl, '_blank', 'noopener,noreferrer');
+        await api.recordManualDistributionAction(item.id, 'OPEN_COMPOSER');
+        opened += 1;
+        if (opened < candidates.length) {
+          await new Promise(resolve => setTimeout(resolve, 250));
+        }
+      }
+      const detail = await api.getCommunicationBatchDetail(activeBatchDetail.batch.id);
+      setActiveBatchDetail({ batch: detail.batch, items: detail.items });
+      setFocusedItemId(candidates[0].id);
+      setNotice(
+        `Opened ${opened} WhatsApp composer tab(s) (marked Composer Opened — NOT Sent). After sending in WhatsApp, click "Confirm Sent" or "Skip" for each customer.`
+      );
+      await loadBatches();
+    } catch (err: any) {
+      setError(err?.message || 'Controlled batch open stopped before completing all recipients.');
+    } finally {
+      setWorking(false);
+    }
+  };
+
+  const interruptedManualBatches = useMemo(
+    () =>
+      batches.filter(
+        b =>
+          b.deliveryMode === 'MANUAL_ASSISTED' &&
+          (b.status === 'READY' || b.status === 'IN_PROGRESS' || b.status === 'PAUSED') &&
+          getBatchMetrics(b).eligible > 0 &&
+          (getBatchMetrics(b).manuallyConfirmed + getBatchMetrics(b).skipped) < getBatchMetrics(b).eligible
+      ),
+    [batches]
+  );
 
   const handlePauseOrResumeBatch = async (batch: any) => {
     setWorking(true);
@@ -485,18 +566,63 @@ export const UniversalCommunicationCenter: React.FC<UniversalCommunicationCenter
             <div>
               <strong>WhatsApp Mode: {waProviderStatus.label}</strong>
               {!waProviderStatus.automatedDeliveryAvailable && (
-                <span> — Prepared messages &amp; CSV exports are strictly labeled MANUAL DELIVERY and are never marked sent automatically.</span>
+                <span> — Free Manual Mode is active by default (zero API credentials required). Opening WhatsApp never auto-marks a message as sent.</span>
               )}
             </div>
             <span style={{ fontSize: '0.72rem', opacity: 0.9 }}>{waProviderStatus.displayName}</span>
           </div>
         )}
 
+        {interruptedManualBatches.length > 0 && (!activeBatchDetail || activeBatchDetail.batch.id !== interruptedManualBatches[0].id) && (
+          <div
+            style={{
+              padding: '0.65rem 0.85rem',
+              borderRadius: 8,
+              background: 'rgba(56,189,248,0.11)',
+              border: '1px solid rgba(56,189,248,0.38)',
+              display: 'flex',
+              justifyContent: 'space-between',
+              alignItems: 'center',
+              flexWrap: 'wrap',
+              gap: '0.5rem',
+              fontSize: '0.8rem',
+            }}
+          >
+            <div style={{ color: '#e2e8f0' }}>
+              <strong>Resume Interrupted Manual Session:</strong> &ldquo;{interruptedManualBatches[0].name}&rdquo; has unfinished WhatsApp recipients ready to continue without duplicates.
+            </div>
+            <button
+              type="button"
+              className="btn btn-primary btn-sm"
+              disabled={working}
+              onClick={() => void openBatch(interruptedManualBatches[0].id)}
+            >
+              <Play size={12} /> Resume Session
+            </button>
+          </div>
+        )}
+
         {/* Channel Selector */}
         <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(180px, 1fr))', gap: '0.55rem' }}>
           {[
-            { id: 'WHATSAPP_MESSENGER' as CommChannel, title: 'WhatsApp Messenger', sub: 'Assisted step-by-step send', icon: MessageSquare },
-            { id: 'WHATSAPP_CLOUD_API' as CommChannel, title: 'WhatsApp Cloud API', sub: 'Official automated API', icon: Send },
+            {
+              id: 'WHATSAPP_MESSENGER' as CommChannel,
+              title: 'Mode A: Free Manual WhatsApp',
+              sub: 'Default · Zero API required · Human confirmed',
+              icon: MessageSquare,
+            },
+            {
+              id: 'WHATSAPP_CLOUD_API' as CommChannel,
+              title: 'Mode B: Official Meta API',
+              sub: waProviderStatus?.metaConfigured ? 'Configured · Official automation ready' : 'Optional · Not configured (setup required)',
+              icon: Send,
+            },
+            {
+              id: 'WHATSAPP_OPENWA' as CommChannel,
+              title: 'Mode C: OpenWA Gateway',
+              sub: waProviderStatus?.openwaConfigured ? 'Configured · Experimental / Unofficial' : 'Experimental / Unofficial · Not configured',
+              icon: AlertTriangle,
+            },
             { id: 'SMS' as CommChannel, title: 'SMS', sub: 'Manual or SMS gateway', icon: Smartphone },
             { id: 'EMAIL' as CommChannel, title: 'Email', sub: 'Manual or SMTP/Email provider', icon: Mail },
           ].map(ch => {
@@ -536,6 +662,22 @@ export const UniversalCommunicationCenter: React.FC<UniversalCommunicationCenter
             <option value="GENERAL">General Service Notice</option>
             <option value="CAMPAIGN">Approved Campaign</option>
           </select>
+          <select value={campaignType} onChange={e => setCampaignType(e.target.value as CampaignTypeOpt)} aria-label="Campaign type">
+            <option value="PROJECT_UPDATE">Type: Project Update</option>
+            <option value="BOOKING_UPDATE">Type: Booking Update</option>
+            <option value="CUSTOMER_NOTIFICATION">Type: Customer Notification</option>
+            <option value="TRANSACTIONAL">Type: Transactional Update</option>
+            <option value="APPROVED_MARKETING">Type: Approved Marketing</option>
+          </select>
+          {(channel === 'WHATSAPP_CLOUD_API' || channel === 'WHATSAPP_OPENWA') && (
+            <input
+              type="datetime-local"
+              value={scheduledFor}
+              onChange={e => setScheduledFor(e.target.value)}
+              aria-label="Optional schedule send time"
+              title="Leave blank to send immediately"
+            />
+          )}
           {(channel === 'SMS' || channel === 'EMAIL') && (
             <select value={deliveryMode} onChange={e => setDeliveryMode(e.target.value as DeliveryMode)}>
               <option value="AUTOMATED_PROVIDER">Automated Provider Queue</option>
@@ -637,6 +779,7 @@ export const UniversalCommunicationCenter: React.FC<UniversalCommunicationCenter
                 '{{customer_name}}',
                 '{{company_name}}',
                 '{{project_name}}',
+                '{{relationship_space_url}}',
                 '{{customer_portal_url}}',
                 '{{booking_reference}}',
               ].map(v => (
@@ -665,12 +808,30 @@ export const UniversalCommunicationCenter: React.FC<UniversalCommunicationCenter
           Include relative portal paths for internal draft preview only (external sends always require a verified HTTPS domain)
         </label>
 
+        {channel === 'WHATSAPP_OPENWA' && (
+          <div style={{ padding: '0.6rem 0.85rem', borderRadius: 8, background: 'rgba(251,191,36,0.11)', border: '1px solid rgba(251,191,36,0.4)', color: '#fde68a', fontSize: '0.77rem' }}>
+            <strong>Experimental / Unofficial Provider (`rmyndharis/OpenWA`, MIT):</strong> Not Meta-authorized. Account safety and unlimited sending are never guaranteed. Conservative throughput caps, opt-outs, and automatic pause-on-disconnect apply.
+          </div>
+        )}
+
+        {(channel === 'WHATSAPP_CLOUD_API' || channel === 'WHATSAPP_OPENWA') && (
+          <label style={{ display: 'inline-flex', alignItems: 'center', gap: '0.45rem', fontSize: '0.8rem', color: '#e2e8f0', cursor: 'pointer' }}>
+            <input type="checkbox" checked={confirmAutomated} onChange={e => setConfirmAutomated(e.target.checked)} />
+            I confirm recipient eligibility, consent rules, opt-out compliance, and individualized Relationship Space links for automated sending.
+          </label>
+        )}
+
         <div style={{ display: 'flex', gap: '0.5rem', flexWrap: 'wrap' }}>
           <button type="button" className="btn btn-secondary btn-sm" disabled={working} onClick={() => void handlePreview()}>
             <Eye size={13} /> Validate Recipients &amp; Preview Links
           </button>
-          <button type="button" className="btn btn-primary btn-sm" disabled={working} onClick={() => void handleCreateBatch()}>
-            <Users size={13} /> {channel === 'WHATSAPP_MESSENGER' || deliveryMode === 'MANUAL_ASSISTED' ? 'Prepare Assisted Sending Workspace' : 'Create Automated Distribution Batch'}
+          {(channel === 'WHATSAPP_CLOUD_API' || channel === 'WHATSAPP_OPENWA') && (
+            <button type="button" className="btn btn-primary btn-sm" disabled={working || !confirmAutomated} onClick={() => void handleOneClickLaunchCampaign()}>
+              <Send size={13} /> SEND CAMPAIGN
+            </button>
+          )}
+          <button type="button" className={channel === 'WHATSAPP_CLOUD_API' || channel === 'WHATSAPP_OPENWA' ? 'btn btn-secondary btn-sm' : 'btn btn-primary btn-sm'} disabled={working} onClick={() => void handleCreateBatch()}>
+            <Users size={13} /> {channel === 'WHATSAPP_MESSENGER' || deliveryMode === 'MANUAL_ASSISTED' ? 'Prepare Assisted Sending Workspace' : 'Save Draft Batch Only'}
           </button>
         </div>
 
@@ -927,6 +1088,16 @@ export const UniversalCommunicationCenter: React.FC<UniversalCommunicationCenter
                         onClick={() => void handleManualAction(currentAssistedItem, 'OPEN_COMPOSER', false)}
                       >
                         <ExternalLink size={13} /> {currentAssistedItem.status === 'MANUAL_COMPOSER_OPENED' ? 'Re-open WhatsApp / Composer' : 'Open WhatsApp / Composer'}
+                      </button>
+                    )}
+                    {activeItems.some((i: any) => i.status === 'ELIGIBLE' && i.composerUrl) && (
+                      <button
+                        type="button"
+                        className="btn btn-secondary btn-sm"
+                        disabled={working}
+                        onClick={() => void handleControlledBatchOpen(5)}
+                      >
+                        <ExternalLink size={13} /> Open Next 5
                       </button>
                     )}
                     <button

@@ -1,0 +1,43 @@
+# Isolated Self-Hosted OpenWA Gateway (`rmyndharis/OpenWA`, MIT License)
+# NOT `open-wa/wa-automate-nodejs` — different project.
+# Pinned release: v0.43.1 (`ghcr.io/rmyndharis/openwa:0.43.1`)
+#
+# SECURITY:
+# - Binds strictly to loopback `127.0.0.1:2785` (use private internal networking in cloud deployments).
+# - NEVER expose port 2785 publicly without mTLS/private VPC + strong API key authentication.
+# - Store session data on a persistent encrypted volume (`openwa_data:/app/data`), NEVER ephemeral disk.
+
+services:
+  openwa:
+    image: ghcr.io/rmyndharis/openwa:0.43.1
+    container_name: nova-openwa-gateway
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:2785:2785"
+    env_file:
+      - .env.openwa
+    volumes:
+      - openwa_data:/app/data
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:2785/api/health/ready || exit 1"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 30s
+    deploy:
+      resources:
+        limits:
+          cpus: "1.0"
+          memory: 1024M
+        reservations:
+          cpus: "0.25"
+          memory: 256M
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+volumes:
+  openwa_data:
+    driver: local

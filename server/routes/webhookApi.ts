@@ -4,6 +4,11 @@ import { config } from '../config.ts';
 import { rateLimit } from '../middleware/security.ts';
 import { executionRepository } from '../repositories/executionRepository.ts';
 import { getProviderAdapter } from '../services/communications/providers/providerRegistry.ts';
+import {
+  parseOpenWASessionStatusEvent,
+  recordOpenWAFailure,
+  recordOpenWASuccess,
+} from '../services/communications/providers/openwaGatewayService.ts';
 import { ProviderName } from '../services/communications/providers/types.ts';
 import { ScopeContext } from '../repositories/types.ts';
 
@@ -17,6 +22,8 @@ webhookRouter.use(rateLimit('comm_webhooks', Number(process.env.COMM_WEBHOOK_RAT
 const WEBHOOK_PROVIDER_ALIASES: Record<string, ProviderName> = {
   whatsapp: 'meta_whatsapp',
   meta_whatsapp: 'meta_whatsapp',
+  openwa: 'openwa_gateway',
+  openwa_gateway: 'openwa_gateway',
   email: 'configurable_email',
   resend: 'configurable_email',
   brevo: 'configurable_email',
@@ -96,6 +103,52 @@ webhookRouter.post('/:provider', async (req: Request, res: Response) => {
     parsedPayload = JSON.parse(rawBody.toString('utf8'));
   } catch {
     return res.status(400).json({ error: 'Malformed JSON webhook payload.' });
+  }
+
+  // Handle OpenWA session.status lifecycle events (e.g. disconnected / action_required -> pause OpenWA batches safely)
+  if (providerParam === 'openwa_gateway') {
+    const sessionEvt = parseOpenWASessionStatusEvent(parsedPayload);
+    if (sessionEvt) {
+      const tenantProvConfig = await executionRepository.resolveWebhookTenantConfig('openwa_gateway', {
+        senderIdentifier: sessionEvt.sessionId,
+      });
+      if (!tenantProvConfig) {
+        return res.status(401).json({ error: 'Webhook could not be matched to an active OpenWA configuration.' });
+      }
+      const sigCheck = adapter.verifyWebhookSignature({
+        rawBody,
+        headers: req.headers,
+        webhookSecret: tenantProvConfig.webhookSecret,
+      });
+      if (!sigCheck.valid) {
+        return res.status(401).json({ error: 'Invalid OpenWA webhook signature.', code: sigCheck.reason || 'INVALID_SIGNATURE' });
+      }
+      let pausedBatches = 0;
+      if (sessionEvt.status === 'ready') {
+        recordOpenWASuccess(tenantProvConfig.organizationId);
+      } else if (sessionEvt.status === 'disconnected' || sessionEvt.status === 'action_required' || sessionEvt.status === 'failed') {
+        recordOpenWAFailure(tenantProvConfig.organizationId, `Webhook session.status=${sessionEvt.status}`, true);
+        const sysCtx: ScopeContext = Object.freeze({
+          organizationId: tenantProvConfig.organizationId,
+          membershipId: '',
+          userId: '',
+          roleKeys: Object.freeze([]),
+          permissions: Object.freeze([]),
+          membershipVersion: 1,
+          source: 'system' as const,
+          requestId: crypto.randomUUID(),
+        });
+        try {
+          const { communicationOrchestrator } = await import('../services/communications/communicationOrchestrator.ts');
+          const resPause = await communicationOrchestrator.pauseActiveOpenWABatches(
+            sysCtx,
+            `OpenWA session reported ${sessionEvt.status}`
+          );
+          pausedBatches = resPause.pausedCount;
+        } catch {}
+      }
+      return res.status(200).json({ success: true, sessionStatus: sessionEvt.status, pausedBatches });
+    }
   }
 
   // Parse events first ONLY to extract verified routing hints (senderIdentifier / providerMessageId)

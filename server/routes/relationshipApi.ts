@@ -353,7 +353,7 @@ publicRelationshipRouter.get(
 // Phase 6: Customer AI Companion (verified customer only)
 publicRelationshipRouter.get(
   '/:token/assistant/history',
-  rateLimit('relationship-ai-history', 60, 60_000),
+  rateLimit('relationship-ai-history', 60, 60_000, { keyStrategy: 'space_session' }),
   async (req: Request, res: Response) => {
     try {
       const authHeader = String(req.headers.authorization || '');
@@ -372,7 +372,7 @@ publicRelationshipRouter.get(
 
 publicRelationshipRouter.post(
   '/:token/assistant/ask',
-  rateLimit('relationship-ai-ask', 30, 60_000),
+  rateLimit('relationship-ai-ask', 30, 60_000, { keyStrategy: 'space_session' }),
   validateBody(companionAskSchema),
   async (req: Request, res: Response) => {
     try {
@@ -394,7 +394,7 @@ publicRelationshipRouter.post(
 
 publicRelationshipRouter.post(
   '/:token/assistant/handoff',
-  rateLimit('relationship-ai-handoff', 10, 60_000),
+  rateLimit('relationship-ai-handoff', 10, 60_000, { keyStrategy: 'space_session' }),
   async (req: Request, res: Response) => {
     try {
       const ident = await resolveVerifiedCustomerIdentity(String(req.params.token || ''), String(req.headers.authorization || ''));
@@ -418,7 +418,7 @@ publicRelationshipRouter.post(
 // Phase 6 + VIYAAN CONNECT: Passwordless Customer Relationship Space Notification Center, Push & Requests
 publicRelationshipRouter.post(
   '/:token/ws-ticket',
-  rateLimit('relationship-ws-ticket', 30, 60_000),
+  rateLimit('relationship-ws-ticket', 30, 60_000, { keyStrategy: 'space_session' }),
   async (req: Request, res: Response) => {
     try {
       const ident = await resolveBearerOrVerifiedCustomerIdentity(String(req.params.token || ''), String(req.headers.authorization || ''));
@@ -482,7 +482,7 @@ publicRelationshipRouter.get(
 
 publicRelationshipRouter.post(
   '/:token/notifications/:id/read',
-  rateLimit('relationship-notifs-read', 60, 60_000),
+  rateLimit('relationship-notifs-read', 60, 60_000, { keyStrategy: 'space_session' }),
   async (req: Request, res: Response) => {
     try {
       const ident = await resolveBearerOrVerifiedCustomerIdentity(String(req.params.token || ''), String(req.headers.authorization || ''));
@@ -501,7 +501,7 @@ publicRelationshipRouter.post(
 
 publicRelationshipRouter.post(
   '/:token/notifications/read-all',
-  rateLimit('relationship-notifs-read', 30, 60_000),
+  rateLimit('relationship-notifs-read', 30, 60_000, { keyStrategy: 'space_session' }),
   async (req: Request, res: Response) => {
     try {
       const ident = await resolveBearerOrVerifiedCustomerIdentity(String(req.params.token || ''), String(req.headers.authorization || ''));
@@ -517,7 +517,7 @@ publicRelationshipRouter.post(
 
 publicRelationshipRouter.put(
   '/:token/notifications/preferences',
-  rateLimit('relationship-prefs', 30, 60_000),
+  rateLimit('relationship-prefs', 30, 60_000, { keyStrategy: 'space_session' }),
   validateBody(customerPrefSchema),
   async (req: Request, res: Response) => {
     try {
@@ -532,7 +532,7 @@ publicRelationshipRouter.put(
 
 publicRelationshipRouter.post(
   '/:token/notifications/push-subscribe',
-  rateLimit('relationship-push-sub', 20, 60_000),
+  rateLimit('relationship-push-sub', 20, 60_000, { keyStrategy: 'space_session' }),
   validateBody(customerPushSubSchema),
   async (req: Request, res: Response) => {
     try {
@@ -576,7 +576,7 @@ publicRelationshipRouter.post(
 
 publicRelationshipRouter.delete(
   '/:token/notifications/push-subscribe',
-  rateLimit('relationship-push-unsub', 20, 60_000),
+  rateLimit('relationship-push-unsub', 20, 60_000, { keyStrategy: 'space_session' }),
   validateBody(customerPushUnsubSchema),
   async (req: Request, res: Response) => {
     try {
@@ -615,7 +615,7 @@ publicRelationshipRouter.delete(
 // Customer Relationship Space Firebase Cloud Messaging (FCM) Token Registration & Lifecycle
 publicRelationshipRouter.post(
   '/:token/notifications/fcm-token',
-  rateLimit('relationship-fcm-sub', 20, 60_000),
+  rateLimit('relationship-fcm-sub', 20, 60_000, { keyStrategy: 'space_session' }),
   validateBody(customerFcmTokenSchema),
   async (req: Request, res: Response) => {
     try {
@@ -673,7 +673,7 @@ publicRelationshipRouter.post(
 
 publicRelationshipRouter.post(
   '/:token/notifications/fcm-token/status',
-  rateLimit('relationship-fcm-status', 60, 60_000),
+  rateLimit('relationship-fcm-status', 60, 60_000, { keyStrategy: 'space_session' }),
   validateBody(customerFcmStatusSchema),
   async (req: Request, res: Response) => {
     try {
@@ -695,7 +695,7 @@ publicRelationshipRouter.post(
 
 publicRelationshipRouter.delete(
   '/:token/notifications/fcm-token',
-  rateLimit('relationship-fcm-unsub', 20, 60_000),
+  rateLimit('relationship-fcm-unsub', 20, 60_000, { keyStrategy: 'space_session' }),
   validateBody(customerFcmDeleteSchema),
   async (req: Request, res: Response) => {
     try {
@@ -734,7 +734,7 @@ publicRelationshipRouter.delete(
 
 publicRelationshipRouter.post(
   '/:token/requests',
-  rateLimit('relationship-cust-request', 15, 60_000),
+  rateLimit('relationship-cust-request', 15, 60_000, { keyStrategy: 'space_session' }),
   validateBody(customerRequestSchema),
   async (req: Request, res: Response) => {
     try {
@@ -781,7 +781,7 @@ publicRelationshipRouter.post(
 
 publicRelationshipRouter.post(
   '/:token/updates/:updateId/opened',
-  rateLimit('relationship-update-open', 60, 60_000),
+  rateLimit('relationship-update-open', 60, 60_000, { keyStrategy: 'space_session' }),
   async (req: Request, res: Response) => {
     try {
       const ident = await resolveBearerOrVerifiedCustomerIdentity(String(req.params.token || ''), String(req.headers.authorization || ''));
@@ -801,7 +801,7 @@ publicRelationshipRouter.post(
 
 publicRelationshipRouter.post(
   '/:token/updates/:updateId/viewed',
-  rateLimit('relationship-update-view', 60, 60_000),
+  rateLimit('relationship-update-view', 60, 60_000, { keyStrategy: 'space_session' }),
   async (req: Request, res: Response) => {
     try {
       const ident = await resolveBearerOrVerifiedCustomerIdentity(String(req.params.token || ''), String(req.headers.authorization || ''));
@@ -821,7 +821,7 @@ publicRelationshipRouter.post(
 
 publicRelationshipRouter.post(
   '/:token/updates/:updateId/acknowledge',
-  rateLimit('relationship-update-ack', 60, 60_000),
+  rateLimit('relationship-update-ack', 60, 60_000, { keyStrategy: 'space_session' }),
   async (req: Request, res: Response) => {
     try {
       const ident = await resolveBearerOrVerifiedCustomerIdentity(String(req.params.token || ''), String(req.headers.authorization || ''));
@@ -858,7 +858,7 @@ publicRelationshipRouter.get(
 
 publicRelationshipRouter.get(
   '/:token/documents/:documentId/download',
-  rateLimit('relationship-docs-dl', 60, 60_000),
+  rateLimit('relationship-docs-dl', 60, 60_000, { keyStrategy: 'space_session' }),
   async (req: Request, res: Response) => {
     try {
       const ident = await resolveBearerOrVerifiedCustomerIdentity(String(req.params.token || ''), String(req.headers.authorization || ''));
@@ -914,7 +914,7 @@ publicRelationshipRouter.get(
 
 publicRelationshipRouter.get(
   '/:token/qr/image.png',
-  rateLimit('relationship-qr-img', 40, 60_000),
+  rateLimit('relationship-qr-img', 40, 60_000, { keyStrategy: 'space_session' }),
   async (req: Request, res: Response) => {
     try {
       const ident = await resolveBearerOrVerifiedCustomerIdentity(String(req.params.token || ''), String(req.headers.authorization || ''));
@@ -941,7 +941,7 @@ publicRelationshipRouter.get(
 
 publicRelationshipRouter.get(
   '/:token/qr/card.png',
-  rateLimit('relationship-qr-card', 40, 60_000),
+  rateLimit('relationship-qr-card', 40, 60_000, { keyStrategy: 'space_session' }),
   async (req: Request, res: Response) => {
     try {
       const ident = await resolveBearerOrVerifiedCustomerIdentity(String(req.params.token || ''), String(req.headers.authorization || ''));

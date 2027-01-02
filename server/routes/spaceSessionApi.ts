@@ -282,7 +282,7 @@ const exchangeSchema = z.object({
 // 5. Secure Customer Token -> HttpOnly Device Session Exchange
 tenantPwaPublicRouter.post(
   '/space-session/exchange',
-  rateLimit('space_session_exchange', 40, 60_000),
+  rateLimit('space_session_exchange', 120, 60_000, { keyStrategy: 'space_session' }),
   validateBody(exchangeSchema),
   async (req: Request, res: Response) => {
     try {
@@ -408,7 +408,7 @@ const logoutBodySchema = z.object({
 // 7. Sign Out of This Device (revokes ONLY current device session & optional push binding on this browser)
 tenantPwaPublicRouter.post(
   '/space-session/:orgSlug/logout',
-  rateLimit('space_session_logout', 30, 60_000),
+  rateLimit('space_session_logout', 30, 60_000, { keyStrategy: 'space_session' }),
   validateBody(logoutBodySchema),
   async (req: Request, res: Response) => {
     try {
@@ -513,7 +513,7 @@ tenantPwaPublicRouter.get(
 
 tenantPwaPublicRouter.post(
   '/space-session/:orgSlug/notifications/:id/read',
-  rateLimit('space_session_notifs_read', 60, 60_000),
+  rateLimit('space_session_notifs_read', 60, 60_000, { keyStrategy: 'space_session' }),
   async (req: Request, res: Response) => {
     try {
       const session = await requireActiveSession(req, res, true);
@@ -533,7 +533,7 @@ tenantPwaPublicRouter.post(
 
 tenantPwaPublicRouter.post(
   '/space-session/:orgSlug/notifications/read-all',
-  rateLimit('space_session_notifs_read', 30, 60_000),
+  rateLimit('space_session_notifs_read', 30, 60_000, { keyStrategy: 'space_session' }),
   async (req: Request, res: Response) => {
     try {
       const session = await requireActiveSession(req, res, true);
@@ -569,7 +569,7 @@ const sessionPrefSchema = z.object({
 
 tenantPwaPublicRouter.put(
   '/space-session/:orgSlug/notifications/preferences',
-  rateLimit('space_session_prefs', 30, 60_000),
+  rateLimit('space_session_prefs', 30, 60_000, { keyStrategy: 'space_session' }),
   validateBody(sessionPrefSchema),
   async (req: Request, res: Response) => {
     try {
@@ -617,7 +617,7 @@ const sessionRequestSchema = z.object({
 
 tenantPwaPublicRouter.post(
   '/space-session/:orgSlug/notifications/fcm-token',
-  rateLimit('space_session_fcm', 20, 60_000),
+  rateLimit('space_session_fcm', 20, 60_000, { keyStrategy: 'space_session' }),
   validateBody(sessionFcmTokenSchema),
   async (req: Request, res: Response) => {
     try {
@@ -661,7 +661,7 @@ tenantPwaPublicRouter.post(
 
 tenantPwaPublicRouter.post(
   '/space-session/:orgSlug/notifications/fcm-token/status',
-  rateLimit('space_session_fcm_status', 60, 60_000),
+  rateLimit('space_session_fcm_status', 60, 60_000, { keyStrategy: 'space_session' }),
   validateBody(sessionFcmStatusSchema),
   async (req: Request, res: Response) => {
     try {
@@ -681,7 +681,7 @@ tenantPwaPublicRouter.post(
 
 tenantPwaPublicRouter.delete(
   '/space-session/:orgSlug/notifications/fcm-token',
-  rateLimit('space_session_fcm_del', 20, 60_000),
+  rateLimit('space_session_fcm_del', 20, 60_000, { keyStrategy: 'space_session' }),
   validateBody(sessionFcmDeleteSchema),
   async (req: Request, res: Response) => {
     try {
@@ -709,7 +709,7 @@ tenantPwaPublicRouter.delete(
 
 tenantPwaPublicRouter.post(
   '/space-session/:orgSlug/notifications/push-subscribe',
-  rateLimit('space_session_push_sub', 20, 60_000),
+  rateLimit('space_session_push_sub', 20, 60_000, { keyStrategy: 'space_session' }),
   validateBody(sessionPushSubSchema),
   async (req: Request, res: Response) => {
     try {
@@ -742,7 +742,7 @@ tenantPwaPublicRouter.post(
 
 tenantPwaPublicRouter.delete(
   '/space-session/:orgSlug/notifications/push-subscribe',
-  rateLimit('space_session_push_unsub', 20, 60_000),
+  rateLimit('space_session_push_unsub', 20, 60_000, { keyStrategy: 'space_session' }),
   validateBody(sessionPushUnsubSchema),
   async (req: Request, res: Response) => {
     try {
@@ -769,7 +769,7 @@ tenantPwaPublicRouter.delete(
 
 tenantPwaPublicRouter.post(
   '/space-session/:orgSlug/requests',
-  rateLimit('space_session_request', 15, 60_000),
+  rateLimit('space_session_request', 15, 60_000, { keyStrategy: 'space_session' }),
   validateBody(sessionRequestSchema),
   async (req: Request, res: Response) => {
     try {
@@ -817,7 +817,7 @@ for (const [suffix, action] of [
 ] as const) {
   tenantPwaPublicRouter.post(
     `/space-session/:orgSlug/updates/:updateId/${suffix}`,
-    rateLimit(`space_session_upd_${suffix}`, 60, 60_000),
+    rateLimit(`space_session_upd_${suffix}`, 60, 60_000, { keyStrategy: 'space_session' }),
     async (req: Request, res: Response) => {
       try {
         const session = await requireActiveSession(req, res, true);
@@ -914,7 +914,7 @@ tenantPwaPublicRouter.get(
 
 tenantPwaPublicRouter.get(
   '/space-session/:orgSlug/qr/image.png',
-  rateLimit('space_session_qr_img', 40, 60_000),
+  rateLimit('space_session_qr_img', 40, 60_000, { keyStrategy: 'space_session' }),
   async (req: Request, res: Response) => {
     try {
       const session = await requireActiveSession(req, res, false);
@@ -942,7 +942,7 @@ tenantPwaPublicRouter.get(
 
 tenantPwaPublicRouter.get(
   '/space-session/:orgSlug/qr/card.png',
-  rateLimit('space_session_qr_card', 40, 60_000),
+  rateLimit('space_session_qr_card', 40, 60_000, { keyStrategy: 'space_session' }),
   async (req: Request, res: Response) => {
     try {
       const session = await requireActiveSession(req, res, false);

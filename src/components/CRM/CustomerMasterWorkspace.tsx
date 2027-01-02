@@ -1763,6 +1763,16 @@ export const CustomerMasterWorkspace: React.FC<CustomerMasterWorkspaceProps> = (
               >
                 <Bell size={14} /> Send Update{selectedCustomerIds.length > 0 ? ` (${selectedCustomerIds.length})` : ''}
               </button>
+              {onOpenCommunicationCenter && (
+                <button
+                  type="button"
+                  className="btn btn-secondary btn-sm"
+                  style={{ borderColor: 'rgba(52,211,153,0.45)', color: '#6ee7b7' }}
+                  onClick={() => onOpenCommunicationCenter(selectedCustomerIds, 'WHATSAPP_MESSENGER')}
+                >
+                  <Send size={14} /> WhatsApp Distribution{selectedCustomerIds.length > 0 ? ` (${selectedCustomerIds.length})` : ''}
+                </button>
+              )}
               <button
                 type="button"
                 className="btn btn-secondary btn-sm"
@@ -2029,7 +2039,7 @@ export const CustomerMasterWorkspace: React.FC<CustomerMasterWorkspaceProps> = (
                       className="btn btn-secondary btn-sm"
                       onClick={() => onOpenCommunicationCenter(selectedCustomerIds, 'WHATSAPP_MESSENGER')}
                     >
-                      <Send size={13} /> WhatsApp Links
+                      <Send size={13} /> WhatsApp Distribution ({selectedCustomerIds.length})
                     </button>
                   )}
                   <button

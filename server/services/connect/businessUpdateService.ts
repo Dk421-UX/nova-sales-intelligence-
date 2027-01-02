@@ -78,6 +78,72 @@ export type BusinessUpdateAudienceRule = RetentionAudienceType;
 
 export type UpdateDeliveryChannel = OmnichannelDeliveryChannel;
 
+/**
+ * Canonical 9-state customer update distribution lifecycle (Part 4).
+ * Additive to `simpleStatus` so existing callers remain 100% compatible.
+ */
+export type DistributionDeliveryState =
+  | 'CREATED'
+  | 'QUEUED'
+  | 'PROCESSING'
+  | 'MATERIALIZED'
+  | 'AVAILABLE_IN_PERSONAL_SPACE'
+  | 'PUSH_QUEUED'
+  | 'PUSH_ACCEPTED'
+  | 'FAILED'
+  | 'RETRYING';
+
+export function resolveRecipientDeliveryState(input: {
+  personalSpaceStatus?: string | null;
+  webPushStatus?: string | null;
+  outboxStatus?: string | null;
+  materializationStatus?: string | null;
+}): DistributionDeliveryState {
+  const ps = String(input.personalSpaceStatus || '').toUpperCase();
+  const wp = String(input.webPushStatus || '').toUpperCase();
+  const ob = String(input.outboxStatus || '').toUpperCase();
+  const mat = String(input.materializationStatus || '').toUpperCase();
+
+  if (ps === 'FAILED') return 'FAILED';
+  if (wp === 'ACCEPTED_BY_PUSH_SERVICE' || wp === 'SENT' || wp === 'DELIVERED') {
+    return 'PUSH_ACCEPTED';
+  }
+  if (ob === 'RETRY_WAIT' || wp === 'RETRYING') return 'RETRYING';
+  if (wp === 'QUEUED' || wp === 'PROCESSING' || ob === 'PENDING' || ob === 'PROCESSING') {
+    return 'PUSH_QUEUED';
+  }
+  if (ps === 'DELIVERED' || ps === 'SENT' || ps === 'AVAILABLE_IN_PERSONAL_SPACE') {
+    return 'AVAILABLE_IN_PERSONAL_SPACE';
+  }
+  if (wp === 'FAILED' || wp === 'EXPIRED') return 'FAILED';
+  if (mat === 'MATERIALIZING') return 'PROCESSING';
+  if (mat === 'QUEUED') return 'QUEUED';
+  return 'CREATED';
+}
+
+export function resolveDistributionLifecycleState(input: {
+  materializationStatus: string;
+  totalIntended: number;
+  availableInPersonalSpace: number;
+  pushQueued: number;
+  pushAccepted: number;
+  retrying: number;
+  failed: number;
+}): DistributionDeliveryState {
+  const mat = String(input.materializationStatus || '').toUpperCase();
+  if (mat === 'QUEUED') return 'QUEUED';
+  if (mat === 'MATERIALIZING') return 'PROCESSING';
+  if (input.retrying > 0) return 'RETRYING';
+  if (input.pushQueued > 0) return 'PUSH_QUEUED';
+  if (input.failed > 0 && input.availableInPersonalSpace === 0 && input.pushAccepted === 0) {
+    return 'FAILED';
+  }
+  if (input.pushAccepted > 0) return 'PUSH_ACCEPTED';
+  if (input.availableInPersonalSpace > 0) return 'AVAILABLE_IN_PERSONAL_SPACE';
+  if (mat === 'COMPLETED' && input.totalIntended > 0) return 'MATERIALIZED';
+  return 'CREATED';
+}
+
 export interface BusinessUpdateRecord {
   id: string;
   organizationId: string;
@@ -4289,9 +4355,40 @@ export const businessUpdateService = {
       };
       try {
         const boundedChunks = Math.max(1, Math.min(20, maxChunksPerCampaign));
+        let finishedAll = false;
+        let aborted = false;
         for (let chunkIdx = 0; chunkIdx < boundedChunks; chunkIdx++) {
           const res = await this.materializeUpdateBatch(sysCtx, item.id, batchSize);
-          if (res.completed || res.abortedReason || res.processedInBatch === 0) break;
+          if (res.completed) {
+            finishedAll = true;
+            break;
+          }
+          if (res.abortedReason || res.processedInBatch === 0) {
+            aborted = true;
+            break;
+          }
+        }
+        // Release the tick lease when more chunks remain so the next worker cycle resumes immediately
+        // instead of stalling for `staleSeconds` (critical for 1,000+ / 10,000+ recipient updates).
+        if (!finishedAll && !aborted) {
+          try {
+            if (isPostgresEnabled()) {
+              await withPostgresTransaction({ tenantContext: sysCtx }, async pg => {
+                await pg.query(
+                  `UPDATE business_updates SET scheduled_claimed_at = NULL, updated_at = NOW()
+                   WHERE organization_id = $1::uuid AND id = $2 AND materialization_status IN ('QUEUED', 'MATERIALIZING')`,
+                  [item.organizationId, item.id]
+                );
+              });
+            } else {
+              getDb()
+                .prepare(
+                  `UPDATE business_updates SET scheduled_claimed_at = NULL, updated_at = ?
+                   WHERE organization_id = ? AND id = ? AND materialization_status IN ('QUEUED', 'MATERIALIZING')`
+                )
+                .run(new Date().toISOString(), item.organizationId, item.id);
+            }
+          } catch {}
         }
         triggered++;
       } catch (err: any) {
@@ -4823,8 +4920,32 @@ export const businessUpdateService = {
 
     // Compute audience count BEFORE enqueueAsyncPublish so audience_snapshot_json is written ONCE
     // atomically with mode='KEYSET' + snapshotCutoffAt + totalMatched (eliminating post-enqueue race corruption).
+    // Fast-path O(1) SQL COUNT(*) for ALL_ELIGIBLE so 10,000+ customer orgs never load full rows into memory.
     let precomputedTotal = input.audienceRule === 'INDIVIDUAL' ? 1 : 0;
-    if (input.audienceRule !== 'INDIVIDUAL') {
+    if (input.audienceRule === 'ALL_ELIGIBLE') {
+      if (isPostgresEnabled()) {
+        precomputedTotal = await withPostgresTransaction({ readOnly: true, tenantContext: ctx }, async pg => {
+          const cntRes = await pg.query<{ c: number }>(
+            `SELECT COUNT(*)::int AS c FROM customers c
+             WHERE c.organization_id = $1::uuid
+               AND COALESCE(c.customer_status, 'ACTIVE') NOT IN ('MERGED', 'DELETED')
+               AND c.deleted_at IS NULL`,
+            [ctx.organizationId]
+          );
+          return Number(cntRes.rows[0]?.c || 0);
+        });
+      } else {
+        const cntRow = getDb()
+          .prepare(
+            `SELECT COUNT(*) AS c FROM customers c
+             WHERE c.organization_id = ?
+               AND COALESCE(c.customer_status, 'ACTIVE') NOT IN ('MERGED', 'DELETED')
+               AND c.deleted_at IS NULL`
+          )
+          .get(ctx.organizationId) as { c?: number } | undefined;
+        precomputedTotal = Number(cntRow?.c || 0);
+      }
+    } else if (input.audienceRule !== 'INDIVIDUAL') {
       const matched = isPostgresEnabled()
         ? await withPostgresTransaction({ readOnly: true, tenantContext: ctx }, async pg =>
             resolveRetentionAudiencePg(pg, ctx.organizationId, {
@@ -4910,6 +5031,17 @@ export const businessUpdateService = {
       updatedAt: string;
     }>;
     canRetryFailed: boolean;
+    deliveryState: DistributionDeliveryState;
+    stateBreakdown: {
+      totalIntendedRecipients: number;
+      processing: number;
+      availableInPersonalSpace: number;
+      pushQueued: number;
+      pushAccepted: number;
+      retrying: number;
+      failed: number;
+      completionPercent: number;
+    };
     adminDiagnostics?: {
       updateStatus: string;
       materializationStatus: string;
@@ -5159,6 +5291,25 @@ export const businessUpdateService = {
         };
       });
 
+    const availableInPersonalSpace = Number((detail as any).personalSpaceAvailableCount || 0);
+    const retryingCount = Number(fn.retrying || 0);
+    const deliveryState = resolveDistributionLifecycleState({
+      materializationStatus: matStatus,
+      totalIntended: totalCustomersSelected,
+      availableInPersonalSpace,
+      pushQueued: stillSendingOutbox,
+      pushAccepted: successfullyAccepted,
+      retrying: retryingCount,
+      failed,
+    });
+    const completedUnits = Math.max(availableInPersonalSpace, successfullyAccepted + failed);
+    const completionPercent =
+      totalCustomersSelected > 0
+        ? Math.min(100, Math.round((completedUnits / totalCustomersSelected) * 100))
+        : matStatus === 'COMPLETED'
+          ? 100
+          : 0;
+
     const response: any = {
       updateId: detail.update.id,
       title: detail.update.title,
@@ -5166,6 +5317,17 @@ export const businessUpdateService = {
       simpleStatus,
       simpleStatusLabel,
       simpleStatusDescription,
+      deliveryState,
+      stateBreakdown: {
+        totalIntendedRecipients: totalCustomersSelected,
+        processing: unmaterializedEstimate,
+        availableInPersonalSpace,
+        pushQueued: stillSendingOutbox,
+        pushAccepted: successfullyAccepted,
+        retrying: retryingCount,
+        failed,
+        completionPercent,
+      },
       counts: {
         totalCustomersSelected,
         customersEligibleForPush,
@@ -5239,13 +5401,14 @@ export const businessUpdateService = {
           `SELECT * FROM business_update_deliveries WHERE organization_id = $1::uuid AND update_id = $2 ORDER BY created_at DESC LIMIT 200`,
           [ctx.organizationId, updateId]
         );
-        const personalFailureRes = await pg.query(
-          `SELECT COUNT(*)::int AS count
+        const personalStatsRes = await pg.query(
+          `SELECT
+             COUNT(*) FILTER (WHERE delivery_status = 'FAILED')::int AS failed_count,
+             COUNT(*) FILTER (WHERE COALESCE(delivery_status, 'DELIVERED') NOT IN ('FAILED', 'CANCELLED', 'PAUSED', 'SUPPRESSED'))::int AS available_count
              FROM business_update_deliveries
             WHERE organization_id = $1::uuid
               AND update_id = $2
-              AND channel = 'PERSONAL_SPACE'
-              AND delivery_status = 'FAILED'`,
+              AND channel = 'PERSONAL_SPACE'`,
           [ctx.organizationId, updateId]
         );
         const deliverySummary: Record<string, number> = {};
@@ -5257,7 +5420,8 @@ export const businessUpdateService = {
           update: mapUpdateRow(rRes.rows[0]),
           deliverySummary,
           deliveries: dRes.rows.map(mapDeliveryRow),
-          personalSpaceFailureCount: Number(personalFailureRes.rows[0]?.count || 0),
+          personalSpaceFailureCount: Number(personalStatsRes.rows[0]?.failed_count || 0),
+          personalSpaceAvailableCount: Number(personalStatsRes.rows[0]?.available_count || 0),
         };
       });
     }
@@ -5271,16 +5435,17 @@ export const businessUpdateService = {
         `SELECT * FROM business_update_deliveries WHERE organization_id = ? AND update_id = ? ORDER BY created_at DESC LIMIT 200`
       )
       .all(ctx.organizationId, updateId) as any[];
-    const personalFailureRow = db
+    const personalStatsRow = db
       .prepare(
-        `SELECT COUNT(*) AS count
+        `SELECT
+           SUM(CASE WHEN delivery_status = 'FAILED' THEN 1 ELSE 0 END) AS failed_count,
+           SUM(CASE WHEN COALESCE(delivery_status, 'DELIVERED') NOT IN ('FAILED', 'CANCELLED', 'PAUSED', 'SUPPRESSED') THEN 1 ELSE 0 END) AS available_count
            FROM business_update_deliveries
           WHERE organization_id = ?
             AND update_id = ?
-            AND channel = 'PERSONAL_SPACE'
-            AND delivery_status = 'FAILED'`
+            AND channel = 'PERSONAL_SPACE'`
       )
-      .get(ctx.organizationId, updateId) as { count?: number } | undefined;
+      .get(ctx.organizationId, updateId) as { failed_count?: number; available_count?: number } | undefined;
     const deliverySummary: Record<string, number> = {};
     for (const d of delRows) {
       const st = String(d.delivery_status || 'UNKNOWN');
@@ -5290,7 +5455,8 @@ export const businessUpdateService = {
       update: mapUpdateRow(row),
       deliverySummary,
       deliveries: delRows.map(mapDeliveryRow),
-      personalSpaceFailureCount: Number(personalFailureRow?.count || 0),
+      personalSpaceFailureCount: Number(personalStatsRow?.failed_count || 0),
+      personalSpaceAvailableCount: Number(personalStatsRow?.available_count || 0),
     };
   },
 };
